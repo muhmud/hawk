@@ -118,7 +118,7 @@ impl Stage for CsvSink {
 
     /// NOTE: when records name their own fields, the columns are those of the first
     /// record. A field that a later record lacks is written empty, and one that only a
-    /// later record has is not written.
+    /// later record has is an error.
     fn push(&mut self, record: &dyn Record) -> Result<()> {
         if matches!(self.fields, Fields::FromFirstRecord) {
             self.fields = match record.named() {
@@ -134,6 +134,18 @@ impl Stage for CsvSink {
         }
         match &self.fields {
             Fields::Named(names) => {
+                let found = names.iter().filter(|name| record.field(name).is_some()).count();
+                if found < record.len() {
+                    let extra = (0..record.len())
+                        .filter_map(|position| record.name(position))
+                        .find(|name| !names.iter().any(|column| column == name));
+                    bail!(
+                        "a row has the column \"{}\", which is not in the header ({}) taken from the first row; \
+                         use expect or select to set the columns",
+                        extra.unwrap_or_default(),
+                        names.join(", ")
+                    );
+                }
                 for name in names {
                     match record.field(name) {
                         Some(value) => self.writer.write_field(value.text().as_bytes())?,

@@ -6,6 +6,7 @@ use anyhow::{bail, Result};
 use mlua::{AnyUserData, Function, Lua, MetaMethod, Table, UserData, UserDataMethods};
 
 use crate::record::Row;
+use crate::stage::Acted;
 use crate::value::Value;
 
 /// A Lua function that is called once per row, with the row it reads from.
@@ -74,6 +75,20 @@ impl RowFunction {
             self.call(row)?,
             mlua::Value::Nil | mlua::Value::Boolean(false)
         ))
+    }
+
+    /// Calls the function as the action of a `match` rule. It returns a table to pass on
+    /// in place of the row, the row itself to pass it on unchanged, or nil to drop it.
+    pub fn act(&self, row: Row<'_>) -> Result<Acted> {
+        Ok(match self.call(row)? {
+            mlua::Value::Nil => Acted::Drop,
+            mlua::Value::UserData(data) if data.is::<RowHandle>() => Acted::Same,
+            mlua::Value::Table(table) => Acted::Row(from_table(table, 0)?),
+            other => bail!(
+                "match: expected the action to return a table, the row or nil, got {}",
+                other.type_name()
+            ),
+        })
     }
 
     pub fn compute(&self, row: Row<'_>) -> Result<Value<'static>> {

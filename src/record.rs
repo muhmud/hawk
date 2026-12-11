@@ -75,6 +75,10 @@ impl Record for Value<'_> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
     columns: Columns,
+    /// Sets of column names that rows of the stream are known to have, when rows may
+    /// differ. A `match` whose rules select `id, qty` and `id, price` gives both. The
+    /// list need not cover every row.
+    shapes: Vec<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -93,18 +97,21 @@ impl Layout {
     pub fn unknown() -> Self {
         Layout {
             columns: Columns::Unknown,
+            shapes: Vec::new(),
         }
     }
 
     pub fn in_records() -> Self {
         Layout {
             columns: Columns::InRecords,
+            shapes: Vec::new(),
         }
     }
 
     pub fn new(columns: Vec<Option<String>>) -> Self {
         Layout {
             columns: Columns::Known(columns),
+            shapes: Vec::new(),
         }
     }
 
@@ -118,6 +125,15 @@ impl Layout {
             Columns::Known(columns) => Some(columns),
             Columns::Unknown | Columns::InRecords => None,
         }
+    }
+
+    pub fn with_shapes(mut self, shapes: Vec<Vec<String>>) -> Self {
+        self.shapes = shapes;
+        self
+    }
+
+    pub fn shapes(&self) -> &[Vec<String>] {
+        &self.shapes
     }
 
     pub fn names_in_records(&self) -> bool {

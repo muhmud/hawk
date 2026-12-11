@@ -8,7 +8,8 @@ use mlua::Table;
 use super::row::RowFunction;
 use crate::format::{Format, Source};
 use crate::io::Output;
-use crate::stage::{Column, Expr, Fanout, Filter, Select, Stage};
+use crate::record::Row;
+use crate::stage::{self, Column, Expect, Expr, Fanout, Filter, Match, Rule, Select, Stage, Test};
 
 /// One step of a stream, as a program describes it. A stream is the chain of nodes from
 /// a `Source` down to the node the program holds.
@@ -22,13 +23,40 @@ pub enum Node {
         parent: Rc<Node>,
         columns: Vec<SelectColumn>,
     },
+    Match {
+        parent: Rc<Node>,
+        rules: Vec<MatchRule>,
+    },
+    Expect {
+        parent: Rc<Node>,
+        names: Vec<String>,
+    },
 }
 
+/// One rule of a `match`: a condition and what to do with the rows it takes. Without a
+/// condition the rule takes every row.
+#[derive(Clone)]
+pub struct MatchRule {
+    pub test: Option<RowFunction>,
+    pub output: MatchOutput,
+}
+
+#[derive(Clone)]
+pub enum MatchOutput {
+    /// Passes the row on unchanged.
+    Same,
+    Columns(Vec<SelectColumn>),
+    /// A function of the row that returns the row to pass on; see `RowFunction::act()`.
+    Action(RowFunction),
+}
+
+#[derive(Clone)]
 pub struct SelectColumn {
     pub name: Option<String>,
     pub expr: SelectExpr,
 }
 
+#[derive(Clone)]
 pub enum SelectExpr {
     Name(String),
     /// A 0-based input position.
@@ -109,7 +137,10 @@ impl Session {
                         }
                         break;
                     }
-                    Node::Where { parent, .. } | Node::Select { parent, .. } => parent.clone(),
+                    Node::Where { parent, .. }
+                    | Node::Select { parent, .. }
+                    | Node::Match { parent, .. }
+                    | Node::Expect { parent, .. } => parent.clone(),
                 };
                 let siblings = consumers.entry(Rc::as_ptr(&parent)).or_default();
                 if siblings
@@ -136,7 +167,10 @@ impl Session {
 fn source(node: &Rc<Node>) -> &Source {
     match &**node {
         Node::Source(source) => source,
-        Node::Where { parent, .. } | Node::Select { parent, .. } => source(parent),
+        Node::Where { parent, .. }
+        | Node::Select { parent, .. }
+        | Node::Match { parent, .. }
+        | Node::Expect { parent, .. } => source(parent),
     }
 }
 
@@ -162,6 +196,8 @@ fn stage_after(node: &Rc<Node>, consumers: &mut HashMap<*const Node, Vec<Consume
                         Box::new(Filter::new(Box::new(move |row| test.test(row)), next))
                     }
                     Node::Select { columns, .. } => Box::new(Select::new(columns.iter().map(column).collect(), next)),
+                    Node::Match { rules, .. } => Box::new(Match::new(rules.iter().map(rule).collect(), next)),
+                    Node::Expect { names, .. } => Box::new(Expect::new(names.clone(), next)),
                 }
             }
         });
@@ -170,6 +206,24 @@ fn stage_after(node: &Rc<Node>, consumers: &mut HashMap<*const Node, Vec<Consume
         1 => stages.remove(0),
         _ => Box::new(Fanout::new(stages)),
     })
+}
+
+fn rule(rule: &MatchRule) -> Rule {
+    let test = rule
+        .test
+        .clone()
+        .map(|test| Box::new(move |row: Row<'_>| test.test(row)) as Test);
+    Rule {
+        test,
+        output: match &rule.output {
+            MatchOutput::Same => stage::Output::Same,
+            MatchOutput::Columns(columns) => stage::Output::Columns(columns.iter().map(column).collect()),
+            MatchOutput::Action(action) => {
+                let action = action.clone();
+                stage::Output::Action(Box::new(move |row| action.act(row)))
+            }
+        },
+    }
 }
 
 fn column(column: &SelectColumn) -> Column {

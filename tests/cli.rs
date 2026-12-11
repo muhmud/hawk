@@ -43,7 +43,8 @@ fn hawk(args: &[&str], stdin: &str) -> Run {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    // A run that fails before it reads its input closes the pipe, which is not an error.
+    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
     let output = child.wait_with_output().unwrap();
     Run {
         stdout: String::from_utf8(output.stdout).unwrap(),
@@ -372,8 +373,16 @@ fn json_to_csv() {
 
 #[test]
 fn json_to_csv_takes_columns_from_the_first_row() {
-    let run = hawk(&["-o", "csv", "where 'true'"], "{\"a\":1,\"b\":2}\n{\"b\":3,\"c\":4}\n");
+    let run = hawk(&["-o", "csv", "where 'true'"], "{\"a\":1,\"b\":2}\n{\"b\":3}\n");
     assert_eq!(run.stdout, "a,b\n1,2\n,3\n");
+}
+
+#[test]
+fn json_to_csv_fails_on_a_column_the_header_lacks() {
+    let run = hawk(&["-o", "csv", "where 'true'"], "{\"a\":1}\n{\"a\":2,\"c\":4}\n");
+    assert!(!run.success);
+    assert_eq!(run.stdout, "a\n1\n");
+    assert!(run.stderr.contains("a row has the column \"c\""), "{}", run.stderr);
 }
 
 #[test]
@@ -462,4 +471,165 @@ fn scalar_row_fails() {
 #[test]
 fn unknown_format_fails() {
     assert!(failure(&["write(nil, { format = 'xml' })"], ORDERS).contains("unknown format \"xml\""));
+}
+
+#[test]
+fn match_gives_each_row_to_the_first_rule_it_passes() {
+    let size = |name: &str| format!("{{ \"id\", size = function() return {name:?} end }}");
+    let program = format!(
+        "match \"qty > 3\" {} \"qty > 1\" {} {}",
+        size("big"),
+        size("mid"),
+        size("small")
+    );
+    assert_eq!(orders(&program), "id,size\n1,mid\n2,small\n3,big\n4,small\n");
+}
+
+#[test]
+fn match_drops_rows_that_no_rule_takes() {
+    assert_eq!(
+        orders(r#"match "qty > 3" { "id" } "price > 6" { "id" }"#),
+        "id\n2\n3\n4\n"
+    );
+}
+
+#[test]
+fn match_condition_without_columns_passes_the_row_on() {
+    assert_eq!(
+        orders(r#"match "qty > 3" "customer == [[bob]]""#),
+        "id,customer,qty,price\n2,bob,1,20\n3,\"Smith, J\",4,2.5\n"
+    );
+}
+
+#[test]
+fn match_rules_with_different_columns_give_all_of_them() {
+    let program = r#"match "qty > 3" { "id", "qty" } "price > 6" { "id", "price" }"#;
+    assert_eq!(orders(program), "id,qty,price\n2,,20\n3,4,\n4,,7\n");
+}
+
+#[test]
+fn match_on_json_keeps_each_rule_its_own_shape() {
+    let run = hawk(
+        &[r#"match "a > 2" { "a" } "b > 1""#],
+        "{\"a\":1,\"b\":2}\n{\"a\":5,\"b\":3}\n",
+    );
+    assert_eq!(run.stdout, "{\"a\":1,\"b\":2}\n{\"a\":5}\n");
+}
+
+#[test]
+fn match_is_a_stream() {
+    let program = r#"input:match(function(r) return r.id < 3 end) { "id", "qty" }:where("qty > 1"):write()"#;
+    assert_eq!(orders(program), "id,qty\n1,2\n");
+}
+
+#[test]
+fn match_ends_at_the_rule_without_a_condition() {
+    let error = failure(&[r#"match "id == 1" { "id" } { "id" } "id == 2""#], ORDERS);
+    assert!(error.contains("expected a table of columns"), "{error}");
+}
+
+#[test]
+fn match_needs_a_function_or_a_string() {
+    assert!(failure(&["match(5)"], ORDERS).contains("match: expected a function or a string"));
+}
+
+#[test]
+fn match_action_returns_the_row_to_pass_on() {
+    let program = "match 'qty > 1' (function(r) return { id = r.id, total = r.qty * r.price } end)";
+    assert_eq!(orders(program), "id,total\n1,10\n3,10\n");
+}
+
+#[test]
+fn match_action_may_drop_or_keep_the_row() {
+    let program = "match 'id < 4' (function(r) if r.id ~= 2 then return r end end) { 'id' }";
+    assert_eq!(
+        hawk(&["-o", "json", program], ORDERS).stdout,
+        concat!(
+            "{\"id\":1,\"customer\":\"ann\",\"qty\":2,\"price\":5}\n",
+            "{\"id\":3,\"customer\":\"Smith, J\",\"qty\":4,\"price\":2.5}\n",
+            "{\"id\":4}\n"
+        )
+    );
+}
+
+#[test]
+fn match_action_can_keep_state() {
+    let program = "local n = 0\n\
+                   match(function(r) return r.customer == 'ann' end)(function(r) n = n + 1 return { id = r.id, n = n } end):write()";
+    assert_eq!(orders(program), "id,n\n1,1\n4,2\n");
+}
+
+#[test]
+fn match_action_must_return_a_row() {
+    assert!(failure(&["match 'true' (function(r) return 5 end)"], ORDERS).contains("expected the action to return"));
+}
+
+#[test]
+fn expect_orders_the_columns() {
+    assert_eq!(
+        orders(r#"where "id == 1":expect { "price", "id", "qty", "customer" }"#),
+        "price,id,qty,customer\n5,1,2,ann\n"
+    );
+}
+
+#[test]
+fn expect_fails_on_missing_and_extra_columns_before_any_output() {
+    let run = hawk(&[r#"expect { "id", "customer", "qty", "price", "total" }"#], ORDERS);
+    assert_eq!(run.stdout, "");
+    assert!(run.stderr.contains("no column \"total\""), "{}", run.stderr);
+    let run = hawk(&[r#"expect { "id", "price" }"#], ORDERS);
+    assert_eq!(run.stdout, "");
+    assert!(run.stderr.contains("unexpected column \"customer\""), "{}", run.stderr);
+}
+
+#[test]
+fn expect_checks_each_match_rule_before_any_output() {
+    let program = r#"match "qty > 3" { "id", "qty" } "price > 6" { "id", "price" }:expect { "id", "qty", "price" }"#;
+    let run = hawk(&[program], ORDERS);
+    assert_eq!(run.stdout, "");
+    assert!(
+        run.stderr
+            .contains("no column \"price\" in a row with the columns id, qty"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn expect_sets_the_columns_of_match_actions() {
+    let program = "match 'qty > 1' (function(r) return { total = r.qty * r.price, id = r.id } end) \
+                   { 'id', total = 'price' }:expect { 'total', 'id' }";
+    assert_eq!(orders(program), "total,id\n10,1\n20,2\n10,3\n7,4\n");
+}
+
+#[test]
+fn expect_checks_json_rows() {
+    let input = "{\"a\":1,\"b\":null}\n{\"b\":3,\"a\":4}\n{\"a\":5}\n";
+    let run = hawk(&["expect { 'b', 'a' }"], input);
+    assert!(!run.success);
+    assert_eq!(run.stdout, "{\"b\":null,\"a\":1}\n{\"b\":3,\"a\":4}\n");
+    assert!(run.stderr.contains("row 3: no column \"b\""), "{}", run.stderr);
+    assert!(failure(&["expect { 'a' }"], "{\"a\":1,\"c\":2}\n").contains("row 1: unexpected column \"c\""));
+}
+
+#[test]
+fn expect_names_rows_that_have_no_names() {
+    let run = hawk(&["-H", "-o", "json", "expect { 'x', 'y' }"], "1,2\n3\n");
+    assert_eq!(run.stdout, "{\"x\":1,\"y\":2}\n");
+    assert!(run.stderr.contains("row 2: 1 fields, expected 2"), "{}", run.stderr);
+}
+
+#[test]
+fn expect_needs_a_list_of_distinct_names() {
+    for program in [
+        "expect {}",
+        "expect { 'id', 'id' }",
+        "expect { id = 'x' }",
+        "expect { 1 }",
+    ] {
+        assert!(
+            failure(&[program], ORDERS).contains("expected a list of column names"),
+            "{program}"
+        );
+    }
 }

@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use anyhow::{bail, Context, Result};
 
 use crate::path::{self, Step};
@@ -213,6 +216,378 @@ fn describe(layout: &Layout) -> String {
             let names: Vec<&str> = columns.iter().map(|name| name.as_deref().unwrap_or("?")).collect();
             format!("the input has {} columns: {}", names.len(), names.join(", "))
         }
+    }
+}
+
+/// One rule of a `Match`.
+pub struct Rule {
+    /// The rows the rule takes. When `None`, it takes every row.
+    pub test: Option<Test>,
+    pub output: Output,
+}
+
+/// What a `Rule` does with a row it takes.
+pub enum Output {
+    /// Passes the row on unchanged.
+    Same,
+    /// Builds a row from these columns, as a `Select` does.
+    Columns(Vec<Column>),
+    Action(Action),
+}
+
+pub type Action = Box<dyn FnMut(Row<'_>) -> Result<Acted>>;
+
+/// What an `Action` decided for one row.
+pub enum Acted {
+    Drop,
+    /// Pass the row on unchanged.
+    Same,
+    /// Pass on this object or array in place of the row.
+    Row(Value<'static>),
+}
+
+/// Gives each row to the first rule whose test it passes, and passes on what the rules
+/// produce as one stream in input order. A row that no rule takes is dropped.
+pub struct Match {
+    /// Each rule's test, with the stage that produces its output and ends in a `Relay`.
+    rules: Vec<(Option<Test>, Box<dyn Stage>)>,
+    layout: Layout,
+    merge: Rc<Merge>,
+}
+
+/// What the rules of a `Match` share: the stage after it, and what `Match::start()`
+/// learns about their outputs.
+struct Merge {
+    next: RefCell<Box<dyn Stage>>,
+    /// The output layout of each rule, in rule order.
+    layouts: RefCell<Vec<Layout>>,
+    /// How the rules' rows become rows of the stream after the `Match`.
+    shape: RefCell<Shape>,
+}
+
+/// For each column of a `Shape::Union` output, its position in one rule's output.
+type Positions = Vec<Option<usize>>;
+
+enum Shape {
+    /// Every rule has the same output layout, and rows are passed on as they are.
+    Same,
+    /// The rules name all their columns but differ. The output has every column of every
+    /// rule, e.g. `id, qty` and `id, price` give `id, qty, price`. For each rule, in rule
+    /// order, this holds the rule's position for each output column, if it has one.
+    Union(Vec<Positions>),
+    /// Any other case. The output is a stream whose records name their own fields.
+    Mixed,
+}
+
+/// The last stage of a rule, which pushes the rule's rows into the stage after the
+/// `Match`.
+struct Relay {
+    merge: Rc<Merge>,
+    /// The rule's place in `Merge::layouts`.
+    rule: usize,
+    /// The names of the columns of the rule's output; see `names()`.
+    names: Option<Vec<String>>,
+}
+
+impl Match {
+    pub fn new(rules: Vec<Rule>, next: Box<dyn Stage>) -> Self {
+        let merge = Rc::new(Merge {
+            next: RefCell::new(next),
+            layouts: RefCell::new(Vec::new()),
+            shape: RefCell::new(Shape::Same),
+        });
+        let relay = || -> Box<dyn Stage> {
+            Box::new(Relay {
+                merge: merge.clone(),
+                rule: 0,
+                names: None,
+            })
+        };
+        let rules = rules
+            .into_iter()
+            .map(|rule| {
+                let stage: Box<dyn Stage> = match rule.output {
+                    Output::Same => relay(),
+                    Output::Columns(columns) => Box::new(Select::new(columns, relay())),
+                    Output::Action(action) => Box::new(Act {
+                        action,
+                        layout: Layout::unknown(),
+                        names: None,
+                        next: relay(),
+                    }),
+                };
+                (rule.test, stage)
+            })
+            .collect();
+        Match {
+            rules,
+            layout: Layout::unknown(),
+            merge,
+        }
+    }
+}
+
+impl Stage for Match {
+    fn start(&mut self, layout: &Layout) -> Result<()> {
+        self.layout = layout.clone();
+        for (_, stage) in &mut self.rules {
+            stage.start(layout)?;
+        }
+        let layouts = self.merge.layouts.borrow();
+        let shapes = || layouts.iter().filter_map(names).collect();
+        let (shape, layout) = match layouts.first() {
+            Some(first) if layouts.iter().all(|layout| layout == first) => (Shape::Same, first.clone()),
+            _ => match union(&layouts) {
+                Some((names, positions)) => (Shape::Union(positions), Layout::named(names).with_shapes(shapes())),
+                None => (Shape::Mixed, Layout::in_records().with_shapes(shapes())),
+            },
+        };
+        *self.merge.shape.borrow_mut() = shape;
+        self.merge.next.borrow_mut().start(&layout)
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        let row = Row {
+            layout: &self.layout,
+            record,
+        };
+        for (test, stage) in &mut self.rules {
+            let taken = match test {
+                Some(test) => test(row)?,
+                None => true,
+            };
+            if taken {
+                return stage.push(record);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.merge.next.borrow_mut().finish()
+    }
+}
+
+/// The distinct column names of `layouts` in the order they first appear, with the
+/// position of each in every layout. `None` if any layout has no columns or an unnamed
+/// one.
+fn union(layouts: &[Layout]) -> Option<(Vec<String>, Vec<Positions>)> {
+    let mut names: Vec<String> = Vec::new();
+    for layout in layouts {
+        for name in layout.columns()? {
+            let name = name.as_ref()?;
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+    }
+    let positions = |layout: &Layout| names.iter().map(|name| layout.position(name)).collect();
+    let positions = layouts.iter().map(positions).collect();
+    Some((names, positions))
+}
+
+impl Stage for Relay {
+    fn start(&mut self, layout: &Layout) -> Result<()> {
+        self.names = names(layout);
+        let mut layouts = self.merge.layouts.borrow_mut();
+        self.rule = layouts.len();
+        layouts.push(layout.clone());
+        Ok(())
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        let mut next = self.merge.next.borrow_mut();
+        match (&*self.merge.shape.borrow(), &self.names) {
+            (Shape::Union(positions), _) => {
+                let field = |position: &Option<usize>| position.map_or(Value::Null, |position| record.get(position));
+                next.push(&positions[self.rule].iter().map(field).collect::<Vec<_>>())
+            }
+            (Shape::Mixed, Some(names)) => next.push(&Named { names, record }),
+            _ => next.push(record),
+        }
+    }
+
+    /// The `Match` finishes the stage after it, once for all its rules.
+    fn finish(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// The name of each column of `layout`, if any of them is named. An unnamed column has
+/// its 1-based position as its name.
+fn names(layout: &Layout) -> Option<Vec<String>> {
+    let name = |(position, name): (usize, &Option<String>)| name.clone().unwrap_or((position + 1).to_string());
+    let columns = layout.columns().filter(|columns| columns.iter().any(Option::is_some))?;
+    Some(columns.iter().enumerate().map(name).collect())
+}
+
+/// Runs the action of a `Rule` on each row, and passes on what it gives. Its output is a
+/// stream whose records name their own fields.
+struct Act {
+    action: Action,
+    layout: Layout,
+    /// The names that a row passed on unchanged is given; see `names()`.
+    names: Option<Vec<String>>,
+    next: Box<dyn Stage>,
+}
+
+impl Stage for Act {
+    fn start(&mut self, layout: &Layout) -> Result<()> {
+        self.layout = layout.clone();
+        self.names = names(layout);
+        self.next.start(&Layout::in_records())
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        let row = Row {
+            layout: &self.layout,
+            record,
+        };
+        match ((self.action)(row)?, &self.names) {
+            (Acted::Drop, _) => Ok(()),
+            (Acted::Same, Some(names)) => self.next.push(&Named { names, record }),
+            (Acted::Same, None) => self.next.push(record),
+            (Acted::Row(row), _) => self.next.push(&row),
+        }
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.next.finish()
+    }
+}
+
+/// A positional record with the names of its fields attached.
+struct Named<'a> {
+    names: &'a [String],
+    record: &'a dyn Record,
+}
+
+impl Record for Named<'_> {
+    fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    fn get(&self, position: usize) -> Value<'_> {
+        self.record.get(position)
+    }
+
+    fn named(&self) -> bool {
+        true
+    }
+
+    fn name(&self, position: usize) -> Option<&str> {
+        self.names.get(position).map(String::as_str)
+    }
+
+    fn field(&self, name: &str) -> Option<Value<'_>> {
+        let position = self.names.iter().position(|field| field == name)?;
+        Some(self.record.get(position))
+    }
+}
+
+/// Passes on rows that have exactly the columns `names`, in that order, and fails on any
+/// other row. Rows without names of their own must have that many fields, and are given
+/// the names.
+pub struct Expect {
+    names: Vec<String>,
+    check: Check,
+    /// The number of rows pushed so far, for error messages.
+    rows: usize,
+    next: Box<dyn Stage>,
+}
+
+/// How `Expect` handles a row, decided by the input layout.
+enum Check {
+    /// The layout has the expected names. Holds the input position of each.
+    Reorder(Vec<usize>),
+    /// The rows have no names: each must have as many fields as there are names.
+    Width,
+    /// Each record names its own fields and is checked against the names.
+    Records,
+}
+
+impl Expect {
+    pub fn new(names: Vec<String>, next: Box<dyn Stage>) -> Self {
+        Expect {
+            names,
+            check: Check::Width,
+            rows: 0,
+            next,
+        }
+    }
+
+    /// Fails unless `found` is the expected names in some order.
+    fn compare(&self, found: &[&str]) -> Result<()> {
+        let problem = match self.names.iter().find(|name| !found.contains(&name.as_str())) {
+            Some(missing) => format!("no column \"{missing}\""),
+            None => match found
+                .iter()
+                .find(|name| !self.names.iter().any(|expected| expected == *name))
+            {
+                Some(extra) => format!("unexpected column \"{extra}\""),
+                None => return Ok(()),
+            },
+        };
+        bail!("{problem} in a row with the columns {}", found.join(", "))
+    }
+}
+
+impl Stage for Expect {
+    /// Columns that are known here are checked now, so that a `match` rule or a `select`
+    /// with the wrong columns fails before any row is read.
+    fn start(&mut self, layout: &Layout) -> Result<()> {
+        for shape in layout.shapes() {
+            let shape: Vec<&str> = shape.iter().map(String::as_str).collect();
+            self.compare(&shape).context("expect")?;
+        }
+        self.check = match (names(layout), layout.columns()) {
+            (Some(found), _) => {
+                let found: Vec<&str> = found.iter().map(String::as_str).collect();
+                self.compare(&found).context("expect")?;
+                let position = |name: &String| found.iter().position(|column| column == name);
+                Check::Reorder(self.names.iter().filter_map(position).collect())
+            }
+            (None, Some(columns)) if columns.len() != self.names.len() => {
+                bail!(
+                    "expect: the input has {} columns, expected {}",
+                    columns.len(),
+                    self.names.len()
+                )
+            }
+            (None, None) if layout.names_in_records() => Check::Records,
+            (None, _) => Check::Width,
+        };
+        self.next.start(&Layout::named(&self.names))
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        self.rows += 1;
+        let row = || format!("expect: row {}", self.rows);
+        match &self.check {
+            Check::Reorder(positions) => {
+                let values: Vec<Value> = positions.iter().map(|position| record.get(*position)).collect();
+                self.next.push(&values)
+            }
+            Check::Records if record.named() => {
+                let values: Option<Vec<Value>> = self.names.iter().map(|name| record.field(name)).collect();
+                match values.filter(|values| values.len() == record.len()) {
+                    Some(values) => self.next.push(&values),
+                    None => {
+                        let found: Vec<&str> = (0..record.len()).filter_map(|position| record.name(position)).collect();
+                        self.compare(&found).with_context(row)?;
+                        bail!("{}: a column appears twice", row())
+                    }
+                }
+            }
+            Check::Records | Check::Width if record.len() != self.names.len() => {
+                bail!("{}: {} fields, expected {}", row(), record.len(), self.names.len())
+            }
+            Check::Records | Check::Width => self.next.push(record),
+        }
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.next.finish()
     }
 }
 

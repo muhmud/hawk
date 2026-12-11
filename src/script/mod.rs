@@ -2,7 +2,9 @@
 //!
 //! Glossary:
 //!   stream   a lazy sequence of rows, e.g. `input:where("qty > 1")`
-//!   node     one step of a stream: a source, a `where` or a `select`
+//!   node     one step of a stream: a source, a `where`, a `select`, a `match` or an
+//!            `expect`
+//!   rule     one condition of a `match` with its columns, e.g. `"qty > 1" { "id" }`
 //!   session  the state shared by the streams of one program, including its outputs
 //!   output   a stream registered with `write()`, and where it is written
 
@@ -87,6 +89,16 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     env.set(
         "where",
         lua.create_function(move |lua, condition: Value| stream.filter(lua, condition))?,
+    )?;
+    let stream = input.clone();
+    env.set(
+        "expect",
+        lua.create_function(move |_, names: Table| stream.expect(names))?,
+    )?;
+    let stream = input.clone();
+    env.set(
+        "match",
+        lua.create_function(move |lua, condition: Value| stream.matched(lua, condition))?,
     )?;
     let stream = input.clone();
     env.set(

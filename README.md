@@ -15,8 +15,8 @@ hawk -f report.lua                                      # a full program
 ## Programs
 
 A program is Lua. `input` is the stream of rows from the files on the command line,
-or from standard input. `where`, `select` and `write` act on `input` when called on
-their own.
+or from standard input. `where`, `select`, `match`, `expect` and `write` act on `input`
+when called on their own.
 
 ```lua
 local orders = source("orders.csv")
@@ -35,6 +35,40 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   Named columns come after listed ones, in alphabetical order. To fix the order,
   list one-entry tables: `{ { id = 1 }, { total = f } }`.
 - Calling a stream with a table is a `select`: `where "qty > 1" { "customer" }`.
+- `match` gives each row to the first rule it passes. A rule is a condition, as for
+  `where`, followed by a `select` table:
+
+  ```lua
+  match "qty > 10" { "id", "qty" }
+        "country == 'UK'" { "id", "customer" }
+        { "id" }
+  ```
+
+  A last table with no condition takes the rows that no rule took; without one they
+  are dropped. If the rules select different columns, the output has all of them.
+  `match` is also a method, and its result is a stream.
+
+  In place of the table, a rule may have a function, which can do anything with the
+  row. It returns a table to pass on as the row, `r` to pass the row on unchanged, or
+  nothing to drop it:
+
+  ```lua
+  local big = 0
+  match "qty > 10" (function(r)
+    big = big + 1
+    return { id = r.id, total = r.qty * r.price }
+  end)
+  ```
+
+  A string condition with nothing after it passes the row on unchanged. A function
+  after a condition is always its action, so write `match(f)(function(r) return r end)`
+  to pass rows on under a function condition.
+- `expect { "id", "total" }` states the columns of a stream. A row with a column
+  missing, or with one that is not listed, is an error; a null value is fine. The
+  columns come out in the order listed. Where the columns are known from the program,
+  as for `select` tables and `match` rules, the check is made before any row is read.
+  Rows without names, such as those of a CSV file with no header, must have that many
+  fields and are given the names.
 - `write(path)` writes a stream to a file, and `write()` to standard output. A
   program that is a single expression has its result written to standard output; a
   table result is a `select` on `input`.
@@ -74,8 +108,10 @@ select { id = "id", size = function(r) return { w = r.width, h = r.height } end 
 - A computed column may return a table. One with the keys `1..n` is written as an
   array, and any other as an object with its keys in alphabetical order.
 - A JSON `null` reads as `nil`.
-- Written as CSV, the columns are the keys of the first row, and a nested value is
-  written as JSON text.
+- Written as CSV, the columns are the keys of the first row, unless `expect` or
+  `select` sets them. A later row that lacks one of them has an empty field, and one
+  with a key that is not among them is an error. A nested value is written as JSON
+  text.
 
 ## Missing values
 

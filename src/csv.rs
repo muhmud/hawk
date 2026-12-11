@@ -1,101 +1,52 @@
 use std::borrow::Cow;
-use std::fmt;
-use std::fs::File;
-use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::io::Write;
 
 use anyhow::{bail, Context, Result};
 use csv::StringRecord;
 
+use crate::format::Source;
 use crate::record::{Layout, Record};
 use crate::stage::Stage;
 use crate::value::Value;
 
-#[derive(Clone, Debug)]
-pub enum Input {
-    Stdin,
-    File(PathBuf),
-}
-
-impl Input {
-    fn open(&self) -> Result<Box<dyn Read>> {
-        Ok(match self {
-            Input::Stdin => Box::new(io::stdin().lock()),
-            Input::File(path) => Box::new(File::open(path)?),
-        })
-    }
-}
-
-impl fmt::Display for Input {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Input::Stdin => write!(f, "standard input"),
-            Input::File(path) => write!(f, "{}", path.display()),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub enum Output {
-    Stdout,
-    File(PathBuf),
-}
-
-/// Reads one or more CSV inputs as a single stream.
-#[derive(Clone, Debug)]
-pub struct CsvSource {
-    pub inputs: Vec<Input>,
-    /// Whether the first row of each input holds the column names.
-    pub header: bool,
-    /// Column names to use in place of those in the header row, if any.
-    pub columns: Option<Vec<String>>,
-}
-
-impl CsvSource {
-    /// Pushes every row of every input into `stage`. With `header` set, the inputs must
-    /// all have the same header row.
-    pub fn run(&self, stage: &mut dyn Stage) -> Result<()> {
-        let mut first_header: Option<StringRecord> = None;
-        let mut record = StringRecord::new();
-        for (index, input) in self.inputs.iter().enumerate() {
-            let reader = input.open().with_context(|| format!("cannot open {input}"))?;
-            let mut reader = csv::ReaderBuilder::new()
-                .has_headers(false)
-                .flexible(true)
-                .from_reader(reader);
-            let mut header = StringRecord::new();
-            if self.header {
-                reader
-                    .read_record(&mut header)
-                    .with_context(|| format!("cannot read {input}"))?;
-                match &first_header {
-                    Some(first) if *first != header => {
-                        bail!("{input} has a different header row from {}", self.inputs[0])
-                    }
-                    Some(_) => {}
-                    None => first_header = Some(header.clone()),
+/// Pushes every row of every input of `source` into `stage`. With `source.header` set,
+/// the inputs must all have the same header row.
+pub fn read(source: &Source, stage: &mut dyn Stage) -> Result<()> {
+    let mut first_header: Option<StringRecord> = None;
+    let mut record = StringRecord::new();
+    for (index, input) in source.inputs.iter().enumerate() {
+        let mut reader = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .flexible(true)
+            .from_reader(input.open()?);
+        let mut header = StringRecord::new();
+        if source.header {
+            reader
+                .read_record(&mut header)
+                .with_context(|| format!("cannot read {input}"))?;
+            match &first_header {
+                Some(first) if *first != header => {
+                    bail!("{input} has a different header row from {}", source.inputs[0])
                 }
-            }
-            if index == 0 {
-                stage.start(&self.layout(&header))?;
-            }
-            while reader
-                .read_record(&mut record)
-                .with_context(|| format!("cannot read {input}"))?
-            {
-                stage.push(&record)?;
+                Some(_) => {}
+                None => first_header = Some(header.clone()),
             }
         }
-        stage.finish()
-    }
-
-    fn layout(&self, header: &StringRecord) -> Layout {
-        match &self.columns {
-            Some(columns) => Layout::named(columns),
-            None if self.header => Layout::named(header),
-            None => Layout::unknown(),
+        if index == 0 {
+            stage.start(&match &source.columns {
+                Some(columns) => Layout::named(columns),
+                None if source.header => Layout::named(&header),
+                None => Layout::unknown(),
+            })?;
+        }
+        while reader
+            .read_record(&mut record)
+            .with_context(|| format!("cannot read {input}"))?
+        {
+            stage.push(&record)?;
         }
     }
+    stage.finish()
 }
 
 /// NOTE: CSV cannot tell an empty field from a missing one, so both read as `Value::Null`.
@@ -115,19 +66,30 @@ impl Record for StringRecord {
 /// Writes the rows pushed into it as CSV.
 pub struct CsvSink {
     writer: csv::Writer<Box<dyn Write>>,
+    fields: Fields,
+}
+
+/// How `CsvSink` finds the fields of a row.
+enum Fields {
+    /// By position, in the order the record has them.
+    Positional,
+    /// Not decided yet: the first record gives the names, if it has any.
+    FromFirstRecord,
+    /// By these names, for a stream whose records name their own fields.
+    Named(Vec<String>),
 }
 
 impl CsvSink {
-    pub fn new(output: &Output) -> Result<Self> {
-        let writer: Box<dyn Write> = match output {
-            Output::Stdout => Box::new(io::stdout().lock()),
-            Output::File(path) => {
-                Box::new(File::create(path).with_context(|| format!("cannot create {}", path.display()))?)
-            }
-        };
-        Ok(CsvSink {
+    pub fn new(writer: Box<dyn Write>) -> Self {
+        CsvSink {
             writer: csv::WriterBuilder::new().flexible(true).from_writer(writer),
-        })
+            fields: Fields::Positional,
+        }
+    }
+
+    fn end_row(&mut self) -> Result<()> {
+        self.writer.write_record(None::<&[u8]>)?;
+        Ok(())
     }
 }
 
@@ -136,6 +98,9 @@ impl Stage for CsvSink {
     /// 1-based position as its name, e.g. `select { 1, total = f }` on an input without
     /// a header writes `1,total`.
     fn start(&mut self, layout: &Layout) -> Result<()> {
+        if layout.names_in_records() {
+            self.fields = Fields::FromFirstRecord;
+        }
         let Some(columns) = layout.columns() else {
             return Ok(());
         };
@@ -148,16 +113,41 @@ impl Stage for CsvSink {
                 None => self.writer.write_field((position + 1).to_string())?,
             }
         }
-        self.writer.write_record(None::<&[u8]>)?;
-        Ok(())
+        self.end_row()
     }
 
+    /// NOTE: when records name their own fields, the columns are those of the first
+    /// record. A field that a later record lacks is written empty, and one that only a
+    /// later record has is not written.
     fn push(&mut self, record: &dyn Record) -> Result<()> {
-        for position in 0..record.len() {
-            self.writer.write_field(record.get(position).text().as_bytes())?;
+        if matches!(self.fields, Fields::FromFirstRecord) {
+            self.fields = match record.named() {
+                true => {
+                    let names: Vec<String> = (0..record.len())
+                        .filter_map(|position| record.name(position).map(str::to_string))
+                        .collect();
+                    self.writer.write_record(&names)?;
+                    Fields::Named(names)
+                }
+                false => Fields::Positional,
+            };
         }
-        self.writer.write_record(None::<&[u8]>)?;
-        Ok(())
+        match &self.fields {
+            Fields::Named(names) => {
+                for name in names {
+                    match record.field(name) {
+                        Some(value) => self.writer.write_field(value.text().as_bytes())?,
+                        None => self.writer.write_field("")?,
+                    }
+                }
+            }
+            Fields::Positional | Fields::FromFirstRecord => {
+                for position in 0..record.len() {
+                    self.writer.write_field(record.get(position).text().as_bytes())?;
+                }
+            }
+        }
+        self.end_row()
     }
 
     fn finish(&mut self) -> Result<()> {

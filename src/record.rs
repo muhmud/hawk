@@ -1,12 +1,28 @@
 use crate::value::Value;
 
-/// One row of a stream. Fields are addressed by 0-based position; names live in the
-/// stream's `Layout`.
+/// One row of a stream. Fields are addressed by 0-based position. Their names live in
+/// the stream's `Layout`, unless `Layout::names_in_records()` says each record names its
+/// own.
 pub trait Record {
     fn len(&self) -> usize;
 
     /// The field at `position`, or `Value::Null` if the record is shorter than that.
     fn get(&self, position: usize) -> Value<'_>;
+
+    /// Whether the record names its own fields, as a JSON object does.
+    fn named(&self) -> bool {
+        false
+    }
+
+    /// The name the record gives the field at `position`.
+    fn name(&self, _position: usize) -> Option<&str> {
+        None
+    }
+
+    /// The field the record calls `name`.
+    fn field(&self, _name: &str) -> Option<Value<'_>> {
+        None
+    }
 }
 
 impl Record for Vec<Value<'_>> {
@@ -19,31 +35,93 @@ impl Record for Vec<Value<'_>> {
     }
 }
 
-/// The columns of a stream, fixed before its first row.
-///
-/// `columns` is `None` when the width is not known, which is the case for a source
-/// without a header row. A known column may still be unnamed, e.g. `select { 1 }` on
-/// such a source gives one unnamed column.
+/// An object is a record that names its own fields, and an array is one that does not.
+/// Any other value is an empty record.
+impl Record for Value<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Value::Array(items) => items.len(),
+            Value::Object(fields) => fields.len(),
+            _ => 0,
+        }
+    }
+
+    fn get(&self, position: usize) -> Value<'_> {
+        let value = match self {
+            Value::Array(items) => items.get(position),
+            Value::Object(fields) => fields.get(position).map(|(_, value)| value),
+            _ => None,
+        };
+        value.map_or(Value::Null, Value::borrowed)
+    }
+
+    fn named(&self) -> bool {
+        matches!(self, Value::Object(_))
+    }
+
+    fn name(&self, position: usize) -> Option<&str> {
+        match self {
+            Value::Object(fields) => fields.get(position).map(|(name, _)| name.as_str()),
+            _ => None,
+        }
+    }
+
+    fn field(&self, name: &str) -> Option<Value<'_>> {
+        self.borrowed().field(name)
+    }
+}
+
+/// What is known about the columns of a stream before its first row.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
-    columns: Option<Vec<Option<String>>>,
+    columns: Columns,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Columns {
+    /// A known column may still be unnamed, e.g. `select { 1 }` on a CSV source without
+    /// a header row gives one unnamed column.
+    Known(Vec<Option<String>>),
+    /// Neither names nor width are known, as for a CSV source without a header row.
+    #[default]
+    Unknown,
+    /// Each record names its own fields, and records may differ, as for a JSON source.
+    InRecords,
 }
 
 impl Layout {
     pub fn unknown() -> Self {
-        Layout { columns: None }
+        Layout {
+            columns: Columns::Unknown,
+        }
+    }
+
+    pub fn in_records() -> Self {
+        Layout {
+            columns: Columns::InRecords,
+        }
     }
 
     pub fn new(columns: Vec<Option<String>>) -> Self {
-        Layout { columns: Some(columns) }
+        Layout {
+            columns: Columns::Known(columns),
+        }
     }
 
     pub fn named(names: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Layout::new(names.into_iter().map(|name| Some(name.into())).collect())
     }
 
+    /// The columns, if they are the same for every row.
     pub fn columns(&self) -> Option<&[Option<String>]> {
-        self.columns.as_deref()
+        match &self.columns {
+            Columns::Known(columns) => Some(columns),
+            Columns::Unknown | Columns::InRecords => None,
+        }
+    }
+
+    pub fn names_in_records(&self) -> bool {
+        self.columns == Columns::InRecords
     }
 
     pub fn name(&self, position: usize) -> Option<&str> {
@@ -66,11 +144,13 @@ pub struct Row<'a> {
 }
 
 impl<'a> Row<'a> {
-    /// The field in the column called `name`, or `Value::Null` if there is none.
+    /// The field called `name`, or `Value::Null` if there is none.
     pub fn named(&self, name: &str) -> Value<'a> {
-        self.layout
-            .position(name)
-            .map_or(Value::Null, |position| self.record.get(position))
+        let field = match self.layout.names_in_records() {
+            true => self.record.field(name),
+            false => self.layout.position(name).map(|position| self.record.get(position)),
+        };
+        field.unwrap_or(Value::Null)
     }
 
     pub fn at(&self, position: usize) -> Value<'a> {

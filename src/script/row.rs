@@ -77,7 +77,7 @@ impl RowFunction {
     }
 
     pub fn compute(&self, row: Row<'_>) -> Result<Value<'static>> {
-        from_lua(self.call(row)?)
+        from_lua(self.call(row)?, 0)
     }
 }
 
@@ -132,6 +132,8 @@ impl UserData for RowHandle {
     }
 }
 
+/// NOTE: a null inside an array or object is `nil` in Lua, so the table has no entry
+/// for it.
 fn to_lua(lua: &Lua, value: Value<'_>) -> mlua::Result<mlua::Value> {
     Ok(match value.infer() {
         Value::Null => mlua::Value::Nil,
@@ -139,16 +141,62 @@ fn to_lua(lua: &Lua, value: Value<'_>) -> mlua::Result<mlua::Value> {
         Value::Int(value) => mlua::Value::Integer(value),
         Value::Float(value) => mlua::Value::Number(value),
         Value::Str(value) | Value::Text(value) => mlua::Value::String(lua.create_string(&*value)?),
+        Value::Array(items) => {
+            let table = lua.create_table_with_capacity(items.len(), 0)?;
+            for (index, item) in items.iter().enumerate() {
+                table.raw_set(index + 1, to_lua(lua, item.borrowed())?)?;
+            }
+            mlua::Value::Table(table)
+        }
+        Value::Object(fields) => {
+            let table = lua.create_table_with_capacity(0, fields.len())?;
+            for (name, value) in fields.iter() {
+                table.raw_set(name.as_str(), to_lua(lua, value.borrowed())?)?;
+            }
+            mlua::Value::Table(table)
+        }
     })
 }
 
-fn from_lua(value: mlua::Value) -> Result<Value<'static>> {
+/// The deepest nesting of tables that `from_lua()` follows, which stops a table that
+/// contains itself.
+const MAX_DEPTH: usize = 64;
+
+fn from_lua(value: mlua::Value, depth: usize) -> Result<Value<'static>> {
     Ok(match value {
         mlua::Value::Nil => Value::Null,
         mlua::Value::Boolean(value) => Value::Bool(value),
         mlua::Value::Integer(value) => Value::Int(value),
         mlua::Value::Number(value) => Value::Float(value),
         mlua::Value::String(value) => Value::Str(Cow::Owned(value.to_str()?.to_string())),
+        mlua::Value::Table(_) if depth == MAX_DEPTH => bail!("a column holds tables nested more than {MAX_DEPTH} deep"),
+        mlua::Value::Table(table) => from_table(table, depth)?,
         other => bail!("a column cannot hold a value of type {}", other.type_name()),
     })
+}
+
+/// A table whose keys are exactly `1..n` is an array. Any other table, including an
+/// empty one, is an object with its keys in alphabetical order, as Lua does not keep
+/// their order.
+fn from_table(table: Table, depth: usize) -> Result<Value<'static>> {
+    let length = table.raw_len();
+    let mut fields = Vec::new();
+    for pair in table.pairs::<mlua::Value, mlua::Value>() {
+        let (key, value) = pair?;
+        let name = match key {
+            mlua::Value::String(name) => name.to_str()?.to_string(),
+            mlua::Value::Integer(index) => index.to_string(),
+            other => bail!("a table in a column cannot have a key of type {}", other.type_name()),
+        };
+        fields.push((name, from_lua(value, depth + 1)?));
+    }
+    if length > 0 && fields.len() == length {
+        let mut items = Vec::with_capacity(length);
+        for index in 1..=length {
+            items.push(from_lua(table.raw_get(index)?, depth + 1)?);
+        }
+        return Ok(Value::Array(Cow::Owned(items)));
+    }
+    fields.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(Value::Object(Cow::Owned(fields)))
 }

@@ -5,7 +5,8 @@ use mlua::{Error, Lua, MetaMethod, Table, UserData, UserDataMethods, Value};
 
 use super::plan::{Node, SelectColumn, SelectExpr, Session};
 use super::row::RowFunction;
-use crate::csv::{CsvSource, Input, Output};
+use crate::format::{Format, Source};
+use crate::io::{Input, Output};
 
 /// The Lua object for a stream. Its methods read no data: each returns a new stream
 /// that adds a step, and `write()` registers the stream as an output of the session.
@@ -16,33 +17,37 @@ pub struct Stream {
 }
 
 impl Stream {
-    pub fn source(session: &Rc<Session>, source: CsvSource) -> Self {
+    pub fn source(session: &Rc<Session>, source: Source) -> Self {
         Stream {
             node: Rc::new(Node::Source(source)),
             session: session.clone(),
         }
     }
 
-    /// `source(path [, { header = bool, columns = { names } }])`. A path of `-` is
-    /// standard input.
+    /// `source(path [, options])`. A path of `-` is standard input. The options are
+    /// `format`, `header` and `columns` for CSV, and `rows` for JSON.
     pub fn open(session: &Rc<Session>, path: String, options: Option<Table>) -> mlua::Result<Self> {
         let input = match path.as_str() {
             "-" => Input::Stdin,
             _ => Input::File(PathBuf::from(path)),
         };
-        let mut source = CsvSource {
+        let mut source = Source {
             inputs: vec![input],
+            format: None,
             header: session.header,
             columns: None,
+            rows: None,
         };
         for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
             let (key, value) = pair?;
             match (key.as_str(), value) {
+                ("format", Value::String(name)) => source.format = Some(format("source", &name.to_str()?)?),
                 ("header", Value::Boolean(header)) => source.header = header,
                 ("columns", Value::Table(names)) => {
                     source.columns = Some(names.sequence_values::<String>().collect::<mlua::Result<_>>()?)
                 }
-                ("header" | "columns", value) => {
+                ("rows", Value::String(rows)) => source.rows = Some(rows.to_str()?.to_string()),
+                ("format" | "header" | "columns" | "rows", value) => {
                     return Err(Error::runtime(format!(
                         "source: bad value for {key}: {}",
                         value.type_name()
@@ -119,11 +124,37 @@ impl Stream {
         }))
     }
 
-    /// `write([path])`. Without a path the stream is written to standard output.
-    pub fn write(&self, path: Option<String>) {
+    /// `write([path [, { format = name }]])`. Without a path the stream is written to
+    /// standard output.
+    pub fn write(&self, path: Option<String>, options: Option<Table>) -> mlua::Result<()> {
         let output = path.map_or(Output::Stdout, |path| Output::File(PathBuf::from(path)));
-        self.session.write(self.node.clone(), output);
+        let mut chosen = None;
+        for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
+            let (key, value) = pair?;
+            match (key.as_str(), value) {
+                ("format", Value::String(name)) => chosen = Some(format("write", &name.to_str()?)?),
+                ("format", value) => {
+                    return Err(Error::runtime(format!(
+                        "write: bad value for format: {}",
+                        value.type_name()
+                    )))
+                }
+                _ => return Err(Error::runtime(format!("write: unknown option \"{key}\""))),
+            }
+        }
+        self.session.write(self.node.clone(), output, chosen);
+        Ok(())
     }
+
+    /// Registers the stream as written to standard output.
+    pub fn print(&self) {
+        self.session.write(self.node.clone(), Output::Stdout, None);
+    }
+}
+
+/// The format called `name`, for an option of the function called `function`.
+fn format(function: &str, name: &str) -> mlua::Result<Format> {
+    Format::named(name).ok_or_else(|| Error::runtime(format!("{function}: unknown format \"{name}\"")))
 }
 
 /// A reference to an input column: a name, or a 1-based position.
@@ -162,9 +193,8 @@ impl UserData for Stream {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("where", |lua, this, condition: Value| this.filter(lua, condition));
         methods.add_method("select", |lua, this, columns: Table| this.select(lua, columns));
-        methods.add_method("write", |_, this, path: Option<String>| {
-            this.write(path);
-            Ok(())
+        methods.add_method("write", |_, this, (path, options): (Option<String>, Option<Table>)| {
+            this.write(path, options)
         });
         methods.add_meta_method(MetaMethod::Call, |lua, this, columns: Table| this.select(lua, columns));
     }

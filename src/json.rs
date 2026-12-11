@@ -1,0 +1,326 @@
+//! Reading and writing JSON.
+//!
+//! Glossary:
+//!   document  one top-level value of an input. An input may hold several, one after
+//!             another, each on one line or spanning many.
+//!   row       an object or an array that is pushed into a stage. A document is a row,
+//!             unless it is an array of rows, e.g. `[{"id": 1}, {"id": 2}]` is two rows
+//!             and `[1, "ann"]` is one.
+
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::fmt;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::rc::Rc;
+
+use anyhow::{bail, Context, Result};
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::ser::{Serialize, SerializeMap, Serializer};
+use serde::Deserialize;
+
+use crate::format::Source;
+use crate::record::{Layout, Record};
+use crate::stage::Stage;
+use crate::value::Value;
+
+/// Pushes every row of every input of `source` into `stage`. Only one row is held in
+/// memory at a time.
+pub fn read(source: &Source, stage: &mut dyn Stage) -> Result<()> {
+    let path: Vec<&str> = source.rows.iter().flat_map(|rows| rows.split('.')).collect();
+    if path.iter().any(|key| key.is_empty()) {
+        bail!(
+            "source: bad \"rows\" path \"{}\"",
+            source.rows.as_deref().unwrap_or_default()
+        );
+    }
+    stage.start(&Layout::in_records())?;
+    let mut emit = Emit { stage, failure: None };
+    for input in &source.inputs {
+        let unread = Rc::new(Cell::new(true));
+        let reader = Marked {
+            reader: BufReader::new(input.open()?),
+            unread: unread.clone(),
+        };
+        let mut documents = serde_json::Deserializer::from_reader(reader);
+        loop {
+            unread.set(true);
+            let rows = Rows {
+                path: &path,
+                emit: &mut emit,
+            };
+            match rows.deserialize(&mut documents) {
+                Ok(()) => {}
+                Err(error) => match emit.failure.take() {
+                    Some(failure) => return Err(failure),
+                    None if error.is_eof() && unread.get() => break,
+                    None => return Err(error).with_context(|| format!("cannot read {input}")),
+                },
+            }
+        }
+    }
+    emit.stage.finish()
+}
+
+/// Sets `unread` to false once anything but whitespace has been read, which is how
+/// `read()` tells the end of the input from a document that is cut short.
+struct Marked<R> {
+    reader: R,
+    unread: Rc<Cell<bool>>,
+}
+
+impl<R: Read> Read for Marked<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.reader.read(buffer)?;
+        if buffer[..count].iter().any(|byte| !byte.is_ascii_whitespace()) {
+            self.unread.set(false);
+        }
+        Ok(count)
+    }
+}
+
+/// Where the rows found in a document go.
+struct Emit<'a> {
+    stage: &'a mut dyn Stage,
+    /// The error from `stage`, kept here as a `serde` error cannot carry it.
+    failure: Option<anyhow::Error>,
+}
+
+impl Emit<'_> {
+    fn row<E: de::Error>(&mut self, row: Value<'static>) -> Result<(), E> {
+        let pushed = match row {
+            Value::Array(_) | Value::Object(_) => self.stage.push(&row),
+            other => Err(anyhow::anyhow!(
+                "a row must be an object or an array, got a {}",
+                other.kind()
+            )),
+        };
+        pushed.map_err(|failure| {
+            self.failure = Some(failure);
+            E::custom("stopped")
+        })
+    }
+}
+
+/// Reads one document and emits its rows. With a non-empty `path`, the rows are those of
+/// the value found by following the keys of `path`, and the rest of the document is
+/// skipped.
+struct Rows<'a, 'b> {
+    path: &'a [&'a str],
+    emit: &'a mut Emit<'b>,
+}
+
+impl<'de> DeserializeSeed<'de> for Rows<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Rows<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.path.first() {
+            Some(key) => write!(f, "an object with the key \"{key}\""),
+            None => write!(f, "an object or an array"),
+        }
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let Some((key, rest)) = self.path.split_first() else {
+            let row = Value::deserialize(de::value::MapAccessDeserializer::new(map))?;
+            return self.emit.row(row);
+        };
+        while let Some(name) = map.next_key::<Cow<str>>()? {
+            match name == *key {
+                true => map.next_value_seed(Rows {
+                    path: rest,
+                    emit: &mut *self.emit,
+                })?,
+                false => drop(map.next_value::<IgnoredAny>()?),
+            }
+        }
+        Ok(())
+    }
+
+    /// An array whose first item is an object or an array is an array of rows. Any other
+    /// array is one row.
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        if let Some(key) = self.path.first() {
+            return Err(de::Error::custom(format!(
+                "expected an object with the key \"{key}\", found an array"
+            )));
+        }
+        match seq.next_element::<Value>()? {
+            None => Ok(()),
+            Some(first @ (Value::Array(_) | Value::Object(_))) => {
+                self.emit.row(first)?;
+                while let Some(row) = seq.next_element::<Value>()? {
+                    self.emit.row(row)?;
+                }
+                Ok(())
+            }
+            Some(first) => {
+                let mut items = vec![first];
+                while let Some(item) = seq.next_element::<Value>()? {
+                    items.push(item);
+                }
+                self.emit.row(Value::Array(Cow::Owned(items)))
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Value<'static> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Parsed)
+    }
+}
+
+struct Parsed;
+
+impl<'de> Visitor<'de> for Parsed {
+    type Value = Value<'static>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(Value::Int(value))
+    }
+
+    /// NOTE: an integer above `i64::MAX` becomes a float and loses precision.
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(i64::try_from(value).map_or(Value::Float(value as f64), Value::Int))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(Value::Float(value))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Value::Str(Cow::Owned(value.to_string())))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(Value::Str(Cow::Owned(value)))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(Value::Array(Cow::Owned(items)))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut fields = Vec::new();
+        while let Some(field) = map.next_entry()? {
+            fields.push(field);
+        }
+        Ok(Value::Object(Cow::Owned(fields)))
+    }
+}
+
+/// `Value::Text` is written as the value `Value::infer()` gives, e.g. `007` as `7`.
+impl Serialize for Value<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Value::Null => serializer.serialize_unit(),
+            Value::Bool(value) => serializer.serialize_bool(*value),
+            Value::Int(value) => serializer.serialize_i64(*value),
+            Value::Float(value) => serializer.serialize_f64(*value),
+            Value::Str(value) => serializer.serialize_str(value),
+            Value::Text(_) => self.borrowed().infer().serialize(serializer),
+            Value::Array(items) => serializer.collect_seq(items.iter()),
+            Value::Object(fields) => serializer.collect_map(fields.iter().map(|(name, value)| (name, value))),
+        }
+    }
+}
+
+/// The JSON text of `value` on one line.
+pub fn text(value: &Value<'_>) -> String {
+    serde_json::to_string(value).expect("a value always has a JSON form")
+}
+
+/// Writes each row pushed into it as one line of JSON.
+pub struct JsonSink {
+    writer: BufWriter<Box<dyn Write>>,
+    /// The key of each column, when the stream's layout names any.
+    names: Option<Vec<String>>,
+}
+
+impl JsonSink {
+    pub fn new(writer: Box<dyn Write>) -> Self {
+        JsonSink {
+            writer: BufWriter::new(writer),
+            names: None,
+        }
+    }
+}
+
+impl Stage for JsonSink {
+    /// Rows are objects if any column has a name, and an unnamed column is then given
+    /// its 1-based position as its key. This matches the header row of `CsvSink`.
+    fn start(&mut self, layout: &Layout) -> Result<()> {
+        let key = |(position, name): (usize, &Option<String>)| name.clone().unwrap_or((position + 1).to_string());
+        self.names = layout
+            .columns()
+            .filter(|columns| columns.iter().any(Option::is_some))
+            .map(|columns| columns.iter().enumerate().map(key).collect());
+        Ok(())
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        let row = Line {
+            names: self.names.as_deref(),
+            record,
+        };
+        serde_json::to_writer(&mut self.writer, &row)?;
+        self.writer.write_all(b"\n")?;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.writer.flush()?;
+        Ok(())
+    }
+}
+
+/// A row as `JsonSink` writes it: an object if the layout or the record names the
+/// fields, and otherwise an array.
+struct Line<'a> {
+    names: Option<&'a [String]>,
+    record: &'a dyn Record,
+}
+
+impl Serialize for Line<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let record = self.record;
+        let positions = 0..record.len();
+        match self.names {
+            Some(names) => {
+                let mut map = serializer.serialize_map(Some(names.len()))?;
+                for (position, name) in names.iter().enumerate() {
+                    map.serialize_entry(name, &record.get(position))?;
+                }
+                map.end()
+            }
+            None if record.named() => serializer.collect_map(
+                positions.map(|position| (record.name(position).unwrap_or_default(), record.get(position))),
+            ),
+            None => serializer.collect_seq(positions.map(|position| record.get(position))),
+        }
+    }
+}

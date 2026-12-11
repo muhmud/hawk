@@ -1,23 +1,28 @@
 mod csv;
+mod format;
+mod io;
+mod json;
+mod path;
 mod record;
 mod script;
 mod stage;
 mod value;
 
-use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 
-use crate::csv::{CsvSource, Input};
+use crate::format::{Format, Source};
+use crate::io::Input;
 use crate::script::Program;
 
 /// Process data with a short Lua program.
 ///
 ///   hawk '{ "customer", "qty" }' orders.csv
 ///   hawk 'where "qty > 1" { "customer" }' orders.csv
+///   hawk 'where "customer.country == [[UK]]"' orders.json
 ///   hawk -f report.lua orders.csv
 #[derive(Parser, Debug)]
 #[command(name = "hawk", version, verbatim_doc_comment)]
@@ -29,6 +34,15 @@ struct Args {
     /// The input has no header row
     #[arg(short = 'H', long = "no-header")]
     no_header: bool,
+
+    /// The format of the input (default: by file extension; standard input is JSON
+    /// if it starts with { or [; otherwise csv)
+    #[arg(short = 'i', long = "input-format", value_name = "FORMAT")]
+    input_format: Option<Format>,
+
+    /// The format of standard output (default: the format of the input)
+    #[arg(short = 'o', long = "output-format", value_name = "FORMAT")]
+    output_format: Option<Format>,
 
     /// The program, unless -f is given, then the input files (default: standard input)
     #[arg(value_name = "PROGRAM | FILE")]
@@ -71,12 +85,15 @@ fn run(args: Args) -> Result<()> {
     let header = !args.no_header;
     script::run(
         &program,
-        CsvSource {
+        Source {
             inputs,
+            format: args.input_format,
             header,
             columns: None,
+            rows: None,
         },
         header,
+        args.output_format,
     )
 }
 
@@ -92,13 +109,16 @@ fn without_shebang(text: String) -> String {
 /// Whether `error` is a write to a closed pipe, as when the output goes to `head`.
 fn is_broken_pipe(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
-        let io_error =
-            cause
-                .downcast_ref::<io::Error>()
-                .or_else(|| match cause.downcast_ref::<::csv::Error>()?.kind() {
-                    ::csv::ErrorKind::Io(io_error) => Some(io_error),
-                    _ => None,
-                });
-        io_error.is_some_and(|io_error| io_error.kind() == io::ErrorKind::BrokenPipe)
+        let kind = if let Some(error) = cause.downcast_ref::<std::io::Error>() {
+            Some(error.kind())
+        } else if let Some(error) = cause.downcast_ref::<serde_json::Error>() {
+            error.io_error_kind()
+        } else {
+            match cause.downcast_ref::<::csv::Error>().map(::csv::Error::kind) {
+                Some(::csv::ErrorKind::Io(error)) => Some(error.kind()),
+                _ => None,
+            }
+        };
+        kind == Some(std::io::ErrorKind::BrokenPipe)
     })
 }

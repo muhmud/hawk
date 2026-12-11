@@ -13,11 +13,11 @@ mod stream;
 use std::rc::Rc;
 
 use anyhow::{bail, Result};
-use mlua::{Function, Lua, Table, Value};
+use mlua::{ffi, Function, Lua, MultiValue, Table, Value};
 
 use self::plan::Session;
 use self::stream::Stream;
-use crate::csv::CsvSource;
+use crate::format::{Format, Source};
 
 pub struct Program {
     /// The Lua chunk name: `@path` for a file, or `=name` for text given directly.
@@ -25,18 +25,20 @@ pub struct Program {
     pub text: String,
 }
 
-/// Runs `program` with `input` as its predefined stream. `header` says whether a
-/// source opened by the program has a header row when the program does not say.
-pub fn run(program: &Program, input: CsvSource, header: bool) -> Result<()> {
+/// Runs `program` with `input` as its predefined stream. `header` says whether a CSV
+/// source opened by the program has a header row when the program does not say, and
+/// `output` is the format of standard output, if one was chosen.
+pub fn run(program: &Program, input: Source, header: bool, output: Option<Format>) -> Result<()> {
     let lua = Lua::new();
+    forgive_nil(&lua)?;
     let env = lua.create_table()?;
-    let session = Rc::new(Session::new(env.clone(), header));
+    let session = Rc::new(Session::new(env.clone(), header, output));
     let input = Stream::source(&session, input);
     define(&lua, &env, &session, &input)?;
     match compile(&lua, program, &env)?.call::<Value>(())? {
         Value::Nil => {}
-        Value::Table(columns) => input.select(&lua, columns)?.write(None),
-        Value::UserData(stream) if stream.is::<Stream>() => stream.borrow::<Stream>()?.write(None),
+        Value::Table(columns) => input.select(&lua, columns)?.print(),
+        Value::UserData(stream) if stream.is::<Stream>() => stream.borrow::<Stream>()?.print(),
         other => bail!(
             "expected the program to return a stream or a table of columns, got {}",
             other.type_name()
@@ -46,6 +48,30 @@ pub fn run(program: &Program, input: CsvSource, header: bool) -> Result<()> {
         eprintln!("hawk: warning: the program built a stream but did not return it or call write()");
     }
     session.execute()
+}
+
+/// Makes `nil` stand for a missing value: indexing it gives `nil`, and `<`, `<=`, `>` and
+/// `>=` with it are false. A row that lacks `customer` then fails
+/// `customer.country == "UK"` and `qty > 1` without raising an error.
+///
+/// NOTE: this applies to the whole Lua state, so a misspelt name in a comparison is
+/// false and is not reported.
+fn forgive_nil(lua: &Lua) -> mlua::Result<()> {
+    let meta = lua.create_table()?;
+    meta.set("__index", lua.create_function(|_, _: MultiValue| Ok(Value::Nil))?)?;
+    let never = lua.create_function(|_, _: MultiValue| Ok(false))?;
+    meta.set("__lt", &never)?;
+    meta.set("__le", never)?;
+    // SAFETY: the closure only moves values on the stack and sets a metatable, none of
+    // which can raise a Lua error or unwind.
+    unsafe {
+        lua.exec_raw::<()>(meta, |state| {
+            ffi::lua_pushnil(state);
+            ffi::lua_insert(state, -2);
+            ffi::lua_setmetatable(state, -2);
+            ffi::lua_pop(state, 1);
+        })
+    }
 }
 
 /// Fills the program's environment. NOTE: `select` is defined here and not as a
@@ -70,10 +96,7 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     let stream = input.clone();
     env.set(
         "write",
-        lua.create_function(move |_, path: Option<String>| {
-            stream.write(path);
-            Ok(())
-        })?,
+        lua.create_function(move |_, (path, options): (Option<String>, Option<Table>)| stream.write(path, options))?,
     )?;
     let meta = lua.create_table()?;
     meta.set("__index", lua.globals())?;

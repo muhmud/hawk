@@ -11,6 +11,9 @@ pub enum Value<'a> {
     /// Text from a source that has no types of its own, such as CSV. Sinks write it back
     /// unchanged, and `infer()` gives the value a program sees, e.g. `007` reads as `7`.
     Text(Cow<'a, str>),
+    Array(Cow<'a, [Value<'static>]>),
+    /// The fields of an object, in the order the source gave them.
+    Object(Cow<'a, [(String, Value<'static>)]>),
 }
 
 impl<'a> Value<'a> {
@@ -30,7 +33,8 @@ impl<'a> Value<'a> {
         Value::Str(text)
     }
 
-    /// The value as a sink writes it. `Null` is the empty string.
+    /// The value as a sink of plain text writes it. `Null` is the empty string, and an
+    /// array or object is its JSON text.
     pub fn text(&self) -> Cow<'_, str> {
         match self {
             Value::Null => Cow::Borrowed(""),
@@ -38,6 +42,7 @@ impl<'a> Value<'a> {
             Value::Int(value) => Cow::Owned(value.to_string()),
             Value::Float(value) => Cow::Owned(value.to_string()),
             Value::Str(value) | Value::Text(value) => Cow::Borrowed(value),
+            Value::Array(_) | Value::Object(_) => Cow::Owned(crate::json::text(self)),
         }
     }
 
@@ -50,6 +55,50 @@ impl<'a> Value<'a> {
             Value::Float(value) => Value::Float(*value),
             Value::Str(value) => Value::Str(Cow::Borrowed(value)),
             Value::Text(value) => Value::Text(Cow::Borrowed(value)),
+            Value::Array(items) => Value::Array(Cow::Borrowed(items)),
+            Value::Object(fields) => Value::Object(Cow::Borrowed(fields)),
+        }
+    }
+
+    /// The field called `name`, if this is an object that has one.
+    pub fn field(self, name: &str) -> Option<Value<'a>> {
+        match self {
+            Value::Object(Cow::Borrowed(fields)) => fields
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.borrowed()),
+            Value::Object(Cow::Owned(fields)) => {
+                fields.into_iter().find(|(key, _)| key == name).map(|(_, value)| value)
+            }
+            _ => None,
+        }
+    }
+
+    /// The item of an array at `index`, which is 0-based, or negative to count from the
+    /// end, e.g. `-1` is the last item.
+    pub fn item(self, index: i64) -> Option<Value<'a>> {
+        let Value::Array(items) = self else {
+            return None;
+        };
+        let index = match index {
+            index if index < 0 => items.len().checked_sub(index.unsigned_abs() as usize)?,
+            index => index as usize,
+        };
+        match items {
+            Cow::Borrowed(items) => items.get(index).map(Value::borrowed),
+            Cow::Owned(items) => items.into_iter().nth(index),
+        }
+    }
+
+    /// What kind of value this is, for error messages.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Int(_) | Value::Float(_) => "number",
+            Value::Str(_) | Value::Text(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
         }
     }
 }

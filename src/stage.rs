@@ -1,5 +1,6 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
+use crate::path::{self, Step};
 use crate::record::{Layout, Record, Row};
 use crate::value::Value;
 
@@ -60,6 +61,7 @@ impl Stage for Filter {
 
 /// Where an output column of a `Select` gets its value.
 pub enum Expr {
+    /// A column name, or a path into a column, e.g. `customer.country`.
     Name(String),
     /// A 0-based input position.
     Position(usize),
@@ -83,7 +85,35 @@ pub struct Select {
 /// An `Expr` with its name resolved against the input layout.
 enum Source {
     Position(usize),
+    Path(Path),
     Compute(Compute),
+}
+
+/// A value inside a record: the field at `head`, then `rest` followed into it.
+struct Path {
+    /// The text of the whole path, for a stream whose records name their own fields.
+    /// A field with exactly this name wins, e.g. the key `"a.b"` over `b` inside `a`.
+    whole: Option<String>,
+    head: Head,
+    rest: Vec<Step>,
+}
+
+enum Head {
+    Position(usize),
+    Field(String),
+}
+
+impl Path {
+    fn read<'a>(&self, record: &'a dyn Record) -> Value<'a> {
+        if let Some(value) = self.whole.as_ref().and_then(|whole| record.field(whole)) {
+            return value;
+        }
+        let head = match &self.head {
+            Head::Position(position) => record.get(*position),
+            Head::Field(name) => record.field(name).unwrap_or(Value::Null),
+        };
+        path::walk(head, &self.rest)
+    }
 }
 
 impl Select {
@@ -97,28 +127,56 @@ impl Select {
     }
 }
 
+/// Resolves the column reference `name` against `layout`. Returns where its value comes
+/// from and the name the output column takes from it, which for a path is its last key,
+/// e.g. `country` for `customer.country`.
+///
+/// A name that matches a column exactly is that column, and is only read as a path
+/// if there is no such column.
+fn resolve(name: String, layout: &Layout) -> Result<(Source, Option<String>)> {
+    if let Some(position) = layout.position(&name) {
+        return Ok((Source::Position(position), Some(name)));
+    }
+    let mut steps = path::parse(&name).with_context(|| format!("select: bad column \"{name}\""))?;
+    let last_key = steps.iter().rev().find_map(|step| match step {
+        Step::Key(key) => Some(key.clone()),
+        Step::Index(_) => None,
+    });
+    let head = match steps.remove(0) {
+        Step::Key(key) if layout.names_in_records() => Head::Field(key),
+        Step::Key(key) => match layout.position(&key) {
+            Some(position) => Head::Position(position),
+            None => bail!("select: no column named \"{key}\"; {}", describe(layout)),
+        },
+        Step::Index(index) if index >= 0 => Head::Position(index as usize),
+        Step::Index(_) => bail!("select: \"{name}\" must start with a column"),
+    };
+    let whole = (layout.names_in_records() && !steps.is_empty()).then_some(name);
+    Ok((
+        Source::Path(Path {
+            whole,
+            head,
+            rest: steps,
+        }),
+        last_key,
+    ))
+}
+
 impl Stage for Select {
     fn start(&mut self, layout: &Layout) -> Result<()> {
         let mut names = Vec::new();
         for column in std::mem::take(&mut self.columns) {
-            let source = match column.expr {
-                Expr::Name(name) => match layout.position(&name) {
-                    Some(position) => Source::Position(position),
-                    None => bail!("select: no column named \"{name}\"; {}", describe(layout)),
-                },
+            let (source, inherited) = match column.expr {
+                Expr::Name(name) => resolve(name, layout)?,
                 Expr::Position(position) => {
-                    // Without a header the width is not known, and a row that is too
-                    // short gives a null.
+                    // Without known columns the width is not known, and a row that is
+                    // too short gives a null.
                     if layout.columns().is_some_and(|columns| position >= columns.len()) {
                         bail!("select: no column {}; {}", position + 1, describe(layout));
                     }
-                    Source::Position(position)
+                    (Source::Position(position), layout.name(position).map(str::to_string))
                 }
-                Expr::Compute(compute) => Source::Compute(compute),
-            };
-            let inherited = match &source {
-                Source::Position(position) => layout.name(*position).map(str::to_string),
-                Source::Compute(_) => None,
+                Expr::Compute(compute) => (Source::Compute(compute), None),
             };
             names.push(column.name.or(inherited));
             self.sources.push(source);
@@ -136,6 +194,7 @@ impl Stage for Select {
         for source in &mut self.sources {
             values.push(match source {
                 Source::Position(position) => record.get(*position),
+                Source::Path(path) => path.read(record),
                 Source::Compute(compute) => compute(row)?,
             });
         }

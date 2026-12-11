@@ -6,13 +6,14 @@ use anyhow::Result;
 use mlua::Table;
 
 use super::row::RowFunction;
-use crate::csv::{CsvSink, CsvSource, Output};
+use crate::format::{Format, Source};
+use crate::io::Output;
 use crate::stage::{Column, Expr, Fanout, Filter, Select, Stage};
 
 /// One step of a stream, as a program describes it. A stream is the chain of nodes from
 /// a `Source` down to the node the program holds.
 pub enum Node {
-    Source(CsvSource),
+    Source(Source),
     Where {
         parent: Rc<Node>,
         test: RowFunction,
@@ -45,21 +46,43 @@ pub struct Session {
     /// Set once the program derives any stream, to tell a program that forgot to write
     /// its result from one that never built one.
     pub derived: Cell<bool>,
-    outputs: RefCell<Vec<(Rc<Node>, Output)>>,
+    /// The format of standard output when the program does not say.
+    output: Option<Format>,
+    outputs: RefCell<Vec<Written>>,
+}
+
+/// A stream registered with `write()`.
+struct Written {
+    node: Rc<Node>,
+    output: Output,
+    /// The format `write()` was given, if any.
+    format: Option<Format>,
 }
 
 impl Session {
-    pub fn new(env: Table, header: bool) -> Self {
+    pub fn new(env: Table, header: bool, output: Option<Format>) -> Self {
         Session {
             env,
             header,
+            output,
             derived: Cell::new(false),
             outputs: RefCell::new(Vec::new()),
         }
     }
 
-    pub fn write(&self, node: Rc<Node>, output: Output) {
-        self.outputs.borrow_mut().push((node, output));
+    pub fn write(&self, node: Rc<Node>, output: Output, format: Option<Format>) {
+        self.outputs.borrow_mut().push(Written { node, output, format });
+    }
+
+    /// The format an output is written in: the one `write()` was given, or the one the
+    /// file's extension stands for, or for standard output the one given on the command
+    /// line. Failing those, it is the format of the source the stream reads.
+    fn format(&self, node: &Rc<Node>, output: &Output, format: Option<Format>) -> Format {
+        let implied = || match output {
+            Output::Stdout => self.output,
+            Output::File(path) => Format::of_path(path),
+        };
+        format.or_else(implied).unwrap_or_else(|| source(node).format())
     }
 
     pub fn has_outputs(&self) -> bool {
@@ -71,11 +94,12 @@ impl Session {
     pub fn execute(&self) -> Result<()> {
         let mut consumers: HashMap<*const Node, Vec<Consumer>> = HashMap::new();
         let mut sources: Vec<Rc<Node>> = Vec::new();
-        for (node, output) in self.outputs.borrow().iter() {
+        for Written { node, output, format } in self.outputs.borrow().iter() {
+            let format = self.format(node, output, *format);
             consumers
                 .entry(Rc::as_ptr(node))
                 .or_default()
-                .push(Consumer::Sink(output.clone()));
+                .push(Consumer::Sink(output.clone(), format));
             let mut node = node.clone();
             loop {
                 let parent = match &*node {
@@ -108,10 +132,18 @@ impl Session {
     }
 }
 
+/// The source that the stream ending at `node` reads.
+fn source(node: &Rc<Node>) -> &Source {
+    match &**node {
+        Node::Source(source) => source,
+        Node::Where { parent, .. } | Node::Select { parent, .. } => source(parent),
+    }
+}
+
 /// Something that receives the rows of a node.
 enum Consumer {
     Node(Rc<Node>),
-    Sink(Output),
+    Sink(Output, Format),
 }
 
 /// Builds the stage that receives the rows of `node`, which fans out if `node` has
@@ -120,7 +152,7 @@ fn stage_after(node: &Rc<Node>, consumers: &mut HashMap<*const Node, Vec<Consume
     let mut stages: Vec<Box<dyn Stage>> = Vec::new();
     for consumer in consumers.remove(&Rc::as_ptr(node)).unwrap_or_default() {
         stages.push(match consumer {
-            Consumer::Sink(output) => Box::new(CsvSink::new(&output)?),
+            Consumer::Sink(output, format) => format.sink(&output)?,
             Consumer::Node(child) => {
                 let next = stage_after(&child, consumers)?;
                 match &*child {

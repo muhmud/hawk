@@ -1,4 +1,4 @@
-//! Runs the `hawk` binary against small CSV inputs.
+//! Runs the `hawk` binary against small CSV and JSON inputs.
 
 use std::fs;
 use std::io::Write;
@@ -7,6 +7,13 @@ use std::process::{Command, Stdio};
 
 const ORDERS: &str = "id,customer,qty,price\n1,ann,2,5\n2,bob,1,20\n3,\"Smith, J\",4,2.5\n4,ann,,7\n";
 const HEADERLESS: &str = "1,ann,2,5\n2,bob,1,20\n";
+
+/// The first document spans two lines, and the third has the key `a.b`.
+const NESTED: &str = r#"{"id": 1, "customer": {"name": "ann", "country": "UK"},
+ "items": [{"sku": "a", "qty": 2}, {"sku": "b", "qty": 5}], "note": null}
+{"id": 2, "customer": {"name": "bob", "country": "FR"}, "items": []}
+{"id": 3, "a.b": 7}
+"#;
 
 struct Run {
     stdout: String,
@@ -54,6 +61,13 @@ fn orders(program: &str) -> String {
 
 fn headerless(program: &str) -> String {
     let run = hawk(&["-H", program], HEADERLESS);
+    assert!(run.success, "{}", run.stderr);
+    run.stdout
+}
+
+/// Runs hawk over `NESTED` on standard input and returns its output.
+fn nested(args: &[&str]) -> String {
+    let run = hawk(args, NESTED);
     assert!(run.success, "{}", run.stderr);
     run.stdout
 }
@@ -275,4 +289,177 @@ fn several_input_files_are_one_stream() {
 #[test]
 fn missing_input_file_fails() {
     assert!(failure(&["input", "/nonexistent/hawk.csv"], "").contains("cannot open /nonexistent/hawk.csv"));
+}
+
+#[test]
+fn where_on_an_empty_field_is_false() {
+    assert_eq!(orders(r#"where "qty > 1" { "id" }"#), "id\n1\n3\n");
+    assert_eq!(orders(r#"where "qty <= 1" { "id" }"#), "id\n2\n");
+}
+
+#[test]
+fn json_rows_pass_through_unchanged() {
+    assert_eq!(
+        nested(&[r#"where "id ~= 2""#]),
+        concat!(
+            r#"{"id":1,"customer":{"name":"ann","country":"UK"},"#,
+            r#""items":[{"sku":"a","qty":2},{"sku":"b","qty":5}],"note":null}"#,
+            "\n",
+            r#"{"id":3,"a.b":7}"#,
+            "\n"
+        )
+    );
+}
+
+#[test]
+fn where_reads_nested_values() {
+    let ids = |condition: &str| nested(&[&format!("where({condition:?}) {{ \"id\" }}")]);
+    assert_eq!(ids("customer.country == 'UK'"), "{\"id\":1}\n");
+    assert_eq!(ids("items[2].qty > 4"), "{\"id\":1}\n");
+    assert_eq!(ids("items and #items == 0"), "{\"id\":2}\n");
+    assert_eq!(ids("r['a.b'] == 7"), "{\"id\":3}\n");
+    assert_eq!(ids("not customer"), "{\"id\":3}\n");
+}
+
+#[test]
+fn where_function_reads_nested_values() {
+    let program = r#"where(function(r) return r.customer.name == "bob" end) { "id" }"#;
+    assert_eq!(nested(&[program]), "{\"id\":2}\n");
+}
+
+#[test]
+fn select_follows_paths() {
+    assert_eq!(
+        nested(&[r#"{ "id", "customer.country", last = "items[-1].sku", "a.b" }"#]),
+        concat!(
+            r#"{"id":1,"country":"UK","b":null,"last":"b"}"#,
+            "\n",
+            r#"{"id":2,"country":"FR","b":null,"last":null}"#,
+            "\n",
+            r#"{"id":3,"country":null,"b":7,"last":null}"#,
+            "\n"
+        )
+    );
+}
+
+#[test]
+fn bad_path_fails() {
+    assert!(failure(&[r#"{ "items[0]" }"#], NESTED).contains("positions start at 1"));
+}
+
+#[test]
+fn computed_column_may_return_a_table() {
+    let program = "where 'id == 1' { list = function(r) return { r.id, 'x' } end, \
+                   object = function(r) return { n = #r.items, country = r.customer.country } end }";
+    assert_eq!(
+        nested(&[program]),
+        "{\"list\":[1,\"x\"],\"object\":{\"country\":\"UK\",\"n\":2}}\n"
+    );
+}
+
+#[test]
+fn json_to_csv() {
+    assert_eq!(
+        nested(&["-o", "csv", r#"{ "id", "customer.name", "items" }"#]),
+        concat!(
+            "id,name,items\n",
+            "1,ann,\"[{\"\"sku\"\":\"\"a\"\",\"\"qty\"\":2},{\"\"sku\"\":\"\"b\"\",\"\"qty\"\":5}]\"\n",
+            "2,bob,[]\n",
+            "3,,\n"
+        )
+    );
+}
+
+#[test]
+fn json_to_csv_takes_columns_from_the_first_row() {
+    let run = hawk(&["-o", "csv", "where 'true'"], "{\"a\":1,\"b\":2}\n{\"b\":3,\"c\":4}\n");
+    assert_eq!(run.stdout, "a,b\n1,2\n,3\n");
+}
+
+#[test]
+fn csv_to_json() {
+    assert_eq!(
+        orders(r#"write(nil, { format = "json" })"#),
+        concat!(
+            "{\"id\":1,\"customer\":\"ann\",\"qty\":2,\"price\":5}\n",
+            "{\"id\":2,\"customer\":\"bob\",\"qty\":1,\"price\":20}\n",
+            "{\"id\":3,\"customer\":\"Smith, J\",\"qty\":4,\"price\":2.5}\n",
+            "{\"id\":4,\"customer\":\"ann\",\"qty\":null,\"price\":7}\n"
+        )
+    );
+    assert_eq!(
+        hawk(&["-H", "-o", "json", "{ 2 }"], HEADERLESS).stdout,
+        "[\"ann\"]\n[\"bob\"]\n"
+    );
+}
+
+#[test]
+fn format_follows_the_file_extension() {
+    let dir = dir("extension");
+    let input = file(&dir, "in.jsonl", "{\"a\":1}\n");
+    let csv = dir.join("out.csv");
+    let json = dir.join("out.json");
+    let program = format!("write({csv:?}) write({json:?}) write()");
+    let run = hawk(&[&program, &input], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "{\"a\":1}\n");
+    assert_eq!(fs::read_to_string(csv).unwrap(), "a\n1\n");
+    assert_eq!(fs::read_to_string(json).unwrap(), "{\"a\":1}\n");
+}
+
+#[test]
+fn top_level_array_is_read_as_rows() {
+    let run = hawk(
+        &["where 'true'"],
+        "[{\"a\":1},\n {\"a\":2}]\n[3,\"x\"]\n[[1,2],[3]]\n[]",
+    );
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "{\"a\":1}\n{\"a\":2}\n[3,\"x\"]\n[1,2]\n[3]\n");
+}
+
+#[test]
+fn array_rows_are_read_by_position() {
+    let run = hawk(&["where 'r[2] == [[x]]' { 1 }"], "[3,\"x\"]\n[4,\"y\"]\n");
+    assert_eq!(run.stdout, "[3]\n");
+}
+
+#[test]
+fn rows_option_finds_nested_rows() {
+    let dir = dir("rows");
+    let input = file(
+        &dir,
+        "doc.json",
+        r#"{"meta": {"orders": 1}, "data": {"orders": [{"id": 1}, {"id": 2}]}, "more": [9]}"#,
+    );
+    let run = hawk(&[&format!("source({input:?}, {{ rows = 'data.orders' }}):write()")], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "{\"id\":1}\n{\"id\":2}\n");
+}
+
+#[test]
+fn input_format_can_be_forced() {
+    let run = hawk(&["-i", "csv", "-H", "{ 1 }"], "[x\n");
+    assert_eq!(run.stdout, "[x\n");
+    let run = hawk(&["-i", "json", "{ 'a' }"], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "");
+}
+
+#[test]
+fn truncated_json_fails() {
+    let run = hawk(&["{ 'a' }"], "{\"a\":1}\n{\"a\":");
+    assert!(!run.success);
+    assert_eq!(run.stdout, "{\"a\":1}\n");
+    assert!(run.stderr.contains("line 2"), "{}", run.stderr);
+}
+
+#[test]
+fn scalar_row_fails() {
+    assert!(failure(&["{ 'a' }"], "{\"a\":1} 5").contains("expected an object or an array"));
+    assert!(failure(&["{ 'a' }"], "[{\"a\":1}, 5]").contains("a row must be an object or an array"));
+}
+
+#[test]
+fn unknown_format_fails() {
+    assert!(failure(&["write(nil, { format = 'xml' })"], ORDERS).contains("unknown format \"xml\""));
 }

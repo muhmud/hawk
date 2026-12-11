@@ -1,0 +1,278 @@
+//! Runs the `hawk` binary against small CSV inputs.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const ORDERS: &str = "id,customer,qty,price\n1,ann,2,5\n2,bob,1,20\n3,\"Smith, J\",4,2.5\n4,ann,,7\n";
+const HEADERLESS: &str = "1,ann,2,5\n2,bob,1,20\n";
+
+struct Run {
+    stdout: String,
+    stderr: String,
+    success: bool,
+}
+
+/// A directory for one test's files, so that tests can run in parallel.
+fn dir(test: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn file(dir: &Path, name: &str, content: &str) -> String {
+    let path = dir.join(name);
+    fs::write(&path, content).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
+fn hawk(args: &[&str], stdin: &str) -> Run {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hawk"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    Run {
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: String::from_utf8(output.stderr).unwrap(),
+        success: output.status.success(),
+    }
+}
+
+/// Runs a program over `ORDERS` on standard input and returns its output.
+fn orders(program: &str) -> String {
+    let run = hawk(&[program], ORDERS);
+    assert!(run.success, "{}", run.stderr);
+    run.stdout
+}
+
+fn headerless(program: &str) -> String {
+    let run = hawk(&["-H", program], HEADERLESS);
+    assert!(run.success, "{}", run.stderr);
+    run.stdout
+}
+
+fn failure(args: &[&str], stdin: &str) -> String {
+    let run = hawk(args, stdin);
+    assert!(!run.success, "expected a failure, got: {}", run.stdout);
+    run.stderr
+}
+
+#[test]
+fn table_program_selects_columns_by_name() {
+    assert_eq!(
+        orders(r#"{ "customer", "id" }"#),
+        "customer,id\nann,1\nbob,2\n\"Smith, J\",3\nann,4\n"
+    );
+}
+
+#[test]
+fn select_by_position_keeps_the_header_name() {
+    assert_eq!(orders("{ 2 }"), "customer\nann\nbob\n\"Smith, J\"\nann\n");
+}
+
+#[test]
+fn select_renames_and_computes() {
+    let program = r#"{ "id", who = "customer", first = 1, total = function(r) return (r.qty or 0) * r.price end }"#;
+    assert_eq!(
+        orders(program),
+        "id,first,total,who\n1,1,10,ann\n2,2,20,bob\n3,3,10,\"Smith, J\"\n4,4,0,ann\n"
+    );
+}
+
+#[test]
+fn one_entry_tables_fix_the_column_order() {
+    assert_eq!(
+        orders(r#"{ { z = "id" }, { a = "customer" } }"#).lines().next(),
+        Some("z,a")
+    );
+}
+
+#[test]
+fn passed_through_fields_are_written_unchanged() {
+    let run = hawk(&[r#"where "code == 7""#], "code,price\n007,1.50\n8,2\n");
+    assert_eq!(run.stdout, "code,price\n007,1.50\n");
+}
+
+#[test]
+fn where_takes_an_expression() {
+    assert_eq!(orders(r#"where "qty and qty > 1" { "id" }"#), "id\n1\n3\n");
+}
+
+#[test]
+fn where_takes_a_function() {
+    assert_eq!(
+        orders(r#"where(function(r) return r.customer == "ann" end):select { "id" }"#),
+        "id\n1\n4\n"
+    );
+}
+
+#[test]
+fn where_alone_passes_whole_rows() {
+    assert_eq!(
+        orders(r#"where "customer == 'bob'""#),
+        "id,customer,qty,price\n2,bob,1,20\n"
+    );
+}
+
+#[test]
+fn where_expression_sees_program_globals_but_fields_win() {
+    assert_eq!(orders("limit = 3\nreturn where 'id > limit' { 'id' }"), "id\n4\n");
+    assert_eq!(orders("id = 100\nreturn where 'id < 2' { 'id' }"), "id\n1\n");
+}
+
+#[test]
+fn where_after_select_sees_the_selected_columns() {
+    assert_eq!(orders(r#"select { n = "id" }:where "n > 3 and id == nil""#), "n\n4\n");
+}
+
+#[test]
+fn methods_work_on_input_explicitly() {
+    assert_eq!(
+        orders(r#"input:where("id == 2"):select { "customer" }"#),
+        "customer\nbob\n"
+    );
+}
+
+#[test]
+fn lua_select_is_still_reachable() {
+    assert_eq!(
+        orders(r##"where(function(r) return r.id == _G.select("#", 1, 2) end) { "id" }"##),
+        "id\n2\n"
+    );
+}
+
+#[test]
+fn headerless_input_is_addressed_by_position() {
+    assert_eq!(headerless("{ 2 }"), "ann\nbob\n");
+    assert_eq!(headerless(r#"where "r[3] > 1" { 1, 4 }"#), "1,5\n");
+}
+
+#[test]
+fn headerless_columns_can_be_named_in_select() {
+    assert_eq!(
+        headerless("{ { id = 1 }, { customer = 2 } }"),
+        "id,customer\n1,ann\n2,bob\n"
+    );
+}
+
+#[test]
+fn headerless_short_rows_give_empty_fields() {
+    let run = hawk(&["-H", "{ 1, 3 }"], "a,b,c\nd\n");
+    assert_eq!(run.stdout, "a,c\nd,\n");
+}
+
+#[test]
+fn unknown_column_fails_before_any_output() {
+    let run = hawk(&[r#"{ "id", "custmer" }"#], ORDERS);
+    assert!(!run.success);
+    assert_eq!(run.stdout, "");
+    assert!(run.stderr.contains(r#"no column named "custmer""#), "{}", run.stderr);
+    assert!(run.stderr.contains("id, customer, qty, price"), "{}", run.stderr);
+}
+
+#[test]
+fn position_past_the_header_fails() {
+    assert!(failure(&["{ 9 }"], ORDERS).contains("no column 9"));
+}
+
+#[test]
+fn names_fail_without_a_header() {
+    assert!(failure(&["-H", r#"{ "customer" }"#], HEADERLESS).contains("the input has no header"));
+}
+
+#[test]
+fn bad_where_expression_fails() {
+    assert!(failure(&[r#"where "qty >""#], ORDERS).contains("syntax error"));
+}
+
+#[test]
+fn retained_row_cannot_be_read_later() {
+    let program = "where(function(r) kept = r return true end):where(function(r) return kept.id end)";
+    assert!(failure(&[program], ORDERS).contains("a row can only be used during the call that received it"));
+}
+
+#[test]
+fn program_must_return_a_stream_or_table() {
+    assert!(failure(&["42"], ORDERS).contains("got integer"));
+}
+
+#[test]
+fn unwritten_stream_warns() {
+    let run = hawk(&[r#"local s = where "id""#], ORDERS);
+    assert!(run.success);
+    assert_eq!(run.stdout, "");
+    assert!(
+        run.stderr.contains("did not return it or call write()"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn script_file_with_sources_and_outputs() {
+    let dir = dir("script_file");
+    let orders = file(&dir, "orders.csv", ORDERS);
+    let big = dir.join("big.csv");
+    let script = file(
+        &dir,
+        "report.lua",
+        &format!(
+            "#!/usr/bin/env hawk -f\n\
+             local orders = source({orders:?})\n\
+             local big = orders:where('qty and qty > 1')\n\
+             big:write({:?})\n\
+             big:select {{ 'customer', double = function(r) return r.qty * 2 end }}:write()\n",
+            big.to_str().unwrap()
+        ),
+    );
+    let run = hawk(&["-f", &script], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "customer,double\nann,4\n\"Smith, J\",8\n");
+    assert_eq!(
+        fs::read_to_string(big).unwrap(),
+        "id,customer,qty,price\n1,ann,2,5\n3,\"Smith, J\",4,2.5\n"
+    );
+}
+
+#[test]
+fn script_error_reports_the_file_line() {
+    let dir = dir("script_error");
+    let script = file(&dir, "bad.lua", "#!/usr/bin/env hawk -f\n\nerror('boom')\n");
+    let stderr = failure(&["-f", &script], "");
+    assert!(stderr.contains("bad.lua:3: boom"), "{stderr}");
+}
+
+#[test]
+fn source_options_name_headerless_columns() {
+    let dir = dir("source_options");
+    let path = file(&dir, "nh.csv", HEADERLESS);
+    let program = format!("source({path:?}, {{ header = false, columns = {{ 'id', 'customer' }} }}) {{ 'customer' }}");
+    let run = hawk(&[&program], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "customer\nann\nbob\n");
+    let program = format!("source({path:?}, {{ headers = false }})");
+    assert!(failure(&[&program], "").contains(r#"unknown option "headers""#));
+}
+
+#[test]
+fn several_input_files_are_one_stream() {
+    let dir = dir("several_files");
+    let a = file(&dir, "a.csv", "id,n\n1,x\n");
+    let b = file(&dir, "b.csv", "id,n\n2,y\n");
+    let c = file(&dir, "c.csv", "id,m\n3,z\n");
+    let run = hawk(&["{ 'id' }", &a, &b], "");
+    assert_eq!(run.stdout, "id\n1\n2\n");
+    assert!(failure(&["{ 'id' }", &a, &c], "").contains("different header row"));
+}
+
+#[test]
+fn missing_input_file_fails() {
+    assert!(failure(&["input", "/nonexistent/hawk.csv"], "").contains("cannot open /nonexistent/hawk.csv"));
+}

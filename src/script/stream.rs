@@ -5,7 +5,7 @@ use std::cell::RefCell;
 
 use mlua::{Error, Function, Lua, MetaMethod, Table, UserData, UserDataMethods, Value};
 
-use super::plan::{Frame, MatchOutput, MatchRule, Node, SelectColumn, SelectExpr, Session};
+use super::plan::{Frame, MatchOutput, MatchRule, Node, PathPart, SelectColumn, SelectExpr, Session};
 use super::row::{self, RowFunction, State, Template};
 use crate::format::{Format, Look, Source};
 use crate::grid::{self, Style};
@@ -618,6 +618,27 @@ impl Stream {
     /// Without a template the text is the row as text output writes it. A stream that
     /// ends with it is written as text unless a format is chosen.
     pub fn format(&self, lua: &Lua, mut arguments: mlua::MultiValue) -> mlua::Result<Self> {
+        let named = match arguments.front() {
+            Some(Value::String(template)) if arguments.len() == 1 => interpolated(&template.to_str()?),
+            _ => None,
+        };
+        if let Some(named) = named {
+            let mut template = String::new();
+            arguments.clear();
+            for part in named {
+                match part {
+                    Ok(text) => template.push_str(&text.replace('%', "%%")),
+                    Err(name) => {
+                        template.push_str("%s");
+                        arguments.push_back(match name.parse::<i64>() {
+                            Ok(position) if position >= 1 => Value::Integer(position),
+                            _ => Value::String(lua.create_string(name)?),
+                        });
+                    }
+                }
+            }
+            arguments.push_front(Value::String(lua.create_string(template)?));
+        }
         let template = match arguments.pop_front() {
             None | Some(Value::Nil) => None,
             Some(Value::String(template)) => Some(Template::new(lua, template)?),
@@ -701,10 +722,30 @@ impl Stream {
     }
 
     /// `write([path] [, options])`. Without a path the stream is written to standard
-    /// output. The options are `format`, `style` for a table, `separator` for text and
+    /// output. A path that names columns in braces, as in `"out/{customer}.csv"`, or
+    /// that is a function of the row, sends each row to the file it gives; see
+    /// `format::Split`. The options are `format`, `style` for a table, `separator` for text and
     /// `pretty` for JSON.
-    pub fn write(&self, path: Value, options: Option<Table>) -> mlua::Result<()> {
+    pub fn write(&self, lua: &Lua, path: Value, options: Option<Table>) -> mlua::Result<()> {
+        let mut parts = None;
         let (path, options) = match (path, options) {
+            (Value::Function(function), options) => {
+                let name = self.key(lua, "write", Value::Function(function))?;
+                parts = Some(vec![PathPart::Value(name)]);
+                (None, options)
+            }
+            (Value::String(path), options) if interpolated(&path.to_str()?).is_some() => {
+                let named = interpolated(&path.to_str()?).expect("the path was just seen to name columns");
+                let part = |part: std::result::Result<String, String>| match part {
+                    Ok(text) => PathPart::Text(text),
+                    Err(name) => match name.parse::<usize>() {
+                        Ok(position) if position >= 1 => PathPart::Value(SelectExpr::Position(position - 1)),
+                        _ => PathPart::Value(SelectExpr::Name(name)),
+                    },
+                };
+                parts = Some(named.into_iter().map(part).collect());
+                (None, options)
+            }
             (Value::Table(options), None) => (None, Some(options)),
             (Value::Nil, options) => (None, options),
             (Value::String(path), options) => (Some(path.to_str()?.to_string()), options),
@@ -741,7 +782,10 @@ impl Stream {
                 _ => return Err(Error::runtime(format!("write: unknown option \"{key}\""))),
             }
         }
-        self.session.write(self.node.clone(), output, chosen, look);
+        match parts {
+            Some(parts) => self.session.write_split(self.node.clone(), parts, chosen, look),
+            None => self.session.write(self.node.clone(), output, chosen, look),
+        }
         Ok(())
     }
 
@@ -755,6 +799,32 @@ impl Stream {
 /// The columns that a table given to `select` or `match` describes, in the order
 /// written. NOTE: this relies on hawk's Lua, whose tables keep that order; see
 /// `vendor/README.md`.
+/// The parts of `text` if it names columns in braces, as `"out/{customer}.csv"` does:
+/// each is text as it stands (`Ok`) or the name of a column (`Err`). A name that is a
+/// whole number from 1 is read by its users as a position. `None` if no column is
+/// named.
+fn interpolated(text: &str) -> Option<Vec<std::result::Result<String, String>>> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        let Some(length) = rest[open..].find('}').filter(|length| *length > 1) else {
+            break;
+        };
+        if open > 0 {
+            parts.push(Ok(rest[..open].to_string()));
+        }
+        parts.push(Err(rest[open + 1..open + length].to_string()));
+        rest = &rest[open + length + 1..];
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if !rest.is_empty() {
+        parts.push(Ok(rest.to_string()));
+    }
+    Some(parts)
+}
+
 /// Checks that each ranking function among the columns of the step called `step` has an
 /// order to rank by.
 fn ordered(columns: &[SelectColumn], step: &str) -> mlua::Result<()> {
@@ -1183,8 +1253,8 @@ impl UserData for Stream {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("where", |lua, this, condition: Value| this.filter(lua, condition));
         methods.add_method("select", |lua, this, columns: Table| this.select(lua, columns));
-        methods.add_method("write", |_, this, (path, options): (Value, Option<Table>)| {
-            this.write(path, options)
+        methods.add_method("write", |lua, this, (path, options): (Value, Option<Table>)| {
+            this.write(lua, path, options)
         });
         methods.add_method("match", |lua, this, condition: Value| {
             this.matched(lua, condition, false)

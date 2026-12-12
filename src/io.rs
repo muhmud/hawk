@@ -86,6 +86,9 @@ impl fmt::Display for Input {
 pub enum Output {
     Stdout,
     File(PathBuf),
+    /// A file that is added to, for an output that `format::Split` closed and came
+    /// back to.
+    Append(PathBuf),
     /// A file that is also read as an input. Rows are written to `temp`, which
     /// `replace()` renames to `target` once every input has been read.
     Replace {
@@ -119,7 +122,7 @@ impl Output {
     pub fn path(&self) -> Option<&Path> {
         match self {
             Output::Stdout => None,
-            Output::File(path) | Output::Replace { target: path, .. } => Some(path),
+            Output::File(path) | Output::Append(path) | Output::Replace { target: path, .. } => Some(path),
         }
     }
 
@@ -144,6 +147,12 @@ impl Output {
             Output::File(path) => {
                 Box::new(File::create(path).with_context(|| format!("cannot create {}", path.display()))?)
             }
+            Output::Append(path) => Box::new(
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(path)
+                    .with_context(|| format!("cannot add to {}", path.display()))?,
+            ),
             Output::Replace { target, temp } => {
                 let file = File::create(temp).with_context(|| format!("cannot create {}", temp.display()))?;
                 if let Ok(metadata) = std::fs::metadata(target) {

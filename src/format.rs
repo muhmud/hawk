@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::io::{self, IsTerminal, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{bail, Result};
@@ -12,8 +13,9 @@ use crate::grid::{Grid, Screen, Style};
 use crate::io::{Echo, Input, Output};
 use crate::json::{self, JsonSink};
 use crate::listen;
+use crate::record::{Layout, Record, Row};
 use crate::sqlite;
-use crate::stage::Stage;
+use crate::stage::{Expr, Reader, Stage};
 use crate::text;
 use crate::yaml::{self, YamlSink};
 
@@ -29,6 +31,8 @@ pub struct Look {
     pub separator: Option<String>,
     /// Whether JSON is indented over several lines.
     pub pretty: Option<bool>,
+    /// Whether the output already holds rows, so that a header row is not written again.
+    pub resumed: bool,
 }
 
 /// The choices of `-O`, `--pretty` and `--compact`, for outputs that do not make them.
@@ -105,21 +109,139 @@ impl Format {
         };
         let sink: Box<dyn Stage> = match self {
             Format::Table => Box::new(Grid::new(writer, look, screen())),
-            Format::Csv => Box::new(csv::sink(writer, b',')),
-            Format::Tsv => Box::new(csv::sink(writer, b'\t')),
+            Format::Csv => Box::new(csv::sink(writer, b',', !look.resumed)),
+            Format::Tsv => Box::new(csv::sink(writer, b'\t', !look.resumed)),
             Format::Json => {
                 let chosen = CHOSEN.get().and_then(|(_, pretty)| *pretty);
                 let on_screen = matches!(output, Output::Stdout) && on_terminal();
                 Box::new(JsonSink::new(writer, look.pretty.or(chosen).unwrap_or(on_screen)))
             }
             Format::Yaml => Box::new(YamlSink::new(writer)),
-            Format::Text => Box::new(text::sink(writer, header, look.separator.as_deref().unwrap_or(" "))),
+            Format::Text => Box::new(text::sink(
+                writer,
+                header && !look.resumed,
+                look.separator.as_deref().unwrap_or(" "),
+            )),
             Format::Sqlite => bail!("a SQLite database cannot be written; give another format with -o or write()"),
         };
         Ok(match output {
             Output::Stdout => Box::new(Echo::new(sink)),
             _ => sink,
         })
+    }
+}
+
+/// A part of the path of an output that differs by row: text, or what a row gives.
+pub enum Part {
+    Text(String),
+    Value(Expr),
+}
+
+/// The most files a `Split` holds open at once.
+const OPEN_FILES: usize = 64;
+
+/// Writes each row to the file that the row itself names, for `write "out/{customer}.csv"`.
+/// A file is emptied the first time a run writes to it, and gets a header row of its own.
+///
+/// NOTE: at most `OPEN_FILES` files are open at once. The one opened longest ago is
+/// closed to make room, and is added to if a later row names it.
+pub struct Split {
+    parts: Vec<Part>,
+    readers: Vec<Option<Reader>>,
+    /// The format `write()` was given, if any. Without one, each file has the format of
+    /// its extension, or failing that `fallback`.
+    chosen: Option<Format>,
+    fallback: Format,
+    header: bool,
+    look: Look,
+    layout: Layout,
+    /// The open files, oldest first.
+    open: Vec<(String, Box<dyn Stage>)>,
+    /// Every file written to in this run.
+    written: HashSet<String>,
+}
+
+impl Split {
+    pub fn new(parts: Vec<Part>, chosen: Option<Format>, fallback: Format, header: bool, look: Look) -> Self {
+        Split {
+            parts,
+            readers: Vec::new(),
+            chosen,
+            fallback,
+            header,
+            look,
+            layout: Layout::unknown(),
+            open: Vec::new(),
+            written: HashSet::new(),
+        }
+    }
+
+    /// The sink for `path`, opened if it is not open.
+    fn sink(&mut self, path: String) -> Result<&mut Box<dyn Stage>> {
+        if let Some(place) = self.open.iter().position(|(open, _)| *open == path) {
+            return Ok(&mut self.open[place].1);
+        }
+        if self.open.len() == OPEN_FILES {
+            self.open.remove(0).1.finish()?;
+        }
+        let file = PathBuf::from(&path);
+        let format = self.chosen.or_else(|| Format::of_path(&file)).unwrap_or(self.fallback);
+        let resumed = !self.written.insert(path.clone());
+        let output = match resumed {
+            true => Output::Append(file),
+            false => Output::File(file),
+        };
+        let look = Look {
+            resumed,
+            ..self.look.clone()
+        };
+        let mut sink = format.sink(&output, self.header, look)?;
+        sink.start(&self.layout)?;
+        self.open.push((path, sink));
+        Ok(&mut self.open.last_mut().expect("a file was just opened").1)
+    }
+}
+
+impl Stage for Split {
+    fn start(&mut self, layout: &Layout) -> Result<()> {
+        for part in &mut self.parts {
+            self.readers
+                .push(match std::mem::replace(part, Part::Text(String::new())) {
+                    Part::Text(text) => {
+                        *part = Part::Text(text);
+                        None
+                    }
+                    Part::Value(expr) => Some(Reader::new(expr, layout)?.0),
+                });
+        }
+        self.layout = layout.clone();
+        Ok(())
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        let row = Row {
+            layout: &self.layout,
+            record,
+        };
+        let mut path = String::new();
+        for (part, reader) in self.parts.iter().zip(&mut self.readers) {
+            match (part, reader) {
+                (_, Some(reader)) => path.push_str(&reader.read(row)?.infer().text()),
+                (Part::Text(text), None) => path.push_str(text),
+                (Part::Value(_), None) => {}
+            }
+        }
+        if path.is_empty() {
+            bail!("write: a row gave an empty file name");
+        }
+        self.sink(path)?.push(record)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        for (_, mut sink) in std::mem::take(&mut self.open) {
+            sink.finish()?;
+        }
+        Ok(())
     }
 }
 

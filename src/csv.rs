@@ -69,8 +69,9 @@ impl Record for StringRecord {
     }
 }
 
-/// A sink that writes the rows pushed into it as CSV, with `delimiter` between fields.
-pub fn sink(writer: Box<dyn Write>, delimiter: u8) -> TableSink<CsvCells> {
+/// A sink that writes the rows pushed into it as CSV, with `delimiter` between fields,
+/// after a header row if `header` is set.
+pub fn sink(writer: Box<dyn Write>, delimiter: u8, header: bool) -> TableSink<CsvCells> {
     TableSink::new(
         CsvCells(
             csv::WriterBuilder::new()
@@ -78,7 +79,7 @@ pub fn sink(writer: Box<dyn Write>, delimiter: u8) -> TableSink<CsvCells> {
                 .flexible(true)
                 .from_writer(writer),
         ),
-        true,
+        header,
     )
 }
 

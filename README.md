@@ -74,6 +74,8 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
   its values with a space between them. A stream that ends with `format` is written
   as text unless a format is chosen, so
   `hawk 'select { "contact.email" } :format()' customers.json` prints bare addresses.
+  `orders:format("{customer} bought {qty}")` names the columns in the text itself,
+  each written as `%s` would write it.
   It is a step of a stream only: `format(value, style)` on its own formats a typed
   value, so a program writes `input:format(...)`.
 - Calling a stream with a table is a `select`: `where "qty > 1" { "customer" }`.
@@ -507,6 +509,11 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
 - `write(path)` writes a stream to a file, and `write()` to standard output. A
   program that is a single expression has its result written to standard output; a
   table result is a `select` on `input`.
+- `write "out/{customer}.csv"` sends each row to the file it names: a column name
+  in braces stands for the row's value, and a number is a position, as in `"{1}.txt"`. `write |"out/" .. customer:lower() .. ".csv"|`
+  works the name out with a function of the row. The columns used stay in the
+  output. Each file has the format of its extension and its own header row, and is
+  emptied the first time a run writes to it.
 - `write` takes more options with or without a path: `style` for a table,
   `separator = "\t"` for what goes between the fields of text, and `pretty = true`
   for JSON indented over several lines.

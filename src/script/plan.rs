@@ -344,6 +344,14 @@ struct Written {
     format: Option<Format>,
     /// What `write()` was given besides the format; see `Look`.
     look: Look,
+    /// The parts of the path, when it differs by row. `output` is then not used.
+    parts: Option<Vec<PathPart>>,
+}
+
+/// A part of the path of an output that differs by row; see `format::Part`.
+pub enum PathPart {
+    Text(String),
+    Value(SelectExpr),
 }
 
 impl Session {
@@ -364,6 +372,18 @@ impl Session {
             output,
             format,
             look,
+            parts: None,
+        });
+    }
+
+    /// Registers `node` as written to the file each row names with `parts`.
+    pub fn write_split(&self, node: Rc<Node>, parts: Vec<PathPart>, format: Option<Format>, look: Look) {
+        self.outputs.borrow_mut().push(Written {
+            node,
+            output: Output::Stdout,
+            format,
+            look,
+            parts: Some(parts),
         });
     }
 
@@ -434,8 +454,18 @@ impl Session {
     fn run(&self, outputs: &[Output]) -> Result<()> {
         let mut consumers: HashMap<*const Node, Vec<Consumer>> = HashMap::new();
         let mut sources: Vec<Rc<Node>> = Vec::new();
-        for (Written { node, format, look, .. }, output) in self.outputs.borrow().iter().zip(outputs) {
-            let (format, fallback) = self.format(node, output, *format);
+        for (
+            Written {
+                node,
+                format: chosen,
+                look,
+                parts,
+                ..
+            },
+            output,
+        ) in self.outputs.borrow().iter().zip(outputs)
+        {
+            let (format, fallback) = self.format(node, output, *chosen);
             // Text is written with the separator it was read with, unless one is chosen.
             let read_with = || crate::text::written_separator(source(node));
             let look = Look {
@@ -447,12 +477,30 @@ impl Session {
                     .or_else(read_with),
                 ..look.clone()
             };
-            consumers.entry(Rc::as_ptr(node)).or_default().push(Consumer::Sink(
-                output.clone(),
-                format,
-                source(node).header == Some(true),
-                look,
-            ));
+            let header = source(node).header == Some(true);
+            consumers.entry(Rc::as_ptr(node)).or_default().push(match parts {
+                None => Consumer::Sink(output.clone(), format, header, look),
+                Some(parts) => {
+                    let part = |part: &PathPart| match part {
+                        PathPart::Text(text) => format::Part::Text(text.clone()),
+                        PathPart::Value(value) => format::Part::Value(expr(value)),
+                    };
+                    let unsplit = match source(node).format() {
+                        Format::Sqlite | Format::Table => Format::Csv,
+                        format => format,
+                    };
+                    Consumer::Split(Box::new(format::Split::new(
+                        parts.iter().map(part).collect(),
+                        *chosen,
+                        unsplit,
+                        header,
+                        Look {
+                            lone_as_text: false,
+                            ..look
+                        },
+                    )))
+                }
+            });
             let mut pending = vec![node.clone()];
             while let Some(node) = pending.pop() {
                 if node.parent().is_none() && !sources.iter().any(|source| Rc::ptr_eq(source, &node)) {
@@ -566,6 +614,8 @@ enum Consumer {
     /// An output, its format, whether its source was said to have a header row, and
     /// how a table is drawn.
     Sink(Output, Format, bool, Look),
+    /// An output to the file each row names.
+    Split(Box<format::Split>),
 }
 
 impl Consumer {
@@ -626,6 +676,7 @@ fn stage_after(
     for consumer in consumers.remove(&Rc::as_ptr(node)).unwrap_or_default() {
         stages.push(match consumer {
             Consumer::Sink(output, format, header, look) => format.sink(&output, header, look)?,
+            Consumer::Split(split) => split,
             Consumer::Right(child) => Box::new(Port::right(&pair_of(&child, cursor, consumers, pairs)?)),
             Consumer::Node(child) if child.other().is_some() => {
                 Box::new(Port::left(&pair_of(&child, cursor, consumers, pairs)?))

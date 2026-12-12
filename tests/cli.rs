@@ -2799,3 +2799,45 @@ fn text_is_divided_by_a_pattern_by_widths_and_into_records() {
     let error = failure(&["-F", "||", "{ 1 }"], "a\n");
     assert!(error.contains("matches nothing"), "{error}");
 }
+
+#[test]
+fn write_sends_each_row_to_the_file_it_names() {
+    let dir = dir("write_sends_each_row_to_the_file_it_names");
+    let out = dir.display();
+    let csv = "id,who,qty\n1,ann,2\n2,bob,5\n3,ann,7\n";
+    let run = hawk(&["-i", "csv", &format!("write '{out}/{{who}}.csv'")], csv);
+    assert_eq!(run.stdout, "", "{}", run.stderr);
+    assert_eq!(
+        fs::read_to_string(dir.join("ann.csv")).unwrap(),
+        "id,who,qty\n1,ann,2\n3,ann,7\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("bob.csv")).unwrap(),
+        "id,who,qty\n2,bob,5\n"
+    );
+    let program = format!("where |qty > 2| :write |'{out}/' .. who:upper() .. '.json'|");
+    let run = hawk(&["-i", "csv", &program], csv);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        fs::read_to_string(dir.join("ANN.json")).unwrap(),
+        "{\"id\":3,\"who\":\"ann\",\"qty\":7}\n"
+    );
+    // More files than are held open at once: a file come back to is added to.
+    let lines: String = (1..=300).map(|n| format!("{n} {}\n", n % 100)).collect();
+    let run = hawk(&[&format!("write('{out}/n{{2}}.csv', {{ format = 'csv' }})")], &lines);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(fs::read_to_string(dir.join("n7.csv")).unwrap(), "7,7\n107,7\n207,7\n");
+    let error = failure(&["-i", "csv", &format!("write '{out}/{{nosuch}}.csv'")], csv);
+    assert!(error.contains("no column named \"nosuch\""), "{error}");
+}
+
+#[test]
+fn format_names_columns_in_braces() {
+    let run = hawk(
+        &["-i", "csv", "input:format('{who} has {qty} (100%)')"],
+        "who,qty\nann,2\n",
+    );
+    assert_eq!(run.stdout, "ann has 2 (100%)\n", "{}", run.stderr);
+    let run = hawk(&["input:format('{2}-{1}')"], "a b\n");
+    assert_eq!(run.stdout, "b-a\n", "{}", run.stderr);
+}

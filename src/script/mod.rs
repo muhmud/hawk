@@ -446,7 +446,7 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     let stream = input.clone();
     env.set(
         "write",
-        lua.create_function(move |_, (path, options): (Value, Option<Table>)| stream.write(path, options))?,
+        lua.create_function(move |lua, (path, options): (Value, Option<Table>)| stream.write(lua, path, options))?,
     )?;
     let meta = lua.create_table()?;
     meta.set("__index", lua.globals())?;

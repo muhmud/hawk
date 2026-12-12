@@ -403,7 +403,8 @@ impl Session {
     /// `write()` was given, or the one the file's extension stands for, or for standard
     /// output the one given on the command line. Failing those, it is a table if the
     /// output is a terminal, and otherwise the format of the source the stream reads,
-    /// or CSV if that is a database.
+    /// or CSV if that is a database. A source written as it was read, as by the
+    /// program `.`, keeps its format on a terminal too.
     fn format(&self, node: &Rc<Node>, output: &Output, format: Option<Format>) -> (Format, bool) {
         let implied = || match output {
             Output::Stdout => self.output.get(),
@@ -414,7 +415,7 @@ impl Session {
         }
         let fallback = match (output, source(node).format()) {
             _ if matches!(**node, Node::Format { .. }) => Format::Text,
-            (Output::Stdout, _) if format::on_terminal() => Format::Table,
+            (Output::Stdout, _) if format::on_terminal() && !matches!(**node, Node::Source(_)) => Format::Table,
             (_, Format::Sqlite | Format::Table) => Format::Csv,
             (_, format) => format,
         };

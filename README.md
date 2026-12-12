@@ -431,7 +431,9 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
   value, or the value itself as the row if it is a table.
 - The program `.` writes the input as it is, and is short for `input`:
   `hawk . orders.json`. With no program and no files, hawk does the same to standard
-  input: `cat orders.json | hawk`.
+  input: `cat orders.json | hawk`. The output has the format of the input, on a
+  terminal too, where any other program draws a table: `hawk . orders.csv` prints
+  CSV, and `hawk -o table . orders.csv` draws it.
 - `head(5)` passes on the first 5 rows. Once every output of a program has the rows
   it can use, the input is read no further, so `head(1)` on a large file is
   immediate. A program that also aggregates the same input, or runs a `match`

@@ -66,6 +66,15 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
   `update` with a function is described under state below.
 - `drop { "secret", 3 }` keeps every column but the ones listed, by name or 1-based
   position.
+- `orders:format("%-8s bought %3d", "customer", "qty")` turns each row into one value
+  of text. The template is one for Lua's `string.format()`, and each argument after
+  it is a column name, a position or a function of the row. A missing value is empty
+  text. `orders:format()` with no template gives the row as text output writes it:
+  its values with a space between them. A stream that ends with `format` is written
+  as text unless a format is chosen, so
+  `hawk 'select { "contact.email" } :format()' customers.json` prints bare addresses.
+  It is a step of a stream only: `format(value, style)` on its own formats a typed
+  value, so a program writes `input:format(...)`.
 - Calling a stream with a table is a `select`: `where "qty > 1" { "customer" }`.
 - A `select` with an aggregate among its columns gives one row for each group of
   rows, and its other columns are what the rows are grouped by. With no other columns

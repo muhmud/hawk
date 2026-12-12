@@ -343,6 +343,37 @@ impl UserData for RowHandle {
     }
 }
 
+/// Makes text from values with Lua's `string.format()`, for `format(template, ...)`.
+#[derive(Clone)]
+pub struct Template {
+    lua: Lua,
+    format: Function,
+    template: mlua::LuaString,
+}
+
+impl Template {
+    pub fn new(lua: &Lua, template: mlua::LuaString) -> mlua::Result<Self> {
+        let format = lua.globals().get::<Table>("string")?.get("format")?;
+        Ok(Template {
+            lua: lua.clone(),
+            format,
+            template,
+        })
+    }
+
+    /// The template filled in with `values`, where a null is the empty string.
+    pub fn fill(&self, values: &[Value<'_>]) -> Result<String> {
+        let mut arguments = vec![mlua::Value::String(self.template.clone())];
+        for value in values {
+            arguments.push(match value {
+                Value::Null => mlua::Value::String(self.lua.create_string("")?),
+                value => to_lua(&self.lua, value.borrowed())?,
+            });
+        }
+        Ok(self.format.call::<String>(mlua::MultiValue::from_vec(arguments))?)
+    }
+}
+
 /// The registry key of the table that holds the names a program sees; see `scope()`.
 pub(super) const GLOBALS: &str = "hawk.globals";
 

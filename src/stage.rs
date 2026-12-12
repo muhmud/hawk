@@ -273,6 +273,68 @@ impl Stage for Select {
     }
 }
 
+/// Makes text of the values read from a row.
+pub type Render = Box<dyn FnMut(&[Value<'_>]) -> Result<String>>;
+
+/// Turns each row into one value of text, for `format()`. With `render`, the text is
+/// made of the values of `columns`. Without, it is the row as text output writes it:
+/// the line it was read as, or its values with a space between them.
+pub struct Format {
+    columns: Vec<Expr>,
+    readers: Vec<Reader>,
+    render: Option<Render>,
+    layout: Layout,
+    next: Box<dyn Stage>,
+}
+
+impl Format {
+    pub fn new(columns: Vec<Expr>, render: Option<Render>, next: Box<dyn Stage>) -> Self {
+        Format {
+            columns,
+            readers: Vec::new(),
+            render,
+            layout: Layout::unknown(),
+            next,
+        }
+    }
+}
+
+impl Stage for Format {
+    fn start(&mut self, layout: &Layout) -> Result<()> {
+        for column in std::mem::take(&mut self.columns) {
+            self.readers.push(Reader::new(column, layout)?.0);
+        }
+        self.layout = layout.clone();
+        self.next.start(&Layout::new(vec![None]))
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        let row = Row {
+            layout: &self.layout,
+            record,
+        };
+        let text = match (&mut self.render, record.line()) {
+            (Some(render), _) => {
+                let mut values = Vec::with_capacity(self.readers.len());
+                for reader in &mut self.readers {
+                    values.push(reader.read(row)?);
+                }
+                render(&values)?
+            }
+            (None, Some(line)) => line.to_string(),
+            (None, None) => {
+                let values: Vec<Value> = (0..record.len()).map(|position| record.get(position)).collect();
+                values.iter().map(Value::text).collect::<Vec<_>>().join(" ")
+            }
+        };
+        self.next.push(&vec![Value::Str(Cow::Owned(text))])
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.next.finish()
+    }
+}
+
 /// Notes the layout of the stream passing through it for a `Spread` further on.
 pub struct Mark {
     layout: Rc<RefCell<Layout>>,

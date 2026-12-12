@@ -2622,3 +2622,29 @@ fn the_last_column_of_text_with_a_header_takes_the_rest_of_the_line() {
     let run = hawk(&["{ 2 }"], "1 /bin/sh -c\n");
     assert_eq!(run.stdout, "/bin/sh\n");
 }
+
+#[test]
+fn format_turns_each_row_into_text() {
+    let csv = "id,customer,qty,price\n1,ann,20,2.5\n2,bob,3,\n";
+    let run = hawk(&["-i", "csv", "input:format()"], csv);
+    assert_eq!(run.stdout, "1 ann 20 2.5\n2 bob 3 \n", "{}", run.stderr);
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "where |qty > 5| :format('%-5s bought %3d at %.2f', 'customer', 'qty', |price * 1|)",
+        ],
+        csv,
+    );
+    assert_eq!(run.stdout, "ann   bought  20 at 2.50\n", "{}", run.stderr);
+    let run = hawk(&["-i", "csv", "input:format('%s/%s', 2, 'price')"], csv);
+    assert_eq!(run.stdout, "ann/2.5\nbob/\n", "{}", run.stderr);
+    let run = hawk(&["select { 'c.email' } :format()"], "{\"c\":{\"email\":\"a@b.c\"}}\n");
+    assert_eq!(run.stdout, "a@b.c\n", "{}", run.stderr);
+    let run = hawk(&["-o", "json", "input:format('%s', 1)"], "a b\n");
+    assert_eq!(run.stdout, "[\"a\"]\n", "{}", run.stderr);
+    let run = hawk(&["input:format()"], "a   b\n");
+    assert_eq!(run.stdout, "a   b\n", "{}", run.stderr);
+    let error = failure(&["-i", "csv", "input:format('%d', 'customer')"], csv);
+    assert!(error.contains("number expected"), "{error}");
+}

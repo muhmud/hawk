@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use mlua::{Error, Function, Lua, MetaMethod, Table, UserData, UserDataMethods, Value};
 
 use super::plan::{Frame, MatchOutput, MatchRule, Node, SelectColumn, SelectExpr, Session};
-use super::row::{self, RowFunction, State};
+use super::row::{self, RowFunction, State, Template};
 use crate::format::{Format, Source};
 use crate::grid::{self, Style};
 use crate::group::{Kind, Sets};
@@ -602,6 +602,33 @@ impl Stream {
         }))
     }
 
+    /// `format()` or `format(template, columns...)`: each row as one value of text. The
+    /// template is one for Lua's `string.format()`, and each column a name, a position
+    /// or a function of the row, e.g. `format("%s bought %d", "customer", "qty")`.
+    /// Without a template the text is the row as text output writes it. A stream that
+    /// ends with it is written as text unless a format is chosen.
+    pub fn format(&self, lua: &Lua, mut arguments: mlua::MultiValue) -> mlua::Result<Self> {
+        let template = match arguments.pop_front() {
+            None | Some(Value::Nil) => None,
+            Some(Value::String(template)) => Some(Template::new(lua, template)?),
+            Some(other) => {
+                return Err(Error::runtime(format!(
+                    "format: expected a template such as \"%s: %d\", got {}",
+                    other.type_name()
+                )))
+            }
+        };
+        let mut columns = Vec::new();
+        for column in arguments {
+            columns.push(self.key(lua, "format", column)?);
+        }
+        Ok(self.derive(Node::Format {
+            parent: self.node.clone(),
+            template,
+            columns,
+        }))
+    }
+
     /// `drop { ... }`: every column but the ones listed, by name or 1-based position.
     pub fn drop(&self, columns: Table) -> mlua::Result<Self> {
         let mut dropped = Vec::new();
@@ -1154,6 +1181,9 @@ impl UserData for Stream {
         methods.add_method("begin", |lua, this, function: Function| this.begin(lua, function));
         methods.add_method("update", |lua, this, change: Value| this.updated(lua, change));
         methods.add_method("drop", |_, this, columns: Table| this.drop(columns));
+        methods.add_method("format", |lua, this, arguments: mlua::MultiValue| {
+            this.format(lua, arguments)
+        });
         methods.add_method("finish", |lua, this, function: Function| this.finish(lua, function));
         methods.add_method("distinct", |lua, this, columns: Option<Table>| {
             this.distinct(lua, columns)

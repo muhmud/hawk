@@ -6,7 +6,7 @@ use std::rc::Rc;
 use anyhow::{bail, Result};
 use mlua::{Function, Table};
 
-use super::row::{self, RowFunction, State};
+use super::row::{self, RowFunction, State, Template};
 use crate::format::{self, Cursor, Format, Source};
 use crate::grid::{Look, Style};
 use crate::group::{Distinct, Group, GroupColumn, GroupExpr, Kind as GroupKind, Pivot, Sets};
@@ -71,6 +71,13 @@ pub enum Node {
     Extend {
         parent: Rc<Node>,
         columns: Vec<SelectColumn>,
+    },
+    /// `format([template, columns...])`: each row as one value of text; see
+    /// `stage::Format`.
+    Format {
+        parent: Rc<Node>,
+        template: Option<Template>,
+        columns: Vec<SelectExpr>,
     },
     /// `drop { ... }`: the 0-based positions and the names of the columns left out.
     Drop {
@@ -188,6 +195,7 @@ impl Node {
             | Node::Begin { parent, .. }
             | Node::Update { parent, .. }
             | Node::Extend { parent, .. }
+            | Node::Format { parent, .. }
             | Node::Drop { parent, .. }
             | Node::Finish { parent, .. }
             | Node::Stop { parent, .. }
@@ -374,6 +382,7 @@ impl Session {
             return (format, false);
         }
         let fallback = match (output, source(node).format()) {
+            _ if matches!(**node, Node::Format { .. }) => Format::Text,
             (Output::Stdout, _) if format::on_terminal() => Format::Table,
             (_, Format::Sqlite | Format::Table) => Format::Csv,
             (_, format) => format,
@@ -677,6 +686,12 @@ fn stage_after(
                             }
                         };
                         Box::new(Mark::new(original, extended))
+                    }
+                    Node::Format { template, columns, .. } => {
+                        let render = template.clone().map(|template| -> stage::Render {
+                            Box::new(move |values: &[Value<'_>]| template.fill(values))
+                        });
+                        Box::new(stage::Format::new(columns.iter().map(expr).collect(), render, next))
                     }
                     Node::Drop { columns, .. } => {
                         let dropped = |column: &SelectExpr| match column {

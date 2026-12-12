@@ -3074,3 +3074,12 @@ fn a_sort_before_head_gives_the_same_rows_as_a_full_sort() {
     );
     assert_eq!(tied.stdout, "k,n\n0,b\n0,d\n0,e\n", "{}", tied.stderr);
 }
+
+#[test]
+fn a_dot_or_no_program_passes_the_input_on() {
+    let json = "{\"a\":1}\n";
+    assert_eq!(hawk(&["."], json).stdout, json);
+    assert_eq!(hawk(&[" . "], json).stdout, json);
+    assert_eq!(hawk(&[], json).stdout, json);
+    assert_eq!(hawk(&["-i", "csv", "-o", "json"], "a\n1\n").stdout, json);
+}

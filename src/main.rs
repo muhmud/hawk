@@ -20,6 +20,7 @@ mod value;
 mod window;
 mod yaml;
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -145,6 +146,13 @@ fn formats(names: &'static [&'static str]) -> impl TypedValueParser<Value = Form
     PossibleValuesParser::new(names).map(|name| Format::named(&name).expect("the names are those of formats"))
 }
 
+/// The program that is short for `PASS_ON`, as in `hawk . orders.csv`.
+const IDENTITY: &str = ".";
+
+/// The program that writes its input as it is. It is run for `IDENTITY`, and when no
+/// program is given and standard input is not a terminal.
+const PASS_ON: &str = "return input";
+
 /// Reads `name=value`, where the name is one a Lua program can use.
 fn variable(text: &str) -> Result<(String, String), String> {
     let named = text.split_once('=').filter(|(name, _)| {
@@ -207,13 +215,18 @@ fn run(args: Args) -> Result<()> {
             })
         }
         None if args.repl => None,
-        None => match files.next() {
-            Some(text) => Some(Program {
+        None => {
+            let text = match files.next() {
+                Some(text) if text.trim() == IDENTITY => PASS_ON.to_string(),
+                Some(text) => text,
+                None if std::io::stdin().is_terminal() => bail!("no program given; see --help"),
+                None => PASS_ON.to_string(),
+            };
+            Some(Program {
                 name: "=program".to_string(),
                 text,
-            }),
-            None => bail!("no program given; see --help"),
-        },
+            })
+        }
     };
     let mut inputs: Vec<Input> = files.map(|file| Input::named(&file)).collect();
     if inputs.is_empty() && !args.repl {

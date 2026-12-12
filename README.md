@@ -429,6 +429,9 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
   all the rows. The function is given the value so far and a row, and returns the new
   value, starting from the first argument. The stream is one row holding the last
   value, or the value itself as the row if it is a table.
+- The program `.` writes the input as it is, and is short for `input`:
+  `hawk . orders.json`. With no program and no files, hawk does the same to standard
+  input: `cat orders.json | hawk`.
 - `head(5)` passes on the first 5 rows. Once every output of a program has the rows
   it can use, the input is read no further, so `head(1)` on a large file is
   immediate. A program that also aggregates the same input, or runs a `match`

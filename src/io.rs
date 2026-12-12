@@ -3,18 +3,34 @@ use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::de::IgnoredAny;
+
+use crate::listen::Address;
 
 #[derive(Clone, Debug)]
 pub enum Input {
     Stdin,
     File(PathBuf),
+    /// A socket that rows arrive on; see `listen`.
+    Listen(Address),
 }
 
 impl Input {
+    /// The input that a name on the command line or in `source()` stands for: `-` for
+    /// standard input, an address to listen on, or else a file.
+    pub fn named(name: &str) -> Input {
+        match (name, Address::named(name)) {
+            ("-", _) => Input::Stdin,
+            (_, Some(address)) => Input::Listen(address),
+            _ => Input::File(PathBuf::from(name)),
+        }
+    }
+
+    /// NOTE: a listening input is opened by `Source::open()`, which knows its options.
     pub fn open(&self) -> Result<Box<dyn Read>> {
         Ok(match self {
+            Input::Listen(address) => bail!("{address} is not read here"),
             Input::Stdin => Box::new(io::stdin().lock()),
             Input::File(path) => Box::new(File::open(path).with_context(|| format!("cannot open {self}"))?),
         })
@@ -25,6 +41,7 @@ impl Input {
         match self {
             Input::Stdin => "-".to_string(),
             Input::File(path) => path.display().to_string(),
+            Input::Listen(address) => address.to_string(),
         }
     }
 
@@ -56,6 +73,7 @@ impl fmt::Display for Input {
         match self {
             Input::Stdin => write!(f, "standard input"),
             Input::File(path) => write!(f, "{}", path.display()),
+            Input::Listen(address) => write!(f, "{address}"),
         }
     }
 }

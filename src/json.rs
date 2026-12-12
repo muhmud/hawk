@@ -19,6 +19,7 @@ use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde::Deserialize;
 
 use crate::format::{Cursor, Source};
+use crate::listen;
 use crate::record::{Layout, Record};
 use crate::scalar::Scalar;
 use crate::stage::Stage;
@@ -44,7 +45,7 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
         cursor.enter(input);
         let unread = Rc::new(Cell::new(true));
         let reader = Marked {
-            reader: BufReader::new(input.open()?),
+            reader: BufReader::new(source.open(input, false)?),
             unread: unread.clone(),
         };
         let mut documents = serde_json::Deserializer::from_reader(reader);
@@ -300,6 +301,9 @@ impl Stage for JsonSink {
         };
         serde_json::to_writer(&mut self.writer, &row)?;
         self.writer.write_all(b"\n")?;
+        if listen::live() {
+            self.writer.flush()?;
+        }
         Ok(())
     }
 

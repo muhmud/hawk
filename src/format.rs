@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{bail, Result};
@@ -6,6 +7,7 @@ use anyhow::{bail, Result};
 use crate::csv;
 use crate::io::{Input, Output};
 use crate::json::{self, JsonSink};
+use crate::listen;
 use crate::sqlite;
 use crate::stage::Stage;
 use crate::text;
@@ -127,19 +129,33 @@ pub struct Source {
     pub query: Option<String>,
     /// A database: the table whose rows are read, when there is no `query`.
     pub table: Option<String>,
+    /// A listening input: how many connections to read before the input ends. When
+    /// `None`, it ends at Ctrl-C.
+    pub connections: Option<u64>,
 }
 
 impl Source {
     /// The format of the inputs: the one given, or the one the first input's extension
-    /// stands for, or text. Standard input is JSON if it starts with `{` or `[`.
+    /// stands for, or text. Standard input is JSON if it starts with `{` or `[`, and a
+    /// listening input is JSON.
     /// NOTE: for standard input this waits for the first input to arrive.
     pub fn format(&self) -> Format {
         let detected = || match self.inputs.first() {
             Some(Input::File(path)) => Format::of_path(path),
             Some(Input::Stdin) if Input::stdin_looks_like_json() => Some(Format::Json),
+            Some(Input::Listen(_)) => Some(Format::Json),
             _ => None,
         };
         self.format.or_else(detected).unwrap_or(Format::Text)
+    }
+
+    /// Opens `input` for a reader of rows. `header` says whether the reader takes the
+    /// first line of an input as a header row.
+    pub fn open(&self, input: &Input, header: bool) -> Result<Box<dyn Read>> {
+        match input {
+            Input::Listen(address) => listen::open(address, header, self.connections),
+            input => input.open(),
+        }
     }
 
     /// Pushes every row of every input into `stage`, keeping `cursor` up to date.
@@ -157,6 +173,9 @@ impl Source {
         }
         if (self.query.is_some() || self.table.is_some()) && format != Format::Sqlite {
             bail!("source: \"query\" and \"table\" apply to a database only");
+        }
+        if self.connections.is_some() && !self.inputs.iter().any(|input| matches!(input, Input::Listen(_))) {
+            bail!("source: \"connections\" applies to an input that listens, e.g. tcp://:9000");
         }
         match format {
             Format::Sqlite => sqlite::read(self, cursor, stage),

@@ -55,10 +55,7 @@ impl Stream {
     /// `format`, `header` and `columns` for CSV and text, `separator` for text, and `rows`
     /// for JSON.
     pub fn open(session: &Rc<Session>, path: String, options: Option<Table>) -> mlua::Result<Self> {
-        let input = match path.as_str() {
-            "-" => Input::Stdin,
-            _ => Input::File(PathBuf::from(path)),
-        };
+        let input = Input::named(&path);
         let mut source = Source {
             inputs: vec![input],
             format: None,
@@ -68,6 +65,7 @@ impl Stream {
             rows: None,
             query: None,
             table: None,
+            connections: None,
         };
         for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
             let (key, value) = pair?;
@@ -81,7 +79,8 @@ impl Stream {
                 ("separator", Value::String(separator)) => source.separator = Some(separator.to_str()?.to_string()),
                 ("query", Value::String(query)) => source.query = Some(query.to_str()?.to_string()),
                 ("table", Value::String(table)) => source.table = Some(table.to_str()?.to_string()),
-                ("format" | "header" | "columns" | "separator" | "rows" | "query" | "table", value) => {
+                ("connections", Value::Integer(count)) if count > 0 => source.connections = Some(count as u64),
+                ("format" | "header" | "columns" | "separator" | "rows" | "query" | "table" | "connections", value) => {
                     return Err(Error::runtime(format!(
                         "source: bad value for {key}: {}",
                         value.type_name()

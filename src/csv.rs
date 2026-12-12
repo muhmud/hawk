@@ -20,7 +20,7 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
         let mut reader = csv::ReaderBuilder::new()
             .has_headers(false)
             .flexible(true)
-            .from_reader(input.open()?);
+            .from_reader(source.open(input, has_header)?);
         cursor.enter(input);
         let mut header = StringRecord::new();
         if has_header {

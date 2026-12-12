@@ -1923,3 +1923,77 @@ fn a_sqlite_source_takes_a_query_or_a_table() {
         "{error}"
     );
 }
+
+/// Starts hawk listening with `args`, calls `send` once it says it is listening, with the
+/// address it gave, and returns what it wrote when it ended.
+fn listening(args: &[&str], send: impl FnOnce(&str)) -> Run {
+    use std::io::{BufRead, BufReader, Read};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hawk"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    stderr.read_line(&mut line).unwrap();
+    match line.trim().strip_prefix("hawk: listening on ") {
+        Some(address) => send(address),
+        None => {
+            let _ = child.kill();
+        }
+    }
+    let mut rest = String::new();
+    stderr.read_to_string(&mut rest).unwrap();
+    let output = child.wait_with_output().unwrap();
+    Run {
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: line + &rest,
+        success: output.status.success(),
+    }
+}
+
+#[test]
+fn rows_arrive_over_a_tcp_socket() {
+    use std::net::TcpStream;
+    let program = "select { 'customer', total = sum('amount') }:sort { 'customer' }";
+    let run = listening(
+        &["--connections", "2", "-o", "csv", program, "tcp://127.0.0.1:0"],
+        |address| {
+            let address = address.strip_prefix("tcp://").unwrap();
+            let mut first = TcpStream::connect(address).unwrap();
+            let mut second = TcpStream::connect(address).unwrap();
+            first.write_all(b"{\"customer\":\"ann\",\"amount\":1}\n").unwrap();
+            second
+                .write_all(b"{\"customer\":\"bob\",\"amount\":5}\n{\"customer\":\"ann\",")
+                .unwrap();
+            second.write_all(b"\"amount\":2}").unwrap();
+        },
+    );
+    assert_eq!(run.stdout, "customer,total\nann,3\nbob,5\n", "{}", run.stderr);
+}
+
+#[test]
+fn csv_arrives_over_a_unix_socket_with_a_header_from_each_connection() {
+    use std::os::unix::net::UnixStream;
+    let socket = dir("listen_unix").join("hawk.sock");
+    let address = format!("unix://{}", socket.display());
+    let program = format!(
+        "source('{address}', {{ format = 'csv', connections = 2 }}):where 'n > 1' {{ 'n' }}:sort {{ 'n' }}:write()"
+    );
+    let run = listening(&[&program], |_| {
+        UnixStream::connect(&socket)
+            .unwrap()
+            .write_all(b"n,m\n1,a\n2,b\n")
+            .unwrap();
+        UnixStream::connect(&socket).unwrap().write_all(b"n,m\n3,c\n").unwrap();
+    });
+    assert_eq!(run.stdout, "n\n2\n3\n", "{}", run.stderr);
+    assert!(!socket.exists());
+    let error = failure(&["--connections", "2", "{ 1 }"], "a\n");
+    assert!(
+        error.contains(r#""connections" applies to an input that listens"#),
+        "{error}"
+    );
+}

@@ -31,7 +31,7 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
     let mut first_header: Option<Vec<String>> = None;
     let mut line = Line::default();
     for (index, input) in source.inputs.iter().enumerate() {
-        let mut reader = BufReader::new(input.open()?);
+        let mut reader = BufReader::new(source.open(input, has_header)?);
         let mut read = |line: &mut Line| {
             line.read(&mut reader, separator)
                 .with_context(|| format!("cannot read {input}"))

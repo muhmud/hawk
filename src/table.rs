@@ -3,6 +3,7 @@
 
 use anyhow::{bail, Result};
 
+use crate::listen;
 use crate::record::{Layout, Record};
 use crate::stage::Stage;
 
@@ -130,7 +131,11 @@ impl<C: Cells> Stage for TableSink<C> {
                 }
             }
         }
-        self.cells.end_row()
+        self.cells.end_row()?;
+        if listen::live() {
+            self.cells.flush()?;
+        }
+        Ok(())
     }
 
     fn finish(&mut self) -> Result<()> {

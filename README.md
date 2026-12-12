@@ -270,6 +270,25 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
     Text that does not fit its declared type stays text. SQLite itself keeps a
     number in a `DECIMAL` column as a float, so `12.50` is read as the decimal `12.5`.
   - The database is opened read-only. Output is CSV unless another format is given.
+- An input named `tcp://host:port` or `unix://path` listens on a socket and reads the
+  rows that connections send to it, which is a way to feed hawk from another system:
+
+  ```sh
+  hawk 'where "level == \"error\"" { "at", "message" }' tcp://:9000
+  kafka-console-consumer --topic logs ... | nc localhost 9000
+  ```
+
+  ```lua
+  source("unix:///run/hawk.sock", { format = "csv", connections = 1 })
+  ```
+
+  - `tcp://:9000` listens on every interface, and `tcp://127.0.0.1:9000` on one.
+  - The rows are JSON, one to a line, unless a format is given. Any number of
+    connections may send at once, and their lines are merged as they arrive. With CSV,
+    each connection starts with the header row.
+  - Rows are written as they arrive. The input ends at Ctrl-C, or once
+    `--connections N` (`connections = N`) connections have closed. Steps that need
+    every row, such as `sort` and aggregates, give their result then.
 - `sort { "customer", desc "total" }` orders rows by the listed columns, where `desc`
   means from high to low. A column may also be a position or a function of the row.
   Numbers are ordered by value and text by its bytes, a missing value comes last in

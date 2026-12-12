@@ -3,6 +3,7 @@ mod format;
 mod group;
 mod io;
 mod json;
+mod listen;
 mod pair;
 mod path;
 mod record;
@@ -67,6 +68,10 @@ struct Args {
     #[arg(long, value_name = "NAME")]
     table: Option<String>,
 
+    /// An input that listens, e.g. tcp://:9000: stop after this many connections
+    #[arg(long, value_name = "COUNT")]
+    connections: Option<u64>,
+
     /// The format of standard output (default: the format of the input)
     #[arg(short = 'o', long = "output-format", value_name = "FORMAT")]
     output_format: Option<Format>,
@@ -105,12 +110,7 @@ fn run(args: Args) -> Result<()> {
             None => bail!("no program given; see --help"),
         },
     };
-    let mut inputs: Vec<Input> = files
-        .map(|file| match file.as_str() {
-            "-" => Input::Stdin,
-            _ => Input::File(PathBuf::from(file)),
-        })
-        .collect();
+    let mut inputs: Vec<Input> = files.map(|file| Input::named(&file)).collect();
     if inputs.is_empty() {
         inputs.push(Input::Stdin);
     }
@@ -130,6 +130,7 @@ fn run(args: Args) -> Result<()> {
             rows: None,
             query: args.query,
             table: args.table,
+            connections: args.connections,
         },
         header,
         args.output_format,

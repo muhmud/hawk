@@ -1499,3 +1499,52 @@ fn an_enum_orders_by_its_list() {
         "{error}"
     );
 }
+
+/// Three moments in the summer of 2024, the last written without an offset.
+const MOMENTS: &str = "ts,amount\n2024-07-01T12:00:00Z,2.5\n2024-06-30T23:30:00Z,3.5\n2024-07-01 09:00:00,0.125\n";
+
+/// Runs a program over `MOMENTS` on standard input and returns its output.
+fn moments(program: &str) -> String {
+    let run = hawk(&["-i", "csv", program], MOMENTS);
+    assert!(run.success, "{}", run.stderr);
+    run.stdout
+}
+
+#[test]
+fn a_zone_reads_the_clock_somewhere() {
+    assert_eq!(
+        moments("{ at = cast('ts', timestamp, 'Europe/London'), wall = function(r) return datetime(timestamp(r.ts), 'America/New_York') end,
+            day = function(r) return date(timestamp(r.ts), 'Europe/London') end, text = function(r) return format(timestamp(r.ts), '%H:%M %Z', 'Asia/Tokyo') end }"),
+        "at,day,text,wall\n2024-07-01T12:00:00Z,2024-07-01,21:00 JST,2024-07-01T08:00:00\n\
+         2024-06-30T23:30:00Z,2024-07-01,08:30 JST,2024-06-30T19:30:00\n\
+         2024-07-01T08:00:00Z,2024-07-01,18:00 JST,2024-07-01T05:00:00\n"
+    );
+    assert_eq!(
+        moments("where 'at.row < 3' { day = function(r) return bucket(datetime(timestamp(r.ts), 'Europe/London'), days(1)) end, n = count() }"),
+        "day,n\n2024-07-01T00:00:00,2\n"
+    );
+    assert_eq!(
+        moments(
+            "head(1) { at = function() return timestamp('01/07/2024 13:00', '%d/%m/%Y %H:%M', 'Europe/London') end }"
+        ),
+        "at\n2024-07-01T12:00:00Z\n"
+    );
+    let error = failure(&["-i", "csv", "{ a = cast('ts', timestamp, 'Mars/Phobos') }"], MOMENTS);
+    assert!(error.contains(r#""Mars/Phobos" is not a time zone"#), "{error}");
+}
+
+#[test]
+fn money_rounds_by_the_mode_it_is_given() {
+    assert_eq!(
+        moments(
+            "{ even = cast('amount', money, 'EUR', 0, 'half_even'), up = cast('amount', money, 'EUR', 0),
+            cut = cast('amount', money, 'EUR', 2, 'down') }"
+        ),
+        "cut,even,up\n2.50 EUR,2 EUR,3 EUR\n3.50 EUR,4 EUR,4 EUR\n0.12 EUR,0 EUR,0 EUR\n"
+    );
+    let error = failure(
+        &["-i", "csv", "{ a = cast('amount', money, 'EUR', 2, 'nearest') }"],
+        MOMENTS,
+    );
+    assert!(error.contains(r#""nearest" is not a rounding mode"#), "{error}");
+}

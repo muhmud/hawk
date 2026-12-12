@@ -38,7 +38,7 @@ impl UserData for Typed {
             _ => Ok(None),
         });
         fields.add_field_method_get("places", |_, this| match &this.0 {
-            Scalar::Money(_, _, places) => Ok(*places),
+            Scalar::Money(_, _, places) => Ok(places.map(|places| places.count)),
             _ => Ok(None),
         });
         for part in [
@@ -127,24 +127,71 @@ impl UserData for Type {
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.0.name()));
         methods.add_meta_method(
             MetaMethod::Call,
-            |lua, this, (value, currency, places): (mlua::Value, Option<String>, Option<u8>)| {
+            |lua, this, (value, rest): (mlua::Value, mlua::Variadic<mlua::Value>)| {
                 let value = match (&value, this.0) {
                     (mlua::Value::String(text), Kind::Bytes) => Value::Scalar(Scalar::Bytes(text.as_bytes().to_vec())),
                     _ => operand(value)?,
                 };
-                let converted = match (this.0, currency) {
-                    (Kind::Money, Some(currency)) => scalar::money(&value, &currency, places),
-                    (kind @ (Kind::Timestamp | Kind::DateTime | Kind::Date | Kind::Time), Some(format)) => match &value
-                    {
-                        Value::Null => Ok(Value::Null),
-                        value => temporal::parse(kind, &value.text(), &format).map(Value::Scalar),
-                    },
-                    (kind, Some(_)) => return Err(Error::runtime(format!("{}: takes one value", kind.name()))),
-                    (kind, None) => scalar::convert(kind, &value),
-                };
-                to_lua(lua, converted.map_err(failed)?)
+                to_lua(lua, this.convert(value, &rest)?)
             },
         );
+    }
+}
+
+impl Type {
+    /// Converts `value`, with what a program gave after it. Money takes a currency, a
+    /// number of decimal places and a rounding mode. A date or time takes a `strptime`
+    /// format, which is text with a `%` in it, and a zone, in either order.
+    fn convert(&self, value: Value<'static>, rest: &[mlua::Value]) -> mlua::Result<Value<'static>> {
+        let text = |value: &mlua::Value| {
+            value
+                .as_string()
+                .and_then(|text| text.to_str().ok().map(|text| text.to_string()))
+        };
+        let invalid = |takes: &str| Error::runtime(format!("{}: takes a value{takes}", self.0.name()));
+        let converted = match (self.0, rest) {
+            (kind, []) => scalar::convert(kind, &value),
+            (Kind::Money, [currency, rest @ ..]) if rest.len() <= 2 => {
+                let currency =
+                    text(currency).ok_or_else(|| invalid(", a currency, decimal places and a rounding mode"))?;
+                let places = match rest.first() {
+                    Some(mlua::Value::Integer(places)) if (0..=255).contains(places) => Some(*places as u8),
+                    Some(mlua::Value::Nil) | None => None,
+                    Some(_) => return Err(invalid(", a currency, decimal places and a rounding mode")),
+                };
+                let mode = rest.get(1).and_then(text);
+                scalar::money(&value, &currency, places, mode.as_deref())
+            }
+            (kind @ (Kind::Timestamp | Kind::DateTime | Kind::Date | Kind::Time), rest) if rest.len() <= 2 => {
+                let (mut format, mut zone) = (None, None);
+                for option in rest {
+                    match text(option) {
+                        Some(option) if option.contains('%') && format.is_none() => format = Some(option),
+                        Some(option) if zone.is_none() => zone = Some(option),
+                        _ => return Err(invalid(", a format and a zone")),
+                    }
+                }
+                match (&value, format, zone) {
+                    (Value::Null, ..) => Ok(Value::Null),
+                    (value, Some(format), Some(zone)) if kind != Kind::Timestamp => {
+                        let read = temporal::parse(Kind::Timestamp, &value.text(), &format, None).map_err(failed)?;
+                        temporal::convert_in(kind, &Value::Scalar(read), &zone)
+                            .map(|scalar| scalar.map_or(Value::Null, Value::Scalar))
+                    }
+                    (value, Some(format), zone) => {
+                        temporal::parse(kind, &value.text(), &format, zone.as_deref()).map(Value::Scalar)
+                    }
+                    (value, None, Some(zone)) => match temporal::convert_in(kind, value, &zone) {
+                        Ok(Some(scalar)) => Ok(Value::Scalar(scalar)),
+                        Ok(None) => scalar::convert(kind, value),
+                        Err(error) => Err(error),
+                    },
+                    (value, None, None) => scalar::convert(kind, value),
+                }
+            }
+            _ => return Err(invalid(" and nothing else")),
+        };
+        converted.map_err(failed)
     }
 }
 
@@ -193,14 +240,16 @@ return function(column, type, ...)
     return function(r) return type(r[column], table.unpack(rest, 1, rest.n)) end
 end";
 
-/// `format(value, [places], [style])`; see `scalar::format()`. Null gives nil.
-fn format(_: &Lua, (value, first, second): (mlua::Value, mlua::Value, mlua::Value)) -> mlua::Result<Option<String>> {
-    let (mut places, mut style) = (None, None);
-    for option in [first, second] {
+/// `format(value, [style], [places], [zone])`, where the places are a number and the
+/// zone is the second text; see `scalar::format()`. Null gives nil.
+fn format(_: &Lua, (value, options): (mlua::Value, mlua::Variadic<mlua::Value>)) -> mlua::Result<Option<String>> {
+    let (mut places, mut style, mut zone) = (None, None, None::<String>);
+    for option in options {
         match option {
             mlua::Value::Nil => {}
             mlua::Value::Integer(count) if (0..=255).contains(&count) && places.is_none() => places = Some(count as u8),
             mlua::Value::String(text) if style.is_none() => style = Some(text.to_str()?.to_string()),
+            mlua::Value::String(text) if zone.is_none() => zone = Some(text.to_str()?.to_string()),
             _ => {
                 return Err(Error::runtime(
                     "format: expected a value, then a number of decimal places, a style or both",
@@ -210,7 +259,7 @@ fn format(_: &Lua, (value, first, second): (mlua::Value, mlua::Value, mlua::Valu
     }
     match operand(value)?.infer() {
         Value::Null => Ok(None),
-        value => scalar::format(&value, places, style.as_deref())
+        value => scalar::format(&value, places, style.as_deref(), zone.as_deref())
             .map(Some)
             .map_err(failed),
     }

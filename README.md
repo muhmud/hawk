@@ -142,6 +142,9 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   - `money(amount, currency, places)` keeps the money to that many decimal places.
     It is rounded when made and after each sum, half away from zero, so
     `money(10, "EUR", 2) / 3` is `3.33 EUR`. Without `places` nothing is rounded.
+    A fourth argument is how to round: `"half_up"` (the default), `"half_even"`,
+    which is banker's rounding, `"half_down"`, `"up"`, `"down"`, `"ceiling"` or
+    `"floor"`.
   - `format(value, style, places)` gives the text of a value in a chosen form. Either
     of `style` and `places` can be left out. `places` rounds a number or money, and
     money without it keeps the places it has. `style` is a pattern for money, in
@@ -152,6 +155,14 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
     format: `timestamp(r.at, "%d/%b/%Y:%H:%M:%S %z")`, or
     `cast("at", timestamp, "%d/%b/%Y:%H:%M:%S %z")`. A timestamp read without an
     offset is in UTC, and a timestamp gives its date, time and parts in UTC.
+  - A time zone is named after the value, or after its format, e.g.
+    `"Europe/London"`. For a `timestamp` it says where a date and time without an
+    offset is: `timestamp("2024-07-01 13:00", "Europe/London")`. For the other three
+    it says where to read the clock at a timestamp:
+    `datetime(ts, "America/New_York")`, `date(ts, "Europe/London")`.
+    `format(ts, "%H:%M %Z", "Asia/Tokyo")` writes a timestamp as the clock there
+    reads. To group by local days, bucket the local datetime:
+    `bucket(datetime(ts, "Europe/London"), days(1))`.
   - Two dates or times of one type subtract to a `duration`, and take `+` and `-`
     with one. `seconds(n)`, `minutes(n)`, `hours(n)` and `days(n)` make durations,
     where a day is 24 hours. `t.year`, `t.month`, `t.day`, `t.weekday` (1 is Monday),

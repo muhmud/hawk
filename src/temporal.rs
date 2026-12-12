@@ -8,6 +8,11 @@
 //!   duration    a length of time, e.g. `1h 30m`. A day is 24 hours.
 //!   temporal    any of the first four
 //!
+//!   zone        a named time zone, e.g. `Europe/London`, which says what a clock there
+//!               reads at a timestamp. Where a datetime happens twice as clocks go
+//!               back, it is the first time; where it is skipped as they go forward,
+//!               it is the time that much later.
+//!
 //! NOTE: where a timestamp is needed and there is no zone, the zone is UTC. That is how
 //! text without an offset is read, and how a timestamp gives its date and time.
 
@@ -17,7 +22,7 @@ use anyhow::{anyhow, bail, Result};
 use bigdecimal::ToPrimitive;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::fmt::strtime;
-use jiff::tz::Offset;
+use jiff::tz::{Offset, TimeZone};
 use jiff::{SignedDuration, Timestamp};
 
 use crate::scalar::{Kind, Op, Scalar};
@@ -95,15 +100,68 @@ pub fn convert(kind: Kind, value: &Value<'_>) -> Result<Option<Scalar>> {
     })
 }
 
+fn zone_of(name: &str) -> Result<TimeZone> {
+    TimeZone::get(name).map_err(|_| anyhow!("\"{name}\" is not a time zone, e.g. Europe/London"))
+}
+
+/// Converts `value` to the temporal `kind` in the zone called `zone`. For a timestamp
+/// the zone is where a datetime, a date or text without an offset is. For any other
+/// kind it is where the clock is read for a timestamp.
+pub fn convert_in(kind: Kind, value: &Value<'_>, zone: &str) -> Result<Option<Scalar>> {
+    let zone = zone_of(zone)?;
+    if kind == Kind::Timestamp {
+        let local = match value {
+            Value::Scalar(Scalar::DateTime(datetime)) => Some(*datetime),
+            Value::Scalar(Scalar::Date(date)) => Some(midnight(*date)),
+            Value::Str(text) | Value::Text(text) if text.trim().parse::<Timestamp>().is_err() => {
+                text.trim().parse().ok()
+            }
+            _ => None,
+        };
+        return match local {
+            Some(local) => Ok(Some(Scalar::Timestamp(zone.to_timestamp(local)?))),
+            None => convert(kind, value),
+        };
+    }
+    let timestamp = match value {
+        Value::Scalar(Scalar::Timestamp(timestamp)) => Some(*timestamp),
+        Value::Str(text) | Value::Text(text) => text.trim().parse::<Timestamp>().ok(),
+        Value::Int(_) | Value::Float(_) => match convert(Kind::Timestamp, value)? {
+            Some(Scalar::Timestamp(timestamp)) => Some(timestamp),
+            _ => None,
+        },
+        _ => None,
+    };
+    match timestamp {
+        Some(timestamp) => {
+            let local = zone.to_datetime(timestamp);
+            Ok(match kind {
+                Kind::DateTime => Some(Scalar::DateTime(local)),
+                Kind::Date => Some(Scalar::Date(local.date())),
+                Kind::Time => Some(Scalar::Time(local.time())),
+                _ => None,
+            })
+        }
+        None => bail!(
+            "{}: a zone needs a timestamp to read the clock at, got \"{}\"",
+            kind.name(),
+            value.text()
+        ),
+    }
+}
+
 /// Reads `text` as the temporal `kind` in a `strptime` format, e.g.
-/// `%d/%b/%Y:%H:%M:%S %z`. A timestamp read without an offset is in UTC.
-pub fn parse(kind: Kind, text: &str, format: &str) -> Result<Scalar> {
+/// `%d/%b/%Y:%H:%M:%S %z`. A timestamp read without an offset is in `zone`, or in UTC.
+pub fn parse(kind: Kind, text: &str, format: &str, zone: Option<&str>) -> Result<Scalar> {
     let read = strtime::parse(format, text.trim())
         .map_err(|error| anyhow!("\"{text}\" is not in the format {format}: {error}"))?;
     Ok(match kind {
         Kind::Timestamp => Scalar::Timestamp(match read.to_timestamp() {
             Ok(timestamp) => timestamp,
-            Err(_) => instant(read.to_datetime()?)?,
+            Err(_) => match zone {
+                Some(zone) => zone_of(zone)?.to_timestamp(read.to_datetime()?)?,
+                None => instant(read.to_datetime()?)?,
+            },
         }),
         Kind::DateTime => Scalar::DateTime(read.to_datetime()?),
         Kind::Date => Scalar::Date(read.to_date()?),
@@ -112,14 +170,22 @@ pub fn parse(kind: Kind, text: &str, format: &str) -> Result<Scalar> {
     })
 }
 
-/// The text of a temporal in a `strftime` format, or `None` if `scalar` is not one.
-pub fn format(scalar: &Scalar, pattern: &str) -> Result<Option<String>> {
-    let text = match scalar {
-        Scalar::Timestamp(timestamp) => strtime::format(pattern, *timestamp),
-        Scalar::DateTime(datetime) => strtime::format(pattern, *datetime),
-        Scalar::Date(date) => strtime::format(pattern, *date),
-        Scalar::Time(time) => strtime::format(pattern, *time),
-        _ => return Ok(None),
+/// The text of a temporal in a `strftime` format, or `None` if `scalar` is not one. A
+/// timestamp is written as the clock in `zone` reads, or in UTC.
+pub fn format(scalar: &Scalar, pattern: &str, zone: Option<&str>) -> Result<Option<String>> {
+    let text = match (scalar, zone) {
+        (Scalar::Timestamp(timestamp), Some(zone)) => {
+            zone_of(zone)?;
+            strtime::format(pattern, &timestamp.in_tz(zone)?)
+        }
+        (_, Some(_)) => bail!("format: only a timestamp takes a zone"),
+        (scalar, None) => match scalar {
+            Scalar::Timestamp(timestamp) => strtime::format(pattern, *timestamp),
+            Scalar::DateTime(datetime) => strtime::format(pattern, *datetime),
+            Scalar::Date(date) => strtime::format(pattern, *date),
+            Scalar::Time(time) => strtime::format(pattern, *time),
+            _ => return Ok(None),
+        },
     };
     Ok(Some(text.map_err(|error| anyhow!("format: {error}"))?))
 }
@@ -341,13 +407,19 @@ mod tests {
 
     #[test]
     fn reads_text_in_a_given_format() {
-        let read = parse(Kind::Timestamp, "10/Oct/2000:13:55:36 -0700", "%d/%b/%Y:%H:%M:%S %z").unwrap();
+        let read = parse(
+            Kind::Timestamp,
+            "10/Oct/2000:13:55:36 -0700",
+            "%d/%b/%Y:%H:%M:%S %z",
+            None,
+        )
+        .unwrap();
         assert_eq!(read.to_string(), "2000-10-10T20:55:36Z");
         assert_eq!(
-            parse(Kind::Date, "01/03/2024", "%d/%m/%Y").unwrap().to_string(),
+            parse(Kind::Date, "01/03/2024", "%d/%m/%Y", None).unwrap().to_string(),
             "2024-03-01"
         );
-        assert!(parse(Kind::Date, "2024-03-01", "%d/%m/%Y").is_err());
+        assert!(parse(Kind::Date, "2024-03-01", "%d/%m/%Y", None).is_err());
     }
 
     #[test]
@@ -388,5 +460,51 @@ mod tests {
             "2024-02-29"
         );
         assert!(bucket(&text("ann"), &five).is_err());
+    }
+
+    #[test]
+    fn a_zone_says_what_the_clock_reads() {
+        let london = |kind, value: &Value| convert_in(kind, value, "Europe/London").unwrap().unwrap().to_string();
+        let summer = made(Kind::Timestamp, "2024-07-01T12:00:00Z");
+        assert_eq!(london(Kind::DateTime, &summer), "2024-07-01T13:00:00");
+        assert_eq!(
+            london(Kind::Time, &made(Kind::Timestamp, "2024-01-01T12:00:00Z")),
+            "12:00:00"
+        );
+        assert_eq!(
+            london(Kind::Date, &made(Kind::Timestamp, "2024-06-30T23:30:00Z")),
+            "2024-07-01"
+        );
+        assert_eq!(
+            london(Kind::Timestamp, &text("2024-07-01 13:00:00")),
+            "2024-07-01T12:00:00Z"
+        );
+        assert_eq!(
+            london(Kind::Timestamp, &text("2024-07-01T13:00:00+02:00")),
+            "2024-07-01T11:00:00Z"
+        );
+        assert_eq!(
+            london(Kind::Timestamp, &text("2024-03-31 01:30:00")),
+            "2024-03-31T01:30:00Z"
+        );
+        assert_eq!(
+            london(Kind::Timestamp, &text("2024-10-27 01:30:00")),
+            "2024-10-27T00:30:00Z"
+        );
+        assert_eq!(
+            format(
+                &match &summer {
+                    Value::Scalar(scalar) => scalar.clone(),
+                    _ => unreachable!(),
+                },
+                "%H:%M %Z",
+                Some("Europe/London")
+            )
+            .unwrap()
+            .unwrap(),
+            "13:00 BST"
+        );
+        assert!(convert_in(Kind::Date, &summer, "Europe/Londn").is_err());
+        assert!(convert_in(Kind::Date, &text("2024-07-01"), "Europe/London").is_err());
     }
 }

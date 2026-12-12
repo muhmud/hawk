@@ -79,10 +79,10 @@ pub enum Scalar {
     Decimal(BigDecimal),
     /// An amount in one currency. Amounts in different currencies cannot be added or
     /// ordered.
-    /// With a number of decimal places the amount is rounded to them, half away from
-    /// zero, when the money is made and after arithmetic. Of two amounts the result
-    /// takes the larger number of places.
-    Money(BigDecimal, Currency, Option<u8>),
+    /// With `Places` the amount is rounded to them when the money is made and after
+    /// arithmetic. Of two amounts the result takes the `Places` with the larger count,
+    /// and the first's if they are equal.
+    Money(BigDecimal, Currency, Option<Places>),
     Uuid(u128),
     Ip(Ip),
     Bytes(Vec<u8>),
@@ -95,6 +95,29 @@ pub enum Scalar {
     /// `medium`, `high`. It orders by that place, against another of the same list or
     /// against the text of a label.
     Enum(Rc<Vec<String>>, usize),
+}
+
+/// How many decimal places money keeps, and how an amount between two of them is
+/// rounded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Places {
+    pub count: u8,
+    mode: RoundingMode,
+}
+
+/// The rounding mode a program names. `half_up` is half away from zero and `half_even`
+/// is banker's rounding. `up` and `down` are away from and towards zero.
+fn rounding(mode: &str) -> Result<RoundingMode> {
+    Ok(match mode {
+        "half_up" => RoundingMode::HalfUp,
+        "half_even" => RoundingMode::HalfEven,
+        "half_down" => RoundingMode::HalfDown,
+        "up" => RoundingMode::Up,
+        "down" => RoundingMode::Down,
+        "ceiling" => RoundingMode::Ceiling,
+        "floor" => RoundingMode::Floor,
+        other => bail!("\"{other}\" is not a rounding mode: half_up, half_even, half_down, up, down, ceiling or floor"),
+    })
 }
 
 /// An ISO 4217 code in upper case, e.g. `EUR`. Any three letters are accepted.
@@ -315,9 +338,17 @@ fn article(kind: Kind) -> &'static str {
     }
 }
 
-/// Money of `amount`, which is anything that converts to a decimal, in `currency`,
-/// rounded to `places` if they are given.
-pub fn money(amount: &Value<'_>, currency: &str, places: Option<u8>) -> Result<Value<'static>> {
+/// Money of `amount`, which is anything that converts to a decimal, in `currency`. With
+/// `places` it is rounded to them, by `mode` or half away from zero.
+pub fn money(amount: &Value<'_>, currency: &str, places: Option<u8>, mode: Option<&str>) -> Result<Value<'static>> {
+    let places = match (places, mode) {
+        (Some(count), mode) => Some(Places {
+            count,
+            mode: mode.map_or(Ok(RoundingMode::HalfUp), rounding)?,
+        }),
+        (None, Some(_)) => bail!("money: a rounding mode needs a number of decimal places before it"),
+        (None, None) => None,
+    };
     match convert(Kind::Decimal, amount)? {
         Value::Scalar(Scalar::Decimal(amount)) => Ok(Value::Scalar(priced(amount, Currency::new(currency)?, places))),
         _ => Ok(Value::Null),
@@ -328,8 +359,11 @@ fn rounded(amount: &BigDecimal, places: u8) -> BigDecimal {
     amount.with_scale_round(i64::from(places), RoundingMode::HalfUp)
 }
 
-fn priced(amount: BigDecimal, currency: Currency, places: Option<u8>) -> Scalar {
-    let amount = places.map_or(amount.clone(), |places| rounded(&amount, places));
+fn priced(amount: BigDecimal, currency: Currency, places: Option<Places>) -> Scalar {
+    let amount = match places {
+        Some(places) => amount.with_scale_round(i64::from(places.count), places.mode),
+        None => amount,
+    };
     Scalar::Money(amount, currency, places)
 }
 
@@ -353,8 +387,9 @@ fn base64(bytes: &[u8]) -> String {
 ///   money   a pattern in which `%a` is the amount and `%c` the currency, e.g. `%c %a`
 ///   bytes   `hex`, `base64` or `text`, which needs the bytes to be UTF-8
 ///   uuid    `plain`, without hyphens, or `upper`
-///   a date or time   a `strftime` pattern, e.g. `%Y-%m-%d`
-pub fn format(value: &Value<'_>, places: Option<u8>, style: Option<&str>) -> Result<String> {
+///   a date or time   a `strftime` pattern, e.g. `%Y-%m-%d`, where a timestamp is
+///           written as the clock in `zone` reads
+pub fn format(value: &Value<'_>, places: Option<u8>, style: Option<&str>, zone: Option<&str>) -> Result<String> {
     let unknown = || {
         anyhow!(
             "format: {} has no style \"{}\"",
@@ -379,7 +414,7 @@ pub fn format(value: &Value<'_>, places: Option<u8>, style: Option<&str>) -> Res
         (Value::Scalar(Scalar::Bytes(_)), Some("hex") | None) => value.text().into_owned(),
         (Value::Scalar(Scalar::Uuid(uuid)), Some("plain")) => format!("{uuid:032x}"),
         (Value::Scalar(Scalar::Uuid(_)), Some("upper")) => value.text().to_uppercase(),
-        (Value::Scalar(scalar), Some(pattern)) => temporal::format(scalar, pattern)?.ok_or_else(unknown)?,
+        (Value::Scalar(scalar), Some(pattern)) => temporal::format(scalar, pattern, zone)?.ok_or_else(unknown)?,
         (_, Some(_)) => return Err(unknown()),
         (value, None) => match (Number::of(value)?, places) {
             (Some(number), Some(places)) => rounded(&number.decimal(), places).to_plain_string(),
@@ -471,7 +506,15 @@ pub fn arithmetic(op: Op, a: &Value<'_>, b: &Value<'_>) -> Result<Value<'static>
                 );
             }
             match op {
-                Op::Add | Op::Sub => priced(decimals(op, a.clone(), b.clone())?, *currency, *places.max(others)),
+                Op::Add | Op::Sub => priced(
+                    decimals(op, a.clone(), b.clone())?,
+                    *currency,
+                    match (places, others) {
+                        (Some(places), Some(others)) if others.count > places.count => Some(*others),
+                        (None, others) => *others,
+                        (places, _) => *places,
+                    },
+                ),
                 Op::Div => Scalar::Decimal(decimals(op, a.clone(), b.clone())?),
                 Op::Mul => return Err(invalid()),
             }
@@ -622,7 +665,7 @@ mod tests {
         );
         assert_eq!(work(Op::Mul, &Value::Int(3), &money("1.50 EUR")).unwrap(), "4.50 EUR");
         assert_eq!(work(Op::Div, &money("3 EUR"), &money("1.5 EUR")).unwrap(), "2");
-        let rounded = |amount: &str| super::money(&text(amount), "EUR", Some(2)).unwrap();
+        let rounded = |amount: &str| super::money(&text(amount), "EUR", Some(2), None).unwrap();
         assert_eq!(
             work(Op::Mul, &rounded("1.50"), &Value::Float(1.215)).unwrap(),
             "1.82 EUR"
@@ -632,6 +675,13 @@ mod tests {
             work(Op::Add, &rounded("1.005"), &money("1.001 EUR")).unwrap(),
             "2.01 EUR"
         );
+        let even = |amount: &str| super::money(&text(amount), "EUR", Some(0), Some("half_even")).unwrap();
+        assert_eq!(
+            (even("0.5").text(), even("1.5").text(), even("2.5").text()),
+            ("0 EUR".into(), "2 EUR".into(), "2 EUR".into())
+        );
+        assert_eq!(work(Op::Div, &even("5"), &Value::Int(2)).unwrap(), "2 EUR");
+        assert!(super::money(&text("1"), "EUR", Some(2), Some("nearest")).is_err());
         assert!(work(Op::Add, &money("1 EUR"), &money("1 USD")).is_err());
         assert!(work(Op::Add, &money("1 EUR"), &Value::Int(1)).is_err());
         assert!(work(Op::Div, &decimal("1"), &Value::Int(0)).is_err());
@@ -641,21 +691,21 @@ mod tests {
 
     #[test]
     fn format_writes_a_value_in_a_chosen_form() {
-        let money = super::money(&text("1234.5"), "EUR", None).unwrap();
-        assert_eq!(format(&money, Some(2), Some("%c %a")).unwrap(), "EUR 1234.50");
-        assert_eq!(format(&money, Some(0), None).unwrap(), "1235 EUR");
-        assert_eq!(format(&Value::Float(2.345), Some(2), None).unwrap(), "2.35");
-        assert_eq!(format(&Value::Int(7), Some(2), None).unwrap(), "7.00");
+        let money = super::money(&text("1234.5"), "EUR", None, None).unwrap();
+        assert_eq!(format(&money, Some(2), Some("%c %a"), None).unwrap(), "EUR 1234.50");
+        assert_eq!(format(&money, Some(0), None, None).unwrap(), "1235 EUR");
+        assert_eq!(format(&Value::Float(2.345), Some(2), None, None).unwrap(), "2.35");
+        assert_eq!(format(&Value::Int(7), Some(2), None, None).unwrap(), "7.00");
         let bytes = Value::Scalar(Scalar::Bytes(b"hawk!".to_vec()));
-        assert_eq!(format(&bytes, None, Some("base64")).unwrap(), "aGF3ayE=");
-        assert_eq!(format(&bytes, None, Some("text")).unwrap(), "hawk!");
-        assert_eq!(format(&bytes, None, None).unwrap(), "6861776b21");
+        assert_eq!(format(&bytes, None, Some("base64"), None).unwrap(), "aGF3ayE=");
+        assert_eq!(format(&bytes, None, Some("text"), None).unwrap(), "hawk!");
+        assert_eq!(format(&bytes, None, None, None).unwrap(), "6861776b21");
         let uuid = convert(Kind::Uuid, &text("0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")).unwrap();
         assert_eq!(
-            format(&uuid, None, Some("plain")).unwrap(),
+            format(&uuid, None, Some("plain"), None).unwrap(),
             "0188a1b2c3d47e5f8a9b0c1d2e3f4a5b"
         );
-        assert!(format(&uuid, None, Some("base64")).is_err());
-        assert!(format(&uuid, Some(2), None).is_err());
+        assert!(format(&uuid, None, Some("base64"), None).is_err());
+        assert!(format(&uuid, Some(2), None, None).is_err());
     }
 }

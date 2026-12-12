@@ -600,7 +600,7 @@ test: `if hawk -e 'where |status == "failed"|' jobs.json >/dev/null; then ...`.
 
 **JSON.** `-S` writes the keys of every object in order, in YAML too, so that two
 outputs can be compared. `--color` is `auto`, `always` or `never`; `auto` colours JSON
-on a terminal unless `NO_COLOR` is set. Output is one row to a line. `--pretty` indents each row over several
+and YAML on a terminal unless `NO_COLOR` is set. Output is one row to a line. `--pretty` indents each row over several
 lines, which is the default when `-o json` writes to a terminal, and `--compact`
 keeps one line there. An input holds any number of documents, each on one line or spanning many.
 A document is a row, and one that is a plain value such as `3` or `"x"` is a row of

@@ -112,7 +112,7 @@ struct Args {
     #[arg(short = 'S', long = "sort-keys")]
     sort_keys: bool,
 
-    /// Colour JSON output (default: auto, which colours on a terminal unless
+    /// Colour JSON and YAML output (default: auto, which colours on a terminal unless
     /// NO_COLOR is set)
     #[arg(long = "color", alias = "colour", value_name = "WHEN", default_value = "auto", value_parser = ["auto", "always", "never"])]
     color: String,

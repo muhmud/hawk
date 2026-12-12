@@ -14,7 +14,7 @@ use anyhow::{bail, Context, Result};
 use serde_saphyr::{Budget, Options};
 
 use crate::format::{self, Cursor, Hop, Source};
-use crate::json::Line;
+use crate::json::{Line, BOOL, KEY, NULL, NUMBER, RESET, TEXT};
 use crate::listen;
 use crate::record::{Layout, Record};
 use crate::stage::Stage;
@@ -76,6 +76,78 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
     stage.finish()
 }
 
+/// `text`, which is YAML as `serde_saphyr` writes it, coloured for a terminal: keys,
+/// and each plain value by its kind.
+///
+/// NOTE: this reads the text a line at a time and knows only the layouts that
+/// `serde_saphyr` writes: block mappings and sequences, a scalar on the line of its
+/// key, and `|` and `>` blocks. A change of emitter needs this looked at again.
+fn paint(text: &str) -> String {
+    let mut painted = String::with_capacity(text.len() * 2);
+    // The column of the key or item that a `|` or `>` block belongs to. The lines of
+    // the block are those indented further.
+    let mut block: Option<usize> = None;
+    for line in text.split_inclusive('\n') {
+        let (line, end) = match line.strip_suffix('\n') {
+            Some(line) => (line, "\n"),
+            None => (line, ""),
+        };
+        let mut rest = line.trim_start_matches(' ');
+        let mut column = line.len() - rest.len();
+        painted.push_str(&line[..column]);
+        if block.is_some_and(|parent| rest.is_empty() || column > parent) {
+            painted.push_str(&format!("{TEXT}{rest}{RESET}{end}"));
+            continue;
+        }
+        block = None;
+        while rest == "-" || rest.starts_with("- ") {
+            let dash = rest.len().min(2);
+            painted.push_str(&rest[..dash]);
+            rest = &rest[dash..];
+            column += dash;
+        }
+        let key = match rest.as_bytes().first() {
+            Some(quote @ (b'"' | b'\'')) => rest[1..]
+                .char_indices()
+                .scan(false, |escaped, (at, letter)| {
+                    let closes = letter as u32 == u32::from(*quote) && !*escaped;
+                    *escaped = letter == '\\' && *quote == b'"' && !*escaped;
+                    Some((at + 2, closes))
+                })
+                .find(|(_, closes)| *closes)
+                .map(|(after, _)| after),
+            _ => rest.find(": ").or_else(|| rest.strip_suffix(':').map(str::len)),
+        };
+        let key = key.filter(|at| *at > 0 && (rest[*at..].starts_with(": ") || &rest[*at..] == ":"));
+        if let Some(at) = key {
+            painted.push_str(&format!("{KEY}{}{RESET}:", &rest[..at]));
+            rest = &rest[at + 1..];
+        }
+        let value = rest.trim_start_matches(' ');
+        painted.push_str(&rest[..rest.len() - value.len()]);
+        let colour = match value {
+            "" | "[]" | "{}" => None,
+            "null" | "~" => Some(NULL),
+            "true" | "false" => Some(BOOL),
+            value if value.starts_with(['|', '>']) => {
+                block = Some(if key.is_some() {
+                    column
+                } else {
+                    column.saturating_sub(2)
+                });
+                None
+            }
+            value if value.parse::<f64>().is_ok() => Some(NUMBER),
+            _ => Some(TEXT),
+        };
+        match colour {
+            Some(colour) => painted.push_str(&format!("{colour}{value}{RESET}{end}")),
+            None => painted.push_str(&format!("{value}{end}")),
+        }
+    }
+    painted
+}
+
 /// Adds to `rows` the rows that `path` leads to from `value`, and gives whether the
 /// path led anywhere. `key` is the name of the column for the key of a row found by a
 /// `Hop::Values`.
@@ -124,14 +196,17 @@ pub struct YamlSink {
     /// The key of each column, when the stream's layout names any.
     names: Option<Vec<String>>,
     written: bool,
+    /// Whether the text is coloured for a terminal; see `paint()`.
+    colour: bool,
 }
 
 impl YamlSink {
-    pub fn new(writer: Box<dyn Write>) -> Self {
+    pub fn new(writer: Box<dyn Write>, colour: bool) -> Self {
         YamlSink {
             writer: BufWriter::new(writer),
             names: None,
             written: false,
+            colour,
         }
     }
 }
@@ -155,7 +230,10 @@ impl Stage for YamlSink {
             }
             false => serde_saphyr::to_string(&[row])?,
         };
-        self.writer.write_all(item.as_bytes())?;
+        match self.colour {
+            true => self.writer.write_all(paint(&item).as_bytes())?,
+            false => self.writer.write_all(item.as_bytes())?,
+        }
         self.written = true;
         if listen::live() {
             self.writer.flush()?;

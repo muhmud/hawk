@@ -506,13 +506,13 @@ pub fn sort_keys(value: &mut Value<'static>) {
     }
 }
 
-/// The terminal codes that colour JSON: keys, text, numbers, true and false, and null.
-const KEY: &str = "\x1b[1;34m";
-const TEXT: &str = "\x1b[32m";
-const NUMBER: &str = "\x1b[36m";
-const BOOL: &str = "\x1b[33m";
-const NULL: &str = "\x1b[90m";
-const RESET: &str = "\x1b[0m";
+/// The terminal codes that colour JSON and YAML: keys, text, numbers, true and false, and null.
+pub const KEY: &str = "\x1b[1;34m";
+pub const TEXT: &str = "\x1b[32m";
+pub const NUMBER: &str = "\x1b[36m";
+pub const BOOL: &str = "\x1b[33m";
+pub const NULL: &str = "\x1b[90m";
+pub const RESET: &str = "\x1b[0m";
 
 /// Adds the JSON text of `value` to `text`, coloured for a terminal. With `depth`, it
 /// is indented as `serde_json` indents, starting that many levels in, and without it

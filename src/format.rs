@@ -46,7 +46,7 @@ pub struct Chosen {
     pub pretty: Option<bool>,
     /// `--sort-keys`: whether the keys of objects are written in order, in JSON and YAML.
     pub sort_keys: bool,
-    /// `--color`: whether JSON on standard output is coloured. When `None`, it is if
+    /// `--color`: whether JSON and YAML on standard output are coloured. When `None`, it is if
     /// standard output is a terminal and `NO_COLOR` is not set.
     pub colour: Option<bool>,
 }
@@ -131,15 +131,11 @@ impl Format {
             Format::Csv => Box::new(csv::sink(writer, b',', !look.resumed)),
             Format::Tsv => Box::new(csv::sink(writer, b'\t', !look.resumed)),
             Format::Json => {
-                let chosen = CHOSEN.get();
                 let on_screen = matches!(output, Output::Stdout) && on_terminal();
-                let pretty = look.pretty.or(chosen.and_then(|chosen| chosen.pretty));
-                let plain = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
-                let colour = matches!(output, Output::Stdout)
-                    && chosen.and_then(|chosen| chosen.colour).unwrap_or(on_screen && !plain);
-                Box::new(JsonSink::new(writer, pretty.unwrap_or(on_screen), colour))
+                let pretty = look.pretty.or(CHOSEN.get().and_then(|chosen| chosen.pretty));
+                Box::new(JsonSink::new(writer, pretty.unwrap_or(on_screen), coloured(output)))
             }
-            Format::Yaml => Box::new(YamlSink::new(writer)),
+            Format::Yaml => Box::new(YamlSink::new(writer, coloured(output))),
             Format::Text => Box::new(text::sink(
                 writer,
                 header && !look.resumed,
@@ -266,6 +262,17 @@ impl Stage for Split {
         }
         Ok(())
     }
+}
+
+/// Whether JSON or YAML written to `output` is coloured: only on standard output, and
+/// there as `--color` says, or without it on a terminal unless `NO_COLOR` is set.
+fn coloured(output: &Output) -> bool {
+    let plain = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+    matches!(output, Output::Stdout)
+        && CHOSEN
+            .get()
+            .and_then(|chosen| chosen.colour)
+            .unwrap_or_else(|| on_terminal() && !plain)
 }
 
 /// Whether standard output is a terminal.

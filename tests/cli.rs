@@ -3083,3 +3083,34 @@ fn a_dot_or_no_program_passes_the_input_on() {
     assert_eq!(hawk(&[], json).stdout, json);
     assert_eq!(hawk(&["-i", "csv", "-o", "json"], "a\n1\n").stdout, json);
 }
+
+#[test]
+fn yaml_is_coloured_when_asked() {
+    let yaml = "a: \"x: y\"\nb: |\n  one\n  k: v\nc: [1, null, true]\n\"k: 1\": {}\n";
+    let run = hawk(&["-i", "yaml", "--color", "always", "."], yaml);
+    let (key, text, number, bool, null, reset) = (
+        "\u{1b}[1;34m",
+        "\u{1b}[32m",
+        "\u{1b}[36m",
+        "\u{1b}[33m",
+        "\u{1b}[90m",
+        "\u{1b}[0m",
+    );
+    let expected = format!(
+        "- {key}a{reset}: {text}\"x: y\"{reset}\n  {key}b{reset}: |\n    {text}one{reset}\n    {text}k: v{reset}\n  \
+         {key}c{reset}:\n  - {number}1{reset}\n  - {null}null{reset}\n  - {bool}true{reset}\n  {key}\"k: 1\"{reset}: {{}}\n"
+    );
+    assert_eq!(run.stdout, expected, "{}", run.stderr);
+    // Without the colour the text is what it was.
+    let plain = hawk(&["-i", "yaml", "."], yaml);
+    assert_eq!(
+        run.stdout
+            .replace(key, "")
+            .replace(text, "")
+            .replace(number, "")
+            .replace(bool, "")
+            .replace(null, "")
+            .replace(reset, ""),
+        plain.stdout
+    );
+}

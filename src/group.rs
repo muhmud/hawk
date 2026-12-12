@@ -172,7 +172,7 @@ impl Stage for Group {
             let mut accumulators = members.accumulators.into_iter();
             let value = |column: &Column| match column {
                 Column::Key(_) => keys.next(),
-                Column::Aggregate(..) => accumulators.next().map(Accumulator::value),
+                Column::Aggregate(..) => accumulators.next().map(|accumulator| accumulator.value()),
             };
             let values: Vec<Value> = self.readers.iter().filter_map(value).collect();
             self.next.push(&values)?;
@@ -184,7 +184,7 @@ impl Stage for Group {
 /// Text that is the same for two lists of values exactly when the values are equal as a
 /// program sees them, so `7` and `007` from a CSV file give the same text and `7` and
 /// `"7"` from a JSON file do not.
-fn key(values: &[Value<'_>]) -> String {
+pub fn key(values: &[Value<'_>]) -> String {
     let mut key = String::new();
     for value in values {
         let value = value.borrowed().infer();
@@ -195,7 +195,7 @@ fn key(values: &[Value<'_>]) -> String {
 }
 
 /// The running state of one aggregate for one group.
-enum Accumulator {
+pub enum Accumulator {
     Count(i64),
     /// The sum is an integer until a value has a fractional part or the sum overflows.
     Sum(Number),
@@ -210,7 +210,7 @@ enum Accumulator {
 }
 
 #[derive(Clone, Copy)]
-enum Number {
+pub enum Number {
     Int(i64),
     Float(f64),
 }
@@ -225,7 +225,7 @@ impl Number {
 }
 
 impl Accumulator {
-    fn new(kind: Kind) -> Self {
+    pub fn new(kind: Kind) -> Self {
         match kind {
             Kind::Count => Accumulator::Count(0),
             Kind::Sum => Accumulator::Sum(Number::Int(0)),
@@ -239,7 +239,7 @@ impl Accumulator {
 
     /// Takes in the value of one row. `None` is a row of an aggregate that has no
     /// column, which is a `count()`. A null value is skipped.
-    fn step(&mut self, value: Option<Value<'_>>) -> Result<()> {
+    pub fn step(&mut self, value: Option<Value<'_>>) -> Result<()> {
         let value = match value.map(Value::infer) {
             Some(Value::Null) => return Ok(()),
             Some(value) => value,
@@ -282,17 +282,17 @@ impl Accumulator {
 
     /// The aggregate of the values taken in. With no values a count or sum is 0, and
     /// any other aggregate is null.
-    fn value(self) -> Value<'static> {
+    pub fn value(&self) -> Value<'static> {
         match self {
-            Accumulator::Count(count) => Value::Int(count),
-            Accumulator::Sum(Number::Int(sum)) => Value::Int(sum),
-            Accumulator::Sum(Number::Float(sum)) => Value::Float(sum),
+            Accumulator::Count(count) => Value::Int(*count),
+            Accumulator::Sum(Number::Int(sum)) => Value::Int(*sum),
+            Accumulator::Sum(Number::Float(sum)) => Value::Float(*sum),
             Accumulator::Avg { count: 0, .. } => Value::Null,
-            Accumulator::Avg { sum, count } => Value::Float(sum / count as f64),
+            Accumulator::Avg { sum, count } => Value::Float(sum / *count as f64),
             Accumulator::Min(value)
             | Accumulator::Max(value)
             | Accumulator::First(value)
-            | Accumulator::Last(value) => value.unwrap_or(Value::Null),
+            | Accumulator::Last(value) => value.clone().unwrap_or(Value::Null),
         }
     }
 }

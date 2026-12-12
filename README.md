@@ -54,10 +54,38 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   counts rows. A null value is skipped. With no values, `sum` and `count` give 0 and
   the others give nothing. `sum` and `avg` fail on a value that is not a number.
   Groups come out in the order they were first seen.
+- An aggregate followed by `:window()` is worked out for each row, from the rows
+  around it, and the `select` then gives one row for each input row:
+
+  ```lua
+  select {
+    "id", "customer",
+    total  = sum("amount"):window(),                          -- all rows so far
+    per    = sum("amount"):window { by = "customer" },        -- so far, per customer
+    moving = avg("amount"):window { preceding = 9 },          -- this row and the 9 before
+    all    = sum("amount"):window { preceding = unbounded, following = unbounded },
+    before = lag("amount"),                                   -- the row before
+    place  = rank():window { by = "customer", order = { desc "amount" } },
+  }
+  ```
+
+  - `preceding` and `following` are how many rows before and after the row an
+    aggregate takes in, or `unbounded`. Left out, they are `unbounded` and `0`, which
+    is a running value. Near the ends of the input a frame has fewer rows.
+  - `by` gives each key its own window. It takes a column or a list of them.
+  - `order` orders the rows of a window, as `sort` does, without changing the order
+    of the output. Left out, it is the order the rows arrive in.
+  - `lag(column, n)` and `lead(column, n)` give the value `n` rows before and after,
+    1 if `n` is left out. `row_number()` is the row's place in its window. `rank()`
+    and `dense_rank()` need an `order`; rows that are equal in it share a place, and
+    `rank()` then skips places where `dense_rank()` does not.
+  - Aggregates with and without `:window()` cannot be mixed in one `select`.
+  - Rows are written as they arrive unless a column has an `order`, a `following`
+    other than 0, `lead` or a rank. Those hold the input in memory until it ends.
 - `sort { "customer", desc "total" }` orders rows by the listed columns, where `desc`
   means from high to low. A column may also be a position or a function of the row.
-  Numbers are ordered by value and text by its bytes, a missing value comes last, and
-  a column that holds both numbers and text is an error.
+  Numbers are ordered by value and text by its bytes, a missing value comes last in
+  either direction, and a column that holds both numbers and text is an error.
 - `reduce(0, function(total, r) return total + r[2] end)` works out one value from
   all the rows. The function is given the value so far and a row, and returns the new
   value, starting from the first argument. The stream is one row holding the last

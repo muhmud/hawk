@@ -12,6 +12,8 @@
 //!            the state, which adds a row to the stream, e.g. `emit { total = 7 }`
 //!   aggregate  what `sum("qty")` and the like return. A `select` with one among its
 //!            columns gives a row for each group of rows, not for each row
+//!   windowed   an aggregate that `:window()` was called on, or a function such as
+//!            `lag("qty")`. A `select` with one gives a row for each row
 //!   at       the global that describes the row being processed, e.g. `at.row`
 
 mod plan;
@@ -27,6 +29,7 @@ use self::plan::Session;
 use self::stream::{Aggregate, Descending, Stream};
 use crate::format::{Cursor, Format, Source};
 use crate::group::Kind;
+use crate::window::Function as WindowFunction;
 
 pub struct Program {
     /// The Lua chunk name: `@path` for a file, or `=name` for text given directly.
@@ -166,6 +169,29 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
             lua.create_function(move |lua, column: Value| Aggregate::new(lua, kind, column))?,
         )?;
     }
+    env.set(
+        "lag",
+        lua.create_function(|lua, (column, rows): (Value, Option<usize>)| {
+            Aggregate::neighbour(lua, WindowFunction::Lag, column, rows)
+        })?,
+    )?;
+    env.set(
+        "lead",
+        lua.create_function(|lua, (column, rows): (Value, Option<usize>)| {
+            Aggregate::neighbour(lua, WindowFunction::Lead, column, rows)
+        })?,
+    )?;
+    for function in [
+        WindowFunction::RowNumber,
+        WindowFunction::Rank,
+        WindowFunction::DenseRank,
+    ] {
+        env.set(
+            function.name(),
+            lua.create_function(move |_, ()| Ok(Aggregate::place(function)))?,
+        )?;
+    }
+    env.set("unbounded", f64::INFINITY)?;
     env.set(
         "desc",
         lua.create_function(|lua, column: Value| Descending::new(lua, column))?,

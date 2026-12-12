@@ -5,11 +5,12 @@ use std::cell::RefCell;
 
 use mlua::{Error, Function, Lua, MetaMethod, Table, UserData, UserDataMethods, Value};
 
-use super::plan::{MatchOutput, MatchRule, Node, SelectColumn, SelectExpr, Session};
+use super::plan::{Frame, MatchOutput, MatchRule, Node, SelectColumn, SelectExpr, Session};
 use super::row::{RowFunction, State};
 use crate::format::{Format, Source};
 use crate::group::Kind;
 use crate::io::{Input, Output};
+use crate::window::{Bound, Function as WindowFunction};
 
 /// The Lua object for a stream. Its methods read no data: each returns a new stream
 /// that adds a step, and `write()` registers the stream as an output of the session.
@@ -202,12 +203,31 @@ impl Stream {
     pub fn select(&self, lua: &Lua, table: Table) -> mlua::Result<Self> {
         let parent = self.node.clone();
         let columns = self.columns(lua, table)?;
-        let grouped = columns
-            .iter()
-            .any(|column| matches!(column.expr, SelectExpr::Aggregate(..)));
-        Ok(self.derive(match grouped {
-            true => Node::Group { parent, columns },
-            false => Node::Select { parent, columns },
+        let any = |windowed: bool| {
+            columns
+                .iter()
+                .any(|column| matches!(&column.expr, SelectExpr::Aggregate(_, _, frame) if frame.is_some() == windowed))
+        };
+        for column in &columns {
+            let ranked = matches!(
+                &column.expr,
+                SelectExpr::Aggregate(WindowFunction::Rank | WindowFunction::DenseRank, _, Some(frame)) if frame.order.is_empty()
+            );
+            if ranked {
+                return Err(Error::runtime(
+                    "select: a rank needs an order, e.g. rank():window { order = { \"total\" } }",
+                ));
+            }
+        }
+        Ok(self.derive(match (any(false), any(true)) {
+            (true, true) => {
+                return Err(Error::runtime(
+                    "select: aggregates with and without window() cannot be mixed in one select",
+                ))
+            }
+            (true, false) => Node::Group { parent, columns },
+            (false, true) => Node::Window { parent, columns },
+            (false, false) => Node::Select { parent, columns },
         }))
     }
 
@@ -225,12 +245,11 @@ impl Stream {
 
     /// `sort { columns }`, where `desc(column)` orders by a column from high to low.
     pub fn sort(&self, lua: &Lua, columns: Table) -> mlua::Result<Self> {
-        let mut keys = Vec::new();
-        for column in columns.sequence_values::<Value>() {
-            keys.push(match column? {
-                Value::UserData(data) if data.is::<Descending>() => (data.borrow::<Descending>()?.0.clone(), true),
-                column => (self.key(lua, "sort", column)?, false),
-            });
+        let mut keys = order_keys(lua, "sort", columns)?;
+        for (key, _) in &mut keys {
+            if let SelectExpr::Compute(compute) = key {
+                *compute = compute.clone().with_state(self.state.clone());
+            }
         }
         if keys.is_empty() {
             return Err(Error::runtime("sort: no columns given"));
@@ -275,7 +294,7 @@ impl Stream {
         let mut columns = columns(lua, table)?;
         for column in &mut columns {
             let expr = match &mut column.expr {
-                SelectExpr::Aggregate(_, Some(of)) => &mut **of,
+                SelectExpr::Aggregate(_, Some(of), _) => &mut **of,
                 expr => expr,
             };
             if let SelectExpr::Compute(function) = expr {
@@ -424,7 +443,11 @@ fn format(function: &str, name: &str) -> mlua::Result<Format> {
 #[derive(Clone)]
 pub struct Aggregate(SelectExpr);
 
-impl UserData for Aggregate {}
+impl UserData for Aggregate {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("window", |lua, this, options: Option<Table>| this.window(lua, options));
+    }
+}
 
 impl Aggregate {
     /// `sum(column)` and the like. The column is a column reference or a function of the
@@ -432,19 +455,136 @@ impl Aggregate {
     pub fn new(lua: &Lua, kind: Kind, column: Value) -> mlua::Result<Self> {
         let of = match (kind, column) {
             (Kind::Count, Value::Nil) => None,
-            (_, Value::Nil) => return Err(Error::runtime(format!("{}: expected a column", kind.name()))),
-            (_, column) => match computed(lua, column)? {
-                SelectExpr::Aggregate(..) => {
+            (_, column) => Some(Box::new(column_of(lua, kind.name(), column)?)),
+        };
+        Ok(Aggregate(SelectExpr::Aggregate(
+            WindowFunction::Aggregate(kind),
+            of,
+            None,
+        )))
+    }
+
+    /// `lag(column [, rows])` and `lead(column [, rows])`, where `rows` is 1 if left out.
+    /// `function` is called with `rows`.
+    pub fn neighbour(
+        lua: &Lua,
+        function: fn(usize) -> WindowFunction,
+        column: Value,
+        rows: Option<usize>,
+    ) -> mlua::Result<Self> {
+        let function = function(rows.unwrap_or(1));
+        let of = Some(Box::new(column_of(lua, function.name(), column)?));
+        Ok(Aggregate(SelectExpr::Aggregate(
+            function,
+            of,
+            Some(Box::new(whole_frame())),
+        )))
+    }
+
+    /// `row_number()`, `rank()` and `dense_rank()`.
+    pub fn place(function: WindowFunction) -> Self {
+        Aggregate(SelectExpr::Aggregate(function, None, Some(Box::new(whole_frame()))))
+    }
+
+    /// `:window([options])`, which makes the aggregate windowed. The options are `by`,
+    /// `order`, `preceding` and `following`; see `window::Over`.
+    fn window(&self, lua: &Lua, options: Option<Table>) -> mlua::Result<Self> {
+        let SelectExpr::Aggregate(function, of, _) = &self.0 else {
+            unreachable!("an Aggregate always holds SelectExpr::Aggregate");
+        };
+        let mut frame = whole_frame();
+        for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
+            let (key, value) = pair?;
+            let framed = matches!(function, WindowFunction::Aggregate(_));
+            match key.as_str() {
+                "by" => {
+                    frame.by = match order_keys(lua, "window", listed(lua, value)?) {
+                        Ok(keys) if keys.iter().all(|(_, descending)| !descending) => {
+                            keys.into_iter().map(|(key, _)| key).collect()
+                        }
+                        Ok(_) => return Err(Error::runtime("window: desc() is for order, not by")),
+                        Err(error) => return Err(error),
+                    }
+                }
+                "order" => frame.order = order_keys(lua, "window", listed(lua, value)?)?,
+                "preceding" | "following" if !framed => {
                     return Err(Error::runtime(format!(
-                        "{}: an aggregate cannot be given an aggregate",
-                        kind.name()
+                        "{}: takes no preceding or following",
+                        function.name()
                     )))
                 }
-                of => Some(Box::new(of)),
-            },
-        };
-        Ok(Aggregate(SelectExpr::Aggregate(kind, of)))
+                "preceding" => frame.preceding = bound(&key, value)?,
+                "following" => frame.following = bound(&key, value)?,
+                _ => return Err(Error::runtime(format!("window: unknown option \"{key}\""))),
+            }
+        }
+        Ok(Aggregate(SelectExpr::Aggregate(
+            *function,
+            of.clone(),
+            Some(Box::new(frame)),
+        )))
     }
+}
+
+/// The frame of a windowed column that was given no options: every row of the input so
+/// far, in the order rows arrive.
+fn whole_frame() -> Frame {
+    Frame {
+        by: Vec::new(),
+        order: Vec::new(),
+        preceding: Bound::Unbounded,
+        following: Bound::Rows(0),
+    }
+}
+
+/// The column that the aggregate called `aggregate` reads.
+fn column_of(lua: &Lua, aggregate: &str, column: Value) -> mlua::Result<SelectExpr> {
+    match column {
+        Value::Nil => Err(Error::runtime(format!("{aggregate}: expected a column"))),
+        column => match computed(lua, column)? {
+            SelectExpr::Aggregate(..) => Err(Error::runtime(format!(
+                "{aggregate}: an aggregate cannot be given an aggregate"
+            ))),
+            of => Ok(of),
+        },
+    }
+}
+
+/// One end of a frame: a number of rows, or `unbounded`, which is `math.huge`.
+fn bound(option: &str, value: Value) -> mlua::Result<Bound> {
+    match value {
+        Value::Integer(rows) if rows >= 0 => Ok(Bound::Rows(rows as usize)),
+        Value::Number(rows) if rows == f64::INFINITY => Ok(Bound::Unbounded),
+        _ => Err(Error::runtime(format!(
+            "window: {option} must be a number of rows, 0 or more, or unbounded"
+        ))),
+    }
+}
+
+/// `value` as a list: itself if it is a table, and otherwise a table holding it.
+fn listed(lua: &Lua, value: Value) -> mlua::Result<Table> {
+    match value {
+        Value::Table(table) => Ok(table),
+        value => lua.create_sequence_from([value]),
+    }
+}
+
+/// The columns to order by that a list given to the function called `function`
+/// describes, each with whether it is descending, which `desc(column)` says.
+fn order_keys(lua: &Lua, function: &str, columns: Table) -> mlua::Result<Vec<(SelectExpr, bool)>> {
+    let mut keys = Vec::new();
+    for column in columns.sequence_values::<Value>() {
+        keys.push(match column? {
+            Value::UserData(data) if data.is::<Descending>() => (data.borrow::<Descending>()?.0.clone(), true),
+            column => match computed(lua, column)? {
+                SelectExpr::Aggregate(..) => {
+                    return Err(Error::runtime(format!("{function}: an aggregate is not a column")))
+                }
+                key => (key, false),
+            },
+        });
+    }
+    Ok(keys)
 }
 
 /// The Lua object that `desc(column)` returns, for `sort`.

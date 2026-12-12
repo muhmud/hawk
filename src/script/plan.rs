@@ -7,13 +7,14 @@ use mlua::{Function, Table};
 
 use super::row::{self, RowFunction, State};
 use crate::format::{Cursor, Format, Source};
-use crate::group::{Distinct, Group, GroupColumn, GroupExpr, Kind};
+use crate::group::{Distinct, Group, GroupColumn, GroupExpr};
 use crate::io::Output;
 use crate::record::{Layout, Row};
 use crate::sort::{Head, Sort, SortKey};
 use crate::stage::{
     self, Act, Begin, Column, Expect, Expr, Fanout, Filter, Finish, Match, Rule, Select, Stage, Stop, Test,
 };
+use crate::window::{Bound, Function as WindowFunction, Over, Window, WindowColumn, WindowExpr};
 
 /// One step of a stream, as a program describes it. A stream is the chain of nodes from
 /// a `Source` down to the node the program holds.
@@ -64,6 +65,11 @@ pub enum Node {
         parent: Rc<Node>,
         columns: Vec<SelectColumn>,
     },
+    /// A `select` with a windowed column among its columns; see `window::Window`.
+    Window {
+        parent: Rc<Node>,
+        columns: Vec<SelectColumn>,
+    },
     /// See `group::Distinct`.
     Distinct {
         parent: Rc<Node>,
@@ -101,6 +107,7 @@ impl Node {
             | Node::Finish { parent, .. }
             | Node::Stop { parent, .. }
             | Node::Group { parent, .. }
+            | Node::Window { parent, .. }
             | Node::Distinct { parent, .. }
             | Node::Sort { parent, .. }
             | Node::Head { parent, .. }
@@ -141,9 +148,21 @@ pub enum SelectExpr {
     FromEnd(usize),
     /// The whole row.
     Whole,
-    /// An aggregate of a column, e.g. `sum("qty")`. Only a count may have no column.
-    Aggregate(Kind, Option<Box<SelectExpr>>),
+    /// An aggregate of a column, e.g. `sum("qty")`, or another function of several
+    /// rows, e.g. `lag("qty")`. The column is left out where the function reads none.
+    /// With a frame it is windowed, and without one it is an aggregate of a group.
+    Aggregate(WindowFunction, Option<Box<SelectExpr>>, Option<Box<Frame>>),
     Compute(RowFunction),
+}
+
+/// The rows a windowed column works over; see `window::Over`.
+#[derive(Clone)]
+pub struct Frame {
+    pub by: Vec<SelectExpr>,
+    /// The columns to order by, each with whether it is descending.
+    pub order: Vec<(SelectExpr, bool)>,
+    pub preceding: Bound,
+    pub following: Bound,
 }
 
 /// What a running program shares between its streams.
@@ -306,14 +325,11 @@ fn stage_after(
                     Node::Group { columns, .. } => {
                         Box::new(Group::new(columns.iter().map(group_column).collect(), next))
                     }
-                    Node::Distinct { columns, .. } => Box::new(Distinct::new(columns.iter().map(expr).collect(), next)),
-                    Node::Sort { keys, .. } => {
-                        let key = |(key, descending): &(SelectExpr, bool)| SortKey {
-                            expr: expr(key),
-                            descending: *descending,
-                        };
-                        Box::new(Sort::new(keys.iter().map(key).collect(), next))
+                    Node::Window { columns, .. } => {
+                        Box::new(Window::new(columns.iter().map(window_column).collect(), next))
                     }
+                    Node::Distinct { columns, .. } => Box::new(Distinct::new(columns.iter().map(expr).collect(), next)),
+                    Node::Sort { keys, .. } => Box::new(Sort::new(keys.iter().map(sort_key).collect(), next)),
                     Node::Head { count, .. } => Box::new(Head::new(*count, next)),
                     Node::Reduce { function, value, .. } => {
                         let (function, held) = (function.clone(), value.clone());
@@ -376,7 +392,9 @@ fn column(column: &SelectColumn) -> Column {
 
 fn group_column(column: &SelectColumn) -> GroupColumn {
     let expr = match &column.expr {
-        SelectExpr::Aggregate(kind, of) => GroupExpr::Aggregate(*kind, of.as_deref().map(expr)),
+        SelectExpr::Aggregate(WindowFunction::Aggregate(kind), of, None) => {
+            GroupExpr::Aggregate(*kind, of.as_deref().map(expr))
+        }
         key => GroupExpr::Key(expr(key)),
     };
     GroupColumn {
@@ -385,8 +403,33 @@ fn group_column(column: &SelectColumn) -> GroupColumn {
     }
 }
 
-/// NOTE: an aggregate has no `Expr`. `group_column()` handles one, and nothing else is
-/// given one.
+fn window_column(column: &SelectColumn) -> WindowColumn {
+    let expr = match &column.expr {
+        SelectExpr::Aggregate(function, of, Some(frame)) => WindowExpr::Over(Over {
+            function: *function,
+            of: of.as_deref().map(expr),
+            by: frame.by.iter().map(expr).collect(),
+            order: frame.order.iter().map(sort_key).collect(),
+            preceding: frame.preceding,
+            following: frame.following,
+        }),
+        plain => WindowExpr::Plain(expr(plain)),
+    };
+    WindowColumn {
+        name: column.name.clone(),
+        expr,
+    }
+}
+
+fn sort_key((key, descending): &(SelectExpr, bool)) -> SortKey {
+    SortKey {
+        expr: expr(key),
+        descending: *descending,
+    }
+}
+
+/// NOTE: an aggregate has no `Expr`. `group_column()` and `window_column()` handle
+/// one, and nothing else is given one.
 fn expr(expr: &SelectExpr) -> Expr {
     match expr {
         SelectExpr::Name(name) => Expr::Name(name.clone()),

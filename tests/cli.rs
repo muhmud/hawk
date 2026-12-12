@@ -977,7 +977,7 @@ fn sort_orders_rows_and_keeps_text_lines() {
     assert_eq!(hawk(&["sort { 1 }"], "b   2\na 1\n").stdout, "a 1\nb   2\n");
     assert_eq!(
         orders("sort { desc 'qty', 'id' } { 'id', 'qty' }"),
-        "id,qty\n4,\n3,4\n1,2\n2,1\n"
+        "id,qty\n3,4\n1,2\n2,1\n4,\n"
     );
     assert!(failure(&["sort { 1 }"], "a\n1\n").contains("sort: cannot order"));
     assert!(failure(&["sort {}"], SALES).contains("sort: no columns given"));
@@ -1033,4 +1033,99 @@ fn reduce_gives_one_row_from_a_running_value() {
         sales("where 'r[1] == [[ann]]':reduce(0, function(n) return n + 1 end):select { n = 1 }:write(nil, { format = 'json' })"),
         "{\"n\":2}\n"
     );
+}
+
+/// Orders with a customer and an amount, where order 5 has no amount.
+const AMOUNTS: &str = "id,customer,amount\n1,ann,10\n2,bob,5\n3,ann,20\n4,bob,5\n5,ann,\n6,cat,7\n";
+
+/// Runs a program over `AMOUNTS` on standard input and returns its output.
+fn amounts(program: &str) -> String {
+    let run = hawk(&["-i", "csv", program], AMOUNTS);
+    assert!(run.success, "{}", run.stderr);
+    run.stdout
+}
+
+#[test]
+fn window_gives_a_running_aggregate_for_each_row() {
+    assert_eq!(
+        amounts("{ 'id', total = sum('amount'):window() }"),
+        "id,total\n1,10\n2,15\n3,35\n4,40\n5,40\n6,47\n"
+    );
+    assert_eq!(
+        hawk(&["{ 1, sum(2):window(), count():window() }"], "a 1\nb 2\n").stdout,
+        "a 1 1\nb 3 2\n"
+    );
+}
+
+#[test]
+fn window_by_keeps_a_window_for_each_key() {
+    assert_eq!(
+        amounts(
+            "{ 'id', n = row_number():window { by = 'customer' }, per = sum('amount'):window { by = { 'customer' } } }"
+        ),
+        "id,n,per\n1,1,10\n2,1,5\n3,2,30\n4,2,10\n5,3,30\n6,1,7\n"
+    );
+}
+
+#[test]
+fn window_frames_count_rows_before_and_after() {
+    assert_eq!(
+        amounts("{ 'id', last2 = avg('amount'):window { preceding = 1 }, near = sum('amount'):window { preceding = 1, following = 1 } }"),
+        "id,last2,near\n1,10,15\n2,7.5,35\n3,12.5,30\n4,12.5,25\n5,5,12\n6,7,7\n"
+    );
+    assert_eq!(
+        amounts("where 'id < 4' { 'id', rest = sum('amount'):window { preceding = 0, following = unbounded } }"),
+        "id,rest\n1,35\n2,25\n3,20\n"
+    );
+}
+
+#[test]
+fn window_over_a_whole_partition_gives_each_row_its_share() {
+    let program = "select { 'id', 'amount', all = sum('amount'):window { by = 'customer', preceding = unbounded, following = unbounded } }
+        :where 'amount' { 'id', share = function(r) return r.amount / r.all end }";
+    assert_eq!(
+        amounts(program),
+        "id,share\n1,0.3333333333333333\n2,0.5\n3,0.6666666666666666\n4,0.5\n6,1\n"
+    );
+}
+
+#[test]
+fn lag_and_lead_read_other_rows() {
+    assert_eq!(
+        amounts("{ 'id', before = lag('amount'), after = lead('id', 2), same = lag('id'):window { by = 'customer' } }"),
+        "id,after,before,same\n1,3,,\n2,4,10,\n3,5,5,1\n4,6,20,2\n5,,5,3\n6,,,\n"
+    );
+}
+
+#[test]
+fn ranks_follow_the_order_of_the_window() {
+    assert_eq!(
+        amounts("{ 'id', r = rank():window { order = { desc 'amount' } }, d = dense_rank():window { order = { desc 'amount' } } }"),
+        "id,d,r\n1,2,2\n2,4,4\n3,1,1\n4,4,4\n5,5,6\n6,3,3\n"
+    );
+    assert_eq!(
+        amounts("{ 'id', place = row_number():window { by = 'customer', order = 'amount' } }"),
+        "id,place\n1,1\n2,1\n3,2\n4,2\n5,3\n6,1\n"
+    );
+}
+
+#[test]
+fn an_ordered_window_does_not_reorder_the_output() {
+    assert_eq!(
+        amounts("{ 'id', top = max('amount'):window { order = { desc 'id' } } }"),
+        "id,top\n1,20\n2,20\n3,20\n4,7\n5,7\n6,7\n"
+    );
+}
+
+#[test]
+fn window_options_are_checked() {
+    let error = |program: &str| failure(&["-i", "csv", program], AMOUNTS);
+    assert!(error("{ sum('amount'), sum('amount'):window() }").contains("cannot be mixed"));
+    assert!(error("{ rank() }").contains("a rank needs an order"));
+    assert!(error("{ lag('id'):window { preceding = 2 } }").contains("lag: takes no preceding or following"));
+    assert!(error("{ sum('id'):window { preceding = -2 } }").contains("preceding must be a number of rows"));
+    assert!(error("{ sum('id'):window { rows = 2 } }").contains(r#"unknown option "rows""#));
+    assert!(error("{ sum('id'):window { by = desc 'id' } }").contains("desc() is for order"));
+    assert!(error("{ lag() }").contains("lag: expected a column"));
+    assert!(error("{ sum('customer'):window() }").contains(r#"sum: "ann" is not a number"#));
 }

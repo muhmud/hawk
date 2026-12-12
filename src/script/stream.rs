@@ -216,6 +216,15 @@ impl Stream {
         }))
     }
 
+    /// `between(start, stop)`; see `Node::Between`. Each is a condition as `where` takes.
+    pub fn between(&self, lua: &Lua, start: Value, stop: Value) -> mlua::Result<Self> {
+        Ok(self.derive(Node::Between {
+            parent: self.node.clone(),
+            start: self.condition(lua, "between", start)?,
+            stop: self.condition(lua, "between", stop)?,
+        }))
+    }
+
     /// `select { ... }`. See `columns()` for the table.
     pub fn select(&self, lua: &Lua, table: Table) -> mlua::Result<Self> {
         let parent = self.node.clone();
@@ -1252,6 +1261,9 @@ fn named_column(lua: &Lua, key: Value, value: Value) -> mlua::Result<SelectColum
 impl UserData for Stream {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("where", |lua, this, condition: Value| this.filter(lua, condition));
+        methods.add_method("between", |lua, this, (start, stop): (Value, Value)| {
+            this.between(lua, start, stop)
+        });
         methods.add_method("select", |lua, this, columns: Table| this.select(lua, columns));
         methods.add_method("write", |lua, this, (path, options): (Value, Option<Table>)| {
             this.write(lua, path, options)

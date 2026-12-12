@@ -44,6 +44,13 @@ pub enum Node {
         parent: Rc<Node>,
         test: RowFunction,
     },
+    /// `between(start, stop)`: the rows from one that passes `start` to the next that
+    /// passes `stop`, both included, and so on for each later row that passes `start`.
+    Between {
+        parent: Rc<Node>,
+        start: RowFunction,
+        stop: RowFunction,
+    },
     Select {
         parent: Rc<Node>,
         columns: Vec<SelectColumn>,
@@ -186,6 +193,7 @@ impl Node {
             Node::Source(_) => None,
             Node::Snapshot { parent, held } => held.borrow().is_none().then_some(parent),
             Node::Where { parent, .. }
+            | Node::Between { parent, .. }
             | Node::Join { parent, .. }
             | Node::Combine { parent, .. }
             | Node::Select { parent, .. }
@@ -698,6 +706,18 @@ fn stage_after(
                     Node::Where { test, .. } => {
                         let test = test.clone();
                         Box::new(Filter::new(Box::new(move |row| test.test(row)), next))
+                    }
+                    Node::Between { start, stop, .. } => {
+                        let (start, stop) = (start.clone(), stop.clone());
+                        let mut inside = false;
+                        let test = move |row: Row<'_>| {
+                            if !inside && !start.test(row)? {
+                                return Ok(false);
+                            }
+                            inside = !stop.test(row)?;
+                            Ok(true)
+                        };
+                        Box::new(Filter::new(Box::new(test), next))
                     }
                     Node::Select { columns, .. } => Box::new(Select::new(columns.iter().map(column).collect(), next)),
                     Node::Match { rules, all, .. } => {

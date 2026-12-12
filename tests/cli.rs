@@ -481,9 +481,11 @@ fn truncated_json_fails() {
 }
 
 #[test]
-fn scalar_row_fails() {
-    assert!(failure(&["{ 'a' }"], "{\"a\":1} 5").contains("expected an object or an array"));
-    assert!(failure(&["{ 'a' }"], "[{\"a\":1}, 5]").contains("a row must be an object or an array"));
+fn a_plain_value_is_a_row_of_one_field() {
+    let run = hawk(&["-i", "json", "where |r => true|"], "3 \"x\" [1,2] {\"a\":1} null");
+    assert_eq!(run.stdout, "[3]\n[\"x\"]\n[1,2]\n{\"a\":1}\n[null]\n", "{}", run.stderr);
+    let run = hawk(&["-i", "json", "{ total = sum(1) }"], "3\n4\n");
+    assert_eq!(run.stdout, "{\"total\":7}\n", "{}", run.stderr);
 }
 
 #[test]
@@ -2840,4 +2842,29 @@ fn format_names_columns_in_braces() {
     assert_eq!(run.stdout, "ann has 2 (100%)\n", "{}", run.stderr);
     let run = hawk(&["input:format('{2}-{1}')"], "a b\n");
     assert_eq!(run.stdout, "b-a\n", "{}", run.stderr);
+}
+
+#[test]
+fn between_passes_rows_from_one_condition_to_another() {
+    let input = "a\nSTART\nb\nEND\nc\nSTART x END\nd\nSTART\ne\n";
+    let run = hawk(
+        &["between(|r => matches(r[0], 'START')|, |r => matches(r[0], 'END')|)"],
+        input,
+    );
+    assert_eq!(run.stdout, "START\nb\nEND\nSTART x END\nSTART\ne\n", "{}", run.stderr);
+    let run = hawk(&["input:between('r[1] == 2', 'r[1] == 3') { 1 }"], "1\n2\n3\n4\n");
+    assert_eq!(run.stdout, "2\n3\n", "{}", run.stderr);
+}
+
+#[test]
+fn scan_gives_every_match() {
+    let run = hawk(
+        &["{ n = |scan(t, '[0-9]+')|, p = |scan(t, '([a-z])([0-9])')|, one = |scan(t, '([a-z])[0-9]')|, none = |scan(t, 'z')| }"],
+        "{\"t\":\"a1 b22\"}\n",
+    );
+    assert_eq!(
+        run.stdout, "{\"n\":[\"1\",\"22\"],\"p\":[[\"a\",\"1\"],[\"b\",\"2\"]],\"one\":[\"a\",\"b\"],\"none\":[]}\n",
+        "{}",
+        run.stderr
+    );
 }

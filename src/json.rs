@@ -111,10 +111,8 @@ impl Emit<'_> {
         self.cursor.advance();
         let pushed = match row {
             Value::Array(_) | Value::Object(_) => self.stage.push(&row),
-            other => Err(anyhow::anyhow!(
-                "a row must be an object or an array, got a {}",
-                other.kind()
-            )),
+            // A document that is one plain value, such as `3`, is a row of one field.
+            other => self.stage.push(&vec![other]),
         };
         pushed.map_err(|failure| {
             self.failure = Some(failure);
@@ -129,6 +127,19 @@ impl Emit<'_> {
 struct Rows<'a, 'b> {
     path: &'a [&'a str],
     emit: &'a mut Emit<'b>,
+}
+
+impl Rows<'_, '_> {
+    /// Emits a document that is one plain value, such as `3`, as a row of one field.
+    fn plain<E: de::Error>(self, value: Value<'static>) -> Result<(), E> {
+        match self.path.first() {
+            Some(key) => Err(E::custom(format!(
+                "expected an object with the key \"{key}\", found a {}",
+                value.kind()
+            ))),
+            None => self.emit.row(value),
+        }
+    }
 }
 
 impl<'de> DeserializeSeed<'de> for Rows<'_, '_> {
@@ -167,6 +178,30 @@ impl<'de> Visitor<'de> for Rows<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<(), E> {
+        self.plain(Value::deserialize(de::value::BoolDeserializer::new(value))?)
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<(), E> {
+        self.plain(Value::deserialize(de::value::I64Deserializer::new(value))?)
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<(), E> {
+        self.plain(Value::deserialize(de::value::U64Deserializer::new(value))?)
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<(), E> {
+        self.plain(Value::deserialize(de::value::F64Deserializer::new(value))?)
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+        self.plain(Value::deserialize(de::value::StrDeserializer::new(value))?)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        self.plain(Value::deserialize(de::value::UnitDeserializer::new())?)
     }
 
     /// An array whose first item is an object or an array is an array of rows. Any other

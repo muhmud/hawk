@@ -184,6 +184,11 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     )?;
     let stream = input.clone();
     env.set(
+        "between",
+        lua.create_function(move |lua, (start, stop): (Value, Value)| stream.between(lua, start, stop))?,
+    )?;
+    let stream = input.clone();
+    env.set(
         "expect",
         lua.create_function(move |_, names: Table| stream.expect(names))?,
     )?;

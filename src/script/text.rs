@@ -99,6 +99,37 @@ pub fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
     )?;
     let known = patterns.clone();
     env.set(
+        "scan",
+        lua.create_function(move |lua, (value, pattern): (Value, String)| {
+            let found = lua.create_table()?;
+            found.set_metatable(Some(super::row::array_meta(lua)?))?;
+            let Some(text) = text(lua, value)? else {
+                return Ok(found);
+            };
+            let regex = known.get(&pattern)?;
+            for matched in regex.captures_iter(&text) {
+                let group = |group: usize| match matched.get(group) {
+                    Some(group) => Ok(Value::String(lua.create_string(group.as_str())?)),
+                    None => Ok::<_, mlua::Error>(Value::NULL),
+                };
+                found.raw_push(match matched.len() {
+                    1 => group(0)?,
+                    2 => group(1)?,
+                    groups => {
+                        let parts = lua.create_table()?;
+                        parts.set_metatable(Some(super::row::array_meta(lua)?))?;
+                        for index in 1..groups {
+                            parts.raw_push(group(index)?)?;
+                        }
+                        Value::Table(parts)
+                    }
+                })?;
+            }
+            Ok(found)
+        })?,
+    )?;
+    let known = patterns.clone();
+    env.set(
         "replace",
         lua.create_function(
             move |lua, (value, pattern, with): (Value, String, String)| match text(lua, value)? {

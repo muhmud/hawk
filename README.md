@@ -286,6 +286,8 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
   many rows chosen at random, and `sample(0.1)` each row with that probability. A
   second argument is a seed, which gives the same rows each run.
 - Text is matched with regular expressions: `matches(text, pattern)`,
+  `scan(text, pattern)`, which gives every find as an array (of its group, or an
+  array of its groups, if the pattern has any),
   `capture(text, pattern)`, which gives the groups of the first find,
   `replace(text, pattern, with)`, where `$1` is the first group, and
   `split(text, pattern)`. `like(text, "a%_")` takes a SQL `LIKE` pattern.
@@ -460,6 +462,10 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
   to pass rows on under a function condition.
 - `match_all` is `match`, except that a row goes to every rule it passes, so it may be
   written more than once. Its last table still takes only the rows no rule took.
+- `between(|status == "open"|, |status == "closed"|)` passes the rows from one that
+  meets the first condition to the next that meets the second, both included, and
+  does so again from each later row that meets the first. A row that meets both is
+  passed alone. It is awk's `/start/,/stop/`.
 - `stop "id == 'END'"` drops the rest of an input from the first row that passes the
   condition, including that row. Rows are passed on again from the next input. Other
   streams on the same source are not affected.
@@ -582,7 +588,8 @@ passed through to CSV is written back unchanged.
 **JSON.** Output is one row to a line. `--pretty` indents each row over several
 lines, which is the default when `-o json` writes to a terminal, and `--compact`
 keeps one line there. An input holds any number of documents, each on one line or spanning many.
-A document is a row. A document that is an array of objects or arrays is read one
+A document is a row, and one that is a plain value such as `3` or `"x"` is a row of
+one field. A document that is an array of objects or arrays is read one
 element at a time, each a row. Rows nested deeper are named with
 `source("data.json", { rows = "data.orders" })`. If no document of a file has anything
 at that path, it is an error. Output is one row per line.

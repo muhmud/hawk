@@ -301,7 +301,7 @@ impl Session {
             Output::File(path) => Format::of_path(path),
         };
         format.or_else(implied).unwrap_or_else(|| match source(node).format() {
-            Format::Sqlite => Format::Csv,
+            Format::Sqlite | Format::Table | Format::Box => Format::Csv,
             format => format,
         })
     }

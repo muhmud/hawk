@@ -1,10 +1,13 @@
 use std::cell::{Cell, RefCell};
-use std::io::Read;
+use std::io::{self, IsTerminal, Read};
 use std::path::Path;
 
 use anyhow::{bail, Result};
 
+use terminal_size::{terminal_size, Width};
+
 use crate::csv;
+use crate::grid::{Grid, Style};
 use crate::io::{Input, Output};
 use crate::json::{self, JsonSink};
 use crate::listen;
@@ -21,6 +24,10 @@ pub enum Format {
     Text,
     /// A SQLite database file, which is only read.
     Sqlite,
+    /// A table drawn with `+`, `-` and `|` for a person to read, which is only written.
+    Table,
+    /// A table drawn with box-drawing characters, which is only written.
+    Box,
 }
 
 impl Format {
@@ -31,6 +38,8 @@ impl Format {
             "json" => Some(Format::Json),
             "text" => Some(Format::Text),
             "sqlite" => Some(Format::Sqlite),
+            "table" => Some(Format::Table),
+            "box" => Some(Format::Box),
             _ => None,
         }
     }
@@ -51,7 +60,15 @@ impl Format {
     /// only written with one if so.
     pub fn sink(self, output: &Output, header: bool) -> Result<Box<dyn Stage>> {
         let writer = output.create()?;
+        // A table is only fitted to a terminal, so that one written to a file or a pipe
+        // keeps every column whole.
+        let limit = || match output {
+            Output::Stdout if io::stdout().is_terminal() => terminal_size().map(|(Width(width), _)| width as usize),
+            _ => None,
+        };
         Ok(match self {
+            Format::Table => Box::new(Grid::new(writer, Style::ASCII, limit())),
+            Format::Box => Box::new(Grid::new(writer, Style::BOX, limit())),
             Format::Csv => Box::new(csv::sink(writer)),
             Format::Json => Box::new(JsonSink::new(writer)),
             Format::Text => Box::new(text::sink(writer, header)),
@@ -178,6 +195,7 @@ impl Source {
             bail!("source: \"connections\" applies to an input that listens, e.g. tcp://:9000");
         }
         match format {
+            Format::Table | Format::Box => bail!("a drawn table cannot be read; it is an output format"),
             Format::Sqlite => sqlite::read(self, cursor, stage),
             Format::Csv => csv::read(self, cursor, stage),
             Format::Json => json::read(self, cursor, stage),

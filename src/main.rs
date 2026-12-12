@@ -1,5 +1,6 @@
 mod csv;
 mod format;
+mod grid;
 mod group;
 mod io;
 mod json;

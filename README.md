@@ -289,6 +289,30 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   - Rows are written as they arrive. The input ends at Ctrl-C, or once
     `--connections N` (`connections = N`) connections have closed. Steps that need
     every row, such as `sort` and aggregates, give their result then.
+- `-o table` draws the result as a table to read, and `-o box` does so with
+  box-drawing characters. Both are also formats for `write()`:
+
+  ```
+  +----+----------+--------+        ╭────┬──────────┬────────╮
+  | id | customer | amount |        │ id │ customer │ amount │
+  +----+----------+--------+        ├────┼──────────┼────────┤
+  |  1 | ann      |   12.5 |        │  1 │ ann      │   12.5 │
+  |  2 | bob      |        |        │  2 │ bob      │        │
+  +----+----------+--------+        ╰────┴──────────┴────────╯
+  ```
+
+  - A column of numbers is set to the right. A missing value is an empty cell.
+  - Widths count what the terminal shows, so `日本語` takes six columns.
+  - A cell is one line. A line break, a tab or any other control character in a value
+    is written as an escape such as `\n`, so a value cannot break the table or send
+    codes to the terminal.
+  - On a terminal, a table too wide for it has its widest columns cut short with
+    `...`, to no less than ten characters, and then columns dropped from the right,
+    with a `...` column in their place. A table written to a file or a pipe is never
+    cut.
+  - JSON rows with different keys give a column for every key seen.
+  - Every row is held until the input ends, as the widths depend on all of them. With
+    an input that listens, a table is drawn for each second's rows, or each thousand.
 - `sort { "customer", desc "total" }` orders rows by the listed columns, where `desc`
   means from high to low. A column may also be a position or a function of the row.
   Numbers are ordered by value and text by its bytes, a missing value comes last in

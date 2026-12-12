@@ -1997,3 +1997,51 @@ fn csv_arrives_over_a_unix_socket_with_a_header_from_each_connection() {
         "{error}"
     );
 }
+
+#[test]
+fn a_table_is_drawn_for_a_person_to_read() {
+    let wide = "id,customer,amount,note\n1,ann,12.5,\"one\ntwo\"\n2,日本語,,\u{1b}[31mred\n30,bob,7,\n";
+    let run = hawk(&["-i", "csv", "-o", "table", "where 'id'"], wide);
+    assert_eq!(
+        run.stdout,
+        "+----+----------+--------+---------------+\n\
+         | id | customer | amount | note          |\n\
+         +----+----------+--------+---------------+\n\
+         |  1 | ann      |   12.5 | one\\ntwo      |\n\
+         |  2 | 日本語   |        | \\u{1b}[31mred |\n\
+         | 30 | bob      |      7 |               |\n\
+         +----+----------+--------+---------------+\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(
+        &["-o", "box", "where 'a'"],
+        "{\"a\":1,\"b\":[1,2]}\n{\"c\":\"x\",\"a\":22}\n",
+    );
+    assert_eq!(
+        run.stdout,
+        "╭────┬───────┬───╮\n│  a │ b     │ c │\n├────┼───────┼───┤\n│  1 │ [1,2] │   │\n│ 22 │       │ x │\n╰────┴───────┴───╯\n",
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_table_copes_with_no_rows_and_no_names() {
+    let run = hawk(&["-i", "csv", "-o", "table", "where 'id > 9'"], "id,name\n1,a\n");
+    assert_eq!(
+        run.stdout, "+----+------+\n| id | name |\n+----+------+\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["-o", "table", "where 'true'"], "a b c\nd e\n");
+    assert_eq!(
+        run.stdout, "+---+---+---+\n| a | b | c |\n| d | e |   |\n+---+---+---+\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["-i", "json", "-o", "table", "where 'a'"], "");
+    assert_eq!(run.stdout, "", "{}", run.stderr);
+    let error = failure(&["-i", "table", "{ 1 }"], "a\n");
+    assert!(error.contains("a drawn table cannot be read"), "{error}");
+}

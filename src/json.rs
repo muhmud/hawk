@@ -18,7 +18,7 @@ use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqA
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde::Deserialize;
 
-use crate::format::{Cursor, Source};
+use crate::format::{self, Cursor, Source};
 use crate::listen;
 use crate::record::{Layout, Record};
 use crate::scalar::Scalar;
@@ -324,14 +324,17 @@ pub struct JsonSink {
     names: Option<Vec<String>>,
     /// Whether a row is indented over several lines.
     pretty: bool,
+    /// Whether values are coloured for a terminal; see `paint()`.
+    colour: bool,
 }
 
 impl JsonSink {
-    pub fn new(writer: Box<dyn Write>, pretty: bool) -> Self {
+    pub fn new(writer: Box<dyn Write>, pretty: bool, colour: bool) -> Self {
         JsonSink {
             writer: BufWriter::new(writer),
             names: None,
             pretty,
+            colour,
         }
     }
 }
@@ -349,9 +352,26 @@ impl Stage for JsonSink {
             names: self.names.as_deref(),
             record,
         };
-        match self.pretty {
-            true => serde_json::to_writer_pretty(&mut self.writer, &row)?,
-            false => serde_json::to_writer(&mut self.writer, &row)?,
+        match (self.colour, format::sort_keys(), self.pretty) {
+            (true, sort, pretty) => {
+                let mut value = row.value();
+                if sort {
+                    sort_keys(&mut value);
+                }
+                let mut text = String::new();
+                paint(&value, pretty.then_some(0), &mut text);
+                self.writer.write_all(text.as_bytes())?;
+            }
+            (false, true, pretty) => {
+                let mut value = row.value();
+                sort_keys(&mut value);
+                match pretty {
+                    true => serde_json::to_writer_pretty(&mut self.writer, &value)?,
+                    false => serde_json::to_writer(&mut self.writer, &value)?,
+                }
+            }
+            (false, false, true) => serde_json::to_writer_pretty(&mut self.writer, &row)?,
+            (false, false, false) => serde_json::to_writer(&mut self.writer, &row)?,
         }
         self.writer.write_all(b"\n")?;
         if listen::live() {
@@ -371,6 +391,80 @@ impl Stage for JsonSink {
     }
 }
 
+/// Puts the keys of every object inside `value` in order.
+pub fn sort_keys(value: &mut Value<'static>) {
+    match value {
+        Value::Object(fields) => {
+            let fields = fields.to_mut();
+            fields.sort_by(|(a, _), (b, _)| a.cmp(b));
+            fields.iter_mut().for_each(|(_, value)| sort_keys(value));
+        }
+        Value::Array(items) => items.to_mut().iter_mut().for_each(sort_keys),
+        _ => {}
+    }
+}
+
+/// The terminal codes that colour JSON: keys, text, numbers, true and false, and null.
+const KEY: &str = "\x1b[1;34m";
+const TEXT: &str = "\x1b[32m";
+const NUMBER: &str = "\x1b[36m";
+const BOOL: &str = "\x1b[33m";
+const NULL: &str = "\x1b[90m";
+const RESET: &str = "\x1b[0m";
+
+/// Adds the JSON text of `value` to `text`, coloured for a terminal. With `depth`, it
+/// is indented as `serde_json` indents, starting that many levels in, and without it
+/// is on one line.
+fn paint(value: &Value<'_>, depth: Option<usize>, text: &mut String) {
+    let coloured = |colour: &str, value: &Value<'_>, text: &mut String| {
+        text.push_str(colour);
+        text.push_str(&self::text(value));
+        text.push_str(RESET);
+    };
+    let line = |depth: Option<usize>, text: &mut String| {
+        if let Some(depth) = depth {
+            text.push('\n');
+            text.push_str(&"  ".repeat(depth));
+        }
+    };
+    let inner = depth.map(|depth| depth + 1);
+    match value {
+        Value::Text(_) => paint(&value.borrowed().infer(), depth, text),
+        Value::Null => coloured(NULL, value, text),
+        Value::Bool(_) => coloured(BOOL, value, text),
+        Value::Int(_) | Value::Float(_) | Value::Scalar(Scalar::Int128(_)) => coloured(NUMBER, value, text),
+        Value::Str(_) | Value::Scalar(_) => coloured(TEXT, value, text),
+        Value::Array(items) if items.is_empty() => text.push_str("[]"),
+        Value::Object(fields) if fields.is_empty() => text.push_str("{}"),
+        Value::Array(items) => {
+            text.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    text.push(',');
+                }
+                line(inner, text);
+                paint(item, inner, text);
+            }
+            line(depth, text);
+            text.push(']');
+        }
+        Value::Object(fields) => {
+            text.push('{');
+            for (index, (name, field)) in fields.iter().enumerate() {
+                if index > 0 {
+                    text.push(',');
+                }
+                line(inner, text);
+                coloured(KEY, &Value::Str(Cow::Borrowed(name)), text);
+                text.push_str(if depth.is_some() { ": " } else { ":" });
+                paint(field, inner, text);
+            }
+            line(depth, text);
+            text.push('}');
+        }
+    }
+}
+
 /// A row as `JsonSink` and `YamlSink` write it: an object if the layout or the record names the
 /// fields, and otherwise an array.
 pub struct Line<'a> {
@@ -379,6 +473,28 @@ pub struct Line<'a> {
 }
 
 impl Line<'_> {
+    /// The row as one value that borrows nothing.
+    pub fn value(&self) -> Value<'static> {
+        let record = self.record;
+        let values = (0..record.len()).map(|position| record.get(position).owned());
+        match self.names {
+            Some(names) => Value::Object(Cow::Owned(
+                names
+                    .iter()
+                    .enumerate()
+                    .map(|(position, name)| (name.clone(), record.get(position).owned()))
+                    .collect(),
+            )),
+            None if record.named() => Value::Object(Cow::Owned(
+                (0..record.len())
+                    .map(|position| record.name(position).unwrap_or_default().to_string())
+                    .zip(values)
+                    .collect(),
+            )),
+            None => Value::Array(Cow::Owned(values.collect())),
+        }
+    }
+
     /// The key of each column of `layout`, if it names any. An unnamed column is given
     /// its 1-based position as its key.
     pub fn names(layout: &Layout) -> Option<Vec<String>> {

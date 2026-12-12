@@ -122,7 +122,14 @@ impl Stage for YamlSink {
             names: self.names.as_deref(),
             record,
         };
-        let item = serde_saphyr::to_string(&[row])?;
+        let item = match crate::format::sort_keys() {
+            true => {
+                let mut value = row.value();
+                crate::json::sort_keys(&mut value);
+                serde_saphyr::to_string(&[value])?
+            }
+            false => serde_saphyr::to_string(&[row])?,
+        };
         self.writer.write_all(item.as_bytes())?;
         self.written = true;
         if listen::live() {

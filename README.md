@@ -585,7 +585,13 @@ everywhere, as they are an identifier more often than a quantity; `cast` makes a
 number of one. A field that is only
 passed through to CSV is written back unchanged.
 
-**JSON.** Output is one row to a line. `--pretty` indents each row over several
+**Exit status.** `-e` makes the exit status 1 when no row is written to standard
+output, or the last one is a single value that is null or false, for use in a shell
+test: `if hawk -e 'where |status == "failed"|' jobs.json >/dev/null; then ...`.
+
+**JSON.** `-S` writes the keys of every object in order, in YAML too, so that two
+outputs can be compared. `--color` is `auto`, `always` or `never`; `auto` colours JSON
+on a terminal unless `NO_COLOR` is set. Output is one row to a line. `--pretty` indents each row over several
 lines, which is the default when `-o json` writes to a terminal, and `--compact`
 keeps one line there. An input holds any number of documents, each on one line or spanning many.
 A document is a row, and one that is a plain value such as `3` or `"x"` is a row of

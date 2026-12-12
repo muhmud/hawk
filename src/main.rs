@@ -107,6 +107,20 @@ struct Args {
     #[arg(long)]
     compact: bool,
 
+    /// Write the keys of objects in order, in JSON and YAML output
+    #[arg(short = 'S', long = "sort-keys")]
+    sort_keys: bool,
+
+    /// Colour JSON output (default: auto, which colours on a terminal unless
+    /// NO_COLOR is set)
+    #[arg(long = "color", alias = "colour", value_name = "WHEN", default_value = "auto", value_parser = ["auto", "always", "never"])]
+    color: String,
+
+    /// Exit with status 1 if no row is written to standard output, or the last one is
+    /// a single value that is null or false
+    #[arg(short = 'e', long = "exit-status")]
+    exit_status: bool,
+
     /// How a table is drawn
     #[arg(long = "table-style", value_name = "STYLE", default_value = "box", value_parser = PossibleValuesParser::new(grid::STYLE_NAMES))]
     table_style: String,
@@ -147,12 +161,15 @@ fn variable(text: &str) -> Result<(String, String), String> {
 }
 
 fn main() -> ExitCode {
-    let result = run(Args::parse());
+    let args = Args::parse();
+    let exit_status = args.exit_status;
+    let result = run(args);
     // The program called `exit()`. An error it raised to stop the run is not reported.
     if let Some(status) = io::exit_status() {
         return ExitCode::from(status as u8);
     }
     match result {
+        Ok(()) if exit_status && !io::gave_a_result() => ExitCode::FAILURE,
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if is_broken_pipe(&error) => ExitCode::SUCCESS,
         Err(error) => {
@@ -170,7 +187,16 @@ fn run(args: Args) -> Result<()> {
         (_, true) => Some(false),
         _ => None,
     };
-    format::choose(args.output_separator.as_deref().map(unescaped), pretty);
+    format::choose(format::Chosen {
+        separator: args.output_separator.as_deref().map(unescaped),
+        pretty,
+        sort_keys: args.sort_keys,
+        colour: match args.color.as_str() {
+            "always" => Some(true),
+            "never" => Some(false),
+            _ => None,
+        },
+    });
     let mut files = args.args.into_iter();
     let program = match &args.file {
         Some(path) => {

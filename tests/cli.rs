@@ -2868,3 +2868,45 @@ fn scan_gives_every_match() {
         run.stderr
     );
 }
+
+#[test]
+fn keys_are_sorted_when_asked() {
+    let input = "{\"b\":{\"z\":1,\"a\":[{\"y\":1,\"x\":2}]},\"a\":1}\n";
+    let run = hawk(&["-S", "where 'a'"], input);
+    assert_eq!(
+        run.stdout, "{\"a\":1,\"b\":{\"a\":[{\"x\":2,\"y\":1}],\"z\":1}}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["-S", "-o", "yaml", "{ 'b.z', 'a' }"], input);
+    assert_eq!(run.stdout, "- a: 1\n  z: 1\n", "{}", run.stderr);
+}
+
+#[test]
+fn json_is_coloured_when_asked() {
+    let input = "{\"a\":\"x\",\"n\":[1,null,true],\"e\":{}}\n";
+    let run = hawk(&["--color", "always", "where 'a'"], input);
+    assert_eq!(
+        run.stdout,
+        "{\u{1b}[1;34m\"a\"\u{1b}[0m:\u{1b}[32m\"x\"\u{1b}[0m,\u{1b}[1;34m\"n\"\u{1b}[0m:[\u{1b}[36m1\u{1b}[0m,\u{1b}[90mnull\u{1b}[0m,\u{1b}[33mtrue\u{1b}[0m],\u{1b}[1;34m\"e\"\u{1b}[0m:{}}\n",
+        "{}", run.stderr
+    );
+    let run = hawk(&["--color", "always", "--pretty", "{ 'a' }"], input);
+    assert_eq!(
+        run.stdout, "{\n  \u{1b}[1;34m\"a\"\u{1b}[0m: \u{1b}[32m\"x\"\u{1b}[0m\n}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["where 'a'"], input);
+    assert_eq!(run.stdout, input, "{}", run.stderr);
+}
+
+#[test]
+fn exit_status_tells_whether_there_was_a_result() {
+    let input = "{\"a\":1,\"b\":null}\n";
+    assert_eq!(hawk(&["-e", "where |a == 1|"], input).code, Some(0));
+    assert_eq!(hawk(&["-e", "where |a == 2|"], input).code, Some(1));
+    assert_eq!(hawk(&["-e", "{ 'b' }"], input).code, Some(1));
+    assert_eq!(hawk(&["-e", "{ x = |a == 2| }"], input).code, Some(1));
+    assert_eq!(hawk(&["where |a == 2|"], input).code, Some(0));
+}

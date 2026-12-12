@@ -35,18 +35,35 @@ pub struct Look {
     pub resumed: bool,
 }
 
-/// The choices of `-O`, `--pretty` and `--compact`, for outputs that do not make them.
-static CHOSEN: OnceLock<(Option<String>, Option<bool>)> = OnceLock::new();
+/// What the command line says about every output.
+#[derive(Default)]
+pub struct Chosen {
+    /// `-O`: what goes between the fields of text, for outputs that do not say.
+    pub separator: Option<String>,
+    /// `--pretty` or `--compact`: whether JSON is indented, for outputs that do not say.
+    pub pretty: Option<bool>,
+    /// `--sort-keys`: whether the keys of objects are written in order, in JSON and YAML.
+    pub sort_keys: bool,
+    /// `--color`: whether JSON on standard output is coloured. When `None`, it is if
+    /// standard output is a terminal and `NO_COLOR` is not set.
+    pub colour: Option<bool>,
+}
 
-/// Sets the separator of text output and whether JSON is indented, for outputs that
-/// do not choose. It has an effect once.
-pub fn choose(separator: Option<String>, pretty: Option<bool>) {
-    let _ = CHOSEN.set((separator, pretty));
+static CHOSEN: OnceLock<Chosen> = OnceLock::new();
+
+/// Sets what the command line says about every output. It has an effect once.
+pub fn choose(chosen: Chosen) {
+    let _ = CHOSEN.set(chosen);
 }
 
 /// The separator given to `choose()`.
 pub fn chosen_separator() -> Option<String> {
-    CHOSEN.get().and_then(|(separator, _)| separator.clone())
+    CHOSEN.get().and_then(|chosen| chosen.separator.clone())
+}
+
+/// Whether the keys of objects are written in order.
+pub fn sort_keys() -> bool {
+    CHOSEN.get().is_some_and(|chosen| chosen.sort_keys)
 }
 
 /// A data format that hawk reads and writes.
@@ -112,9 +129,13 @@ impl Format {
             Format::Csv => Box::new(csv::sink(writer, b',', !look.resumed)),
             Format::Tsv => Box::new(csv::sink(writer, b'\t', !look.resumed)),
             Format::Json => {
-                let chosen = CHOSEN.get().and_then(|(_, pretty)| *pretty);
+                let chosen = CHOSEN.get();
                 let on_screen = matches!(output, Output::Stdout) && on_terminal();
-                Box::new(JsonSink::new(writer, look.pretty.or(chosen).unwrap_or(on_screen)))
+                let pretty = look.pretty.or(chosen.and_then(|chosen| chosen.pretty));
+                let plain = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+                let colour = matches!(output, Output::Stdout)
+                    && chosen.and_then(|chosen| chosen.colour).unwrap_or(on_screen && !plain);
+                Box::new(JsonSink::new(writer, pretty.unwrap_or(on_screen), colour))
             }
             Format::Yaml => Box::new(YamlSink::new(writer)),
             Format::Text => Box::new(text::sink(

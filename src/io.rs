@@ -10,6 +10,7 @@ use serde::de::IgnoredAny;
 use crate::listen::Address;
 use crate::record::{Layout, Record};
 use crate::stage::Stage;
+use crate::value::Value;
 
 #[derive(Clone, Debug)]
 pub enum Input {
@@ -258,6 +259,9 @@ impl<R: Read> Read for Lossy<R> {
 }
 
 thread_local! {
+    /// Whether the last row written to standard output was more than a lone null or
+    /// false, if any row was written; see `gave_a_result()`.
+    static RESULT: Cell<Option<bool>> = const { Cell::new(None) };
     /// What `print()` was given and no `Echo` has written yet.
     static PRINTED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// How many `Echo` stages exist.
@@ -287,6 +291,12 @@ pub fn exit(status: i32) {
 
 pub fn exit_status() -> Option<i32> {
     EXIT.get()
+}
+
+/// Whether the run wrote a row to standard output, and its last one was not a single
+/// value that is null or false. `--exit-status` turns this into the exit status.
+pub fn gave_a_result() -> bool {
+    RESULT.get() == Some(true)
 }
 
 /// The sink of standard output, with what `print()` was given written between its
@@ -329,6 +339,8 @@ impl Stage for Echo {
 
     fn push(&mut self, record: &dyn Record) -> Result<()> {
         self.printed()?;
+        let empty = record.len() == 1 && matches!(record.get(0).infer(), Value::Null | Value::Bool(false));
+        RESULT.set(Some(!empty));
         self.sink.push(record)
     }
 

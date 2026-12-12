@@ -164,9 +164,13 @@ impl RowFunction {
     /// Calls the function as an `update`, with a table that is a copy of the row. The
     /// table is passed on as the row once the function has changed it, unless the
     /// function returns another table to pass on, or false to drop the row. Fields keep
-    /// the order they had in the row, at every depth; see `arrange()`. A field
-    /// of the row that the copy has no entry for is passed on as null, e.g. one that was
-    /// null in the row or that the function set to `nil`.
+    /// the order they had in the row, at every depth; see `arrange()`.
+    ///
+    /// A null field of the row has no entry in the copy, and is passed on as null. A
+    /// field that held a value and has no entry afterwards was set to `nil` by the
+    /// function. It is removed from a row that names its own fields, such as one read
+    /// from JSON. Where the layout names the columns, as for CSV, every row has every
+    /// column, and the field is passed on as null.
     pub fn update(&self, row: Row<'_>, emitted: &mut Vec<Value<'static>>) -> Result<Acted> {
         let fields = row.fields();
         let order: Vec<String> = match &fields {
@@ -177,13 +181,25 @@ impl RowFunction {
             Value::Array(items) => items.len(),
             _ => 0,
         };
+        let nulls: Vec<String> = match &fields {
+            Value::Object(_) if !row.layout.names_in_records() => order.clone(),
+            Value::Object(fields) => fields
+                .iter()
+                .filter(|(_, value)| matches!(value.borrowed().infer(), Value::Null))
+                .map(|(name, _)| name.clone())
+                .collect(),
+            _ => Vec::new(),
+        };
         let mlua::Value::Table(copy) = row_to_lua(&self.lua, fields.clone())? else {
             bail!("update: the row is not an object or an array");
         };
         let (state, emit) = self.extras();
+        UPDATING.set(Some((copy.to_pointer() as usize, nulls)));
         let result = self
             .slot
-            .with(row, || self.function.call::<mlua::Value>((&copy, state, emit)))?;
+            .with(row, || self.function.call::<mlua::Value>((&copy, state, emit)));
+        let (_, nulls) = UPDATING.take().expect("set before the call");
+        let result = result?;
         self.take_emitted(emitted);
         let table = match result {
             mlua::Value::Nil => copy.clone(),
@@ -197,7 +213,7 @@ impl RowFunction {
         let kept = table == copy;
         let mut updated = from_table(table, 0)?;
         if kept {
-            updated = restored(updated, &order, width);
+            updated = restored(updated, &order, &nulls, width);
         }
         arrange(&mut updated, &fields);
         Ok(Acted::Row(updated))
@@ -280,6 +296,42 @@ impl UserData for RowHandle {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::Index, |lua, this, key: mlua::Value| this.0.field(lua, &key));
         methods.add_meta_method(MetaMethod::Len, |_, this, ()| this.0.read(|row| row.record.len()));
+    }
+}
+
+thread_local! {
+    /// The table that the `update` now running was given, as a pointer, and the fields
+    /// of its row that are null and so have no entry in it. `has()` reads this.
+    static UPDATING: RefCell<Option<(usize, Vec<String>)>> = const { RefCell::new(None) };
+}
+
+/// `has(row, key)`: whether a row or a table has the field `key`, even if it holds a
+/// null. For the table an `update` was given, a field that is null in the row counts.
+pub(super) fn has(row: mlua::Value, key: mlua::Value) -> mlua::Result<bool> {
+    match row {
+        mlua::Value::UserData(data) => {
+            let handle = data.borrow::<RowHandle>()?;
+            handle.0.read(|row| match &key {
+                mlua::Value::String(name) => name.to_str().is_ok_and(|name| row.has(&name)),
+                mlua::Value::Integer(position) => *position >= 1 && *position as usize <= row.record.len(),
+                _ => false,
+            })
+        }
+        mlua::Value::Table(table) => {
+            if !table.raw_get::<mlua::Value>(&key)?.is_nil() {
+                return Ok(true);
+            }
+            let mlua::Value::String(name) = key else {
+                return Ok(false);
+            };
+            let name = name.to_str()?;
+            Ok(UPDATING.with_borrow(|updating| {
+                updating.as_ref().is_some_and(|(copy, nulls)| {
+                    *copy == table.to_pointer() as usize && nulls.iter().any(|null| **null == *name)
+                })
+            }))
+        }
+        _ => Ok(false),
     }
 }
 
@@ -372,14 +424,15 @@ fn arrange(updated: &mut Value<'static>, original: &Value<'_>) {
     }
 }
 
-/// Gives `updated`, the copy of a row that an `update` changed, the fields that Lua
-/// dropped from it because they were `nil`. `names` are the fields of a row that was an
-/// object, and `width` is the length of one that was an array.
-fn restored(updated: Value<'static>, names: &[String], width: usize) -> Value<'static> {
+/// Gives `updated`, the copy of a row that an `update` changed, the fields that it
+/// has no entry for because they were null in the row. `names` are the fields of a row
+/// that was an object, of which `nulls` were null, and `width` is the length of one
+/// that was an array.
+fn restored(updated: Value<'static>, names: &[String], nulls: &[String], width: usize) -> Value<'static> {
     match updated {
         Value::Object(fields) if !names.is_empty() => {
             let mut fields = fields.into_owned();
-            for name in names {
+            for name in nulls {
                 if !fields.iter().any(|(known, _)| known == name) {
                     fields.push((name.clone(), Value::Null));
                 }

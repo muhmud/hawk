@@ -496,7 +496,9 @@ where "r[0]:find('error')"
 
 **CSV.** The first row is a header unless `-H` or `header = false` says otherwise. An
 empty field reads as `nil`. Numbers are recognised when a program reads a
-field, and when a field is written as JSON, so `007` becomes `7`. A field that is only
+field, and when a field is written as JSON, so `7.0` becomes `7`. Digits padded with zeros, such as `007` or `-01`, are text
+everywhere, as they are an identifier more often than a quantity; `cast` makes a
+number of one. A field that is only
 passed through to CSV is written back unchanged.
 
 **JSON.** An input holds any number of documents, each on one line or spanning many.
@@ -526,8 +528,10 @@ select { id = "id", size = |r| { w = r.width, h = r.height } }
   `r.tags[2] == null`. Arrays, empty arrays and nulls inside them are written back as
   they were read. `array()` makes a new empty array, and `array { 1, 2 }` marks a table
   as one; a plain `{}` is written as an object.
-- Inside `update`, setting a field of a nested object to `nil` removes it. Setting a
-  field of the row itself to `nil` writes a null.
+- Inside `update`, setting a field to `nil` removes it, and setting it to `null`
+  writes a null. A row read from CSV or text keeps all its columns, so there `nil`
+  leaves the field empty. `has(r, "note")` says whether a row or a table has a field,
+  even one that holds a null.
 - `write("orders.json")` on a stream that reads `orders.json` changes the file in
   place. The rows go to a temporary file beside it, which takes its place when the
   run ends. If the run fails, the file is left as it was.
@@ -540,6 +544,9 @@ select { id = "id", size = |r| { w = r.width, h = r.height } }
 
 A field that a row lacks is `nil`, and so is an empty CSV field. In hawk, indexing
 `nil` gives `nil`, and `<`, `<=`, `>` and `>=` with `nil` are false. So
+Ordering text against a number with `<`, `<=`, `>` or `>=` is false, so
+`where "qty > 1"` skips a row whose `qty` is `n/a`.
+
 `where "customer.country == 'UK'"` and `where "qty > 1"` skip rows without those
 fields. A misspelt name behaves the same way and is not reported. Arithmetic on `nil`
 is still an error.

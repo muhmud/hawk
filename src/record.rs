@@ -210,6 +210,14 @@ impl<'a> Row<'a> {
         field.unwrap_or(Value::Null)
     }
 
+    /// Whether the row has a field called `name`, which may hold a null.
+    pub fn has(&self, name: &str) -> bool {
+        match self.layout.names_in_records() {
+            true => self.record.field(name).is_some(),
+            false => self.layout.position(name).is_some(),
+        }
+    }
+
     pub fn at(&self, position: usize) -> Value<'a> {
         self.record.get(position)
     }

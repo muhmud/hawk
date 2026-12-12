@@ -111,8 +111,29 @@ fn select_keeps_the_order_written() {
 
 #[test]
 fn passed_through_fields_are_written_unchanged() {
-    let run = hawk(&["-i", "csv", r#"where "code == 7""#], "code,price\n007,1.50\n8,2\n");
+    let run = hawk(&["-i", "csv", r#"where "price < 2""#], "code,price\n007,1.50\n8,2\n");
     assert_eq!(run.stdout, "code,price\n007,1.50\n");
+}
+
+#[test]
+fn zero_padded_digits_are_text() {
+    let run = hawk(
+        &["-i", "csv", "-o", "json", "where(|r| r.code == '007' or r.code == 8)"],
+        "code,n\n007,-01\n8,0.5\n7,0\n",
+    );
+    assert_eq!(
+        run.stdout, "{\"code\":\"007\",\"n\":\"-01\"}\n{\"code\":8,\"n\":0.5}\n",
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn text_ordered_against_a_number_is_false() {
+    let run = hawk(&["where 'r[2] > 5'"], "a 10\nb n/a\nc 7\n");
+    assert_eq!(run.stdout, "a 10\nc 7\n", "{}", run.stderr);
+    let run = hawk(&["where(|r| r[2] <= 5 or 5 <= r[2])"], "a 10\nb n/a\n");
+    assert_eq!(run.stdout, "a 10\n", "{}", run.stderr);
 }
 
 #[test]
@@ -945,7 +966,7 @@ fn other_columns_of_an_aggregating_select_are_the_groups() {
 #[test]
 fn groups_are_told_apart_by_value() {
     let run = hawk(&["-i", "csv", "{ 'code', n = count() }"], "code\n7\n007\n7.0\nx\n");
-    assert_eq!(run.stdout, "code,n\n7,3\nx,1\n");
+    assert_eq!(run.stdout, "code,n\n7,2\n007,1\nx,1\n");
 }
 
 #[test]
@@ -1238,8 +1259,20 @@ fn update_keeps_fields_that_are_null() {
         "id,a\n1,\n2,7\n",
     );
     assert_eq!(run.stdout, "id,a,seen\n1,,true\n2,7,true\n", "{}", run.stderr);
-    let run = hawk(&["update(function(r) r.b = nil end)"], "{\"a\":null,\"b\":2}\n");
-    assert_eq!(run.stdout, "{\"a\":null,\"b\":null}\n", "{}", run.stderr);
+    let program = "update(function(r) r.b = nil; r.c = null; r.had = has(r, 'a'); r.lacks = has(r, 'z') end)";
+    let run = hawk(&[program], "{\"a\":null,\"b\":2,\"c\":3}\n");
+    assert_eq!(
+        run.stdout, "{\"a\":null,\"c\":null,\"had\":true,\"lacks\":false}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(
+        &["-o", "json", "{ a = |r| has(r, 'a'), z = |r| has(r, 'z') }"],
+        "{\"a\":null}\n",
+    );
+    assert_eq!(run.stdout, "{\"a\":true,\"z\":false}\n", "{}", run.stderr);
+    let run = hawk(&["-i", "csv", "update(function(r) r.a = nil end)"], "id,a\n1,5\n");
+    assert_eq!(run.stdout, "id,a\n1,\n", "{}", run.stderr);
     let run = hawk(&["update(function(r) r[2] = nil end)"], "a b c\nd e f\n");
     assert_eq!(run.stdout, "a  c\nd  f\n", "{}", run.stderr);
 }

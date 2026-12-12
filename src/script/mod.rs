@@ -70,7 +70,9 @@ pub fn run(program: &Program, input: Source, header: Option<bool>, output: Optio
 
 /// Makes `nil` stand for a missing value: indexing it gives `nil`, and `<`, `<=`, `>` and
 /// `>=` with it are false. A row that lacks `customer` then fails
-/// `customer.country == "UK"` and `qty > 1` without raising an error.
+/// `customer.country == "UK"` and `qty > 1` without raising an error. Ordering a string
+/// against a value of another type is false in the same way, so `qty > 1` skips a row
+/// whose `qty` is `n/a`.
 ///
 /// NOTE: this applies to the whole Lua state, so a misspelt name in a comparison is
 /// false and is not reported.
@@ -80,6 +82,26 @@ fn forgive_nil(lua: &Lua) -> mlua::Result<()> {
     let never = lua.create_function(|_, _: MultiValue| Ok(false))?;
     meta.set("__lt", &never)?;
     meta.set("__le", never)?;
+    // Lua orders two strings itself, so these are only called for a string and a
+    // value of another type, such as the text `n/a` and a number. A typed value on
+    // the other side is asked, as Lua would have asked it had the string not answered
+    // first.
+    let strings: Table = lua.load("return getmetatable('')").eval()?;
+    for name in ["__lt", "__le"] {
+        let order = lua.create_function(move |_, (a, b): (Value, Value)| {
+            let typed = match (&a, &b) {
+                (Value::UserData(typed), _) | (_, Value::UserData(typed)) => {
+                    typed.metatable()?.get::<Option<Function>>(name)?
+                }
+                _ => None,
+            };
+            match typed {
+                Some(order) => order.call::<bool>((a, b)),
+                None => Ok(false),
+            }
+        })?;
+        strings.set(name, order)?;
+    }
     // SAFETY: the closure only moves values on the stack and sets a metatable, none of
     // which can raise a Lua error or unwind.
     unsafe {
@@ -248,6 +270,10 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     }
     env.set("unbounded", f64::INFINITY)?;
     env.set("null", Value::NULL)?;
+    env.set(
+        "has",
+        lua.create_function(|_, (row, key): (Value, Value)| row::has(row, key))?,
+    )?;
     env.set(
         "array",
         lua.create_function(|lua, items: Option<Table>| {

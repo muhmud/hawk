@@ -21,10 +21,15 @@ pub enum Value<'a> {
 
 impl<'a> Value<'a> {
     /// Resolves `Text` to `Int`, `Float` or `Str`. Other values are returned unchanged.
+    /// Digits padded with zeros, such as `007`, are a `Str`, as they are an identifier
+    /// more often than a quantity.
     pub fn infer(self) -> Value<'a> {
         let Value::Text(text) = self else {
             return self;
         };
+        if zero_padded(&text) {
+            return Value::Str(text);
+        }
         if let Ok(int) = text.parse::<i64>() {
             return Value::Int(int);
         }
@@ -124,6 +129,13 @@ impl<'a> Value<'a> {
     }
 }
 
+/// Whether `text` starts with a zero that is followed by another digit, after any
+/// sign: `007` and `-01.5` do, and `0`, `0.5` and `10` do not.
+fn zero_padded(text: &str) -> bool {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text).as_bytes();
+    digits.len() > 1 && digits[0] == b'0' && digits[1].is_ascii_digit()
+}
+
 /// NOTE: `f64::from_str()` also accepts `inf`, `nan` and `infinity`, which must stay
 /// strings, so only digits, signs, a decimal point and an exponent are allowed.
 fn looks_numeric(text: &str) -> bool {
@@ -145,7 +157,11 @@ mod tests {
     fn infers_integers() {
         assert_eq!(infer("42"), Value::Int(42));
         assert_eq!(infer("-7"), Value::Int(-7));
-        assert_eq!(infer("007"), Value::Int(7));
+        assert_eq!(infer("0"), Value::Int(0));
+        assert_eq!(infer("0.5"), Value::Float(0.5));
+        for padded in ["007", "-01", "00.5", "00"] {
+            assert_eq!(infer(padded), Value::Str(Cow::Borrowed(padded)));
+        }
     }
 
     #[test]

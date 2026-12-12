@@ -972,7 +972,8 @@ fn groups_are_told_apart_by_value() {
 #[test]
 fn aggregates_need_values_they_can_use() {
     assert!(failure(&["{ sum(1) }"], SALES).contains(r#"sum: "ann" is not a number"#));
-    assert!(failure(&["{ min(1) }"], "a\n1\n").contains("min: cannot order"));
+    let mixed = "{\"v\":1}\n{\"v\":[2]}\n";
+    assert!(failure(&["{ min('v') }"], mixed).contains("min: cannot order"));
     assert!(failure(&["{ sum() }"], SALES).contains("sum: expected a column"));
     assert!(failure(&["{ sum(count()) }"], SALES).contains("cannot be given an aggregate"));
     assert!(failure(&["match 'true' { sum(2) }"], SALES).contains("a rule cannot have an aggregate"));
@@ -988,7 +989,7 @@ fn sort_orders_rows_and_keeps_text_lines() {
         orders("sort { desc 'qty', 'id' } { 'id', 'qty' }"),
         "id,qty\n3,4\n1,2\n2,1\n4,\n"
     );
-    assert!(failure(&["sort { 1 }"], "a\n1\n").contains("sort: cannot order"));
+    assert!(failure(&["sort { 'v' }"], "{\"v\":1}\n{\"v\":[2]}\n").contains("sort: cannot order"));
     assert!(failure(&["sort {}"], SALES).contains("sort: no columns given"));
 }
 
@@ -2350,4 +2351,15 @@ fn a_typed_value_equals_a_number_or_text_of_its_kind() {
         "{\"day\":\"2024-03-01\"}\n",
     );
     assert_eq!(run.stdout, "{\"day\":\"2024-03-01\"}\n", "{}", run.stderr);
+}
+
+#[test]
+fn sort_puts_numbers_before_text() {
+    let input = "code,n\n007,1\n10,2\nx,3\n9,4\n,5\n1.5,6\n";
+    let run = hawk(&["-i", "csv", "sort { 'code' } { 'code' }"], input);
+    assert_eq!(run.stdout, "code\n1.5\n9\n10\n007\nx\n\"\"\n", "{}", run.stderr);
+    let run = hawk(&["-i", "csv", "sort { desc 'code' } { 'code' }"], input);
+    assert_eq!(run.stdout, "code\nx\n007\n10\n9\n1.5\n\"\"\n", "{}", run.stderr);
+    let run = hawk(&["-i", "csv", "{ low = min('code'), high = max('code') }"], input);
+    assert_eq!(run.stdout, "low,high\n1.5,x\n", "{}", run.stderr);
 }

@@ -662,6 +662,7 @@ fn number(aggregate: &str, value: &Value<'_>) -> Result<Number> {
 
 /// Orders two inferred values, for the stage or aggregate called `user`. Numbers are
 /// ordered by value, text by its bytes, and scalars as `scalar::compare()` orders them.
+/// A number comes before text, so a column such as `007, 10, 9` sorts as `9, 10, 007`.
 /// Nothing else can be ordered.
 pub fn compare(user: &str, a: &Value<'_>, b: &Value<'_>) -> Result<Ordering> {
     Ok(match (a, b) {
@@ -675,6 +676,8 @@ pub fn compare(user: &str, a: &Value<'_>, b: &Value<'_>) -> Result<Ordering> {
             float(a).total_cmp(&float(b))
         }
         (Value::Str(a), Value::Str(b)) => a.cmp(b),
+        (Value::Int(_) | Value::Float(_), Value::Str(_)) => Ordering::Less,
+        (Value::Str(_), Value::Int(_) | Value::Float(_)) => Ordering::Greater,
         (Value::Scalar(_), _) | (_, Value::Scalar(_)) if scalar::compare(a, b)?.is_some() => {
             scalar::compare(a, b)?.unwrap_or(Ordering::Equal)
         }

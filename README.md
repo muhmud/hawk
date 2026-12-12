@@ -376,7 +376,7 @@ big:select { "id", who = "customer", total = |r| r.qty * r.price }:write()
 - `sort { "customer", desc "total" }` orders rows by the listed columns, where `desc`
   means from high to low. A column may also be a position or a function of the row.
   Numbers are ordered by value and text by its bytes, a missing value comes last in
-  either direction unless the column is given as `nulls_first "total"`, and a column that holds both numbers and text is an error.
+  either direction unless the column is given as `nulls_first "total"`, and in a column that holds both numbers and text, the numbers come first: `007, 10, 9` sorts as `9, 10, 007`.
 - `reduce(0, |total, r| total + r[2])` works out one value from
   all the rows. The function is given the value so far and a row, and returns the new
   value, starting from the first argument. The stream is one row holding the last

@@ -7,7 +7,7 @@ use mlua::{Error, Function, Lua, MetaMethod, Table, UserData, UserDataMethods, V
 
 use super::plan::{Frame, MatchOutput, MatchRule, Node, SelectColumn, SelectExpr, Session};
 use super::row::{self, RowFunction, State, Template};
-use crate::format::{Format, Source};
+use crate::format::{Format, Look, Source};
 use crate::grid::{self, Style};
 use crate::group::{Kind, Sets};
 use crate::io::{Input, Output};
@@ -690,8 +690,9 @@ impl Stream {
         }))
     }
 
-    /// `write([path] [, { format = name, style = name }])`. Without a path the stream
-    /// is written to standard output. `style` is the style of a table.
+    /// `write([path] [, options])`. Without a path the stream is written to standard
+    /// output. The options are `format`, `style` for a table, `separator` for text and
+    /// `pretty` for JSON.
     pub fn write(&self, path: Value, options: Option<Table>) -> mlua::Result<()> {
         let (path, options) = match (path, options) {
             (Value::Table(options), None) => (None, Some(options)),
@@ -705,21 +706,23 @@ impl Stream {
             }
         };
         let output = path.map_or(Output::Stdout, |path| Output::File(PathBuf::from(path)));
-        let (mut chosen, mut style) = (None, None);
+        let (mut chosen, mut look) = (None, Look::default());
         for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
             let (key, value) = pair?;
             match (key.as_str(), value) {
                 ("format", Value::String(name)) => chosen = Some(format("write", &name.to_str()?)?),
                 ("style", Value::String(name)) => {
                     let name = name.to_str()?;
-                    style = Some(Style::named(&name).ok_or_else(|| {
+                    look.style = Some(Style::named(&name).ok_or_else(|| {
                         Error::runtime(format!(
                             "write: unknown style \"{name}\"; the styles are {}",
                             grid::STYLE_NAMES.join(", ")
                         ))
                     })?);
                 }
-                ("format" | "style", value) => {
+                ("separator", Value::String(separator)) => look.separator = Some(separator.to_str()?.to_string()),
+                ("pretty", Value::Boolean(pretty)) => look.pretty = Some(pretty),
+                ("format" | "style" | "separator" | "pretty", value) => {
                     return Err(Error::runtime(format!(
                         "write: bad value for {key}: {}",
                         value.type_name()
@@ -728,13 +731,14 @@ impl Stream {
                 _ => return Err(Error::runtime(format!("write: unknown option \"{key}\""))),
             }
         }
-        self.session.write(self.node.clone(), output, chosen, style);
+        self.session.write(self.node.clone(), output, chosen, look);
         Ok(())
     }
 
     /// Registers the stream as written to standard output.
     pub fn print(&self) {
-        self.session.write(self.node.clone(), Output::Stdout, None, None);
+        self.session
+            .write(self.node.clone(), Output::Stdout, None, Look::default());
     }
 }
 

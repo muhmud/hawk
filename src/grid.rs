@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::format::Look;
 use crate::listen;
 use crate::record::{Layout, Record};
 use crate::scalar::Scalar;
@@ -87,14 +88,6 @@ fn pager() -> Option<String> {
             _ => Some("less".to_string()),
         },
     }
-}
-
-/// How one output draws its table.
-#[derive(Clone, Copy, Default)]
-pub struct Look {
-    /// The style, where `None` is the one given to `set_style()`.
-    pub style: Option<Style>,
-    pub lone_as_text: bool,
 }
 
 /// The size in columns and lines of the terminal that a table is written to.
@@ -536,7 +529,7 @@ mod tests {
     use super::*;
 
     /// What a `Grid` with `look` writes for `rows` under the header `names`.
-    fn drawn(look: Look, names: &[&str], rows: &[&[&str]]) -> String {
+    fn drawn(look: &Look, names: &[&str], rows: &[&[&str]]) -> String {
         use std::sync::{Arc, Mutex};
         struct Shared(Arc<Mutex<Vec<u8>>>);
         impl Write for Shared {
@@ -549,7 +542,7 @@ mod tests {
             }
         }
         let written = Arc::new(Mutex::new(Vec::new()));
-        let mut grid = Grid::new(Box::new(Shared(written.clone())), look, None);
+        let mut grid = Grid::new(Box::new(Shared(written.clone())), look.clone(), None);
         grid.start(&Layout::named(names.iter().copied())).unwrap();
         for row in rows {
             let values: Vec<Value> = row.iter().map(|text| Value::Text((*text).into())).collect();
@@ -565,15 +558,17 @@ mod tests {
         let lone = Look {
             style: Some(Style::ASCII),
             lone_as_text: true,
+            ..Look::default()
         };
-        assert_eq!(drawn(lone, &["n"], &[&["a\tb"]]), "a\tb\n");
-        assert!(drawn(lone, &["n"], &[&["1"], &["2"]]).starts_with("+---+"));
-        assert!(drawn(lone, &["n", "m"], &[&["1", "2"]]).starts_with("+---+---+"));
+        assert_eq!(drawn(&lone, &["n"], &[&["a\tb"]]), "a\tb\n");
+        assert!(drawn(&lone, &["n"], &[&["1"], &["2"]]).starts_with("+---+"));
+        assert!(drawn(&lone, &["n", "m"], &[&["1", "2"]]).starts_with("+---+---+"));
         let table = Look {
             style: Some(Style::ASCII),
             lone_as_text: false,
+            ..Look::default()
         };
-        assert!(drawn(table, &["n"], &[&["1"]]).starts_with("+---+"));
+        assert!(drawn(&table, &["n"], &[&["1"]]).starts_with("+---+"));
     }
 
     #[test]
@@ -581,9 +576,10 @@ mod tests {
         let look = Look {
             style: Some(Style::MARKDOWN),
             lone_as_text: false,
+            ..Look::default()
         };
         assert_eq!(
-            drawn(look, &["id", "name"], &[&["1", "a|b"], &["20", "c"]]),
+            drawn(&look, &["id", "name"], &[&["1", "a|b"], &["20", "c"]]),
             "| id | name |\n|---:|------|\n|  1 | a\\|b |\n| 20 | c    |\n"
         );
     }

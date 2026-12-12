@@ -287,13 +287,16 @@ pub struct JsonSink {
     writer: BufWriter<Box<dyn Write>>,
     /// The key of each column, when the stream's layout names any.
     names: Option<Vec<String>>,
+    /// Whether a row is indented over several lines.
+    pretty: bool,
 }
 
 impl JsonSink {
-    pub fn new(writer: Box<dyn Write>) -> Self {
+    pub fn new(writer: Box<dyn Write>, pretty: bool) -> Self {
         JsonSink {
             writer: BufWriter::new(writer),
             names: None,
+            pretty,
         }
     }
 }
@@ -311,7 +314,10 @@ impl Stage for JsonSink {
             names: self.names.as_deref(),
             record,
         };
-        serde_json::to_writer(&mut self.writer, &row)?;
+        match self.pretty {
+            true => serde_json::to_writer_pretty(&mut self.writer, &row)?,
+            false => serde_json::to_writer(&mut self.writer, &row)?,
+        }
         self.writer.write_all(b"\n")?;
         if listen::live() {
             self.writer.flush()?;

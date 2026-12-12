@@ -12,13 +12,15 @@ use crate::value::Value;
 
 /// Pushes every row of every input of `source` into `stage`. The inputs have a header
 /// row unless `source.header` says otherwise, and it must be the same in all of them.
-pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<()> {
+/// `delimiter` is what divides fields: a comma, or a tab for TSV.
+pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage, delimiter: u8) -> Result<()> {
     let mut first_header: Option<StringRecord> = None;
     let mut record = StringRecord::new();
     let has_header = source.header.unwrap_or(true);
     for (index, input) in source.inputs.iter().enumerate() {
         let mut reader = csv::ReaderBuilder::new()
             .has_headers(false)
+            .delimiter(delimiter)
             .flexible(true)
             .from_reader(source.open(input, has_header)?);
         cursor.enter(input);
@@ -67,10 +69,15 @@ impl Record for StringRecord {
     }
 }
 
-/// A sink that writes the rows pushed into it as CSV.
-pub fn sink(writer: Box<dyn Write>) -> TableSink<CsvCells> {
+/// A sink that writes the rows pushed into it as CSV, with `delimiter` between fields.
+pub fn sink(writer: Box<dyn Write>, delimiter: u8) -> TableSink<CsvCells> {
     TableSink::new(
-        CsvCells(csv::WriterBuilder::new().flexible(true).from_writer(writer)),
+        CsvCells(
+            csv::WriterBuilder::new()
+                .delimiter(delimiter)
+                .flexible(true)
+                .from_writer(writer),
+        ),
         true,
     )
 }

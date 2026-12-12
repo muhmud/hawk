@@ -507,6 +507,9 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
 - `write(path)` writes a stream to a file, and `write()` to standard output. A
   program that is a single expression has its result written to standard output; a
   table result is a `select` on `input`.
+- `write` takes more options with or without a path: `style` for a table,
+  `separator = "\t"` for what goes between the fields of text, and `pretty = true`
+  for JSON indented over several lines.
 - `write(path, { format = "json" })` chooses the format, and `write { format = "json" }`
   does so for standard output. Without it, the format is that of the file's
   extension, and failing that the format of the stream's source.
@@ -537,7 +540,9 @@ where "r[0]:find('error')"
   For any other row it is the row as one value: an array, or an object if its columns
   have names.
 - A row that is not changed is written back as it was read, with its own spacing. Any
-  other row is written with one space between fields, and nothing is quoted.
+  other row is written with a separator between fields, and nothing is quoted. The
+  separator is the one given with `-O` or `write { separator = }`, or else the one
+  the text was read with (`-F`), or else a space. `-O '\t'` is a tab.
 - There is no header row unless `-H` (`--header`) or `header = true` says so. The first line
   then names the columns, as for CSV, and the last column takes the rest of a line
   that has more fields, so `ps aux | hawk -H '{ "PID", "COMMAND" }'` gives each
@@ -546,6 +551,9 @@ where "r[0]:find('error')"
   header row. Naming a column, as in `{ user = 1 }`, does not add one.
 - Numbers are recognised as for CSV.
 
+**TSV.** `-i tsv`, `-o tsv` and files named `.tsv` are CSV with a tab between
+fields.
+
 **CSV.** The first row is a header unless `--no-header` or `header = false` says otherwise. An
 empty field reads as `nil`. Numbers are recognised when a program reads a
 field, and when a field is written as JSON, so `7.0` becomes `7`. Digits padded with zeros, such as `007` or `-01`, are text
@@ -553,7 +561,9 @@ everywhere, as they are an identifier more often than a quantity; `cast` makes a
 number of one. A field that is only
 passed through to CSV is written back unchanged.
 
-**JSON.** An input holds any number of documents, each on one line or spanning many.
+**JSON.** Output is one row to a line. `--pretty` indents each row over several
+lines, which is the default when `-o json` writes to a terminal, and `--compact`
+keeps one line there. An input holds any number of documents, each on one line or spanning many.
 A document is a row. A document that is an array of objects or arrays is read one
 element at a time, each a row. Rows nested deeper are named with
 `source("data.json", { rows = "data.orders" })`. If no document of a file has anything

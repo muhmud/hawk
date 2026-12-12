@@ -7,8 +7,7 @@ use anyhow::{bail, Result};
 use mlua::{Function, Table};
 
 use super::row::{self, RowFunction, State, Template};
-use crate::format::{self, Cursor, Format, Source};
-use crate::grid::{Look, Style};
+use crate::format::{self, Cursor, Format, Look, Source};
 use crate::group::{Distinct, Group, GroupColumn, GroupExpr, Kind as GroupKind, Pivot, Sets};
 use crate::io::{Input, Output};
 use crate::pair::{Combine, Join, JoinKind, Pair, Port, SetOp};
@@ -343,8 +342,8 @@ struct Written {
     output: Output,
     /// The format `write()` was given, if any.
     format: Option<Format>,
-    /// The table style `write()` was given, if any.
-    style: Option<Style>,
+    /// What `write()` was given besides the format; see `Look`.
+    look: Look,
 }
 
 impl Session {
@@ -359,12 +358,12 @@ impl Session {
         }
     }
 
-    pub fn write(&self, node: Rc<Node>, output: Output, format: Option<Format>, style: Option<Style>) {
+    pub fn write(&self, node: Rc<Node>, output: Output, format: Option<Format>, look: Look) {
         self.outputs.borrow_mut().push(Written {
             node,
             output,
             format,
-            style,
+            look,
         });
     }
 
@@ -435,17 +434,18 @@ impl Session {
     fn run(&self, outputs: &[Output]) -> Result<()> {
         let mut consumers: HashMap<*const Node, Vec<Consumer>> = HashMap::new();
         let mut sources: Vec<Rc<Node>> = Vec::new();
-        for (
-            Written {
-                node, format, style, ..
-            },
-            output,
-        ) in self.outputs.borrow().iter().zip(outputs)
-        {
+        for (Written { node, format, look, .. }, output) in self.outputs.borrow().iter().zip(outputs) {
             let (format, fallback) = self.format(node, output, *format);
+            // Text is written with the separator it was read with, unless one is chosen.
+            let read_with = || source(node).separator.clone().filter(|separator| separator != " ");
             let look = Look {
-                style: *style,
                 lone_as_text: fallback,
+                separator: look
+                    .separator
+                    .clone()
+                    .or_else(format::chosen_separator)
+                    .or_else(read_with),
+                ..look.clone()
             };
             consumers.entry(Rc::as_ptr(node)).or_default().push(Consumer::Sink(
                 output.clone(),

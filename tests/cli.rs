@@ -728,7 +728,7 @@ fn separator_divides_text_fields() {
     let passwd = "root:x:0:0::/root:/bin/sh\nann:x:1000:100:Ann Lee:/home/ann:/bin/zsh\n";
     assert_eq!(
         hawk(&["-F", ":", "{ 1, 5, 7 }"], passwd).stdout,
-        "root  /bin/sh\nann Ann Lee /bin/zsh\n"
+        "root::/bin/sh\nann:Ann Lee:/bin/zsh\n"
     );
     assert_eq!(
         hawk(&["-F", ":", "-o", "csv", r#"where "r[5] == nil" { 1, 5 }"#], passwd).stdout,
@@ -2683,4 +2683,40 @@ fn v_gives_the_program_a_name_and_env_reads_the_environment() {
     assert_eq!(run.stdout, "path,none\ntrue,\n", "{}", run.stderr);
     let error = failure(&["-v", "1x=2", "{ 1 }"], "a\n");
     assert!(error.contains("expected NAME=VALUE"), "{error}");
+}
+
+#[test]
+fn text_is_written_with_the_separator_chosen_or_read_with() {
+    let input = "root:x:0\nann:x:1000\n";
+    let run = hawk(&["-F:", "{ 1, 3 }"], input);
+    assert_eq!(run.stdout, "root:0\nann:1000\n", "{}", run.stderr);
+    let run = hawk(&["-F:", "-O", "\\t", "{ 1, 3 }"], input);
+    assert_eq!(run.stdout, "root\t0\nann\t1000\n", "{}", run.stderr);
+    let run = hawk(&["-F:", "select { 1, 3 } :write { separator = ' | ' }"], input);
+    assert_eq!(run.stdout, "root | 0\nann | 1000\n", "{}", run.stderr);
+    let run = hawk(&["-O", ",", "{ 2, 1 }"], "a b\n");
+    assert_eq!(run.stdout, "b,a\n", "{}", run.stderr);
+}
+
+#[test]
+fn tsv_is_read_and_written() {
+    let run = hawk(&["-i", "tsv", "-o", "json", "{ 'b c', 'a' }"], "a\tb c\n1\t2 3\n");
+    assert_eq!(run.stdout, "{\"b c\":\"2 3\",\"a\":1}\n", "{}", run.stderr);
+    let run = hawk(&["-i", "csv", "-o", "tsv", "where 'id'"], "id,name\n1,ann lee\n");
+    assert_eq!(run.stdout, "id\tname\n1\tann lee\n", "{}", run.stderr);
+}
+
+#[test]
+fn json_is_indented_when_asked() {
+    let input = "{\"a\":1,\"b\":[1,2]}\n";
+    let run = hawk(&["--pretty", "where 'a'"], input);
+    assert_eq!(
+        run.stdout, "{\n  \"a\": 1,\n  \"b\": [\n    1,\n    2\n  ]\n}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["where 'a'"], input);
+    assert_eq!(run.stdout, input, "{}", run.stderr);
+    let run = hawk(&["select { 'a' } :write { pretty = true }"], input);
+    assert_eq!(run.stdout, "{\n  \"a\": 1\n}\n", "{}", run.stderr);
 }

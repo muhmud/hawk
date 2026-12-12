@@ -151,14 +151,15 @@ impl Record for Line {
     }
 }
 
-/// A sink that writes the rows pushed into it as text, with one space between fields.
+/// A sink that writes the rows pushed into it as text, with `separator` between fields.
 /// The column names are written as a first line only with `header`.
 ///
 /// NOTE: nothing is quoted, so a field that contains a space reads back as two fields,
 /// and an empty field reads back as none.
-pub fn sink(writer: Box<dyn Write>, header: bool) -> TableSink<TextCells> {
+pub fn sink(writer: Box<dyn Write>, header: bool, separator: &str) -> TableSink<TextCells> {
     let cells = TextCells {
         writer: BufWriter::new(writer),
+        separator: separator.to_string(),
         in_row: false,
     };
     TableSink::new(cells, header)
@@ -166,7 +167,8 @@ pub fn sink(writer: Box<dyn Write>, header: bool) -> TableSink<TextCells> {
 
 pub struct TextCells {
     writer: BufWriter<Box<dyn Write>>,
-    /// Whether the current row already has a field, so the next one needs a space
+    separator: String,
+    /// Whether the current row already has a field, so the next one needs a separator
     /// before it.
     in_row: bool,
 }
@@ -174,7 +176,7 @@ pub struct TextCells {
 impl Cells for TextCells {
     fn cell(&mut self, text: &str) -> Result<()> {
         if self.in_row {
-            self.writer.write_all(b" ")?;
+            self.writer.write_all(self.separator.as_bytes())?;
         }
         self.in_row = true;
         self.writer.write_all(text.as_bytes())?;

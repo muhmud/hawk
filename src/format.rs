@@ -1,13 +1,14 @@
 use std::cell::{Cell, RefCell};
 use std::io::{self, IsTerminal, Read};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{bail, Result};
 
 use terminal_size::{terminal_size, Height, Width};
 
 use crate::csv;
-use crate::grid::{Grid, Look, Screen};
+use crate::grid::{Grid, Screen, Style};
 use crate::io::{Echo, Input, Output};
 use crate::json::{self, JsonSink};
 use crate::listen;
@@ -16,10 +17,40 @@ use crate::stage::Stage;
 use crate::text;
 use crate::yaml::{self, YamlSink};
 
+/// How one output is written, beyond its format. A `None` leaves the choice to the
+/// command line, and failing that to the format.
+#[derive(Clone, Default)]
+pub struct Look {
+    /// The style of a table, where `None` is the one given to `grid::set_style()`.
+    pub style: Option<Style>,
+    /// Whether a table of one row and one column is written as the text of its value.
+    pub lone_as_text: bool,
+    /// What goes between the fields of text.
+    pub separator: Option<String>,
+    /// Whether JSON is indented over several lines.
+    pub pretty: Option<bool>,
+}
+
+/// The choices of `-O`, `--pretty` and `--compact`, for outputs that do not make them.
+static CHOSEN: OnceLock<(Option<String>, Option<bool>)> = OnceLock::new();
+
+/// Sets the separator of text output and whether JSON is indented, for outputs that
+/// do not choose. It has an effect once.
+pub fn choose(separator: Option<String>, pretty: Option<bool>) {
+    let _ = CHOSEN.set((separator, pretty));
+}
+
+/// The separator given to `choose()`.
+pub fn chosen_separator() -> Option<String> {
+    CHOSEN.get().and_then(|(separator, _)| separator.clone())
+}
+
 /// A data format that hawk reads and writes.
 #[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
 pub enum Format {
     Csv,
+    /// CSV with a tab between fields.
+    Tsv,
     Json,
     Yaml,
     /// Lines of fields divided by spaces, as awk reads them.
@@ -35,6 +66,7 @@ impl Format {
     pub fn named(name: &str) -> Option<Format> {
         match name {
             "csv" => Some(Format::Csv),
+            "tsv" => Some(Format::Tsv),
             "json" => Some(Format::Json),
             "yaml" => Some(Format::Yaml),
             "text" => Some(Format::Text),
@@ -48,6 +80,7 @@ impl Format {
     pub fn of_path(path: &Path) -> Option<Format> {
         match path.extension()?.to_str()? {
             "csv" => Some(Format::Csv),
+            "tsv" | "tab" => Some(Format::Tsv),
             "json" | "jsonl" | "ndjson" => Some(Format::Json),
             "yaml" | "yml" => Some(Format::Yaml),
             "txt" | "log" => Some(Format::Text),
@@ -72,10 +105,15 @@ impl Format {
         };
         let sink: Box<dyn Stage> = match self {
             Format::Table => Box::new(Grid::new(writer, look, screen())),
-            Format::Csv => Box::new(csv::sink(writer)),
-            Format::Json => Box::new(JsonSink::new(writer)),
+            Format::Csv => Box::new(csv::sink(writer, b',')),
+            Format::Tsv => Box::new(csv::sink(writer, b'\t')),
+            Format::Json => {
+                let chosen = CHOSEN.get().and_then(|(_, pretty)| *pretty);
+                let on_screen = matches!(output, Output::Stdout) && on_terminal();
+                Box::new(JsonSink::new(writer, look.pretty.or(chosen).unwrap_or(on_screen)))
+            }
             Format::Yaml => Box::new(YamlSink::new(writer)),
-            Format::Text => Box::new(text::sink(writer, header)),
+            Format::Text => Box::new(text::sink(writer, header, look.separator.as_deref().unwrap_or(" "))),
             Format::Sqlite => bail!("a SQLite database cannot be written; give another format with -o or write()"),
         };
         Ok(match output {
@@ -213,7 +251,8 @@ impl Source {
         match format {
             Format::Table => bail!("a drawn table cannot be read; it is an output format"),
             Format::Sqlite => sqlite::read(self, cursor, stage),
-            Format::Csv => csv::read(self, cursor, stage),
+            Format::Csv => csv::read(self, cursor, stage, b','),
+            Format::Tsv => csv::read(self, cursor, stage, b'\t'),
             Format::Json => json::read(self, cursor, stage),
             Format::Yaml => yaml::read(self, cursor, stage),
             Format::Text => text::read(self, cursor, stage),

@@ -60,7 +60,7 @@ struct Args {
 
     /// The format of the input (default: by file extension; standard input is json
     /// if it starts with a JSON object or array; otherwise text)
-    #[arg(short = 'i', long = "input-format", value_name = "FORMAT", value_parser = formats(&["csv", "json", "yaml", "text", "sqlite"]))]
+    #[arg(short = 'i', long = "input-format", value_name = "FORMAT", value_parser = formats(&["csv", "tsv", "json", "yaml", "text", "sqlite"]))]
     input_format: Option<Format>,
 
     /// A database: the query whose rows are read
@@ -81,8 +81,21 @@ struct Args {
 
     /// The format of standard output (default: table on a terminal, where one value
     /// alone is written as text; otherwise the format of the input)
-    #[arg(short = 'o', long = "output-format", value_name = "FORMAT", value_parser = formats(&["csv", "json", "yaml", "text", "table"]))]
+    #[arg(short = 'o', long = "output-format", value_name = "FORMAT", value_parser = formats(&["csv", "tsv", "json", "yaml", "text", "table"]))]
     output_format: Option<Format>,
+
+    /// What goes between the fields of text output (default: the separator given
+    /// with -F, or a space)
+    #[arg(short = 'O', long = "output-separator", value_name = "SEPARATOR")]
+    output_separator: Option<String>,
+
+    /// Indent JSON output over several lines (default on a terminal)
+    #[arg(long, conflicts_with = "compact")]
+    pretty: bool,
+
+    /// Write each row of JSON output on one line
+    #[arg(long)]
+    compact: bool,
 
     /// How a table is drawn
     #[arg(long = "table-style", value_name = "STYLE", default_value = "box", value_parser = PossibleValuesParser::new(grid::STYLE_NAMES))]
@@ -142,6 +155,12 @@ fn main() -> ExitCode {
 fn run(args: Args) -> Result<()> {
     grid::set_style(&args.table_style);
     grid::allow_pager(!args.no_pager);
+    let pretty = match (args.pretty, args.compact) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
+    };
+    format::choose(args.output_separator.as_deref().map(unescaped), pretty);
     let mut files = args.args.into_iter();
     let program = match &args.file {
         Some(path) => {
@@ -185,6 +204,12 @@ fn run(args: Args) -> Result<()> {
         (false, Some(program)) => script::run(program, source, header, args.output_format, &args.vars),
         (false, None) => unreachable!("a run that is not interactive has a program"),
     }
+}
+
+/// `text` with `\t` and `\n` read as a tab and a line break, as a shell passes them
+/// unchanged.
+fn unescaped(text: &str) -> String {
+    text.replace("\\t", "\t").replace("\\n", "\n")
 }
 
 /// Blanks a leading `#!` line, which Lua cannot parse. The line break is kept so that

@@ -215,6 +215,7 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
         )?;
     }
     env.set("unbounded", f64::INFINITY)?;
+    env.set("null", Value::NULL)?;
     env.set(
         "desc",
         lua.create_function(|lua, column: Value| Descending::new(lua, column))?,

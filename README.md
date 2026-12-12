@@ -171,6 +171,9 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   - `update` is given a table that is a copy of the row, and changes it. The table is
     then passed on as the row. Returning another table passes that on instead, and
     returning `false` drops the row. Columns keep their order, and new ones follow.
+    A column that is missing in the row is `nil` in the table, and is still passed on.
+    `null` writes a missing value where `nil` cannot, such as into a new table:
+    `return { id = r.id, note = null }`.
   - `finish` runs after the last row. The stream is the rows that reached it, then
     the rows it gives to `emit`.
   - `update` and `match` actions are passed `emit` after the state, to add rows

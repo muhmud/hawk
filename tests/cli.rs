@@ -870,7 +870,7 @@ fn update_changes_a_copy_of_the_row() {
         &["-i", "csv", program],
         "id,customer,qty,price\n1,ann,2,5\n2,bob,1,20\n",
     );
-    assert_eq!(run.stdout, "id,qty,price,total\n10,2,5,10\n20,1,20,20\n");
+    assert_eq!(run.stdout, "id,customer,qty,price,total\n10,,2,5,10\n20,,1,20,20\n");
     assert_eq!(
         log("where '#r == 3':update(function(r) r[2] = r[2] * 2 end)"),
         "ann 4 x\nbob 10 y\ncat 6 z\n"
@@ -1244,4 +1244,30 @@ fn frame_options_are_checked() {
     assert!(error("{ rank():window { order = 'id', exclude = 'ties' } }").contains("rank: takes no exclude"));
     assert!(error("{ rank():where 'id > 1' }").contains("rank: takes no where"));
     assert!(error("{ sum('id'):where(3) }").contains("expected a function or a string"));
+}
+
+#[test]
+fn update_keeps_fields_that_are_null() {
+    let run = hawk(
+        &["-i", "csv", "update(function(r) r.seen = true end)"],
+        "id,a\n1,\n2,7\n",
+    );
+    assert_eq!(run.stdout, "id,a,seen\n1,,true\n2,7,true\n", "{}", run.stderr);
+    let run = hawk(&["update(function(r) r.b = nil end)"], "{\"a\":null,\"b\":2}\n");
+    assert_eq!(run.stdout, "{\"a\":null,\"b\":null}\n", "{}", run.stderr);
+    let run = hawk(&["update(function(r) r[2] = nil end)"], "a b c\nd e f\n");
+    assert_eq!(run.stdout, "a  c\nd  f\n", "{}", run.stderr);
+}
+
+#[test]
+fn null_writes_a_null_into_a_table() {
+    let run = hawk(
+        &["update(function(r) return { id = r.id, note = null, tags = { 1, null, 3 } } end)"],
+        "{\"id\":1}\n",
+    );
+    assert_eq!(
+        run.stdout, "{\"id\":1,\"note\":null,\"tags\":[1,null,3]}\n",
+        "{}",
+        run.stderr
+    );
 }

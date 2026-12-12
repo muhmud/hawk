@@ -163,12 +163,18 @@ impl RowFunction {
     /// Calls the function as an `update`, with a table that is a copy of the row. The
     /// table is passed on as the row once the function has changed it, unless the
     /// function returns another table to pass on, or false to drop the row. Fields keep
-    /// the order they had in the row, and new ones follow in alphabetical order.
+    /// the order they had in the row, and new ones follow in alphabetical order. A field
+    /// of the row that the copy has no entry for is passed on as null, e.g. one that was
+    /// null in the row or that the function set to `nil`.
     pub fn update(&self, row: Row<'_>, emitted: &mut Vec<Value<'static>>) -> Result<Acted> {
         let fields = row.fields();
         let order: Vec<String> = match &fields {
             Value::Object(fields) => fields.iter().map(|(name, _)| name.clone()).collect(),
             _ => Vec::new(),
+        };
+        let width = match &fields {
+            Value::Array(items) => items.len(),
+            _ => 0,
         };
         let mlua::Value::Table(copy) = to_lua(&self.lua, fields)? else {
             bail!("update: the row is not an object or an array");
@@ -179,7 +185,7 @@ impl RowFunction {
             .with(row, || self.function.call::<mlua::Value>((&copy, state, emit)))?;
         self.take_emitted(emitted);
         let table = match result {
-            mlua::Value::Nil => copy,
+            mlua::Value::Nil => copy.clone(),
             mlua::Value::Boolean(false) => return Ok(Acted::Drop),
             mlua::Value::Table(table) => table,
             other => bail!(
@@ -187,7 +193,11 @@ impl RowFunction {
                 other.type_name()
             ),
         };
+        let kept = table == copy;
         let mut updated = from_table(table, 0)?;
+        if kept {
+            updated = restored(updated, &order, width);
+        }
         if let Value::Object(fields) = &mut updated {
             let place = |name: &String| order.iter().position(|known| known == name).unwrap_or(order.len());
             fields.to_mut().sort_by_key(|(name, _)| place(name));
@@ -276,7 +286,7 @@ impl UserData for RowHandle {
 }
 
 /// NOTE: a null inside an array or object is `nil` in Lua, so the table has no entry
-/// for it.
+/// for it. A program writes one with the `null` global, which is `mlua::Value::NULL`.
 fn to_lua(lua: &Lua, value: Value<'_>) -> mlua::Result<mlua::Value> {
     Ok(match value.infer() {
         Value::Null => mlua::Value::Nil,
@@ -301,6 +311,43 @@ fn to_lua(lua: &Lua, value: Value<'_>) -> mlua::Result<mlua::Value> {
     })
 }
 
+/// Gives `updated`, the copy of a row that an `update` changed, the fields that Lua
+/// dropped from it because they were `nil`. `names` are the fields of a row that was an
+/// object, and `width` is the length of one that was an array.
+fn restored(updated: Value<'static>, names: &[String], width: usize) -> Value<'static> {
+    match updated {
+        Value::Object(fields) if !names.is_empty() => {
+            let mut fields = fields.into_owned();
+            for name in names {
+                if !fields.iter().any(|(known, _)| known == name) {
+                    fields.push((name.clone(), Value::Null));
+                }
+            }
+            Value::Object(Cow::Owned(fields))
+        }
+        Value::Array(items) if items.len() < width => {
+            let mut items = items.into_owned();
+            items.resize(width, Value::Null);
+            Value::Array(Cow::Owned(items))
+        }
+        Value::Object(fields) if width > 0 => {
+            let places: Option<Vec<usize>> = fields
+                .iter()
+                .map(|(name, _)| name.parse().ok().filter(|place| *place >= 1))
+                .collect();
+            let Some(places) = places else {
+                return Value::Object(fields);
+            };
+            let mut items = vec![Value::Null; places.iter().copied().max().unwrap_or(0).max(width)];
+            for (place, (_, value)) in places.into_iter().zip(fields.into_owned()) {
+                items[place - 1] = value;
+            }
+            Value::Array(Cow::Owned(items))
+        }
+        other => other,
+    }
+}
+
 /// The row that a `reduce` gives for its last value: the value itself if it is a table,
 /// and otherwise a row with the value as its only field.
 pub fn reduced(value: mlua::Value) -> Result<Value<'static>> {
@@ -317,6 +364,7 @@ const MAX_DEPTH: usize = 64;
 fn from_lua(value: mlua::Value, depth: usize) -> Result<Value<'static>> {
     Ok(match value {
         mlua::Value::Nil => Value::Null,
+        mlua::Value::LightUserData(null) if null.0.is_null() => Value::Null,
         mlua::Value::Boolean(value) => Value::Bool(value),
         mlua::Value::Integer(value) => Value::Int(value),
         mlua::Value::Number(value) => Value::Float(value),

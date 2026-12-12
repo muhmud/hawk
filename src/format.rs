@@ -191,6 +191,11 @@ pub struct Source {
     /// Text: the string that divides fields. When `None` or a single space, runs of
     /// spaces and tabs do.
     pub separator: Option<String>,
+    /// Text: the widths of the fields, when they are at fixed places and not divided.
+    pub widths: Option<Vec<usize>>,
+    /// Text: what ends a record: a string as `separator` is, or empty for one or more
+    /// empty lines. When `None`, a line break does.
+    pub record: Option<String>,
     /// JSON: the dotted path of the array that holds the rows, e.g. `data.orders`.
     pub rows: Option<String>,
     /// A database: the query whose rows are read.
@@ -241,6 +246,9 @@ impl Source {
         }
         if self.separator.is_some() && format != Format::Text {
             bail!("source: \"separator\" (-F) applies to text only");
+        }
+        if (self.widths.is_some() || self.record.is_some()) && format != Format::Text {
+            bail!("source: \"widths\" and \"record\" apply to text only");
         }
         if (self.query.is_some() || self.table.is_some()) && format != Format::Sqlite {
             bail!("source: \"query\" and \"table\" apply to a database only");

@@ -63,6 +63,8 @@ impl Stream {
             header: session.header,
             columns: None,
             separator: None,
+            widths: None,
+            record: None,
             rows: None,
             query: None,
             table: None,
@@ -78,10 +80,18 @@ impl Stream {
                 }
                 ("rows", Value::String(rows)) => source.rows = Some(rows.to_str()?.to_string()),
                 ("separator", Value::String(separator)) => source.separator = Some(separator.to_str()?.to_string()),
+                ("record", Value::String(record)) => source.record = Some(record.to_str()?.to_string()),
+                ("widths", Value::Table(widths)) => {
+                    source.widths = Some(widths.sequence_values::<usize>().collect::<mlua::Result<_>>()?)
+                }
                 ("query", Value::String(query)) => source.query = Some(query.to_str()?.to_string()),
                 ("table", Value::String(table)) => source.table = Some(table.to_str()?.to_string()),
                 ("connections", Value::Integer(count)) if count > 0 => source.connections = Some(count as u64),
-                ("format" | "header" | "columns" | "separator" | "rows" | "query" | "table" | "connections", value) => {
+                (
+                    "format" | "header" | "columns" | "separator" | "record" | "widths" | "rows" | "query" | "table"
+                    | "connections",
+                    value,
+                ) => {
                     return Err(Error::runtime(format!(
                         "source: bad value for {key}: {}",
                         value.type_name()

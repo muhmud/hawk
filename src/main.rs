@@ -53,10 +53,20 @@ struct Args {
     #[arg(short = 'H', long = "header", conflicts_with = "no_header")]
     header: bool,
 
-    /// The string that divides the fields of text input (default: runs of spaces
-    /// and tabs)
+    /// What divides the fields of text input: one character, \t for a tab, or a
+    /// regular expression (default: runs of spaces and tabs)
     #[arg(short = 'F', long = "separator", value_name = "SEPARATOR")]
     separator: Option<String>,
+
+    /// The widths of the fields of text input that has them at fixed places, e.g.
+    /// 8,12,4
+    #[arg(long, value_name = "WIDTHS", value_delimiter = ',', conflicts_with = "separator")]
+    widths: Option<Vec<usize>>,
+
+    /// What ends a record of text input, as -F is given (default: a line break);
+    /// empty for records divided by empty lines
+    #[arg(short = 'R', long = "record-separator", value_name = "SEPARATOR")]
+    record_separator: Option<String>,
 
     /// The format of the input (default: by file extension; standard input is json
     /// if it starts with a JSON object or array; otherwise text)
@@ -194,6 +204,8 @@ fn run(args: Args) -> Result<()> {
         header,
         columns: None,
         separator: args.separator,
+        widths: args.widths,
+        record: args.record_separator,
         rows: None,
         query: args.query,
         table: args.table,

@@ -2769,3 +2769,33 @@ fn nested_values_have_a_library() {
     let error = failure(&["{ x = |json.decode('{')| }"], input);
     assert!(error.contains("json.decode"), "{error}");
 }
+
+#[test]
+fn text_is_divided_by_a_pattern_by_widths_and_into_records() {
+    let run = hawk(&["-F", "[0-9]+", "-o", "json", "{ 1, 3 }"], "a1b22c\n");
+    assert_eq!(run.stdout, "[\"a\",\"c\"]\n", "{}", run.stderr);
+    let run = hawk(&["-F", "\\t", "{ 2, 1 }"], "a\tb c\n");
+    assert_eq!(run.stdout, "b c\ta\n", "{}", run.stderr);
+    let run = hawk(
+        &["--widths", "8,10,4", "-o", "json", "{ 1, 2, 3 }"],
+        "ann     2024-01-01  12\nbob lee 2024-02-03   7\n",
+    );
+    assert_eq!(
+        run.stdout, "[\"ann\",\"2024-01-01\",12]\n[\"bob lee\",\"2024-02-03\",7]\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(
+        &["-R", "", "-o", "json", "{ name = 2, age = 4 }"],
+        "name: ann\nage: 30\n\n\nname: bob\nage: 41\n",
+    );
+    assert_eq!(
+        run.stdout, "{\"name\":\"ann\",\"age\":30}\n{\"name\":\"bob\",\"age\":41}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["-R", ";", "{ 2, 1 }"], "a 1;b 2;\n");
+    assert_eq!(run.stdout, "1 a\n2 b\n", "{}", run.stderr);
+    let error = failure(&["-F", "||", "{ 1 }"], "a\n");
+    assert!(error.contains("matches nothing"), "{error}");
+}

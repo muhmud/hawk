@@ -526,9 +526,20 @@ starts with a JSON object or array, and otherwise text, so CSV on standard input
 otherwise the format of the input.
 
 **Text.** Each line is a row, and its fields are divided by runs of spaces and tabs,
-as in awk. `-F` or the `separator` option gives a string to divide them by instead,
-and then two separators in a row hold an empty field, which reads as `nil`. Fields are
-read by position:
+as in awk. `-F` or the `separator` option gives what divides them instead: one
+character is itself, `\t` is a tab, and anything longer is a regular expression, so
+`-F '[,;] *'` divides at a comma or a semicolon and the spaces after it. Two
+separators in a row then hold an empty field, which reads as `nil`.
+
+- `--widths 8,10,4` or `widths = { 8, 10, 4 }` reads fields at fixed places: the first
+  eight characters, the next ten, the next four. Each is read without the spaces
+  around it, and the rest of the line is ignored.
+- `-R` or the `record` option gives what ends a row in place of a line break, written
+  as `-F` is. Empty, as in `-R ''`, makes a row of each block of lines between empty
+  lines, and the line breaks inside it divide fields as spaces do. The input is then
+  read whole before its first row.
+
+Fields are read by position:
 
 ```lua
 where "r[3] > 1" { 1, 4 }

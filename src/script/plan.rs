@@ -437,7 +437,7 @@ impl Session {
         for (Written { node, format, look, .. }, output) in self.outputs.borrow().iter().zip(outputs) {
             let (format, fallback) = self.format(node, output, *format);
             // Text is written with the separator it was read with, unless one is chosen.
-            let read_with = || source(node).separator.clone().filter(|separator| separator != " ");
+            let read_with = || crate::text::written_separator(source(node));
             let look = Look {
                 lone_as_text: fallback,
                 separator: look

@@ -1,0 +1,485 @@
+//! The value kinds that Lua has no type of its own for.
+//!
+//! Glossary:
+//!   scalar     a value of one of these kinds, e.g. the decimal `12.50`
+//!   kind       which of them a scalar is, e.g. `Kind::Decimal`. A program names a kind
+//!              with a global, e.g. `decimal`
+//!   exact      an `Int`, an `Int128` or a `Decimal`: a number that arithmetic keeps
+//!              exactly. A float that meets a scalar is read as the decimal it prints
+//!              as, e.g. `1.1` and not `1.100000000000000088817841970012523`.
+//!   convert    to make a scalar from a plain value, e.g. the text `10.0.0.0/8` into an
+//!              `Ip`. Converting null gives null.
+
+use std::cmp::Ordering;
+use std::fmt;
+use std::net::IpAddr;
+use std::str::FromStr;
+
+use anyhow::{anyhow, bail, Result};
+use bigdecimal::{BigDecimal, ToPrimitive, Zero};
+
+use crate::value::Value;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Int128,
+    Decimal,
+    Money,
+    Uuid,
+    Ip,
+    Bytes,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 6] = [
+        Kind::Int128,
+        Kind::Decimal,
+        Kind::Money,
+        Kind::Uuid,
+        Kind::Ip,
+        Kind::Bytes,
+    ];
+
+    /// The name of the kind, which is also the name of its global in a program.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Int128 => "int128",
+            Kind::Decimal => "decimal",
+            Kind::Money => "money",
+            Kind::Uuid => "uuid",
+            Kind::Ip => "ip",
+            Kind::Bytes => "bytes",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Scalar {
+    Int128(i128),
+    Decimal(BigDecimal),
+    /// An amount in one currency. Amounts in different currencies cannot be added or
+    /// ordered.
+    Money(BigDecimal, Currency),
+    Uuid(u128),
+    Ip(Ip),
+    Bytes(Vec<u8>),
+}
+
+/// An ISO 4217 code in upper case, e.g. `EUR`. Any three letters are accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Currency([u8; 3]);
+
+impl Currency {
+    pub fn new(code: &str) -> Result<Self> {
+        match <[u8; 3]>::try_from(code.as_bytes()) {
+            Ok(code) if code.iter().all(u8::is_ascii_alphabetic) => {
+                Ok(Currency(code.map(|letter| letter.to_ascii_uppercase())))
+            }
+            _ => bail!("\"{code}\" is not a currency code of three letters, e.g. EUR"),
+        }
+    }
+}
+
+impl fmt::Display for Currency {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0
+            .iter()
+            .try_for_each(|letter| write!(formatter, "{}", *letter as char))
+    }
+}
+
+/// An IPv4 or IPv6 address, or with a prefix a network, e.g. `10.0.0.0/8`. IPv4 orders
+/// before IPv6, and an address before a network that starts at it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Ip {
+    addr: IpAddr,
+    prefix: Option<u8>,
+}
+
+impl Ip {
+    fn parse(text: &str) -> Option<Ip> {
+        let (addr, prefix) = match text.split_once('/') {
+            Some((addr, prefix)) => (addr, Some(prefix.parse::<u8>().ok()?)),
+            None => (text, None),
+        };
+        let addr = IpAddr::from_str(addr).ok()?;
+        let fits = prefix.is_none_or(|prefix| u32::from(prefix) <= Ip::width(&addr));
+        fits.then_some(Ip { addr, prefix })
+    }
+
+    fn width(addr: &IpAddr) -> u32 {
+        match addr {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        }
+    }
+
+    fn bits(&self) -> u128 {
+        match self.addr {
+            IpAddr::V4(addr) => u128::from(u32::from(addr)),
+            IpAddr::V6(addr) => u128::from(addr),
+        }
+    }
+
+    pub fn prefix(&self) -> Option<u8> {
+        self.prefix
+    }
+
+    /// Whether the address is in `network`. An address is only in a network of its own
+    /// version, and a `network` without a prefix holds just its own address.
+    pub fn within(&self, network: &Ip) -> bool {
+        let width = Ip::width(&self.addr);
+        if width != Ip::width(&network.addr) {
+            return false;
+        }
+        match width - network.prefix.map_or(width, u32::from) {
+            host if host >= 128 => true,
+            host => (self.bits() ^ network.bits()) >> host == 0,
+        }
+    }
+}
+
+impl fmt::Display for Scalar {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Scalar::Int128(value) => write!(formatter, "{value}"),
+            Scalar::Decimal(value) => write!(formatter, "{}", value.to_plain_string()),
+            Scalar::Money(amount, currency) => write!(formatter, "{} {currency}", amount.to_plain_string()),
+            Scalar::Uuid(value) => {
+                let hex = format!("{value:032x}");
+                write!(
+                    formatter,
+                    "{}-{}-{}-{}-{}",
+                    &hex[..8],
+                    &hex[8..12],
+                    &hex[12..16],
+                    &hex[16..20],
+                    &hex[20..]
+                )
+            }
+            Scalar::Ip(Ip { addr, prefix: None }) => write!(formatter, "{addr}"),
+            Scalar::Ip(Ip {
+                addr,
+                prefix: Some(prefix),
+            }) => write!(formatter, "{addr}/{prefix}"),
+            Scalar::Bytes(bytes) => bytes.iter().try_for_each(|byte| write!(formatter, "{byte:02x}")),
+        }
+    }
+}
+
+impl Scalar {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Scalar::Int128(_) => Kind::Int128,
+            Scalar::Decimal(_) => Kind::Decimal,
+            Scalar::Money(..) => Kind::Money,
+            Scalar::Uuid(_) => Kind::Uuid,
+            Scalar::Ip(_) => Kind::Ip,
+            Scalar::Bytes(_) => Kind::Bytes,
+        }
+    }
+
+    /// Text that is the same for scalars that are equal, e.g. `1.5` for the decimals
+    /// `1.5` and `1.50`, which `to_string()` keeps apart.
+    pub fn canonical(&self) -> String {
+        match self {
+            Scalar::Decimal(value) => value.normalized().to_plain_string(),
+            Scalar::Money(amount, currency) => format!("{} {currency}", amount.normalized().to_plain_string()),
+            other => other.to_string(),
+        }
+    }
+}
+
+/// A float as the decimal it prints as.
+fn decimal_of(float: f64) -> Result<BigDecimal> {
+    BigDecimal::from_str(&float.to_string()).map_err(|_| anyhow!("{float} has no decimal form"))
+}
+
+fn uuid_of(text: &str) -> Option<u128> {
+    let hyphens = [8, 13, 18, 23];
+    let plain = text.len() == 32;
+    let hyphenated = text.len() == 36 && hyphens.iter().all(|place| text.as_bytes()[*place] == b'-');
+    if !plain && !hyphenated {
+        return None;
+    }
+    let digits: String = text.chars().filter(|letter| *letter != '-').collect();
+    let hex = digits.len() == 32 && digits.bytes().all(|digit| digit.is_ascii_hexdigit());
+    hex.then(|| u128::from_str_radix(&digits, 16).ok()).flatten()
+}
+
+fn money_of(text: &str) -> Option<(BigDecimal, Currency)> {
+    let mut parts = text.split_whitespace();
+    let (amount, currency) = (parts.next()?, parts.next()?);
+    let amount = BigDecimal::from_str(amount).ok()?;
+    parts
+        .next()
+        .is_none()
+        .then(|| Currency::new(currency).ok())
+        .flatten()
+        .map(|currency| (amount, currency))
+}
+
+/// Converts `value` to `kind`. Text is read in the form the kind is written in, e.g.
+/// `12.50 EUR` for money, apart from bytes, which are the bytes of the text.
+pub fn convert(kind: Kind, value: &Value<'_>) -> Result<Value<'static>> {
+    let invalid = || anyhow!("\"{}\" is not {} {}", value.text(), article(kind), kind.name());
+    let scalar = match (kind, value) {
+        (_, Value::Null) => return Ok(Value::Null),
+        (_, Value::Scalar(scalar)) if scalar.kind() == kind => scalar.clone(),
+        (Kind::Int128, Value::Int(value)) => Scalar::Int128(i128::from(*value)),
+        (Kind::Int128, Value::Str(text) | Value::Text(text)) => {
+            Scalar::Int128(text.trim().parse().map_err(|_| invalid())?)
+        }
+        (Kind::Decimal, Value::Int(value)) => Scalar::Decimal(BigDecimal::from(*value)),
+        (Kind::Decimal, Value::Float(value)) => Scalar::Decimal(decimal_of(*value)?),
+        (Kind::Decimal, Value::Scalar(Scalar::Int128(value))) => Scalar::Decimal(BigDecimal::from(*value)),
+        (Kind::Decimal, Value::Scalar(Scalar::Money(amount, _))) => Scalar::Decimal(amount.clone()),
+        (Kind::Decimal, Value::Str(text) | Value::Text(text)) => {
+            Scalar::Decimal(BigDecimal::from_str(text.trim()).map_err(|_| invalid())?)
+        }
+        (Kind::Money, Value::Str(text) | Value::Text(text)) => {
+            let (amount, currency) = money_of(text).ok_or_else(invalid)?;
+            Scalar::Money(amount, currency)
+        }
+        (Kind::Uuid, Value::Str(text) | Value::Text(text)) => Scalar::Uuid(uuid_of(text.trim()).ok_or_else(invalid)?),
+        (Kind::Ip, Value::Str(text) | Value::Text(text)) => Scalar::Ip(Ip::parse(text.trim()).ok_or_else(invalid)?),
+        (Kind::Bytes, Value::Str(text) | Value::Text(text)) => Scalar::Bytes(text.as_bytes().to_vec()),
+        _ => return Err(invalid()),
+    };
+    Ok(Value::Scalar(scalar))
+}
+
+fn article(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Int128 | Kind::Ip => "an",
+        Kind::Bytes => "",
+        _ => "a",
+    }
+}
+
+/// Money of `amount`, which is anything that converts to a decimal, in `currency`.
+pub fn money(amount: &Value<'_>, currency: &str) -> Result<Value<'static>> {
+    match convert(Kind::Decimal, amount)? {
+        Value::Scalar(Scalar::Decimal(amount)) => Ok(Value::Scalar(Scalar::Money(amount, Currency::new(currency)?))),
+        _ => Ok(Value::Null),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Op {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl Op {
+    fn symbol(self) -> &'static str {
+        match self {
+            Op::Add => "+",
+            Op::Sub => "-",
+            Op::Mul => "*",
+            Op::Div => "/",
+        }
+    }
+}
+
+/// A number that takes part in arithmetic with a scalar.
+enum Number {
+    Int(i128),
+    Decimal(BigDecimal),
+}
+
+impl Number {
+    /// `value`, which must be inferred, if it is a number.
+    fn of(value: &Value<'_>) -> Result<Option<Number>> {
+        Ok(Some(match value {
+            Value::Int(value) => Number::Int(i128::from(*value)),
+            Value::Float(value) => Number::Decimal(decimal_of(*value)?),
+            Value::Scalar(Scalar::Int128(value)) => Number::Int(*value),
+            Value::Scalar(Scalar::Decimal(value)) => Number::Decimal(value.clone()),
+            _ => return Ok(None),
+        }))
+    }
+
+    fn decimal(self) -> BigDecimal {
+        match self {
+            Number::Int(value) => BigDecimal::from(value),
+            Number::Decimal(value) => value,
+        }
+    }
+}
+
+fn decimals(op: Op, a: BigDecimal, b: BigDecimal) -> Result<BigDecimal> {
+    Ok(match op {
+        Op::Add => a + b,
+        Op::Sub => a - b,
+        Op::Mul => a * b,
+        Op::Div if b.is_zero() => bail!("cannot divide {} by zero", a.to_plain_string()),
+        Op::Div => a / b,
+    })
+}
+
+/// `a op b`, where at least one is a scalar and both are inferred. Two integers give an
+/// `Int128`, apart from a division, which gives a `Decimal` as any other pair of
+/// numbers does. Money takes `+` and `-` with money of its currency, `*` and `/` with a
+/// number, and `/` with money of its currency, which gives a `Decimal`.
+pub fn arithmetic(op: Op, a: &Value<'_>, b: &Value<'_>) -> Result<Value<'static>> {
+    let invalid = || {
+        anyhow!(
+            "cannot work out {} ({}) {} {} ({})",
+            a.text(),
+            a.kind(),
+            op.symbol(),
+            b.text(),
+            b.kind()
+        )
+    };
+    let scalar = match (a, b) {
+        (Value::Scalar(Scalar::Money(a, currency)), Value::Scalar(Scalar::Money(b, other))) => {
+            if currency != other {
+                bail!(
+                    "cannot work out {currency} {} {other}: the currencies differ",
+                    op.symbol()
+                );
+            }
+            match op {
+                Op::Add | Op::Sub => Scalar::Money(decimals(op, a.clone(), b.clone())?, *currency),
+                Op::Div => Scalar::Decimal(decimals(op, a.clone(), b.clone())?),
+                Op::Mul => return Err(invalid()),
+            }
+        }
+        (Value::Scalar(Scalar::Money(amount, currency)), number) if matches!(op, Op::Mul | Op::Div) => {
+            let number = Number::of(number)?.ok_or_else(invalid)?;
+            Scalar::Money(decimals(op, amount.clone(), number.decimal())?, *currency)
+        }
+        (number, Value::Scalar(Scalar::Money(amount, currency))) if op == Op::Mul => {
+            let number = Number::of(number)?.ok_or_else(invalid)?;
+            Scalar::Money(decimals(op, number.decimal(), amount.clone())?, *currency)
+        }
+        _ => match (Number::of(a)?.ok_or_else(invalid)?, Number::of(b)?.ok_or_else(invalid)?) {
+            (Number::Int(a), Number::Int(b)) if op != Op::Div => {
+                let result = match op {
+                    Op::Add => a.checked_add(b),
+                    Op::Sub => a.checked_sub(b),
+                    _ => a.checked_mul(b),
+                };
+                Scalar::Int128(result.ok_or_else(|| anyhow!("{a} {} {b} does not fit in 128 bits", op.symbol()))?)
+            }
+            (a, b) => Scalar::Decimal(decimals(op, a.decimal(), b.decimal())?),
+        },
+    };
+    Ok(Value::Scalar(scalar))
+}
+
+/// Orders two inferred values of which at least one is a scalar, or gives `None` if
+/// they have no order. Numbers are ordered by value whatever their kinds, where a float
+/// is compared as a float.
+pub fn compare(a: &Value<'_>, b: &Value<'_>) -> Result<Option<Ordering>> {
+    Ok(match (a, b) {
+        (Value::Scalar(Scalar::Money(a, currency)), Value::Scalar(Scalar::Money(b, other))) => {
+            if currency != other {
+                bail!("cannot order {currency} and {other}: the currencies differ");
+            }
+            Some(a.cmp(b))
+        }
+        (Value::Scalar(Scalar::Uuid(a)), Value::Scalar(Scalar::Uuid(b))) => Some(a.cmp(b)),
+        (Value::Scalar(Scalar::Ip(a)), Value::Scalar(Scalar::Ip(b))) => Some(a.cmp(b)),
+        (Value::Scalar(Scalar::Bytes(a)), Value::Scalar(Scalar::Bytes(b))) => Some(a.cmp(b)),
+        (Value::Float(float), other) | (other, Value::Float(float)) => {
+            let Some(number) = Number::of(other)? else {
+                return Ok(None);
+            };
+            let number = number.decimal().to_f64().unwrap_or(f64::NAN);
+            Some(match matches!(a, Value::Float(_)) {
+                true => float.total_cmp(&number),
+                false => number.total_cmp(float),
+            })
+        }
+        _ => match (Number::of(a)?, Number::of(b)?) {
+            (Some(Number::Int(a)), Some(Number::Int(b))) => Some(a.cmp(&b)),
+            (Some(a), Some(b)) => Some(a.decimal().cmp(&b.decimal())),
+            _ => None,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::*;
+
+    fn text(text: &str) -> Value<'_> {
+        Value::Text(Cow::Borrowed(text))
+    }
+
+    fn converted(kind: Kind, from: &str) -> String {
+        convert(kind, &text(from)).unwrap().text().into_owned()
+    }
+
+    #[test]
+    fn converts_text_and_writes_it_back() {
+        assert_eq!(
+            converted(Kind::Int128, "170141183460469231731687303715884105727"),
+            "170141183460469231731687303715884105727"
+        );
+        assert_eq!(converted(Kind::Decimal, "12.50"), "12.50");
+        assert_eq!(converted(Kind::Money, "12.50 eur"), "12.50 EUR");
+        assert_eq!(
+            converted(Kind::Uuid, "0188A1B2C3D47E5F8A9B0C1D2E3F4A5B"),
+            "0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
+        );
+        assert_eq!(converted(Kind::Ip, "10.0.0.0/8"), "10.0.0.0/8");
+        assert_eq!(converted(Kind::Ip, "::1"), "::1");
+        assert_eq!(converted(Kind::Bytes, "hi"), "6869");
+    }
+
+    #[test]
+    fn rejects_text_in_another_form() {
+        for (kind, from) in [
+            (Kind::Int128, "1.5"),
+            (Kind::Decimal, "ann"),
+            (Kind::Money, "12.50"),
+            (Kind::Money, "12.50 EURO"),
+            (Kind::Uuid, "0188a1b2-c3d4"),
+            (Kind::Uuid, "0188a1b2c3d4-7e5f-8a9b-0c1d-2e3f4a5b----"),
+            (Kind::Ip, "10.0.0.0/33"),
+            (Kind::Ip, "10.0.0"),
+        ] {
+            assert!(convert(kind, &text(from)).is_err(), "{from}");
+        }
+    }
+
+    #[test]
+    fn an_address_is_within_a_network_of_its_version() {
+        let ip = |text: &str| Ip::parse(text).unwrap();
+        assert!(ip("10.1.2.3").within(&ip("10.0.0.0/8")));
+        assert!(!ip("11.1.2.3").within(&ip("10.0.0.0/8")));
+        assert!(ip("11.1.2.3").within(&ip("0.0.0.0/0")));
+        assert!(ip("10.1.2.3").within(&ip("10.1.2.3")));
+        assert!(!ip("10.1.2.3").within(&ip("10.1.2.4")));
+        assert!(ip("2001:db8::1").within(&ip("2001:db8::/32")));
+        assert!(!ip("10.1.2.3").within(&ip("::/0")));
+    }
+
+    #[test]
+    fn arithmetic_keeps_numbers_exact() {
+        let work = |op, a: &Value, b: &Value| arithmetic(op, a, b).map(|value| value.text().into_owned());
+        let decimal = |from: &str| convert(Kind::Decimal, &text(from)).unwrap();
+        let money = |from: &str| convert(Kind::Money, &text(from)).unwrap();
+        assert_eq!(work(Op::Add, &decimal("0.1"), &decimal("0.2")).unwrap(), "0.3");
+        assert_eq!(work(Op::Mul, &decimal("10"), &Value::Float(1.1)).unwrap(), "11.0");
+        assert_eq!(
+            work(Op::Add, &money("1.50 EUR"), &money("2.25 EUR")).unwrap(),
+            "3.75 EUR"
+        );
+        assert_eq!(work(Op::Mul, &Value::Int(3), &money("1.50 EUR")).unwrap(), "4.50 EUR");
+        assert_eq!(work(Op::Div, &money("3 EUR"), &money("1.5 EUR")).unwrap(), "2");
+        assert!(work(Op::Add, &money("1 EUR"), &money("1 USD")).is_err());
+        assert!(work(Op::Add, &money("1 EUR"), &Value::Int(1)).is_err());
+        assert!(work(Op::Div, &decimal("1"), &Value::Int(0)).is_err());
+        let big = convert(Kind::Int128, &text("170141183460469231731687303715884105727")).unwrap();
+        assert!(work(Op::Add, &big, &Value::Int(1)).is_err());
+    }
+}

@@ -107,6 +107,38 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   - Rows are written as they arrive when every windowed column is an aggregate, a
     `lag` or a `row_number` with no `order`, `unit` or `exclude`, and no rows
     following. Anything else holds the input in memory until it ends.
+- `cast { column = type }` converts columns to a type that CSV, text and JSON have no
+  way to write down. A column is a name or a position:
+
+  ```lua
+  cast { id = uuid, amount = decimal, price = money, [5] = ip }
+    :where(function(r) return r.addr:within("10.0.0.0/8") and r.amount > 0.5 end)
+    { "customer", total = sum("price") }
+  ```
+
+  | Type | Holds | Read from and written as |
+  |---|---|---|
+  | `int128` | a whole number of up to 128 bits | `18446744073709551614` |
+  | `decimal` | an exact number of any size | `12.50` |
+  | `money` | a decimal in a currency | `12.50 EUR` |
+  | `uuid` | a UUID | `0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b` |
+  | `ip` | an IPv4 or IPv6 address, or a network | `10.1.2.3`, `10.0.0.0/8` |
+  | `bytes` | bytes | the bytes of the text; written as hex, `6869` |
+
+  - Each type is also a function that converts one value: `decimal("0.1")`,
+    `uuid(r.id)`, `money(r.net, "EUR")`.
+  - `+`, `-`, `*` and `/` on an `int128` or a `decimal` are exact, and dividing gives
+    a `decimal`. A plain number that meets one is taken as written, so
+    `decimal("10") * 1.1` is `11.0`.
+  - Money adds to and compares with money of its own currency, and is multiplied and
+    divided by numbers. Mixing currencies is an error. `m.amount` and `m.currency`
+    give its parts.
+  - `sum`, `avg`, `min`, `max`, `sort` and grouping work on all of them, where they
+    make sense. `1.5` and `1.50` are one group.
+  - `a:within(network)` says whether an address is in a network.
+  - `==` between one of these and a plain number is always false, as Lua does not ask.
+    Compare with `decimal(1)`, or use `<=` and `>=`.
+  - JSON writes an `int128` as a number and the others as strings.
 - `sort { "customer", desc "total" }` orders rows by the listed columns, where `desc`
   means from high to low. A column may also be a position or a function of the row.
   Numbers are ordered by value and text by its bytes, a missing value comes last in

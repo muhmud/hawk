@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 
+use crate::scalar::Scalar;
+
 /// A single field value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value<'a> {
@@ -14,6 +16,7 @@ pub enum Value<'a> {
     Array(Cow<'a, [Value<'static>]>),
     /// The fields of an object, in the order the source gave them.
     Object(Cow<'a, [(String, Value<'static>)]>),
+    Scalar(Scalar),
 }
 
 impl<'a> Value<'a> {
@@ -43,6 +46,7 @@ impl<'a> Value<'a> {
             Value::Float(value) => Cow::Owned(value.to_string()),
             Value::Str(value) | Value::Text(value) => Cow::Borrowed(value),
             Value::Array(_) | Value::Object(_) => Cow::Owned(crate::json::text(self)),
+            Value::Scalar(scalar) => Cow::Owned(scalar.to_string()),
         }
     }
 
@@ -57,6 +61,7 @@ impl<'a> Value<'a> {
             Value::Text(value) => Value::Text(Cow::Owned(value.to_string())),
             Value::Array(items) => Value::Array(Cow::Owned(items.to_vec())),
             Value::Object(fields) => Value::Object(Cow::Owned(fields.to_vec())),
+            Value::Scalar(scalar) => Value::Scalar(scalar.clone()),
         }
     }
 
@@ -71,6 +76,7 @@ impl<'a> Value<'a> {
             Value::Text(value) => Value::Text(Cow::Borrowed(value)),
             Value::Array(items) => Value::Array(Cow::Borrowed(items)),
             Value::Object(fields) => Value::Object(Cow::Borrowed(fields)),
+            Value::Scalar(scalar) => Value::Scalar(scalar.clone()),
         }
     }
 
@@ -113,6 +119,7 @@ impl<'a> Value<'a> {
             Value::Str(_) | Value::Text(_) => "string",
             Value::Array(_) => "array",
             Value::Object(_) => "object",
+            Value::Scalar(scalar) => scalar.kind().name(),
         }
     }
 }

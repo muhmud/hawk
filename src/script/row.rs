@@ -5,6 +5,7 @@ use std::rc::Rc;
 use anyhow::{bail, Result};
 use mlua::{AnyUserData, Function, Lua, MetaMethod, Table, UserData, UserDataMethods};
 
+use super::typed::Typed;
 use crate::record::Row;
 use crate::stage::Acted;
 use crate::value::Value;
@@ -287,7 +288,7 @@ impl UserData for RowHandle {
 
 /// NOTE: a null inside an array or object is `nil` in Lua, so the table has no entry
 /// for it. A program writes one with the `null` global, which is `mlua::Value::NULL`.
-fn to_lua(lua: &Lua, value: Value<'_>) -> mlua::Result<mlua::Value> {
+pub(super) fn to_lua(lua: &Lua, value: Value<'_>) -> mlua::Result<mlua::Value> {
     Ok(match value.infer() {
         Value::Null => mlua::Value::Nil,
         Value::Bool(value) => mlua::Value::Boolean(value),
@@ -308,6 +309,7 @@ fn to_lua(lua: &Lua, value: Value<'_>) -> mlua::Result<mlua::Value> {
             }
             mlua::Value::Table(table)
         }
+        Value::Scalar(scalar) => mlua::Value::UserData(lua.create_userdata(Typed(scalar))?),
     })
 }
 
@@ -361,7 +363,7 @@ pub fn reduced(value: mlua::Value) -> Result<Value<'static>> {
 /// contains itself.
 const MAX_DEPTH: usize = 64;
 
-fn from_lua(value: mlua::Value, depth: usize) -> Result<Value<'static>> {
+pub(super) fn from_lua(value: mlua::Value, depth: usize) -> Result<Value<'static>> {
     Ok(match value {
         mlua::Value::Nil => Value::Null,
         mlua::Value::LightUserData(null) if null.0.is_null() => Value::Null,
@@ -371,6 +373,10 @@ fn from_lua(value: mlua::Value, depth: usize) -> Result<Value<'static>> {
         mlua::Value::String(value) => Value::Str(Cow::Owned(value.to_str()?.to_string())),
         mlua::Value::Table(_) if depth == MAX_DEPTH => bail!("a column holds tables nested more than {MAX_DEPTH} deep"),
         mlua::Value::Table(table) => from_table(table, depth)?,
+        mlua::Value::UserData(data) => match data.borrow::<Typed>() {
+            Ok(typed) => Value::Scalar(typed.0.clone()),
+            Err(_) => bail!("a column cannot hold a value of type userdata"),
+        },
         other => bail!("a column cannot hold a value of type {}", other.type_name()),
     })
 }

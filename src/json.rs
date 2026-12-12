@@ -20,6 +20,7 @@ use serde::Deserialize;
 
 use crate::format::{Cursor, Source};
 use crate::record::{Layout, Record};
+use crate::scalar::Scalar;
 use crate::stage::Stage;
 use crate::value::Value;
 
@@ -240,7 +241,8 @@ impl<'de> Visitor<'de> for Parsed {
     }
 }
 
-/// `Value::Text` is written as the value `Value::infer()` gives, e.g. `007` as `7`.
+/// `Value::Text` is written as the value `Value::infer()` gives, e.g. `007` as `7`. A
+/// scalar is written as a string, apart from an `Int128`, which is a number.
 impl Serialize for Value<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -252,6 +254,8 @@ impl Serialize for Value<'_> {
             Value::Text(_) => self.borrowed().infer().serialize(serializer),
             Value::Array(items) => serializer.collect_seq(items.iter()),
             Value::Object(fields) => serializer.collect_map(fields.iter().map(|(name, value)| (name, value))),
+            Value::Scalar(Scalar::Int128(value)) => serializer.serialize_i128(*value),
+            Value::Scalar(scalar) => serializer.collect_str(scalar),
         }
     }
 }

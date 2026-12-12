@@ -19,6 +19,7 @@
 mod plan;
 mod row;
 mod stream;
+mod typed;
 
 use std::rc::Rc;
 
@@ -216,6 +217,9 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     }
     env.set("unbounded", f64::INFINITY)?;
     env.set("null", Value::NULL)?;
+    typed::define(lua, env)?;
+    let stream = input.clone();
+    env.set("cast", lua.create_function(move |_, kinds: Table| stream.cast(kinds))?)?;
     env.set(
         "desc",
         lua.create_function(|lua, column: Value| Descending::new(lua, column))?,

@@ -5,6 +5,7 @@ mod io;
 mod json;
 mod path;
 mod record;
+mod scalar;
 mod script;
 mod sort;
 mod stage;

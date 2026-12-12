@@ -9,9 +9,10 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 
 use crate::record::{Layout, Record, Row};
+use crate::scalar::{self, Op};
 use crate::stage::{Expr, Reader, Stage};
 use crate::value::Value;
 
@@ -188,7 +189,10 @@ pub fn key(values: &[Value<'_>]) -> String {
     let mut key = String::new();
     for value in values {
         let value = value.borrowed().infer();
-        let text = value.text();
+        let text = match &value {
+            Value::Scalar(scalar) => scalar.canonical().into(),
+            value => value.text(),
+        };
         key.push_str(&format!("{}:{}:{text}", value.kind(), text.len()));
     }
     key
@@ -199,8 +203,12 @@ pub enum Accumulator {
     Count(i64),
     /// The sum is an integer until a value has a fractional part or the sum overflows.
     Sum(Number),
+    /// A sum that has met a scalar; see `scalar::arithmetic()`.
+    Total(Value<'static>),
     Avg {
         sum: f64,
+        /// The sum once a value was a scalar, which `sum` is then no part of.
+        exact: Option<Value<'static>>,
         count: u64,
     },
     Min(Option<Value<'static>>),
@@ -229,7 +237,11 @@ impl Accumulator {
         match kind {
             Kind::Count => Accumulator::Count(0),
             Kind::Sum => Accumulator::Sum(Number::Int(0)),
-            Kind::Avg => Accumulator::Avg { sum: 0.0, count: 0 },
+            Kind::Avg => Accumulator::Avg {
+                sum: 0.0,
+                exact: None,
+                count: 0,
+            },
             Kind::Min => Accumulator::Min(None),
             Kind::Max => Accumulator::Max(None),
             Kind::First => Accumulator::First(None),
@@ -245,8 +257,28 @@ impl Accumulator {
             Some(value) => value,
             None => Value::Bool(true),
         };
+        let add = |user: &str, a: &Value<'_>, b: &Value<'_>| {
+            scalar::arithmetic(Op::Add, a, b).map_err(|error| anyhow!("{user}: {error}"))
+        };
+        if let (Accumulator::Sum(sum), Value::Scalar(_)) = (&*self, &value) {
+            *self = Accumulator::Total(match sum {
+                Number::Int(0) => value.owned(),
+                Number::Int(sum) => add("sum", &Value::Int(*sum), &value)?,
+                Number::Float(sum) => add("sum", &Value::Float(*sum), &value)?,
+            });
+            return Ok(());
+        }
         match self {
             Accumulator::Count(count) => *count += 1,
+            Accumulator::Total(total) => *total = add("sum", total, &value)?,
+            Accumulator::Avg { sum, exact, count } if exact.is_some() || matches!(value, Value::Scalar(_)) => {
+                *exact = Some(match exact {
+                    Some(exact) => add("avg", exact, &value)?,
+                    None if *count == 0 => value.owned(),
+                    None => add("avg", &Value::Float(*sum), &value)?,
+                });
+                *count += 1;
+            }
             Accumulator::Sum(sum) => {
                 *sum = match (*sum, number("sum", &value)?) {
                     (Number::Int(sum), Number::Int(value)) => match sum.checked_add(value) {
@@ -256,7 +288,7 @@ impl Accumulator {
                     (sum, value) => Number::Float(sum.float() + value.float()),
                 }
             }
-            Accumulator::Avg { sum, count } => {
+            Accumulator::Avg { sum, count, .. } => {
                 *sum += number("avg", &value)?.float();
                 *count += 1;
             }
@@ -287,8 +319,14 @@ impl Accumulator {
             Accumulator::Count(count) => Value::Int(*count),
             Accumulator::Sum(Number::Int(sum)) => Value::Int(*sum),
             Accumulator::Sum(Number::Float(sum)) => Value::Float(*sum),
+            Accumulator::Total(total) => total.clone(),
             Accumulator::Avg { count: 0, .. } => Value::Null,
-            Accumulator::Avg { sum, count } => Value::Float(sum / *count as f64),
+            Accumulator::Avg {
+                exact: Some(exact),
+                count,
+                ..
+            } => scalar::arithmetic(Op::Div, exact, &Value::Int(*count as i64)).unwrap_or(Value::Null),
+            Accumulator::Avg { sum, count, .. } => Value::Float(sum / *count as f64),
             Accumulator::Min(value)
             | Accumulator::Max(value)
             | Accumulator::First(value)
@@ -307,7 +345,8 @@ fn number(aggregate: &str, value: &Value<'_>) -> Result<Number> {
 }
 
 /// Orders two inferred values, for the stage or aggregate called `user`. Numbers are
-/// ordered by value and text by its bytes. Nothing else can be ordered.
+/// ordered by value, text by its bytes, and scalars as `scalar::compare()` orders them.
+/// Nothing else can be ordered.
 pub fn compare(user: &str, a: &Value<'_>, b: &Value<'_>) -> Result<Ordering> {
     Ok(match (a, b) {
         (Value::Int(a), Value::Int(b)) => a.cmp(b),
@@ -320,6 +359,9 @@ pub fn compare(user: &str, a: &Value<'_>, b: &Value<'_>) -> Result<Ordering> {
             float(a).total_cmp(&float(b))
         }
         (Value::Str(a), Value::Str(b)) => a.cmp(b),
+        (Value::Scalar(_), _) | (_, Value::Scalar(_)) if scalar::compare(a, b)?.is_some() => {
+            scalar::compare(a, b)?.unwrap_or(Ordering::Equal)
+        }
         _ => bail!(
             "{user}: cannot order \"{}\" ({}) and \"{}\" ({})",
             a.text(),

@@ -193,6 +193,31 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
     level = enum { "low", "medium", "high" }
     return select { "ts", level = cast("level", level) }:where 'level >= "medium"'
     ```
+- `a:join(b, "customer")` pairs the rows of two streams that are equal in a column,
+  or in a list of them:
+
+  ```lua
+  orders, people = source("orders.csv"), source("people.csv")
+  orders:join(people, "customer"):write()
+  orders:join(people, { left = "customer_id", right = "id", kind = "left" }):write()
+  ```
+
+  - `on` names key columns that both streams have, and each is written once. `left`
+    and `right` name them when they differ. A key is a name, a position or a function
+    of the row. A missing key matches nothing.
+  - `kind` is `"inner"` (the default), `"left"`, `"right"` or `"full"`, which keep
+    the rows without a pair of one side or both; `"semi"` and `"anti"`, which give the
+    left rows that have a pair or have none; or `"cross"`, every row with every row,
+    which takes no keys.
+  - A column of `b` with the name of one in `a` has `suffix` added, `_right` unless
+    given. Streams without column names give the values of the left row and then the
+    right.
+  - Rows come in the order of `a`, each with its pairs in the order of `b`, and rows of
+    `b` without a pair last.
+- `a:concat(b)` is the rows of `a` and then of `b`. `a:union(b)` is the rows of either,
+  once each, `a:intersect(b)` the rows both have, and `a:except(b)` the rows of `a` that
+  `b` does not have. Rows are equal when all their values are.
+- A join and the set steps hold both streams in memory until they end.
 - `sort { "customer", desc "total" }` orders rows by the listed columns, where `desc`
   means from high to low. A column may also be a position or a function of the row.
   Numbers are ordered by value and text by its bytes, a missing value comes last in

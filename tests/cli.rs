@@ -1577,3 +1577,108 @@ fn a_window_held_in_a_variable_is_shared_by_columns() {
         "id,n,total\n1,1,10\n2,1,5\n3,2,30\n4,2,10\n5,3,30\n6,1,7\n"
     );
 }
+
+/// Runs `program` in a directory that holds `orders.csv`, `people.csv`, `a.txt` and
+/// `b.txt`, where `{dir}` in the program is that directory, and returns its output.
+fn joined(test: &str, program: &str) -> Run {
+    let dir = dir(test);
+    file(
+        &dir,
+        "orders.csv",
+        "id,customer,amount\n1,ann,10\n2,bob,5\n3,ann,20\n4,zed,1\n",
+    );
+    file(
+        &dir,
+        "people.csv",
+        "customer,city,amount\nann,Paris,0\nbob,Rome,0\ncat,Oslo,0\n",
+    );
+    file(&dir, "a.txt", "ann 1\nbob 2\n");
+    file(&dir, "b.txt", "ann x\ncat y\n");
+    let program = program.replace("{dir}", dir.to_str().unwrap());
+    hawk(&[&program], "")
+}
+
+#[test]
+fn join_pairs_rows_with_equal_keys() {
+    let run = joined(
+        "join_inner",
+        "source('{dir}/orders.csv'):join(source('{dir}/people.csv'), 'customer'):write()",
+    );
+    assert_eq!(
+        run.stdout, "id,customer,amount,city,amount_right\n1,ann,10,Paris,0\n2,bob,5,Rome,0\n3,ann,20,Paris,0\n",
+        "{}",
+        run.stderr
+    );
+    let run = joined(
+        "join_full",
+        "source('{dir}/orders.csv'):join(source('{dir}/people.csv'), { on = 'customer', kind = 'full', suffix = '2' }):write()",
+    );
+    assert_eq!(
+        run.stdout,
+        "id,customer,amount,city,amount2\n1,ann,10,Paris,0\n2,bob,5,Rome,0\n3,ann,20,Paris,0\n4,zed,1,,\n,cat,,Oslo,0\n",
+        "{}", run.stderr
+    );
+}
+
+#[test]
+fn join_kinds_keep_rows_without_a_pair_or_only_test_for_one() {
+    let kind = |kind: &str| {
+        let program = format!(
+            "source('{{dir}}/orders.csv'):join(source('{{dir}}/people.csv'), {{ left = 'customer', right = 'customer', kind = '{kind}' }}):select {{ 'id' }}:write()"
+        );
+        joined(&format!("join_{kind}"), &program).stdout
+    };
+    assert_eq!(kind("left"), "id\n1\n2\n3\n4\n");
+    assert_eq!(kind("right"), "id\n1\n2\n3\n\"\"\n");
+    assert_eq!(kind("semi"), "id\n1\n2\n3\n");
+    assert_eq!(kind("anti"), "id\n4\n");
+}
+
+#[test]
+fn join_works_by_position_and_with_itself() {
+    let run = joined(
+        "join_text",
+        "source('{dir}/a.txt'):join(source('{dir}/b.txt'), { on = 1, kind = 'full' }):write()",
+    );
+    assert_eq!(run.stdout, "ann 1 ann x\nbob 2  \n  cat y\n", "{}", run.stderr);
+    let run = joined(
+        "join_cross",
+        "source('{dir}/a.txt'):join(source('{dir}/b.txt'), { kind = 'cross' }) { 2, 4 }:write()",
+    );
+    assert_eq!(run.stdout, "1 x\n1 y\n2 x\n2 y\n", "{}", run.stderr);
+    let run = joined(
+        "join_self",
+        "o = source('{dir}/orders.csv') o:join(o, { on = 'customer', suffix = '2' }):where 'id < id2' { 'id', 'id2' }:write()",
+    );
+    assert_eq!(run.stdout, "id,id2\n1,3\n", "{}", run.stderr);
+}
+
+#[test]
+fn join_options_are_checked() {
+    let error = |test: &str, options: &str| {
+        let program = format!("source('{{dir}}/a.txt'):join(source('{{dir}}/b.txt'), {options}):write()");
+        joined(test, &program).stderr
+    };
+    assert!(error("join_bad_kind", "{ on = 1, kind = 'outer' }").contains("kind must be inner"));
+    assert!(error("join_no_keys", "{ kind = 'left' }").contains("needs key columns"));
+    assert!(error("join_cross_keys", "{ on = 1, kind = 'cross' }").contains("a cross join takes no key columns"));
+    assert!(error("join_one_side", "{ left = 1 }").contains("as on, or as both left and right"));
+    assert!(error("join_option", "{ on = 1, how = 'left' }").contains(r#"unknown option "how""#));
+}
+
+#[test]
+fn streams_combine_as_sets_of_rows() {
+    let run = |test: &str, op: &str| {
+        let program = format!(
+            "source('{{dir}}/orders.csv'):select {{ 'customer' }}:{op}(source('{{dir}}/people.csv'):select {{ 'customer' }}):write()"
+        );
+        joined(test, &program).stdout
+    };
+    assert_eq!(
+        run("set_concat", "concat"),
+        "customer\nann\nbob\nann\nzed\nann\nbob\ncat\n"
+    );
+    assert_eq!(run("set_union", "union"), "customer\nann\nbob\nzed\ncat\n");
+    assert_eq!(run("set_intersect", "intersect"), "customer\nann\nbob\n");
+    assert_eq!(run("set_except", "except"), "customer\nzed\n");
+}

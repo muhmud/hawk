@@ -9,6 +9,7 @@ use super::row::{self, RowFunction, State};
 use crate::format::{Cursor, Format, Source};
 use crate::group::{Distinct, Group, GroupColumn, GroupExpr};
 use crate::io::Output;
+use crate::pair::{Combine, Join, JoinKind, Pair, Port, SetOp};
 use crate::record::{Layout, Row};
 use crate::sort::{Head, Sort, SortKey};
 use crate::stage::{
@@ -21,6 +22,22 @@ use crate::window::{Exclude, Function as WindowFunction, Over, Unit, Window, Win
 /// a `Source` down to the node the program holds.
 pub enum Node {
     Source(Source),
+    /// Joins the rows of `parent`, the left side, to those of `other`; see `pair::Join`.
+    Join {
+        parent: Rc<Node>,
+        other: Rc<Node>,
+        kind: JoinKind,
+        left: Vec<SelectExpr>,
+        right: Vec<SelectExpr>,
+        shared: Vec<String>,
+        suffix: String,
+    },
+    /// Combines the rows of `parent`, the left side, and `other` as sets.
+    Combine {
+        parent: Rc<Node>,
+        other: Rc<Node>,
+        op: SetOp,
+    },
     Where {
         parent: Rc<Node>,
         test: RowFunction,
@@ -100,6 +117,8 @@ impl Node {
         match self {
             Node::Source(_) => None,
             Node::Where { parent, .. }
+            | Node::Join { parent, .. }
+            | Node::Combine { parent, .. }
             | Node::Select { parent, .. }
             | Node::Match { parent, .. }
             | Node::Expect { parent, .. }
@@ -113,6 +132,16 @@ impl Node {
             | Node::Sort { parent, .. }
             | Node::Head { parent, .. }
             | Node::Reduce { parent, .. } => Some(parent),
+        }
+    }
+}
+
+impl Node {
+    /// The node whose rows are the right side of this one, if it takes two streams.
+    fn other(&self) -> Option<&Rc<Node>> {
+        match self {
+            Node::Join { other, .. } | Node::Combine { other, .. } => Some(other),
+            _ => None,
         }
     }
 }
@@ -242,27 +271,30 @@ impl Session {
                 format,
                 source(node).header == Some(true),
             ));
-            let mut node = node.clone();
-            loop {
-                let Some(parent) = node.parent().cloned() else {
-                    if !sources.iter().any(|source| Rc::ptr_eq(source, &node)) {
-                        sources.push(node.clone());
-                    }
-                    break;
-                };
-                let siblings = consumers.entry(Rc::as_ptr(&parent)).or_default();
-                if siblings
-                    .iter()
-                    .any(|consumer| matches!(consumer, Consumer::Node(other) if Rc::ptr_eq(other, &node)))
-                {
-                    break;
+            let mut pending = vec![node.clone()];
+            while let Some(node) = pending.pop() {
+                if node.parent().is_none() && !sources.iter().any(|source| Rc::ptr_eq(source, &node)) {
+                    sources.push(node.clone());
                 }
-                siblings.push(Consumer::Node(node));
-                node = parent;
+                let sides = [
+                    (node.parent(), Consumer::Node(node.clone())),
+                    (node.other(), Consumer::Right(node.clone())),
+                ];
+                for (parent, consumer) in sides {
+                    let Some(parent) = parent else {
+                        continue;
+                    };
+                    let siblings = consumers.entry(Rc::as_ptr(parent)).or_default();
+                    if !siblings.iter().any(|known| known.same(&consumer)) {
+                        siblings.push(consumer);
+                        pending.push(parent.clone());
+                    }
+                }
             }
         }
+        let mut pairs = HashMap::new();
         for source in sources {
-            let mut stage = stage_after(&source, &self.cursor, &mut consumers)?;
+            let mut stage = stage_after(&source, &self.cursor, &mut consumers, &mut pairs)?;
             if let Node::Source(source) = &*source {
                 source.run(&self.cursor, &mut *stage)?;
             }
@@ -283,8 +315,56 @@ fn source(node: &Rc<Node>) -> &Source {
 /// Something that receives the rows of a node.
 enum Consumer {
     Node(Rc<Node>),
+    /// A node that takes two streams, as the consumer of its right side.
+    Right(Rc<Node>),
     /// An output, its format, and whether its source was said to have a header row.
     Sink(Output, Format, bool),
+}
+
+impl Consumer {
+    fn same(&self, other: &Consumer) -> bool {
+        match (self, other) {
+            (Consumer::Node(a), Consumer::Node(b)) | (Consumer::Right(a), Consumer::Right(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// The `Pair` of each node that takes two streams, which both of its ports share.
+type Pairs = HashMap<*const Node, Rc<RefCell<Pair>>>;
+
+/// The `Pair` of `node`, built with the stages after it the first time it is asked for.
+fn pair_of(
+    node: &Rc<Node>,
+    cursor: &Rc<Cursor>,
+    consumers: &mut HashMap<*const Node, Vec<Consumer>>,
+    pairs: &mut Pairs,
+) -> Result<Rc<RefCell<Pair>>> {
+    if let Some(pair) = pairs.get(&Rc::as_ptr(node)) {
+        return Ok(pair.clone());
+    }
+    let next = stage_after(node, cursor, consumers, pairs)?;
+    let combine: Box<dyn Combine> = match &**node {
+        Node::Join {
+            kind,
+            left,
+            right,
+            shared,
+            suffix,
+            ..
+        } => Box::new(Join {
+            kind: *kind,
+            left: left.iter().map(expr).collect(),
+            right: right.iter().map(expr).collect(),
+            shared: shared.clone(),
+            suffix: suffix.clone(),
+        }),
+        Node::Combine { op, .. } => Box::new(*op),
+        _ => unreachable!("only a node that takes two streams has a pair"),
+    };
+    let pair = Pair::new(combine, next);
+    pairs.insert(Rc::as_ptr(node), pair.clone());
+    Ok(pair)
 }
 
 /// Builds the stage that receives the rows of `node`, which fans out if `node` has
@@ -293,15 +373,22 @@ fn stage_after(
     node: &Rc<Node>,
     cursor: &Rc<Cursor>,
     consumers: &mut HashMap<*const Node, Vec<Consumer>>,
+    pairs: &mut Pairs,
 ) -> Result<Box<dyn Stage>> {
     let mut stages: Vec<Box<dyn Stage>> = Vec::new();
     for consumer in consumers.remove(&Rc::as_ptr(node)).unwrap_or_default() {
         stages.push(match consumer {
             Consumer::Sink(output, format, header) => format.sink(&output, header)?,
+            Consumer::Right(child) => Box::new(Port::right(&pair_of(&child, cursor, consumers, pairs)?)),
+            Consumer::Node(child) if child.other().is_some() => {
+                Box::new(Port::left(&pair_of(&child, cursor, consumers, pairs)?))
+            }
             Consumer::Node(child) => {
-                let next = stage_after(&child, cursor, consumers)?;
+                let next = stage_after(&child, cursor, consumers, pairs)?;
                 match &*child {
-                    Node::Source(_) => unreachable!("a source is never the consumer of another node"),
+                    Node::Source(_) | Node::Join { .. } | Node::Combine { .. } => {
+                        unreachable!("a source or a node that takes two streams is handled before this")
+                    }
                     Node::Where { test, .. } => {
                         let test = test.clone();
                         Box::new(Filter::new(Box::new(move |row| test.test(row)), next))

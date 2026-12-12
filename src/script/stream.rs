@@ -10,6 +10,7 @@ use super::row::{RowFunction, State};
 use crate::format::{Format, Source};
 use crate::group::Kind;
 use crate::io::{Input, Output};
+use crate::pair::{JoinKind, SetOp};
 use crate::scalar::Scalar;
 use crate::window::{Exclude, Function as WindowFunction, Unit, RANGE_SCALE};
 
@@ -316,6 +317,98 @@ impl Stream {
         });
         stream.state = Some(state);
         stream
+    }
+
+    /// `join(other, on)` or `join(other, options)`; see `pair::Join`. `on` names the key
+    /// columns that both streams have, as one column or a list. The options are `on`,
+    /// `left` and `right` for key columns that differ, `kind` and `suffix`.
+    pub fn join(&self, lua: &Lua, other: &Stream, options: Value) -> mlua::Result<Self> {
+        let (mut on, mut left, mut right) = (None, None, None);
+        let (mut kind, mut suffix) = (JoinKind::Inner, "_right".to_string());
+        let named = match &options {
+            Value::Table(table) => table.raw_len() == 0 && table.pairs::<Value, Value>().next().is_some(),
+            _ => false,
+        };
+        match options {
+            Value::Table(table) if named => {
+                for pair in table.pairs::<String, Value>() {
+                    let (key, value) = pair?;
+                    match key.as_str() {
+                        "on" => on = Some(value),
+                        "left" => left = Some(value),
+                        "right" => right = Some(value),
+                        "suffix" => suffix = lua.unpack(value)?,
+                        "kind" => {
+                            kind = match value.as_string().and_then(|kind| kind.to_str().ok()).as_deref() {
+                                Some("inner") => JoinKind::Inner,
+                                Some("left") => JoinKind::Left,
+                                Some("right") => JoinKind::Right,
+                                Some("full") => JoinKind::Full,
+                                Some("semi") => JoinKind::Semi,
+                                Some("anti") => JoinKind::Anti,
+                                Some("cross") => JoinKind::Cross,
+                                _ => {
+                                    return Err(Error::runtime(
+                                        "join: kind must be inner, left, right, full, semi, anti or cross",
+                                    ))
+                                }
+                            }
+                        }
+                        _ => return Err(Error::runtime(format!("join: unknown option \"{key}\""))),
+                    }
+                }
+            }
+            Value::Nil => {}
+            columns => on = Some(columns),
+        }
+        let keys = |stream: &Stream, columns: Value| -> mlua::Result<Vec<SelectExpr>> {
+            let mut keys = Vec::new();
+            for column in listed(lua, columns)?.sequence_values::<Value>() {
+                keys.push(stream.key(lua, "join", column?)?);
+            }
+            Ok(keys)
+        };
+        let (left, right, shared) = match (on, left, right) {
+            (Some(on), None, None) => {
+                let shared = listed(lua, on.clone())?
+                    .sequence_values::<Value>()
+                    .filter_map(|column| column.ok()?.as_string()?.to_str().ok().map(|name| name.to_string()))
+                    .collect();
+                (keys(self, on.clone())?, keys(other, on)?, shared)
+            }
+            (None, Some(left), Some(right)) => (keys(self, left)?, keys(other, right)?, Vec::new()),
+            (None, None, None) => (Vec::new(), Vec::new(), Vec::new()),
+            _ => {
+                return Err(Error::runtime(
+                    "join: give the key columns as on, or as both left and right",
+                ))
+            }
+        };
+        if left.len() != right.len() || left.is_empty() != (kind == JoinKind::Cross) {
+            return Err(Error::runtime(match kind {
+                JoinKind::Cross => "join: a cross join takes no key columns",
+                _ => "join: needs key columns, as many for the left as for the right",
+            }));
+        }
+        Ok(self.derive(Node::Join {
+            parent: self.node.clone(),
+            other: other.node.clone(),
+            kind,
+            left,
+            right,
+            shared,
+            suffix,
+        }))
+    }
+
+    /// `concat(other)`, `union(other)`, `intersect(other)` and `except(other)`; see
+    /// `pair::SetOp`.
+    pub fn combine(&self, other: &Stream, op: SetOp) -> Self {
+        self.derive(Node::Combine {
+            parent: self.node.clone(),
+            other: other.node.clone(),
+            op,
+        })
     }
 
     /// `update(function)`; see `RowFunction::update()`.
@@ -831,6 +924,20 @@ impl UserData for Stream {
             this.distinct(lua, columns)
         });
         methods.add_method("sort", |lua, this, columns: Table| this.sort(lua, columns));
+        methods.add_method(
+            "join",
+            |lua, this, (other, options): (mlua::UserDataRef<Stream>, Value)| this.join(lua, &other, options),
+        );
+        for (name, op) in [
+            ("concat", SetOp::Concat),
+            ("union", SetOp::Union),
+            ("intersect", SetOp::Intersect),
+            ("except", SetOp::Except),
+        ] {
+            methods.add_method(name, move |_, this, other: mlua::UserDataRef<Stream>| {
+                Ok(this.combine(&other, op))
+            });
+        }
         methods.add_method("head", |_, this, count: u64| Ok(this.head(count)));
         methods.add_method("reduce", |lua, this, (start, function): (Value, Function)| {
             this.reduce(lua, start, function)

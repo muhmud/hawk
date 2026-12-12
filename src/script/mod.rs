@@ -217,6 +217,13 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     }
     env.set("unbounded", f64::INFINITY)?;
     env.set("null", Value::NULL)?;
+    let stream = input.clone();
+    env.set(
+        "join",
+        lua.create_function(move |lua, (other, options): (mlua::UserDataRef<Stream>, Value)| {
+            stream.join(lua, &other, options)
+        })?,
+    )?;
     typed::define(lua, env)?;
     env.set(
         "desc",

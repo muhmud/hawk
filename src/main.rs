@@ -3,6 +3,7 @@ mod format;
 mod group;
 mod io;
 mod json;
+mod pair;
 mod path;
 mod record;
 mod scalar;

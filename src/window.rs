@@ -183,7 +183,7 @@ pub struct Window {
 /// A `WindowColumn` resolved against the input layout.
 enum Column {
     Plain(Reader),
-    Over(Resolved),
+    Over(Box<Resolved>),
 }
 
 struct Resolved {
@@ -588,7 +588,7 @@ impl Stage for Window {
                         partitions: HashMap::new(),
                     };
                     self.streaming &= resolved.streams();
-                    (Column::Over(resolved), None)
+                    (Column::Over(Box::new(resolved)), None)
                 }
             };
             names.push(column.name.or(inherited));

@@ -272,7 +272,7 @@ impl JsonSink {
 
 impl Stage for JsonSink {
     /// Rows are objects if any column has a name, and an unnamed column is then given
-    /// its 1-based position as its key. This matches the header row of `CsvSink`.
+    /// its 1-based position as its key. This matches the header row of `TableSink`.
     fn start(&mut self, layout: &Layout) -> Result<()> {
         let key = |(position, name): (usize, &Option<String>)| name.clone().unwrap_or((position + 1).to_string());
         self.names = layout

@@ -4,6 +4,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+use serde::de::IgnoredAny;
 
 #[derive(Clone, Debug)]
 pub enum Input {
@@ -19,15 +20,26 @@ impl Input {
         })
     }
 
-    /// Whether standard input starts with `{` or `[`. Nothing is consumed, so the input
+    /// Whether standard input starts with a JSON object or array. One that is cut off
+    /// by the end of what has arrived so far counts, so a log line such as
+    /// `[12:00] started` does not and `[1, 2]` does. Nothing is consumed, so the input
     /// can still be read from its start. NOTE: this waits for the first input to arrive.
     pub fn stdin_looks_like_json() -> bool {
         let mut stdin = io::stdin().lock();
-        let first = stdin
-            .fill_buf()
-            .ok()
-            .and_then(|buffer| buffer.iter().find(|byte| !byte.is_ascii_whitespace()).copied());
-        matches!(first, Some(b'{' | b'['))
+        let Ok(buffer) = stdin.fill_buf() else {
+            return false;
+        };
+        let first = buffer.iter().find(|byte| !byte.is_ascii_whitespace());
+        if !matches!(first, Some(b'{' | b'[')) {
+            return false;
+        }
+        match serde_json::Deserializer::from_slice(buffer)
+            .into_iter::<IgnoredAny>()
+            .next()
+        {
+            Some(Err(error)) => error.is_eof(),
+            _ => true,
+        }
     }
 }
 

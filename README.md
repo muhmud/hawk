@@ -1,9 +1,11 @@
 # hawk
 
 An awk-like tool for processing data with a short Lua program. It reads and
-writes CSV and JSON; XML is planned.
+writes text, CSV and JSON; XML is planned.
 
 ```sh
+ps aux | hawk '{ 1, 2, 11 }'                            # text: fields by position
+hawk -F: 'where "r[3] >= 1000" { 1, 6 }' /etc/passwd    # text with a separator
 hawk '{ "customer", "qty" }' orders.csv                 # select columns
 hawk 'where "qty > 1" { "customer" }' orders.csv        # filter, then select
 hawk -H '{ 2 }' data.csv                                # no header row: by position
@@ -75,16 +77,39 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
 - `write(path, { format = "json" })` chooses the format. Without it, the format is
   that of the file's extension, and failing that the format of the stream's source.
 - `source(path, { format = "csv", header = false, columns = { "id", "customer" } })`
-  opens another file. All options are optional.
+  opens another file. All options are optional. For text there is also
+  `separator = ":"`.
 
 ## Formats
 
 The format of a file comes from its extension: `.csv`, or `.json`, `.jsonl` and
-`.ndjson`. Anything else is CSV. Standard input is JSON if it starts with `{` or `[`.
-`-i` sets the input format and `-o` the format of standard output, which is otherwise
-the format of the input.
+`.ndjson`, or `.txt` and `.log`. Anything else is text. Standard input is JSON if it
+starts with a JSON object or array, and otherwise text, so CSV on standard input needs
+`-i csv`. `-i` sets the input format and `-o` the format of standard output, which is
+otherwise the format of the input.
 
-**CSV.** An empty field reads as `nil`. Numbers are recognised when a program reads a
+**Text.** Each line is a row, and its fields are divided by runs of spaces and tabs,
+as in awk. `-F` or the `separator` option gives a string to divide them by instead,
+and then two separators in a row hold an empty field, which reads as `nil`. Fields are
+read by position:
+
+```lua
+where "r[3] > 1" { 1, 4 }
+select { user = 1, line = 0 }
+where "r[0]:find('error')"
+```
+
+- Position `0` is the whole line. Only a row that is still the line it was read as has
+  one, so it is not available after a `select`.
+- A row that is not changed is written back as it was read, with its own spacing. Any
+  other row is written with one space between fields, and nothing is quoted.
+- There is no header row unless `--header` or `header = true` says so. The first line
+  then names the columns, as for CSV, and the names are written as the first line of
+  the output.
+- Numbers are recognised as for CSV.
+
+**CSV.** The first row is a header unless `-H` or `header = false` says otherwise. An
+empty field reads as `nil`. Numbers are recognised when a program reads a
 field, and when a field is written as JSON, so `007` becomes `7`. A field that is only
 passed through to CSV is written back unchanged.
 

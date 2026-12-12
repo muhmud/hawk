@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -68,6 +69,8 @@ pub enum Expr {
     Name(String),
     /// A 0-based input position.
     Position(usize),
+    /// The whole line of a row of a text source.
+    Line,
     Compute(Compute),
 }
 
@@ -88,6 +91,7 @@ pub struct Select {
 /// An `Expr` with its name resolved against the input layout.
 enum Source {
     Position(usize),
+    Line,
     Path(Path),
     Compute(Compute),
 }
@@ -179,6 +183,7 @@ impl Stage for Select {
                     }
                     (Source::Position(position), layout.name(position).map(str::to_string))
                 }
+                Expr::Line => (Source::Line, None),
                 Expr::Compute(compute) => (Source::Compute(compute), None),
             };
             names.push(column.name.or(inherited));
@@ -197,6 +202,10 @@ impl Stage for Select {
         for source in &mut self.sources {
             values.push(match source {
                 Source::Position(position) => record.get(*position),
+                Source::Line => match record.line() {
+                    Some(line) => Value::Text(Cow::Borrowed(line)),
+                    None => bail!("select: 0 is the whole line, which only an unchanged row of a text source has"),
+                },
                 Source::Path(path) => path.read(record),
                 Source::Compute(compute) => compute(row)?,
             });

@@ -39,7 +39,8 @@ impl Stream {
     }
 
     /// `source(path [, options])`. A path of `-` is standard input. The options are
-    /// `format`, `header` and `columns` for CSV, and `rows` for JSON.
+    /// `format`, `header` and `columns` for CSV and text, `separator` for text, and `rows`
+    /// for JSON.
     pub fn open(session: &Rc<Session>, path: String, options: Option<Table>) -> mlua::Result<Self> {
         let input = match path.as_str() {
             "-" => Input::Stdin,
@@ -50,18 +51,20 @@ impl Stream {
             format: None,
             header: session.header,
             columns: None,
+            separator: None,
             rows: None,
         };
         for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
             let (key, value) = pair?;
             match (key.as_str(), value) {
                 ("format", Value::String(name)) => source.format = Some(format("source", &name.to_str()?)?),
-                ("header", Value::Boolean(header)) => source.header = header,
+                ("header", Value::Boolean(header)) => source.header = Some(header),
                 ("columns", Value::Table(names)) => {
                     source.columns = Some(names.sequence_values::<String>().collect::<mlua::Result<_>>()?)
                 }
                 ("rows", Value::String(rows)) => source.rows = Some(rows.to_str()?.to_string()),
-                ("format" | "header" | "columns" | "rows", value) => {
+                ("separator", Value::String(separator)) => source.separator = Some(separator.to_str()?.to_string()),
+                ("format" | "header" | "columns" | "separator" | "rows", value) => {
                     return Err(Error::runtime(format!(
                         "source: bad value for {key}: {}",
                         value.type_name()
@@ -273,11 +276,13 @@ fn format(function: &str, name: &str) -> mlua::Result<Format> {
     Format::named(name).ok_or_else(|| Error::runtime(format!("{function}: unknown format \"{name}\"")))
 }
 
-/// A reference to an input column: a name, or a 1-based position.
+/// A reference to an input column: a name, or a 1-based position. Position 0 is the
+/// whole line of a row of a text source.
 fn reference(value: Value) -> mlua::Result<SelectExpr> {
     match value {
         Value::String(name) => Ok(SelectExpr::Name(name.to_str()?.to_string())),
         Value::Integer(position) if position >= 1 => Ok(SelectExpr::Position(position as usize - 1)),
+        Value::Integer(0) => Ok(SelectExpr::Line),
         Value::Integer(position) => Err(Error::runtime(format!(
             "select: column positions start at 1, got {position}"
         ))),

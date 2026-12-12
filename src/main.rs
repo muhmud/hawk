@@ -6,6 +6,8 @@ mod path;
 mod record;
 mod script;
 mod stage;
+mod table;
+mod text;
 mod value;
 
 use std::path::PathBuf;
@@ -20,6 +22,7 @@ use crate::script::Program;
 
 /// Process data with a short Lua program.
 ///
+///   hawk '{ 1, 3 }' access.log
 ///   hawk '{ "customer", "qty" }' orders.csv
 ///   hawk 'where "qty > 1" { "customer" }' orders.csv
 ///   hawk 'where "customer.country == [[UK]]"' orders.json
@@ -31,12 +34,21 @@ struct Args {
     #[arg(short = 'f', long = "file", value_name = "SCRIPT")]
     file: Option<PathBuf>,
 
-    /// The input has no header row
+    /// The input has no header row (default for text)
     #[arg(short = 'H', long = "no-header")]
     no_header: bool,
 
-    /// The format of the input (default: by file extension; standard input is JSON
-    /// if it starts with { or [; otherwise csv)
+    /// The input has a header row (default for csv)
+    #[arg(long = "header", conflicts_with = "no_header")]
+    header: bool,
+
+    /// The string that divides the fields of text input (default: runs of spaces
+    /// and tabs)
+    #[arg(short = 'F', long = "separator", value_name = "SEPARATOR")]
+    separator: Option<String>,
+
+    /// The format of the input (default: by file extension; standard input is json
+    /// if it starts with a JSON object or array; otherwise text)
     #[arg(short = 'i', long = "input-format", value_name = "FORMAT")]
     input_format: Option<Format>,
 
@@ -82,7 +94,11 @@ fn run(args: Args) -> Result<()> {
     if inputs.is_empty() {
         inputs.push(Input::Stdin);
     }
-    let header = !args.no_header;
+    let header = match (args.header, args.no_header) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
+    };
     script::run(
         &program,
         Source {
@@ -90,6 +106,7 @@ fn run(args: Args) -> Result<()> {
             format: args.input_format,
             header,
             columns: None,
+            separator: args.separator,
             rows: None,
         },
         header,

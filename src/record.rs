@@ -23,6 +23,11 @@ pub trait Record {
     fn field(&self, _name: &str) -> Option<Value<'_>> {
         None
     }
+
+    /// The line the record was read as, if it is an unchanged row of a text source.
+    fn line(&self) -> Option<&str> {
+        None
+    }
 }
 
 impl Record for Vec<Value<'_>> {

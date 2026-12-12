@@ -61,6 +61,8 @@ pub enum SelectExpr {
     Name(String),
     /// A 0-based input position.
     Position(usize),
+    /// The whole line of a row of a text source.
+    Line,
     Compute(RowFunction),
 }
 
@@ -69,8 +71,9 @@ pub struct Session {
     /// The environment the program runs in, which is where a `where` expression finds
     /// the program's own global names.
     pub env: Table,
-    /// Whether a source has a header row when the program does not say.
-    pub header: bool,
+    /// Whether a source has a header row when the program does not say. When `None`,
+    /// the source's format decides.
+    pub header: Option<bool>,
     /// Set once the program derives any stream, to tell a program that forgot to write
     /// its result from one that never built one.
     pub derived: Cell<bool>,
@@ -88,7 +91,7 @@ struct Written {
 }
 
 impl Session {
-    pub fn new(env: Table, header: bool, output: Option<Format>) -> Self {
+    pub fn new(env: Table, header: Option<bool>, output: Option<Format>) -> Self {
         Session {
             env,
             header,
@@ -230,6 +233,7 @@ fn column(column: &SelectColumn) -> Column {
     let expr = match &column.expr {
         SelectExpr::Name(name) => Expr::Name(name.clone()),
         SelectExpr::Position(position) => Expr::Position(*position),
+        SelectExpr::Line => Expr::Line,
         SelectExpr::Compute(function) => {
             let function = function.clone();
             Expr::Compute(Box::new(move |row| function.compute(row)))

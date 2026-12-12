@@ -1,4 +1,4 @@
-//! Runs the `hawk` binary against small CSV and JSON inputs.
+//! Runs the `hawk` binary against small text, CSV and JSON inputs.
 
 use std::fs;
 use std::io::Write;
@@ -55,13 +55,13 @@ fn hawk(args: &[&str], stdin: &str) -> Run {
 
 /// Runs a program over `ORDERS` on standard input and returns its output.
 fn orders(program: &str) -> String {
-    let run = hawk(&[program], ORDERS);
+    let run = hawk(&["-i", "csv", program], ORDERS);
     assert!(run.success, "{}", run.stderr);
     run.stdout
 }
 
 fn headerless(program: &str) -> String {
-    let run = hawk(&["-H", program], HEADERLESS);
+    let run = hawk(&["-i", "csv", "-H", program], HEADERLESS);
     assert!(run.success, "{}", run.stderr);
     run.stdout
 }
@@ -111,7 +111,7 @@ fn one_entry_tables_fix_the_column_order() {
 
 #[test]
 fn passed_through_fields_are_written_unchanged() {
-    let run = hawk(&[r#"where "code == 7""#], "code,price\n007,1.50\n8,2\n");
+    let run = hawk(&["-i", "csv", r#"where "code == 7""#], "code,price\n007,1.50\n8,2\n");
     assert_eq!(run.stdout, "code,price\n007,1.50\n");
 }
 
@@ -179,13 +179,13 @@ fn headerless_columns_can_be_named_in_select() {
 
 #[test]
 fn headerless_short_rows_give_empty_fields() {
-    let run = hawk(&["-H", "{ 1, 3 }"], "a,b,c\nd\n");
+    let run = hawk(&["-i", "csv", "-H", "{ 1, 3 }"], "a,b,c\nd\n");
     assert_eq!(run.stdout, "a,c\nd,\n");
 }
 
 #[test]
 fn unknown_column_fails_before_any_output() {
-    let run = hawk(&[r#"{ "id", "custmer" }"#], ORDERS);
+    let run = hawk(&["-i", "csv", r#"{ "id", "custmer" }"#], ORDERS);
     assert!(!run.success);
     assert_eq!(run.stdout, "");
     assert!(run.stderr.contains(r#"no column named "custmer""#), "{}", run.stderr);
@@ -194,33 +194,35 @@ fn unknown_column_fails_before_any_output() {
 
 #[test]
 fn position_past_the_header_fails() {
-    assert!(failure(&["{ 9 }"], ORDERS).contains("no column 9"));
+    assert!(failure(&["-i", "csv", "{ 9 }"], ORDERS).contains("no column 9"));
 }
 
 #[test]
 fn names_fail_without_a_header() {
-    assert!(failure(&["-H", r#"{ "customer" }"#], HEADERLESS).contains("the input has no header"));
+    assert!(failure(&["-i", "csv", "-H", r#"{ "customer" }"#], HEADERLESS).contains("the input has no header"));
 }
 
 #[test]
 fn bad_where_expression_fails() {
-    assert!(failure(&[r#"where "qty >""#], ORDERS).contains("syntax error"));
+    assert!(failure(&["-i", "csv", r#"where "qty >""#], ORDERS).contains("syntax error"));
 }
 
 #[test]
 fn retained_row_cannot_be_read_later() {
     let program = "where(function(r) kept = r return true end):where(function(r) return kept.id end)";
-    assert!(failure(&[program], ORDERS).contains("a row can only be used during the call that received it"));
+    assert!(
+        failure(&["-i", "csv", program], ORDERS).contains("a row can only be used during the call that received it")
+    );
 }
 
 #[test]
 fn program_must_return_a_stream_or_table() {
-    assert!(failure(&["42"], ORDERS).contains("got integer"));
+    assert!(failure(&["-i", "csv", "42"], ORDERS).contains("got integer"));
 }
 
 #[test]
 fn unwritten_stream_warns() {
-    let run = hawk(&[r#"local s = where "id""#], ORDERS);
+    let run = hawk(&["-i", "csv", r#"local s = where "id""#], ORDERS);
     assert!(run.success);
     assert_eq!(run.stdout, "");
     assert!(
@@ -397,7 +399,7 @@ fn csv_to_json() {
         )
     );
     assert_eq!(
-        hawk(&["-H", "-o", "json", "{ 2 }"], HEADERLESS).stdout,
+        hawk(&["-i", "csv", "-H", "-o", "json", "{ 2 }"], HEADERLESS).stdout,
         "[\"ann\"]\n[\"bob\"]\n"
     );
 }
@@ -470,7 +472,7 @@ fn scalar_row_fails() {
 
 #[test]
 fn unknown_format_fails() {
-    assert!(failure(&["write(nil, { format = 'xml' })"], ORDERS).contains("unknown format \"xml\""));
+    assert!(failure(&["-i", "csv", "write(nil, { format = 'xml' })"], ORDERS).contains("unknown format \"xml\""));
 }
 
 #[test]
@@ -524,13 +526,13 @@ fn match_is_a_stream() {
 
 #[test]
 fn match_ends_at_the_rule_without_a_condition() {
-    let error = failure(&[r#"match "id == 1" { "id" } { "id" } "id == 2""#], ORDERS);
+    let error = failure(&["-i", "csv", r#"match "id == 1" { "id" } { "id" } "id == 2""#], ORDERS);
     assert!(error.contains("expected a table of columns"), "{error}");
 }
 
 #[test]
 fn match_needs_a_function_or_a_string() {
-    assert!(failure(&["match(5)"], ORDERS).contains("match: expected a function or a string"));
+    assert!(failure(&["-i", "csv", "match(5)"], ORDERS).contains("match: expected a function or a string"));
 }
 
 #[test]
@@ -543,7 +545,7 @@ fn match_action_returns_the_row_to_pass_on() {
 fn match_action_may_drop_or_keep_the_row() {
     let program = "match 'id < 4' (function(r) if r.id ~= 2 then return r end end) { 'id' }";
     assert_eq!(
-        hawk(&["-o", "json", program], ORDERS).stdout,
+        hawk(&["-i", "csv", "-o", "json", program], ORDERS).stdout,
         concat!(
             "{\"id\":1,\"customer\":\"ann\",\"qty\":2,\"price\":5}\n",
             "{\"id\":3,\"customer\":\"Smith, J\",\"qty\":4,\"price\":2.5}\n",
@@ -561,7 +563,10 @@ fn match_action_can_keep_state() {
 
 #[test]
 fn match_action_must_return_a_row() {
-    assert!(failure(&["match 'true' (function(r) return 5 end)"], ORDERS).contains("expected the action to return"));
+    assert!(
+        failure(&["-i", "csv", "match 'true' (function(r) return 5 end)"], ORDERS)
+            .contains("expected the action to return")
+    );
 }
 
 #[test]
@@ -574,10 +579,13 @@ fn expect_orders_the_columns() {
 
 #[test]
 fn expect_fails_on_missing_and_extra_columns_before_any_output() {
-    let run = hawk(&[r#"expect { "id", "customer", "qty", "price", "total" }"#], ORDERS);
+    let run = hawk(
+        &["-i", "csv", r#"expect { "id", "customer", "qty", "price", "total" }"#],
+        ORDERS,
+    );
     assert_eq!(run.stdout, "");
     assert!(run.stderr.contains("no column \"total\""), "{}", run.stderr);
-    let run = hawk(&[r#"expect { "id", "price" }"#], ORDERS);
+    let run = hawk(&["-i", "csv", r#"expect { "id", "price" }"#], ORDERS);
     assert_eq!(run.stdout, "");
     assert!(run.stderr.contains("unexpected column \"customer\""), "{}", run.stderr);
 }
@@ -585,7 +593,7 @@ fn expect_fails_on_missing_and_extra_columns_before_any_output() {
 #[test]
 fn expect_checks_each_match_rule_before_any_output() {
     let program = r#"match "qty > 3" { "id", "qty" } "price > 6" { "id", "price" }:expect { "id", "qty", "price" }"#;
-    let run = hawk(&[program], ORDERS);
+    let run = hawk(&["-i", "csv", program], ORDERS);
     assert_eq!(run.stdout, "");
     assert!(
         run.stderr
@@ -614,7 +622,7 @@ fn expect_checks_json_rows() {
 
 #[test]
 fn expect_names_rows_that_have_no_names() {
-    let run = hawk(&["-H", "-o", "json", "expect { 'x', 'y' }"], "1,2\n3\n");
+    let run = hawk(&["-i", "csv", "-H", "-o", "json", "expect { 'x', 'y' }"], "1,2\n3\n");
     assert_eq!(run.stdout, "{\"x\":1,\"y\":2}\n");
     assert!(run.stderr.contains("row 2: 1 fields, expected 2"), "{}", run.stderr);
 }
@@ -628,8 +636,134 @@ fn expect_needs_a_list_of_distinct_names() {
         "expect { 1 }",
     ] {
         assert!(
-            failure(&[program], ORDERS).contains("expected a list of column names"),
+            failure(&["-i", "csv", program], ORDERS).contains("expected a list of column names"),
             "{program}"
         );
     }
+}
+
+/// Process listing in the style of `ps`, with a header row and uneven spacing.
+const PROCESSES: &str = "USER   PID  CPU COMMAND\nroot     1  0.0 init\nann    204 12.5 hawk\n\nbob     77  3.0 vi\n";
+
+/// Runs hawk over `PROCESSES` on standard input and returns its output.
+fn processes(args: &[&str]) -> String {
+    let run = hawk(args, PROCESSES);
+    assert!(run.success, "{}", run.stderr);
+    run.stdout
+}
+
+#[test]
+fn text_is_the_format_of_unrecognised_input() {
+    assert_eq!(processes(&["{ 4, 2 }"]), "COMMAND PID\ninit 1\nhawk 204\n \nvi 77\n");
+}
+
+#[test]
+fn text_rows_that_are_not_changed_keep_their_spacing() {
+    let run = hawk(
+        &[r#"where "r[3] > 1""#],
+        "root     1  0.0 init\n  ann  204 12.5\thawk\n",
+    );
+    assert_eq!(run.stdout, "  ann  204 12.5\thawk\n");
+    assert_eq!(
+        processes(&["--header", r#"where "PID == 204""#]),
+        "USER PID CPU COMMAND\nann    204 12.5 hawk\n"
+    );
+}
+
+#[test]
+fn text_header_names_the_columns() {
+    assert_eq!(
+        processes(&["--header", r#"where "CPU > 1" { "COMMAND", "PID" }"#]),
+        "COMMAND PID\nhawk 204\nvi 77\n"
+    );
+    assert!(failure(&[r#"{ "PID" }"#], PROCESSES).contains("the input has no header"));
+}
+
+#[test]
+fn position_zero_is_the_whole_line() {
+    assert_eq!(
+        processes(&["-o", "json", r#"where "r[2] == 77" { line = 0, user = 1 }"#]),
+        "{\"line\":\"bob     77  3.0 vi\",\"user\":\"bob\"}\n"
+    );
+    assert_eq!(processes(&[r#"where "r[0]:find('vi$')" { 1 }"#]), "bob\n");
+}
+
+#[test]
+fn position_zero_needs_an_unchanged_text_row() {
+    assert!(failure(&["select { 1 } { 0 }"], PROCESSES).contains("0 is the whole line"));
+    assert!(failure(&["-i", "csv", "{ 0 }"], ORDERS).contains("0 is the whole line"));
+}
+
+#[test]
+fn separator_divides_text_fields() {
+    let passwd = "root:x:0:0::/root:/bin/sh\nann:x:1000:100:Ann Lee:/home/ann:/bin/zsh\n";
+    assert_eq!(
+        hawk(&["-F", ":", "{ 1, 5, 7 }"], passwd).stdout,
+        "root  /bin/sh\nann Ann Lee /bin/zsh\n"
+    );
+    assert_eq!(
+        hawk(&["-F", ":", "-o", "csv", r#"where "r[5] == nil" { 1, 5 }"#], passwd).stdout,
+        "root,\n"
+    );
+    assert!(failure(&["-F", "", "{ 1 }"], passwd).contains("separator cannot be empty"));
+    assert!(failure(&["-i", "csv", "-F", ":", "{ 1 }"], passwd).contains("applies to text only"));
+}
+
+#[test]
+fn source_options_set_the_separator_and_header() {
+    let dir = dir("source_options_set_the_separator_and_header");
+    let path = file(&dir, "users", "name:shell\nann:zsh\nbob:sh\n");
+    let program = format!("source({path:?}, {{ separator = ':', header = true }}) {{ 'shell' }}");
+    assert_eq!(hawk(&[&program], "").stdout, "shell\nzsh\nsh\n");
+    let program = format!("source({path:?}, {{ separator = ':', columns = {{ 'name', 'shell' }} }}) {{ 'name' }}");
+    assert_eq!(hawk(&[&program], "").stdout, "name\nname\nann\nbob\n");
+}
+
+#[test]
+fn text_converts_to_and_from_other_formats() {
+    assert_eq!(
+        processes(&["--header", "-o", "csv", r#"where "PID > 1" { "USER", "CPU" }"#]),
+        "USER,CPU\nann,12.5\nbob,3.0\n"
+    );
+    assert_eq!(
+        processes(&["--header", "-o", "json", r#"where "USER == [[ann]]""#]),
+        "{\"USER\":\"ann\",\"PID\":204,\"CPU\":12.5,\"COMMAND\":\"hawk\"}\n"
+    );
+    assert_eq!(
+        nested(&["-o", "text", r#"{ "id", "customer.name" }"#]),
+        "id name\n1 ann\n2 bob\n3 \n"
+    );
+    assert_eq!(orders_as_text(), "id qty\n1 2\n2 1\n3 4\n4 \n");
+}
+
+fn orders_as_text() -> String {
+    let dir = dir("orders_as_text");
+    let out = dir.join("out.txt");
+    let program = format!("select {{ 'id', 'qty' }}:write({:?})", out.to_str().unwrap());
+    let run = hawk(&["-i", "csv", &program], ORDERS);
+    assert!(run.success, "{}", run.stderr);
+    fs::read_to_string(out).unwrap()
+}
+
+#[test]
+fn text_lines_may_end_with_a_carriage_return_or_nothing() {
+    assert_eq!(hawk(&["{ 2 }"], "a b\r\nc d").stdout, "b\nd\n");
+}
+
+#[test]
+fn header_flags_cannot_be_combined() {
+    assert!(failure(&["--header", "-H", "{ 1 }"], "").contains("cannot be used with"));
+}
+
+#[test]
+fn text_that_starts_like_json_is_still_text() {
+    assert_eq!(
+        hawk(&["{ 2 }"], "[12:00] started\n[12:01] stopped\n").stdout,
+        "started\nstopped\n"
+    );
+    assert_eq!(hawk(&["{ 1 }"], "{a} b\n").stdout, "{a}\n");
+    assert_eq!(
+        hawk(&["{ 2 }"], "[1, \"x\"]\n[2, \"y\"]\n").stdout,
+        "[\"x\"]\n[\"y\"]\n"
+    );
 }

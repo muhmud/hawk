@@ -129,11 +129,16 @@ impl RowSlot {
     }
 
     /// The field for a Lua key: a string is a column name and an integer is a 1-based
-    /// position. Any other key gives nil.
+    /// position. 0 is the whole line, for a row that is an unchanged line of a text
+    /// source. Any other key gives nil.
     fn field(&self, lua: &Lua, key: &mlua::Value) -> mlua::Result<mlua::Value> {
         self.read(|row| match key {
             mlua::Value::String(name) => to_lua(lua, row.named(&name.to_str()?)),
             mlua::Value::Integer(position) if *position >= 1 => to_lua(lua, row.at(*position as usize - 1)),
+            mlua::Value::Integer(0) => match row.record.line() {
+                Some(line) => Ok(mlua::Value::String(lua.create_string(line)?)),
+                None => Ok(mlua::Value::Nil),
+            },
             _ => Ok(mlua::Value::Nil),
         })?
     }

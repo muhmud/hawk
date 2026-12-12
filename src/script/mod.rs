@@ -27,10 +27,10 @@ pub struct Program {
     pub text: String,
 }
 
-/// Runs `program` with `input` as its predefined stream. `header` says whether a CSV
+/// Runs `program` with `input` as its predefined stream. `header` says whether a
 /// source opened by the program has a header row when the program does not say, and
-/// `output` is the format of standard output, if one was chosen.
-pub fn run(program: &Program, input: Source, header: bool, output: Option<Format>) -> Result<()> {
+/// may leave that to the source's format. `output` is the format of standard output, if one was chosen.
+pub fn run(program: &Program, input: Source, header: Option<bool>, output: Option<Format>) -> Result<()> {
     let lua = Lua::new();
     forgive_nil(&lua)?;
     let env = lua.create_table()?;

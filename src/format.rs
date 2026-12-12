@@ -14,12 +14,14 @@ use crate::listen;
 use crate::sqlite;
 use crate::stage::Stage;
 use crate::text;
+use crate::yaml::{self, YamlSink};
 
 /// A data format that hawk reads and writes.
 #[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
 pub enum Format {
     Csv,
     Json,
+    Yaml,
     /// Lines of fields divided by spaces, as awk reads them.
     Text,
     /// A SQLite database file, which is only read.
@@ -36,6 +38,7 @@ impl Format {
         match name {
             "csv" => Some(Format::Csv),
             "json" => Some(Format::Json),
+            "yaml" => Some(Format::Yaml),
             "text" => Some(Format::Text),
             "sqlite" => Some(Format::Sqlite),
             "table" => Some(Format::Table),
@@ -49,6 +52,7 @@ impl Format {
         match path.extension()?.to_str()? {
             "csv" => Some(Format::Csv),
             "json" | "jsonl" | "ndjson" => Some(Format::Json),
+            "yaml" | "yml" => Some(Format::Yaml),
             "txt" | "log" => Some(Format::Text),
             "db" | "sqlite" | "sqlite3" => Some(Format::Sqlite),
             _ => None,
@@ -71,6 +75,7 @@ impl Format {
             Format::Box => Box::new(Grid::new(writer, Style::BOX, limit())),
             Format::Csv => Box::new(csv::sink(writer)),
             Format::Json => Box::new(JsonSink::new(writer)),
+            Format::Yaml => Box::new(YamlSink::new(writer)),
             Format::Text => Box::new(text::sink(writer, header)),
             Format::Sqlite => bail!("a SQLite database cannot be written; give another format with -o or write()"),
         })
@@ -182,10 +187,10 @@ impl Source {
             bail!("there is no input; give hawk files to read, or use source()");
         }
         let format = self.format();
-        if self.rows.is_some() && format != Format::Json {
-            bail!("source: \"rows\" applies to JSON only");
+        if self.rows.is_some() && !matches!(format, Format::Json | Format::Yaml) {
+            bail!("source: \"rows\" applies to JSON and YAML only");
         }
-        if self.columns.is_some() && format == Format::Json {
+        if self.columns.is_some() && matches!(format, Format::Json | Format::Yaml) {
             bail!("source: \"columns\" applies to CSV and text only");
         }
         if self.separator.is_some() && format != Format::Text {
@@ -202,6 +207,7 @@ impl Source {
             Format::Sqlite => sqlite::read(self, cursor, stage),
             Format::Csv => csv::read(self, cursor, stage),
             Format::Json => json::read(self, cursor, stage),
+            Format::Yaml => yaml::read(self, cursor, stage),
             Format::Text => text::read(self, cursor, stage),
         }
     }

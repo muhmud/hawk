@@ -2137,3 +2137,92 @@ fn a_snapshot_reads_its_source_once() {
 fn a_snapshot_in_a_program_passes_rows_on() {
     assert_eq!(orders("snapshot():head(1) { 'id' }"), "id\n1\n");
 }
+
+/// Two orders as a YAML sequence, with an anchor, a block string and values whose types
+/// YAML 1.1 and 1.2 disagree on.
+const YAML: &str = "# orders
+- id: 1
+  customer: ann
+  tags: [a, b]
+  ship: &addr {city: Paris, zip: \"075\"}
+  note: |
+    two
+    lines
+- id: 2
+  customer: bob
+  ship: *addr
+  paid: yes
+  done: true
+  when: 2024-03-01
+  nothing: ~
+";
+
+#[test]
+fn yaml_is_read_as_rows() {
+    let run = hawk(&["-i", "yaml", "-o", "json", "where 'id'"], YAML);
+    assert_eq!(
+        run.stdout,
+        "{\"id\":1,\"customer\":\"ann\",\"tags\":[\"a\",\"b\"],\"ship\":{\"city\":\"Paris\",\"zip\":\"075\"},\"note\":\"two\\nlines\\n\"}\n\
+         {\"id\":2,\"customer\":\"bob\",\"ship\":{\"city\":\"Paris\",\"zip\":\"075\"},\"paid\":\"yes\",\"done\":true,\"when\":\"2024-03-01\",\"nothing\":null}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(
+        &["-i", "yaml", "-o", "csv", "{ 'id', city = function(r) return r.ship.city end, day = function(r) return r.when and date(r.when).day end }"],
+        YAML,
+    );
+    assert_eq!(run.stdout, "id,city,day\n1,Paris,\n2,Paris,1\n", "{}", run.stderr);
+}
+
+#[test]
+fn yaml_documents_and_a_rows_path_give_rows() {
+    let documents = "kind: a\nspec: {replicas: 2}\n---\nkind: b\nspec:\n  <<: &d {replicas: 5}\n---\nkind: c\nitems:\n  - n: 1\n  - n: 2\n";
+    let run = hawk(
+        &[
+            "-i",
+            "yaml",
+            "-o",
+            "csv",
+            "{ 'kind', n = function(r) return r.spec.replicas end }",
+        ],
+        documents,
+    );
+    assert_eq!(run.stdout, "kind,n\na,2\nb,5\nc,\n", "{}", run.stderr);
+    let dir = dir("yaml_rows");
+    let path = file(&dir, "docs.yml", documents);
+    let program = format!("source('{path}', {{ rows = 'items' }}):write()");
+    let run = hawk(&["-o", "csv", &program], "");
+    assert_eq!(run.stdout, "n\n1\n2\n", "{}", run.stderr);
+    let error = failure(&["-i", "yaml", "where 'a'"], "- 1\n");
+    assert!(
+        error.contains("a row must be a mapping or a sequence, got a number"),
+        "{error}"
+    );
+    let error = failure(&["-i", "yaml", "where 'a'"], "a: [1\nb: 2\n");
+    assert!(
+        error.contains("cannot read standard input") && error.contains("line 2"),
+        "{error}"
+    );
+}
+
+#[test]
+fn rows_are_written_as_a_yaml_sequence() {
+    let run = hawk(
+        &["-i", "csv", "-o", "yaml", "where 'id'"],
+        "id,name,note\n7,ann,\"a: b\"\n8,,yes\n",
+    );
+    assert_eq!(
+        run.stdout, "- id: 7\n  name: ann\n  note: \"a: b\"\n- id: 8\n  name: null\n  note: \"yes\"\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["-i", "yaml", "where 'id == 1'"], YAML);
+    let again = hawk(&["-i", "yaml", "-o", "json", "{ 'note', 'tags' }"], &run.stdout);
+    assert_eq!(
+        again.stdout, "{\"note\":\"two\\nlines\\n\",\"tags\":[\"a\",\"b\"]}\n",
+        "{}\n{}",
+        run.stdout, again.stderr
+    );
+    let run = hawk(&["-i", "csv", "-o", "yaml", "where 'id > 9'"], "id\n1\n");
+    assert_eq!(run.stdout, "[]\n", "{}", run.stderr);
+}

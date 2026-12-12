@@ -286,11 +286,7 @@ impl Stage for JsonSink {
     /// Rows are objects if any column has a name, and an unnamed column is then given
     /// its 1-based position as its key. This matches the header row of `TableSink`.
     fn start(&mut self, layout: &Layout) -> Result<()> {
-        let key = |(position, name): (usize, &Option<String>)| name.clone().unwrap_or((position + 1).to_string());
-        self.names = layout
-            .columns()
-            .filter(|columns| columns.iter().any(Option::is_some))
-            .map(|columns| columns.iter().enumerate().map(key).collect());
+        self.names = Line::names(layout);
         Ok(())
     }
 
@@ -313,11 +309,23 @@ impl Stage for JsonSink {
     }
 }
 
-/// A row as `JsonSink` writes it: an object if the layout or the record names the
+/// A row as `JsonSink` and `YamlSink` write it: an object if the layout or the record names the
 /// fields, and otherwise an array.
-struct Line<'a> {
-    names: Option<&'a [String]>,
-    record: &'a dyn Record,
+pub struct Line<'a> {
+    pub names: Option<&'a [String]>,
+    pub record: &'a dyn Record,
+}
+
+impl Line<'_> {
+    /// The key of each column of `layout`, if it names any. An unnamed column is given
+    /// its 1-based position as its key.
+    pub fn names(layout: &Layout) -> Option<Vec<String>> {
+        let key = |(position, name): (usize, &Option<String>)| name.clone().unwrap_or((position + 1).to_string());
+        layout
+            .columns()
+            .filter(|columns| columns.iter().any(Option::is_some))
+            .map(|columns| columns.iter().enumerate().map(key).collect())
+    }
 }
 
 impl Serialize for Line<'_> {

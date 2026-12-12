@@ -350,6 +350,25 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
     as does `-o`. `.help` lists the commands, and `.quit` or Ctrl-D leaves.
   - `-f file.lua` runs a file first, to set up names.
   - Entries are remembered in `~/.hawk_history`.
+- YAML is read and written. Files ending `.yaml` or `.yml` are read as YAML, as is any
+  input with `-i yaml`, and `-o yaml` writes it:
+
+  ```sh
+  hawk -o csv '{ "kind", name = function(r) return r.metadata.name end }' manifests.yaml
+  hawk -i csv -o yaml 'where "total > 100"' orders.csv
+  ```
+
+  - A document that is a sequence gives a row for each item, and a document that is a
+    mapping is one row. A file may hold several documents divided by `---`.
+  - `source("values.yaml", { rows = "spec.containers" })` takes its rows from a value
+    inside each document, as for JSON.
+  - Anchors, aliases and merge keys (`<<`) are resolved. Comments are dropped.
+  - Types follow YAML 1.2: only `true` and `false` are booleans, so `yes` and `on`
+    are strings. A date such as `2024-03-01` is a string until `cast` or `date()`
+    makes it a date.
+  - Output is one sequence with an item for each row, which reads back as the same
+    rows. A stream with no rows is written as `[]`.
+  - An input is read whole before its first row is used.
 - `sort { "customer", desc "total" }` orders rows by the listed columns, where `desc`
   means from high to low. A column may also be a position or a function of the row.
   Numbers are ordered by value and text by its bytes, a missing value comes last in

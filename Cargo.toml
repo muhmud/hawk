@@ -17,6 +17,7 @@ regex = "1.13.2"
 rusqlite = { version = "0.44.0", features = ["bundled", "column_decltype"] }
 rustyline = "19.0.0"
 serde = "1"
+serde-saphyr = "3.0.0"
 serde_json = "1"
 terminal_size = "0.4.4"
 unicode-width = "0.2.3"

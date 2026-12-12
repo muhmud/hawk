@@ -514,7 +514,16 @@ select { id = "id", size = function(r) return { w = r.width, h = r.height } end 
 - A row that is an array is read by position: `r[1]`.
 - A computed column may return a table. One with the keys `1..n` is written as an
   array, and any other as an object with its keys in alphabetical order.
-- A JSON `null` reads as `nil`.
+- A null field of a row reads as `nil`. A null inside an array or object reads as
+  `null`, which is not `nil` and counts as true in a condition, so test it with
+  `r.tags[2] == null`. Arrays, empty arrays and nulls inside them are written back as
+  they were read. `array()` makes a new empty array, and `array { 1, 2 }` marks a table
+  as one; a plain `{}` is written as an object.
+- Inside `update`, setting a field of a nested object to `nil` removes it. Setting a
+  field of the row itself to `nil` writes a null.
+- `write("orders.json")` on a stream that reads `orders.json` changes the file in
+  place. The rows go to a temporary file beside it, which takes its place when the
+  run ends. If the run fails, the file is left as it was.
 - Written as CSV, the columns are the keys of the first row, unless `expect` or
   `select` sets them. A later row that lacks one of them has an empty field, and one
   with a key that is not among them is an error. A nested value is written as JSON

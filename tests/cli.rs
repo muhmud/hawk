@@ -877,7 +877,7 @@ fn update_changes_a_copy_of_the_row() {
     );
     assert_eq!(
         nested(&["where 'id == 1':update(function(r) r.customer.country = 'IE' r.items = #r.items end) { 'id', 'customer', 'items' }"]),
-        "{\"id\":1,\"customer\":{\"country\":\"IE\",\"name\":\"ann\"},\"items\":2}\n"
+        "{\"id\":1,\"customer\":{\"name\":\"ann\",\"country\":\"IE\"},\"items\":2}\n"
     );
 }
 
@@ -2225,4 +2225,65 @@ fn rows_are_written_as_a_yaml_sequence() {
     );
     let run = hawk(&["-i", "csv", "-o", "yaml", "where 'id > 9'"], "id\n1\n");
     assert_eq!(run.stdout, "[]\n", "{}", run.stderr);
+}
+
+#[test]
+fn arrays_and_nulls_survive_a_trip_through_lua() {
+    let row = "{\"b\":[1,null,3],\"e\":[],\"m\":{\"z\":1,\"d\":null,\"a\":[null]},\"n\":null}\n";
+    let run = hawk(&["-o", "json", "update(function(r) r.x = #r.b end)"], row);
+    assert_eq!(
+        run.stdout, "{\"b\":[1,null,3],\"e\":[],\"m\":{\"z\":1,\"d\":null,\"a\":[null]},\"n\":null,\"x\":3}\n",
+        "{}",
+        run.stderr
+    );
+    let program = "select { b = function(r) return r.b end, e = function(r) return r.e end, \
+                   d = function(r) return r.m.d == null end, n = function(r) return r.n == nil end }";
+    let run = hawk(&["-o", "json", program], row);
+    assert_eq!(
+        run.stdout, "{\"b\":[1,null,3],\"d\":true,\"e\":[],\"n\":true}\n",
+        "{}",
+        run.stderr
+    );
+    let program = "update(function(r) r.b[2] = nil; r.e[3] = 'x'; r.m.d = nil; r.new = array() end)";
+    let run = hawk(&["-o", "json", program], row);
+    assert_eq!(
+        run.stdout, "{\"b\":[1,null,3],\"e\":[null,null,\"x\"],\"m\":{\"z\":1,\"a\":[null]},\"n\":null,\"new\":[]}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(
+        &["-o", "json", "update(function(r) r.e.key = 1; table.remove(r.b) end)"],
+        row,
+    );
+    assert_eq!(
+        run.stdout, "{\"b\":[1,null],\"e\":{\"key\":1},\"m\":{\"z\":1,\"d\":null,\"a\":[null]},\"n\":null}\n",
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn an_output_that_is_an_input_is_replaced_at_the_end() {
+    let dir = dir("in_place");
+    let path = file(&dir, "f.json", "{\"a\":1}\n{\"a\":2}\n");
+    let run = hawk(&[&format!("source('{path}'):where('a > 1'):write('{path}')")], "");
+    assert_eq!(run.stderr, "");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":2}\n");
+    let error = failure(&[&format!("source('{path}'):where('a.b.c > 1'):write('{path}')")], "");
+    assert!(error.contains("index"), "{error}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":2}\n");
+    let other = file(&dir, "g.json", "{\"a\":2,\"b\":7}\n");
+    let run = hawk(
+        &[&format!(
+            "source('{other}'):join(source('{path}'), 'a'):write('{path}')"
+        )],
+        "",
+    );
+    assert_eq!(run.stderr, "");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":2,\"b\":7}\n");
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left.len(), 2, "{left:?}");
 }

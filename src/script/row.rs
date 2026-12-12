@@ -164,7 +164,7 @@ impl RowFunction {
     /// Calls the function as an `update`, with a table that is a copy of the row. The
     /// table is passed on as the row once the function has changed it, unless the
     /// function returns another table to pass on, or false to drop the row. Fields keep
-    /// the order they had in the row, and new ones follow in alphabetical order. A field
+    /// the order they had in the row, at every depth; see `arrange()`. A field
     /// of the row that the copy has no entry for is passed on as null, e.g. one that was
     /// null in the row or that the function set to `nil`.
     pub fn update(&self, row: Row<'_>, emitted: &mut Vec<Value<'static>>) -> Result<Acted> {
@@ -177,7 +177,7 @@ impl RowFunction {
             Value::Array(items) => items.len(),
             _ => 0,
         };
-        let mlua::Value::Table(copy) = to_lua(&self.lua, fields)? else {
+        let mlua::Value::Table(copy) = row_to_lua(&self.lua, fields.clone())? else {
             bail!("update: the row is not an object or an array");
         };
         let (state, emit) = self.extras();
@@ -199,10 +199,7 @@ impl RowFunction {
         if kept {
             updated = restored(updated, &order, width);
         }
-        if let Value::Object(fields) = &mut updated {
-            let place = |name: &String| order.iter().position(|known| known == name).unwrap_or(order.len());
-            fields.to_mut().sort_by_key(|(name, _)| place(name));
-        }
+        arrange(&mut updated, &fields);
         Ok(Acted::Row(updated))
     }
 
@@ -286,9 +283,46 @@ impl UserData for RowHandle {
     }
 }
 
-/// NOTE: a null inside an array or object is `nil` in Lua, so the table has no entry
-/// for it. A program writes one with the `null` global, which is `mlua::Value::NULL`.
+/// The key that marks the metatable of a table made from an array; see `array_meta()`.
+const ARRAY: &str = "hawk.array";
+
+/// The metatable shared by every Lua table that stands for an array. `from_table()`
+/// reads such a table back as an array whatever it holds, so `[]` and `[1,null,3]`
+/// come back as they were.
+pub(super) fn array_meta(lua: &Lua) -> mlua::Result<Table> {
+    if let Some(meta) = lua.named_registry_value::<Option<Table>>(ARRAY)? {
+        return Ok(meta);
+    }
+    let meta = lua.create_table()?;
+    meta.raw_set(ARRAY, true)?;
+    lua.set_named_registry_value(ARRAY, &meta)?;
+    Ok(meta)
+}
+
+/// The Lua value for a field of a row. A null field is `nil`.
+///
+/// NOTE: a null inside an array or object is the `null` global, which is
+/// `mlua::Value::NULL`, so that the table has an entry for it. `from_lua()` reads both
+/// as null.
 pub(super) fn to_lua(lua: &Lua, value: Value<'_>) -> mlua::Result<mlua::Value> {
+    convert(lua, value, |lua, value| match value {
+        Value::Null => Ok(mlua::Value::NULL),
+        value => to_lua(lua, value),
+    })
+}
+
+/// The Lua table for a whole row, as `update` gives it. A null field has no entry.
+fn row_to_lua(lua: &Lua, row: Value<'_>) -> mlua::Result<mlua::Value> {
+    convert(lua, row, to_lua)
+}
+
+/// The Lua value for `value`, with `inner` giving the value of each item of an array
+/// and field of an object.
+fn convert(
+    lua: &Lua,
+    value: Value<'_>,
+    inner: fn(&Lua, Value<'_>) -> mlua::Result<mlua::Value>,
+) -> mlua::Result<mlua::Value> {
     Ok(match value.infer() {
         Value::Null => mlua::Value::Nil,
         Value::Bool(value) => mlua::Value::Boolean(value),
@@ -298,19 +332,44 @@ pub(super) fn to_lua(lua: &Lua, value: Value<'_>) -> mlua::Result<mlua::Value> {
         Value::Array(items) => {
             let table = lua.create_table_with_capacity(items.len(), 0)?;
             for (index, item) in items.iter().enumerate() {
-                table.raw_set(index + 1, to_lua(lua, item.borrowed())?)?;
+                table.raw_set(index + 1, inner(lua, item.borrowed())?)?;
             }
+            table.set_metatable(Some(array_meta(lua)?))?;
             mlua::Value::Table(table)
         }
         Value::Object(fields) => {
             let table = lua.create_table_with_capacity(0, fields.len())?;
             for (name, value) in fields.iter() {
-                table.raw_set(name.as_str(), to_lua(lua, value.borrowed())?)?;
+                table.raw_set(name.as_str(), inner(lua, value.borrowed())?)?;
             }
             mlua::Value::Table(table)
         }
         Value::Scalar(scalar) => mlua::Value::UserData(lua.create_userdata(Typed(scalar))?),
     })
+}
+
+/// Puts the fields of every object in `updated` in the order they have in `original`,
+/// the value it was made from. Fields that `original` lacks follow in alphabetical
+/// order, which is how `from_table()` leaves them.
+fn arrange(updated: &mut Value<'static>, original: &Value<'_>) {
+    match (updated, original) {
+        (Value::Object(fields), Value::Object(known)) => {
+            let place = |name: &str| known.iter().position(|(known, _)| known == name);
+            let fields = fields.to_mut();
+            fields.sort_by_key(|(name, _)| place(name).unwrap_or(known.len()));
+            for (name, value) in fields {
+                if let Some(position) = place(name) {
+                    arrange(value, &known[position].1);
+                }
+            }
+        }
+        (Value::Array(items), Value::Array(known)) => {
+            for (item, known) in items.to_mut().iter_mut().zip(known.iter()) {
+                arrange(item, known);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Gives `updated`, the copy of a row that an `update` changed, the fields that Lua
@@ -381,28 +440,49 @@ pub(super) fn from_lua(value: mlua::Value, depth: usize) -> Result<Value<'static
     })
 }
 
-/// A table whose keys are exactly `1..n` is an array. Any other table, including an
-/// empty one, is an object with its keys in alphabetical order, as Lua does not keep
-/// their order.
+/// A table made from an array, or by `array()`, is an array as long as its keys are
+/// positive integers, and a place with no entry is null. So is any other table whose
+/// keys are exactly `1..n`. Any other table, including an empty one, is an object with
+/// its keys in alphabetical order, as Lua does not keep their order.
 fn from_table(table: Table, depth: usize) -> Result<Value<'static>> {
+    let marked = table
+        .metatable()
+        .is_some_and(|meta| meta.raw_get::<Option<bool>>(ARRAY).ok().flatten() == Some(true));
     let length = table.raw_len();
     let mut fields = Vec::new();
+    let mut places = Some(Vec::new());
     for pair in table.pairs::<mlua::Value, mlua::Value>() {
         let (key, value) = pair?;
-        let name = match key {
+        let name = match &key {
             mlua::Value::String(name) => name.to_str()?.to_string(),
             mlua::Value::Integer(index) => index.to_string(),
             other => bail!("a table in a column cannot have a key of type {}", other.type_name()),
         };
+        match (key_place(&key), &mut places) {
+            (Some(place), Some(places)) => places.push(place),
+            _ => places = None,
+        }
         fields.push((name, from_lua(value, depth + 1)?));
     }
-    if length > 0 && fields.len() == length {
-        let mut items = Vec::with_capacity(length);
-        for index in 1..=length {
-            items.push(from_lua(table.raw_get(index)?, depth + 1)?);
+    match places {
+        Some(places) if marked || (length > 0 && places.len() == length) => {
+            let mut items = vec![Value::Null; places.iter().copied().max().unwrap_or(0)];
+            for (place, (_, value)) in places.into_iter().zip(fields) {
+                items[place - 1] = value;
+            }
+            Ok(Value::Array(Cow::Owned(items)))
         }
-        return Ok(Value::Array(Cow::Owned(items)));
+        _ => {
+            fields.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(Value::Object(Cow::Owned(fields)))
+        }
     }
-    fields.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(Value::Object(Cow::Owned(fields)))
+}
+
+/// The 1-based place in an array that a table key stands for, if it is one.
+fn key_place(key: &mlua::Value) -> Option<usize> {
+    match key {
+        mlua::Value::Integer(index) if *index >= 1 => usize::try_from(*index).ok(),
+        _ => None,
+    }
 }

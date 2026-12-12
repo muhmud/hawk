@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use anyhow::{bail, Result};
@@ -8,7 +9,7 @@ use mlua::{Function, Table};
 use super::row::{self, RowFunction, State};
 use crate::format::{Cursor, Format, Source};
 use crate::group::{Distinct, Group, GroupColumn, GroupExpr, Kind as GroupKind, Pivot, Sets};
-use crate::io::Output;
+use crate::io::{Input, Output};
 use crate::pair::{Combine, Join, JoinKind, Pair, Port, SetOp};
 use crate::record::{Kept, Layout, Record, Row};
 use crate::sort::{Direction, Head, Keep, KeptRows, Sample, Skip, Sort, SortKey};
@@ -344,7 +345,7 @@ impl Session {
     fn format(&self, node: &Rc<Node>, output: &Output, format: Option<Format>) -> Format {
         let implied = || match output {
             Output::Stdout => self.output.get(),
-            Output::File(path) => Format::of_path(path),
+            output => output.path().and_then(Format::of_path),
         };
         format.or_else(implied).unwrap_or_else(|| match source(node).format() {
             Format::Sqlite | Format::Table | Format::Box => Format::Csv,
@@ -369,10 +370,35 @@ impl Session {
 
     /// Runs every output registered with `write()`. Each source is read once, however
     /// many outputs it feeds.
+    ///
+    /// An output file that is also an input is replaced only once the run succeeds; see
+    /// `Output::beside()`.
     pub fn execute(&self) -> Result<()> {
+        let inputs: Vec<PathBuf> = self
+            .outputs
+            .borrow()
+            .iter()
+            .flat_map(|written| read_by(&written.node))
+            .collect();
+        let outputs: Vec<Output> = self
+            .outputs
+            .borrow()
+            .iter()
+            .map(|written| written.output.beside(&inputs))
+            .collect();
+        let result = self.run(&outputs);
+        for output in &outputs {
+            output.replace(result.is_ok())?;
+        }
+        result
+    }
+
+    /// Runs every output registered with `write()`, each to the entry of `outputs` at
+    /// its position.
+    fn run(&self, outputs: &[Output]) -> Result<()> {
         let mut consumers: HashMap<*const Node, Vec<Consumer>> = HashMap::new();
         let mut sources: Vec<Rc<Node>> = Vec::new();
-        for Written { node, output, format } in self.outputs.borrow().iter() {
+        for (Written { node, format, .. }, output) in self.outputs.borrow().iter().zip(outputs) {
             let format = self.format(node, output, *format);
             consumers.entry(Rc::as_ptr(node)).or_default().push(Consumer::Sink(
                 output.clone(),
@@ -429,6 +455,24 @@ fn source(node: &Rc<Node>) -> &Source {
         (_, Some(parent)) => self::source(parent),
         (_, None) => unreachable!("only a source has no parent"),
     }
+}
+
+/// The files read by the stream ending at `node`, on both sides of any node that takes
+/// two streams.
+fn read_by(node: &Rc<Node>) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        if let Node::Source(source) = &**node {
+            files.extend(source.inputs.iter().filter_map(|input| match input {
+                Input::File(path) => Some(path.clone()),
+                _ => None,
+            }));
+        }
+        pending.extend(node.parent());
+        pending.extend(node.other());
+    }
+    files
 }
 
 /// Something that receives the rows of a node.

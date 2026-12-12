@@ -1,7 +1,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::de::IgnoredAny;
@@ -82,14 +82,70 @@ impl fmt::Display for Input {
 pub enum Output {
     Stdout,
     File(PathBuf),
+    /// A file that is also read as an input. Rows are written to `temp`, which
+    /// `replace()` renames to `target` once every input has been read.
+    Replace {
+        target: PathBuf,
+        temp: PathBuf,
+    },
 }
 
 impl Output {
+    /// The output to use for `self` in a run that reads `inputs`: a file that is one of
+    /// them is written through a temporary file beside it.
+    pub fn beside(&self, inputs: &[PathBuf]) -> Output {
+        let Output::File(path) = self else {
+            return self.clone();
+        };
+        let Ok(target) = path.canonicalize() else {
+            return self.clone();
+        };
+        if !inputs
+            .iter()
+            .any(|input| input.canonicalize().is_ok_and(|input| input == target))
+        {
+            return self.clone();
+        }
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        let temp = target.with_file_name(format!(".{name}.hawk-{}", std::process::id()));
+        Output::Replace { target, temp }
+    }
+
+    /// The path that decides the format of the output, if it is a file.
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Output::Stdout => None,
+            Output::File(path) | Output::Replace { target: path, .. } => Some(path),
+        }
+    }
+
+    /// Finishes an `Output::Replace`: on `success` the temporary file takes the place of
+    /// the target, and otherwise it is removed and the target is left as it was.
+    pub fn replace(&self, success: bool) -> Result<()> {
+        let Output::Replace { target, temp } = self else {
+            return Ok(());
+        };
+        if !temp.exists() {
+            return Ok(());
+        }
+        if !success {
+            return std::fs::remove_file(temp).with_context(|| format!("cannot remove {}", temp.display()));
+        }
+        std::fs::rename(temp, target).with_context(|| format!("cannot replace {}", target.display()))
+    }
+
     pub fn create(&self) -> Result<Box<dyn Write>> {
         Ok(match self {
             Output::Stdout => Box::new(io::stdout().lock()),
             Output::File(path) => {
                 Box::new(File::create(path).with_context(|| format!("cannot create {}", path.display()))?)
+            }
+            Output::Replace { target, temp } => {
+                let file = File::create(temp).with_context(|| format!("cannot create {}", temp.display()))?;
+                if let Ok(metadata) = std::fs::metadata(target) {
+                    file.set_permissions(metadata.permissions())?;
+                }
+                Box::new(file)
             }
         })
     }

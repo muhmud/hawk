@@ -249,6 +249,17 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     env.set("unbounded", f64::INFINITY)?;
     env.set("null", Value::NULL)?;
     env.set(
+        "array",
+        lua.create_function(|lua, items: Option<Table>| {
+            let items = match items {
+                Some(items) => items,
+                None => lua.create_table()?,
+            };
+            items.set_metatable(Some(row::array_meta(lua)?))?;
+            Ok(items)
+        })?,
+    )?;
+    env.set(
         "nulls_first",
         lua.create_function(|lua, column: Value| {
             Descending::new(lua, "nulls_first", column, |direction| direction.nulls_first = true)

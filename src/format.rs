@@ -178,6 +178,9 @@ impl Source {
     /// Pushes every row of every input into `stage`, keeping `cursor` up to date.
     pub fn run(&self, cursor: &Cursor, stage: &mut dyn Stage) -> Result<()> {
         cursor.row.set(0);
+        if self.inputs.is_empty() {
+            bail!("there is no input; give hawk files to read, or use source()");
+        }
         let format = self.format();
         if self.rows.is_some() && format != Format::Json {
             bail!("source: \"rows\" applies to JSON only");

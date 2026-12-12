@@ -263,7 +263,7 @@ pub struct Session {
     /// Where the source being read has got to, which the program reads through `at`.
     pub cursor: Rc<Cursor>,
     /// The format of standard output when the program does not say.
-    output: Option<Format>,
+    output: Cell<Option<Format>>,
     outputs: RefCell<Vec<Written>>,
 }
 
@@ -280,7 +280,7 @@ impl Session {
         Session {
             env,
             header,
-            output,
+            output: Cell::new(output),
             derived: Cell::new(false),
             cursor: Rc::new(Cursor::default()),
             outputs: RefCell::new(Vec::new()),
@@ -297,13 +297,24 @@ impl Session {
     /// that is a database.
     fn format(&self, node: &Rc<Node>, output: &Output, format: Option<Format>) -> Format {
         let implied = || match output {
-            Output::Stdout => self.output,
+            Output::Stdout => self.output.get(),
             Output::File(path) => Format::of_path(path),
         };
         format.or_else(implied).unwrap_or_else(|| match source(node).format() {
             Format::Sqlite | Format::Table | Format::Box => Format::Csv,
             format => format,
         })
+    }
+
+    /// Makes `format` the format of standard output when the program does not say.
+    pub fn show_as(&self, format: Format) {
+        self.output.set(Some(format));
+    }
+
+    /// Drops the outputs registered with `write()`, so that `execute()` can run again
+    /// for those registered after.
+    pub fn forget(&self) {
+        self.outputs.borrow_mut().clear();
     }
 
     pub fn has_outputs(&self) -> bool {

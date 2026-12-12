@@ -17,6 +17,7 @@
 //!   at       the global that describes the row being processed, e.g. `at.row`
 
 mod plan;
+pub mod repl;
 mod row;
 mod stream;
 mod text;

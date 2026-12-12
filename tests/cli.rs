@@ -2045,3 +2045,61 @@ fn a_table_copes_with_no_rows_and_no_names() {
     let error = failure(&["-i", "table", "{ 1 }"], "a\n");
     assert!(error.contains("a drawn table cannot be read"), "{error}");
 }
+
+/// Runs the interactive mode over `ORDERS` in a file, with `entries` typed into it.
+fn repl(test: &str, entries: &str) -> Run {
+    let dir = dir(test);
+    let orders = file(&dir, "orders.csv", ORDERS);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hawk"))
+        .args(["--repl", &orders])
+        .env("HOME", &dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(entries.as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    Run {
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: String::from_utf8(output.stderr).unwrap(),
+        success: output.status.success(),
+    }
+}
+
+#[test]
+fn the_repl_shows_what_each_entry_gives() {
+    let run = repl(
+        "repl_entries",
+        "ann = where 'customer == \"ann\"'\nann {\n 'id' }\n1 + 2\n",
+    );
+    assert_eq!(
+        run.stdout, "+----+\n| id |\n+----+\n|  1 |\n|  4 |\n+----+\n(2 rows)\n3\n",
+        "{}",
+        run.stderr
+    );
+    assert!(run.success);
+}
+
+#[test]
+fn the_repl_carries_on_after_an_error_and_takes_commands() {
+    let run = repl(
+        "repl_commands",
+        "nope()\n.format csv\nhead(1) { 'id' }\n.wat\n.quit\nhead(1)\n",
+    );
+    assert_eq!(run.stdout, "id\n1\n", "{}", run.stderr);
+    assert!(
+        run.stderr.contains("attempt to call a nil value (global 'nope')"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("stack traceback"), "{}", run.stderr);
+    assert!(run.stderr.contains("unknown command; see .help"), "{}", run.stderr);
+    let run = hawk(&["--repl"], "input\n");
+    assert!(
+        run.stderr
+            .contains("there is no input; give hawk files to read, or use source()"),
+        "{}",
+        run.stderr
+    );
+}

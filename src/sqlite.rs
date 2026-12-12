@@ -71,7 +71,7 @@ impl Declared {
         let converted = match self {
             Declared::Json => serde_json::from_str::<Value<'static>>(&text).ok(),
             Declared::Kinds(kinds) => {
-                // A timestamp reads text without an offset as UTC, which is a datetime's job here.
+                // Text without an offset is a datetime. `Kind::Timestamp` would read it as UTC.
                 let offset = text.ends_with('Z') || text.rfind(['+', '-']).is_some_and(|sign| sign > 10);
                 let value = Value::Str(Cow::Borrowed(&text));
                 kinds

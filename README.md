@@ -313,6 +313,33 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   - JSON rows with different keys give a column for every key seen.
   - Every row is held until the input ends, as the widths depend on all of them. With
     an input that listens, a table is drawn for each second's rows, or each thousand.
+- `hawk --repl [files]` is an interactive mode. Each entry is Lua, as in a program, and
+  an entry that gives a stream shows its rows as a table:
+
+  ```
+  $ hawk --repl orders.csv
+  hawk> big = where "total > 100"
+  hawk> big { "customer", n = count() }
+  +----------+---+
+  | customer | n |
+  +----------+---+
+  | ann      | 2 |
+  +----------+---+
+  (1 row)
+  hawk> people = source("people.csv")
+  hawk> big:join(people, "customer"):head(5)
+  ```
+
+  - The files are the stream that `where`, `select` and the rest read, as in a
+    program. With no files, open one with `source()`.
+  - A name set in one entry is there in the next. A `local` is not.
+  - An entry that is not whole Lua yet, such as an open `{`, carries on to the next
+    line. Ctrl-C drops it.
+  - Every entry reads its files again, so it sees a file as it is then.
+  - `.format csv` (or `json`, `text`, `box`, `table`) changes how results are shown,
+    as does `-o`. `.help` lists the commands, and `.quit` or Ctrl-D leaves.
+  - `-f file.lua` runs a file first, to set up names.
+  - Entries are remembered in `~/.hawk_history`.
 - `sort { "customer", desc "total" }` orders rows by the listed columns, where `desc`
   means from high to low. A column may also be a position or a function of the row.
   Numbers are ordered by value and text by its bytes, a missing value comes last in

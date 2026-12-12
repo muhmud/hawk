@@ -73,6 +73,10 @@ struct Args {
     #[arg(long, value_name = "COUNT")]
     connections: Option<u64>,
 
+    /// Read and run Lua a line at a time; every argument is then an input file
+    #[arg(long)]
+    repl: bool,
+
     /// The format of standard output (default: the format of the input)
     #[arg(short = 'o', long = "output-format", value_name = "FORMAT")]
     output_format: Option<Format>,
@@ -98,21 +102,22 @@ fn run(args: Args) -> Result<()> {
     let program = match &args.file {
         Some(path) => {
             let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-            Program {
+            Some(Program {
                 name: format!("@{}", path.display()),
                 text: without_shebang(text),
-            }
+            })
         }
+        None if args.repl => None,
         None => match files.next() {
-            Some(text) => Program {
+            Some(text) => Some(Program {
                 name: "=program".to_string(),
                 text,
-            },
+            }),
             None => bail!("no program given; see --help"),
         },
     };
     let mut inputs: Vec<Input> = files.map(|file| Input::named(&file)).collect();
-    if inputs.is_empty() {
+    if inputs.is_empty() && !args.repl {
         inputs.push(Input::Stdin);
     }
     let header = match (args.header, args.no_header) {
@@ -120,22 +125,22 @@ fn run(args: Args) -> Result<()> {
         (_, true) => Some(false),
         _ => None,
     };
-    script::run(
-        &program,
-        Source {
-            inputs,
-            format: args.input_format,
-            header,
-            columns: None,
-            separator: args.separator,
-            rows: None,
-            query: args.query,
-            table: args.table,
-            connections: args.connections,
-        },
+    let source = Source {
+        inputs,
+        format: args.input_format,
         header,
-        args.output_format,
-    )
+        columns: None,
+        separator: args.separator,
+        rows: None,
+        query: args.query,
+        table: args.table,
+        connections: args.connections,
+    };
+    match (args.repl, &program) {
+        (true, first) => script::repl::run(first.as_ref(), source, header, args.output_format),
+        (false, Some(program)) => script::run(program, source, header, args.output_format),
+        (false, None) => unreachable!("a run that is not interactive has a program"),
+    }
 }
 
 /// Blanks a leading `#!` line, which Lua cannot parse. The line break is kept so that

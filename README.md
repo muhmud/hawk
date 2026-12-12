@@ -583,6 +583,30 @@ select { id = "id", size = |{ w = width, h = height }| }
 - A row that is an array is read by position: `r[1]`.
 - A computed column may return a table. One with the keys `1..n` is written as an
   array, and any other as an object with its keys in the order they were added.
+- Functions for nested values:
+
+  | Function | Gives |
+  | --- | --- |
+  | `json.encode(v)`, `json.encode(v, true)` | the JSON text of a value, on one line or indented |
+  | `json.decode(text)` | the value that JSON text holds |
+  | `get(v, "a.b[2]")` | the value at a path, or nil. `[-1]` is the last item |
+  | `set(v, "a.b", x)` | `v`, with the value at the path set. Missing objects on the way are made |
+  | `del(v, "a.b")` | `v`, with the value at the path removed |
+  | `walk(v, f)` | a copy with `f` applied to every value inside, innermost first, then to the whole |
+  | `paths(v)` | the path of every value inside: `{ "a", "a.b", "a.b[1]" }` |
+  | `keys(v)`, `values(v)` | the keys, or the values, as an array |
+  | `entries(v)`, `object(list)` | an array of `{ key =, value = }`, and the object made from one |
+  | `merge(a, b, ...)` | a new object in which later arguments win. Objects under the same key are merged |
+  | `list.map(a, f)`, `list.filter(a, f)` | an array of `f(item)`, and of the items `f` accepts |
+  | `list.flatten(a)`, `list.flatten(a, 1)` | the items of the arrays inside, at every depth or to a depth |
+  | `list.unique(a)`, `list.reverse(a)`, `list.sort(a)` | a copy without repeats, reversed, or sorted |
+  | `list.slice(a, 2, -1)` | the items from one position to another |
+  | `list.sum(a)`, `list.concat(a, b)` | the total, and one array of several |
+  | `list.index(a, x)`, `list.contains(a, x)` | where an item is, and whether it is there |
+
+  `set` and `del` change the value they are given, so they belong in an `update`
+  function: `update(function(r) del(r, "meta.internal") end)`. A function held in a
+  table, such as `list.map`, takes a lambda in brackets: `list.map(tags, |t => t:upper()|)`.
 - `print(...)` and `io.write(...)` write to standard output in order with the rows
   written there, so a line printed while row 5 is processed comes after row 4. What
   `begin` prints comes first and what `finish` prints comes last.

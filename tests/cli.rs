@@ -2720,3 +2720,52 @@ fn json_is_indented_when_asked() {
     let run = hawk(&["select { 'a' } :write { pretty = true }"], input);
     assert_eq!(run.stdout, "{\n  \"a\": 1\n}\n", "{}", run.stderr);
 }
+
+#[test]
+fn nested_values_have_a_library() {
+    let input = "{\"name\":\"ann\",\"c\":{\"email\":\"a@b.c\",\"city\":\"Leeds\"},\"tags\":[\"x\",\"y\",\"x\"],\"n\":[1,[2,[3]]]}\n";
+    let run = hawk(
+        &["{ j = |json.encode(c)|, k = |keys(c)|, p = |paths(c)|, city = |r => get(r, 'c.city')|, last = |get(tags, '[-1]')| }"],
+        input,
+    );
+    assert_eq!(
+        run.stdout,
+        "{\"j\":\"{\\\"email\\\":\\\"a@b.c\\\",\\\"city\\\":\\\"Leeds\\\"}\",\"k\":[\"email\",\"city\"],\"p\":[\"email\",\"city\"],\"city\":\"Leeds\",\"last\":\"x\"}\n",
+        "{}", run.stderr
+    );
+    let run = hawk(
+        &[
+            "{ m = |merge(c, { city = 'York', zip = 1 })|, e = |entries({ a = 1 })|, o = |object(entries(c)).city|, \
+           w = |walk(c, |v => type(v) == 'string' and #v or v|)|, d = |json.decode('[1,null,{\"a\":[]}]')| }",
+        ],
+        input,
+    );
+    assert_eq!(
+        run.stdout,
+        "{\"m\":{\"email\":\"a@b.c\",\"city\":\"York\",\"zip\":1},\"e\":[{\"key\":\"a\",\"value\":1}],\"o\":\"Leeds\",\"w\":{\"email\":5,\"city\":5},\"d\":[1,null,{\"a\":[]}]}\n",
+        "{}", run.stderr
+    );
+    let run = hawk(
+        &["update(function(r) set(r, 'c.geo.lat', 53.8) del(r, 'tags[1]') del(r, 'n') del(r, 'c.email') end)"],
+        input,
+    );
+    assert_eq!(
+        run.stdout, "{\"name\":\"ann\",\"c\":{\"city\":\"Leeds\",\"geo\":{\"lat\":53.8}},\"tags\":[\"y\",\"x\"]}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(
+        &["{ u = |list.unique(tags)|, f = |list.flatten(n)|, f1 = |list.flatten(n, 1)|, s = |list.sum(list.flatten(n))|, \
+           m = |list.map(tags, |t => t:upper()|)|, k = |list.filter(tags, |t => t ~= 'x'|)|, sl = |list.slice(tags, 2)|, \
+           i = |list.index(tags, 'y')|, c = |list.contains(tags, 'z')|, r = |list.reverse(tags)|, \
+           so = |list.sort(tags)|, cc = |list.concat(tags, { 'z' })| }"],
+        input,
+    );
+    assert_eq!(
+        run.stdout,
+        "{\"u\":[\"x\",\"y\"],\"f\":[1,2,3],\"f1\":[1,2,[3]],\"s\":6,\"m\":[\"X\",\"Y\",\"X\"],\"k\":[\"y\"],\"sl\":[\"y\",\"x\"],\"i\":2,\"c\":false,\"r\":[\"x\",\"y\",\"x\"],\"so\":[\"x\",\"x\",\"y\"],\"cc\":[\"x\",\"y\",\"x\",\"z\"]}\n",
+        "{}", run.stderr
+    );
+    let error = failure(&["{ x = |json.decode('{')| }"], input);
+    assert!(error.contains("json.decode"), "{error}");
+}

@@ -22,6 +22,7 @@ mod row;
 mod stream;
 mod text;
 mod typed;
+mod values;
 
 use std::rc::Rc;
 
@@ -450,6 +451,7 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     let meta = lua.create_table()?;
     meta.set("__index", lua.globals())?;
     env.set_metatable(Some(meta))?;
+    values::define(lua, env)?;
     lua.set_named_registry_value(FUNCTIONS, functions(lua, env)?)
 }
 

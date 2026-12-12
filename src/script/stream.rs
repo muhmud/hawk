@@ -66,6 +66,7 @@ impl Stream {
             widths: None,
             record: None,
             rows: None,
+            key: None,
             query: None,
             table: None,
             connections: None,
@@ -79,6 +80,7 @@ impl Stream {
                     source.columns = Some(names.sequence_values::<String>().collect::<mlua::Result<_>>()?)
                 }
                 ("rows", Value::String(rows)) => source.rows = Some(rows.to_str()?.to_string()),
+                ("key", Value::String(key)) => source.key = Some(key.to_str()?.to_string()),
                 ("separator", Value::String(separator)) => source.separator = Some(separator.to_str()?.to_string()),
                 ("record", Value::String(record)) => source.record = Some(record.to_str()?.to_string()),
                 ("widths", Value::Table(widths)) => {

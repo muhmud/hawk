@@ -89,6 +89,10 @@ pub fn run(
     vars: &[(String, String)],
 ) -> Result<()> {
     let lua = Lua::new();
+    // NOTE: Lua does not see the memory a userdata holds outside it, such as the
+    // digits of a decimal, and its incremental collector lets millions of dead ones
+    // pile up. The generational one collects them young.
+    lua.gc_set_mode(mlua::prelude::LuaGcMode::Generational(Default::default()));
     forgive_nil(&lua)?;
     let env = lua.create_table()?;
     let session = Rc::new(Session::new(env.clone(), header, Some(output.unwrap_or(Format::Table))));

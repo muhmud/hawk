@@ -233,6 +233,7 @@ fn run(args: Args) -> Result<()> {
         widths: args.widths,
         record: args.record_separator,
         rows: None,
+        key: None,
         query: args.query,
         table: args.table,
         connections: args.connections,

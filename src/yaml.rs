@@ -2,8 +2,8 @@
 //!
 //! document   one YAML value. A stream holds several, divided by `---`.
 //! rows       what a document gives: each item if it is a sequence, and itself if it is
-//!            a mapping. With `source.rows`, the rows are those of the value found by
-//!            following that path of keys, as for JSON.
+//!            a mapping. With `source.rows`, the rows are those that the path leads
+//!            to, as for JSON; see `format::Hop`.
 //!
 //! NOTE: an input is read whole before its first row is pushed, as the parser works on
 //! text in memory.
@@ -13,7 +13,7 @@ use std::io::{BufWriter, Read, Write};
 use anyhow::{bail, Context, Result};
 use serde_saphyr::{Budget, Options};
 
-use crate::format::{Cursor, Source};
+use crate::format::{self, Cursor, Hop, Source};
 use crate::json::Line;
 use crate::listen;
 use crate::record::{Layout, Record};
@@ -39,13 +39,7 @@ fn options() -> Options {
 
 /// Pushes every row of every input of `source` into `stage`.
 pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<()> {
-    let path: Vec<&str> = source.rows.iter().flat_map(|rows| rows.split('.')).collect();
-    if path.iter().any(|key| key.is_empty()) {
-        bail!(
-            "source: bad \"rows\" path \"{}\"",
-            source.rows.as_deref().unwrap_or_default()
-        );
-    }
+    let path = source.hops()?;
     stage.start(&Layout::in_records())?;
     for input in &source.inputs {
         cursor.enter(input);
@@ -58,27 +52,16 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
             .map_err(|error| anyhow::anyhow!("cannot read {input}: {error}"))?;
         let (count, mut any) = (documents.len(), false);
         for document in documents {
-            let Some(found) = path.iter().try_fold(document, |value, key| match value {
-                Value::Object(fields) => fields
-                    .into_owned()
-                    .into_iter()
-                    .find(|(name, _)| name == key)
-                    .map(|field| field.1),
-                _ => None,
-            }) else {
-                continue;
-            };
-            any = true;
-            let rows = match found {
-                Value::Array(items) => items.into_owned(),
-                Value::Null => Vec::new(),
-                row => vec![row],
-            };
+            let mut rows = Vec::new();
+            any |= found(document, &path, source.key(), &mut rows)?;
             for row in rows {
                 cursor.advance();
                 match row {
                     Value::Array(_) | Value::Object(_) => stage.push(&row)?,
-                    other => bail!("a row must be a mapping or a sequence, got a {}", other.kind()),
+                    other => stage.push(&vec![other])?,
+                }
+                if stage.done() {
+                    return stage.finish();
                 }
             }
         }
@@ -86,11 +69,53 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
         if !path.is_empty() && count > 0 && !any {
             bail!(
                 "cannot read {input}: no document has anything at the \"rows\" path \"{}\"",
-                path.join(".")
+                source.rows.as_deref().unwrap_or_default()
             );
         }
     }
     stage.finish()
+}
+
+/// Adds to `rows` the rows that `path` leads to from `value`, and gives whether the
+/// path led anywhere. `key` is the name of the column for the key of a row found by a
+/// `Hop::Values`.
+fn found(value: Value<'static>, path: &[Hop], key: &str, rows: &mut Vec<Value<'static>>) -> Result<bool> {
+    let Some((hop, rest)) = path.split_first() else {
+        match value {
+            Value::Array(items) => rows.extend(items.into_owned()),
+            Value::Null => {}
+            row => rows.push(row),
+        }
+        return Ok(true);
+    };
+    let mut any = false;
+    match (hop, value) {
+        (Hop::Key(name), Value::Object(fields)) => {
+            if let Some((_, value)) = fields.into_owned().into_iter().find(|(field, _)| field == name) {
+                any = found(value, rest, key, rows)?;
+            }
+        }
+        (Hop::Items, Value::Array(items)) => {
+            any = rest.is_empty();
+            for item in items.into_owned() {
+                match rest.is_empty() {
+                    true => rows.push(item),
+                    false => any |= found(item, rest, key, rows)?,
+                }
+            }
+        }
+        (Hop::Values, Value::Object(fields)) => {
+            any = rest.is_empty();
+            for (name, value) in fields.into_owned() {
+                match rest.is_empty() {
+                    true => rows.push(format::keyed(key, name, value)?),
+                    false => any |= found(value, rest, key, rows)?,
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(any)
 }
 
 /// Writes the rows pushed into it as one YAML sequence, a row to an item.

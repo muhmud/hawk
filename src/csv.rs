@@ -17,7 +17,7 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage, delimiter: 
     let mut first_header: Option<StringRecord> = None;
     let mut record = StringRecord::new();
     let has_header = source.header.unwrap_or(true);
-    for (index, input) in source.inputs.iter().enumerate() {
+    'inputs: for (index, input) in source.inputs.iter().enumerate() {
         let mut reader = csv::ReaderBuilder::new()
             .has_headers(false)
             .delimiter(delimiter)
@@ -50,6 +50,9 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage, delimiter: 
         {
             cursor.advance();
             stage.push(&record)?;
+            if stage.done() {
+                break 'inputs;
+            }
         }
     }
     stage.finish()

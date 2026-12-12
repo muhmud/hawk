@@ -27,8 +27,11 @@ pub struct Direction {
 /// then among rows that are equal in it by the second, and so on. Rows that are equal in
 /// every key keep their input order. A null is after every other value.
 ///
-/// NOTE: this holds every row in memory until the input ends.
+/// NOTE: this holds every row in memory until the input ends, unless it has a `limit`.
 pub struct Sort {
+    /// How many rows are passed on, when only the first so many are wanted. No more
+    /// than `LIMIT_SLACK` times as many are then held.
+    limit: Option<usize>,
     keys: Vec<SortKey>,
     readers: Vec<Reader>,
     /// Whether each key is descending.
@@ -39,8 +42,9 @@ pub struct Sort {
 }
 
 impl Sort {
-    pub fn new(keys: Vec<SortKey>, next: Box<dyn Stage>) -> Self {
+    pub fn new(keys: Vec<SortKey>, limit: Option<u64>, next: Box<dyn Stage>) -> Self {
         Sort {
+            limit: limit.and_then(|limit| usize::try_from(limit).ok()),
             keys,
             readers: Vec::new(),
             descending: Vec::new(),
@@ -71,25 +75,40 @@ impl Stage for Sort {
             values.push(reader.read(row)?.infer().owned());
         }
         self.rows.push((values, row.kept()));
-        Ok(())
+        match self.limit {
+            Some(limit) if self.rows.len() >= limit.max(LIMIT_FLOOR).saturating_mul(LIMIT_SLACK) => self.order(),
+            _ => Ok(()),
+        }
     }
 
     fn finish(&mut self) -> Result<()> {
+        self.order()?;
+        for (_, row) in &std::mem::take(&mut self.rows) {
+            self.next.push(row)?;
+        }
+        self.next.finish()
+    }
+}
+
+/// A `Sort` with a limit orders its rows and drops those past the limit each time it
+/// holds `LIMIT_SLACK` times the limit, or times `LIMIT_FLOOR` for a small limit.
+const LIMIT_SLACK: usize = 2;
+const LIMIT_FLOOR: usize = 1024;
+
+impl Sort {
+    /// Puts the rows held in order, and drops those past the limit.
+    fn order(&mut self) -> Result<()> {
         let mut failure = None;
-        let mut rows = std::mem::take(&mut self.rows);
-        rows.sort_by(|(a, _), (b, _)| {
+        self.rows.sort_by(|(a, _), (b, _)| {
             order("sort", a, b, &self.descending).unwrap_or_else(|error| {
                 failure.get_or_insert(error);
                 Ordering::Equal
             })
         });
-        if let Some(failure) = failure {
-            return Err(failure);
+        if let Some(limit) = self.limit {
+            self.rows.truncate(limit);
         }
-        for (_, row) in &rows {
-            self.next.push(row)?;
-        }
-        self.next.finish()
+        failure.map_or(Ok(()), Err)
     }
 }
 
@@ -140,6 +159,10 @@ impl Stage for Skip {
 
     fn finish(&mut self) -> Result<()> {
         self.next.finish()
+    }
+
+    fn done(&self) -> bool {
+        self.next.done()
     }
 }
 
@@ -306,5 +329,9 @@ impl Stage for Head {
 
     fn finish(&mut self) -> Result<()> {
         self.next.finish()
+    }
+
+    fn done(&self) -> bool {
+        self.count == 0 || self.next.done()
     }
 }

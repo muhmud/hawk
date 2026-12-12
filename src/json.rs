@@ -19,7 +19,7 @@ use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqA
 use serde::ser::{Serialize, SerializeMap, SerializeStruct, Serializer};
 use serde::Deserialize;
 
-use crate::format::{self, Cursor, Source};
+use crate::format::{self, Cursor, Hop, Source};
 use crate::listen;
 use crate::record::{Layout, Record};
 use crate::scalar::Scalar;
@@ -29,19 +29,15 @@ use crate::value::Value;
 /// Pushes every row of every input of `source` into `stage`. Only one row is held in
 /// memory at a time.
 pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<()> {
-    let path: Vec<&str> = source.rows.iter().flat_map(|rows| rows.split('.')).collect();
-    if path.iter().any(|key| key.is_empty()) {
-        bail!(
-            "source: bad \"rows\" path \"{}\"",
-            source.rows.as_deref().unwrap_or_default()
-        );
-    }
+    let path = source.hops()?;
     stage.start(&Layout::in_records())?;
     let mut emit = Emit {
         stage,
         cursor,
+        key: source.key(),
         failure: None,
         found: false,
+        done: false,
     };
     for input in &source.inputs {
         cursor.enter(input);
@@ -63,6 +59,7 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
                 Ok(()) => count += 1,
                 Err(error) => match emit.failure.take() {
                     Some(failure) => return Err(failure),
+                    None if emit.done => return emit.stage.finish(),
                     None if error.is_eof() && unread.get() => break,
                     None => return Err(error).with_context(|| format!("cannot read {input}")),
                 },
@@ -73,7 +70,7 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
         if !path.is_empty() && count > 0 && !emit.found {
             bail!(
                 "cannot read {input}: no document has anything at the \"rows\" path \"{}\"",
-                path.join(".")
+                source.rows.as_deref().unwrap_or_default()
             );
         }
     }
@@ -101,8 +98,13 @@ impl<R: Read> Read for Marked<R> {
 struct Emit<'a> {
     stage: &'a mut dyn Stage,
     cursor: &'a Cursor,
+    /// The name of the column for the key of a row found by a `Hop::Values`.
+    key: &'a str,
     /// The error from `stage`, kept here as a `serde` error cannot carry it.
     failure: Option<anyhow::Error>,
+    /// Whether `stage` wants no more rows. Reading is then ended with an error, as a
+    /// `serde` visitor has no other way out of a document.
+    done: bool,
     /// Whether any document of the input being read had a value at the `rows` path.
     found: bool,
 }
@@ -115,29 +117,61 @@ impl Emit<'_> {
             // A document that is one plain value, such as `3`, is a row of one field.
             other => self.stage.push(&vec![other]),
         };
-        pushed.map_err(|failure| {
-            self.failure = Some(failure);
-            E::custom("stopped")
-        })
+        pushed.map_err(|failure| self.fail(failure))?;
+        self.done = self.stage.done();
+        match self.done {
+            true => Err(E::custom("stopped")),
+            false => Ok(()),
+        }
+    }
+
+    fn fail<E: de::Error>(&mut self, failure: anyhow::Error) -> E {
+        self.failure = Some(failure);
+        E::custom("stopped")
     }
 }
 
-/// Reads one document and emits its rows. With a non-empty `path`, the rows are those of
-/// the value found by following the keys of `path`, and the rest of the document is
-/// skipped.
-struct Rows<'a, 'b> {
-    path: &'a [&'a str],
+/// Reads one value and emits it as a row, whatever it is, with the key it was found
+/// under if it is a value of an object.
+struct One<'a, 'b> {
+    key: Option<String>,
     emit: &'a mut Emit<'b>,
+}
+
+impl<'de> DeserializeSeed<'de> for One<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        let row = match self.key {
+            Some(key) => format::keyed(self.emit.key, key, value).map_err(|failure| self.emit.fail(failure))?,
+            None => value,
+        };
+        self.emit.row(row)
+    }
+}
+
+/// Reads one document and emits its rows. With a non-empty `path`, the rows are those
+/// that `path` leads to, and the rest of the document is skipped.
+struct Rows<'a, 'b> {
+    path: &'a [Hop],
+    emit: &'a mut Emit<'b>,
+}
+
+/// What a document must hold where `hop` applies, for an error message.
+fn wanted(hop: &Hop) -> String {
+    match hop {
+        Hop::Key(key) => format!("an object with the key \"{key}\""),
+        Hop::Items => "an array".to_string(),
+        Hop::Values => "an object".to_string(),
+    }
 }
 
 impl Rows<'_, '_> {
     /// Emits a document that is one plain value, such as `3`, as a row of one field.
     fn plain<E: de::Error>(self, value: Value<'static>) -> Result<(), E> {
         match self.path.first() {
-            Some(key) => Err(E::custom(format!(
-                "expected an object with the key \"{key}\", found a {}",
-                value.kind()
-            ))),
+            Some(hop) => Err(E::custom(format!("expected {}, found a {}", wanted(hop), value.kind()))),
             None => self.emit.row(value),
         }
     }
@@ -156,15 +190,37 @@ impl<'de> Visitor<'de> for Rows<'_, '_> {
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self.path.first() {
-            Some(key) => write!(f, "an object with the key \"{key}\""),
+            Some(hop) => write!(f, "{}", wanted(hop)),
             None => write!(f, "an object or an array"),
         }
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let Some((key, rest)) = self.path.split_first() else {
-            let row = Value::deserialize(de::value::MapAccessDeserializer::new(map))?;
-            return self.emit.row(row);
+        let (key, rest) = match self.path.split_first() {
+            None => {
+                let row = Value::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                return self.emit.row(row);
+            }
+            Some((Hop::Key(key), rest)) => (key, rest),
+            Some((Hop::Items, _)) => return Err(de::Error::custom("expected an array, found an object")),
+            Some((Hop::Values, rest)) => {
+                self.emit.found |= rest.is_empty();
+                while let Some(name) = map.next_key::<String>()? {
+                    match rest.is_empty() {
+                        // NOTE: a number is given as a map of this one key; see `DIGITS`.
+                        _ if name == DIGITS => return Err(de::Error::custom("expected an object, found a number")),
+                        true => map.next_value_seed(One {
+                            key: Some(name),
+                            emit: &mut *self.emit,
+                        })?,
+                        false => map.next_value_seed(Rows {
+                            path: rest,
+                            emit: &mut *self.emit,
+                        })?,
+                    }
+                }
+                return Ok(());
+            }
         };
         while let Some(name) = map.next_key::<Cow<str>>()? {
             match name == *key {
@@ -208,10 +264,27 @@ impl<'de> Visitor<'de> for Rows<'_, '_> {
     /// An array whose first item is an object or an array is an array of rows. Any other
     /// array is one row.
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        if let Some(key) = self.path.first() {
-            return Err(de::Error::custom(format!(
-                "expected an object with the key \"{key}\", found an array"
-            )));
+        match self.path.split_first() {
+            None => {}
+            Some((Hop::Items, rest)) => {
+                self.emit.found |= rest.is_empty();
+                loop {
+                    let more = match rest.is_empty() {
+                        true => seq.next_element_seed(One {
+                            key: None,
+                            emit: &mut *self.emit,
+                        })?,
+                        false => seq.next_element_seed(Rows {
+                            path: rest,
+                            emit: &mut *self.emit,
+                        })?,
+                    };
+                    if more.is_none() {
+                        return Ok(());
+                    }
+                }
+            }
+            Some((hop, _)) => return Err(de::Error::custom(format!("expected {}, found an array", wanted(hop)))),
         }
         match seq.next_element::<Value>()? {
             None => Ok(()),

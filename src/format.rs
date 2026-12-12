@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::io::{self, IsTerminal, Read};
@@ -17,6 +18,7 @@ use crate::record::{Layout, Record, Row};
 use crate::sqlite;
 use crate::stage::{Expr, Reader, Stage};
 use crate::text;
+use crate::value::Value;
 use crate::yaml::{self, YamlSink};
 
 /// How one output is written, beyond its format. A `None` leaves the choice to the
@@ -339,8 +341,11 @@ pub struct Source {
     /// Text: what ends a record: a string as `separator` is, or empty for one or more
     /// empty lines. When `None`, a line break does.
     pub record: Option<String>,
-    /// JSON: the dotted path of the array that holds the rows, e.g. `data.orders`.
+    /// JSON and YAML: the path of the rows within a document; see `Hop`.
     pub rows: Option<String>,
+    /// JSON and YAML: the name of the column that holds the key of a row found by a
+    /// `Hop::Values`. When `None`, it is `key`.
+    pub key: Option<String>,
     /// A database: the query whose rows are read.
     pub query: Option<String>,
     /// A database: the table whose rows are read, when there is no `query`.
@@ -350,7 +355,68 @@ pub struct Source {
     pub connections: Option<u64>,
 }
 
+/// One step of the `rows` path of a source, which leads from a document to its rows.
+/// `data[].items[]` is `Key(data), Items, Key(items), Items`, and `users.*` is
+/// `Key(users), Values`.
+///
+/// A path that ends in a `Key` gives the rows of the value there: its items if it is
+/// an array of objects or arrays, and otherwise the value itself. A path that ends in
+/// `Items` or `Values` gives a row for each item or value, whatever it is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hop {
+    /// `name`: the value of that key of an object.
+    Key(String),
+    /// `[]`: each item of an array.
+    Items,
+    /// `*`: each value of an object. A row found this way also holds its key; see
+    /// `keyed()`.
+    Values,
+}
+
+/// The row for `value`, found under `key` of an object by a `Hop::Values`. An object
+/// gets a first field called `name` that holds the key, and fails if it has such a
+/// field. Any other value becomes an object of `name` and `value`.
+pub fn keyed(name: &str, key: String, value: Value<'static>) -> Result<Value<'static>> {
+    let key = (name.to_string(), Value::Str(key.into()));
+    Ok(Value::Object(Cow::Owned(match value {
+        Value::Object(fields) => {
+            let mut fields = fields.into_owned();
+            if fields.iter().any(|(field, _)| field == name) {
+                bail!("a row already has a field called \"{name}\"; name the column for its key with the \"key\" option of source()");
+            }
+            fields.insert(0, key);
+            fields
+        }
+        other => vec![key, ("value".to_string(), other)],
+    })))
+}
+
 impl Source {
+    /// The steps of `rows`. Without `rows` there are none.
+    pub fn hops(&self) -> Result<Vec<Hop>> {
+        let mut hops = Vec::new();
+        let Some(rows) = &self.rows else {
+            return Ok(hops);
+        };
+        for part in rows.split('.') {
+            let name = part.trim_end_matches("[]");
+            match name {
+                "*" if name.len() == part.len() => hops.push(Hop::Values),
+                "" if name.len() == part.len() => bail!("source: bad \"rows\" path \"{rows}\""),
+                name if name.contains(['[', ']', '*']) => bail!("source: bad \"rows\" path \"{rows}\""),
+                "" => {}
+                name => hops.push(Hop::Key(name.to_string())),
+            }
+            hops.extend(std::iter::repeat_n(Hop::Items, (part.len() - name.len()) / 2));
+        }
+        Ok(hops)
+    }
+
+    /// The name of the column that holds the key of a row found by a `Hop::Values`.
+    pub fn key(&self) -> &str {
+        self.key.as_deref().unwrap_or("key")
+    }
+
     /// The format of the inputs: the one given, or the one the first input's extension
     /// stands for, or text. Standard input is JSON if it starts with `{` or `[`, and a
     /// listening input is JSON.
@@ -381,8 +447,8 @@ impl Source {
             bail!("there is no input; give hawk files to read, or use source()");
         }
         let format = self.format();
-        if self.rows.is_some() && !matches!(format, Format::Json | Format::Yaml) {
-            bail!("source: \"rows\" applies to JSON and YAML only");
+        if (self.rows.is_some() || self.key.is_some()) && !matches!(format, Format::Json | Format::Yaml) {
+            bail!("source: \"rows\" and \"key\" apply to JSON and YAML only");
         }
         if self.columns.is_some() && matches!(format, Format::Json | Format::Yaml) {
             bail!("source: \"columns\" applies to CSV and text only");

@@ -26,6 +26,17 @@ pub trait Stage {
     fn flush(&mut self) -> Result<()> {
         Ok(())
     }
+
+    /// Whether no further row can change what this stage puts out, as after a `Head`
+    /// has passed its rows on. A reader checks this after each row and reads no more
+    /// once it is true. `finish()` is still called.
+    ///
+    /// NOTE: a stage that passes rows on one at a time gives what its next stage
+    /// gives. One that leaves this out reads its whole input, which is right for a
+    /// stage that holds rows or runs a function for its effects, such as `Act`.
+    fn done(&self) -> bool {
+        false
+    }
 }
 
 pub type Test = Box<dyn FnMut(Row<'_>) -> Result<bool>>;
@@ -66,6 +77,10 @@ impl Stage for Filter {
 
     fn finish(&mut self) -> Result<()> {
         self.next.finish()
+    }
+
+    fn done(&self) -> bool {
+        self.next.done()
     }
 }
 
@@ -271,6 +286,10 @@ impl Stage for Select {
     fn finish(&mut self) -> Result<()> {
         self.next.finish()
     }
+
+    fn done(&self) -> bool {
+        self.next.done()
+    }
 }
 
 /// Makes text of the values read from a row.
@@ -333,6 +352,10 @@ impl Stage for Format {
     fn finish(&mut self) -> Result<()> {
         self.next.finish()
     }
+
+    fn done(&self) -> bool {
+        self.next.done()
+    }
 }
 
 /// Notes the layout of the stream passing through it for a `Spread` further on.
@@ -359,6 +382,10 @@ impl Stage for Mark {
 
     fn finish(&mut self) -> Result<()> {
         self.next.finish()
+    }
+
+    fn done(&self) -> bool {
+        self.next.done()
     }
 }
 
@@ -440,6 +467,10 @@ impl Stage for Spread {
 
     fn finish(&mut self) -> Result<()> {
         self.next.finish()
+    }
+
+    fn done(&self) -> bool {
+        self.next.done()
     }
 }
 
@@ -525,6 +556,10 @@ impl Stage for Drop {
 
     fn finish(&mut self) -> Result<()> {
         self.next.finish()
+    }
+
+    fn done(&self) -> bool {
+        self.next.done()
     }
 }
 
@@ -945,6 +980,10 @@ impl Stage for Stop {
     fn finish(&mut self) -> Result<()> {
         self.next.finish()
     }
+
+    fn done(&self) -> bool {
+        self.next.done()
+    }
 }
 
 /// Passes on rows that have exactly the columns `names`, in that order, and fails on any
@@ -1051,6 +1090,10 @@ impl Stage for Expect {
     fn finish(&mut self) -> Result<()> {
         self.next.finish()
     }
+
+    fn done(&self) -> bool {
+        self.next.done()
+    }
 }
 
 /// Pushes every row into each of `stages`, for a stream that is used more than once.
@@ -1075,5 +1118,9 @@ impl Stage for Fanout {
 
     fn finish(&mut self) -> Result<()> {
         self.stages.iter_mut().try_for_each(|stage| stage.finish())
+    }
+
+    fn done(&self) -> bool {
+        self.stages.iter().all(|stage| stage.done())
     }
 }

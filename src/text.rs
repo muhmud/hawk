@@ -145,6 +145,9 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
         while read(&mut line)? {
             cursor.advance();
             stage.push(&line)?;
+            if stage.done() {
+                return stage.finish();
+            }
         }
     }
     stage.finish()

@@ -268,6 +268,10 @@ impl Stage for Snapshot {
         *self.held.borrow_mut() = Some(taken);
         self.next.finish()
     }
+
+    fn done(&self) -> bool {
+        self.next.done()
+    }
 }
 
 /// One rule of a `match`: a condition and what to do with the rows it takes. Without a
@@ -584,6 +588,10 @@ impl Stage for Root<'_> {
         self.finishing = true;
         self.stage.finish()
     }
+
+    fn done(&self) -> bool {
+        self.stage.done()
+    }
 }
 
 /// The source that the stream ending at `node` reads.
@@ -690,6 +698,14 @@ fn stage_after(
                 Box::new(Port::left(&pair_of(&child, cursor, consumers, pairs)?))
             }
             Consumer::Node(child) => {
+                // A sort that only a `head` reads keeps no more rows than it passes on.
+                let limit = match (&*child, consumers.get(&Rc::as_ptr(&child)).map(Vec::as_slice)) {
+                    (Node::Sort { .. }, Some([Consumer::Node(only)])) => match &**only {
+                        Node::Head { count, .. } => Some(*count),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 let next = stage_after(&child, cursor, consumers, pairs)?;
                 match &*child {
                     Node::Source(_) | Node::Join { .. } | Node::Combine { .. } => {
@@ -792,7 +808,7 @@ fn stage_after(
                         Box::new(Window::new(columns.iter().map(window_column).collect(), next))
                     }
                     Node::Distinct { columns, .. } => Box::new(Distinct::new(columns.iter().map(expr).collect(), next)),
-                    Node::Sort { keys, .. } => Box::new(Sort::new(keys.iter().map(sort_key).collect(), next)),
+                    Node::Sort { keys, .. } => Box::new(Sort::new(keys.iter().map(sort_key).collect(), limit, next)),
                     Node::Head { count, .. } => Box::new(Head::new(*count, next)),
                     Node::Skip { count, .. } => Box::new(Skip::new(*count, next)),
                     Node::Pivot {

@@ -429,7 +429,11 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
   all the rows. The function is given the value so far and a row, and returns the new
   value, starting from the first argument. The stream is one row holding the last
   value, or the value itself as the row if it is a table.
-- `head(5)` passes on the first 5 rows.
+- `head(5)` passes on the first 5 rows. Once every output of a program has the rows
+  it can use, the input is read no further, so `head(1)` on a large file is
+  immediate. A program that also aggregates the same input, or runs a `match`
+  action, still reads all of it. `sort { ... } :head(5)` holds only the rows it will
+  pass on, whatever the size of the input.
 - `distinct()` drops a row that repeats an earlier one. `distinct { "customer" }`
   passes on the first row for each customer.
 - `match` gives each row to the first rule it passes. A rule is a condition, as for
@@ -597,7 +601,17 @@ keeps one line there. An input holds any number of documents, each on one line o
 A document is a row, and one that is a plain value such as `3` or `"x"` is a row of
 one field. A document that is an array of objects or arrays is read one
 element at a time, each a row. Rows nested deeper are named with
-`source("data.json", { rows = "data.orders" })`. If no document of a file has anything
+`source("data.json", { rows = "data.orders" })`. A path can cross arrays and
+objects, and the rows are read one at a time however large the document is:
+
+| Path | Rows |
+| --- | --- |
+| `data.orders` | the items of the array at `data.orders`, or the one value there |
+| `data[].items[]` | each item of `items`, in each item of `data` |
+| `users.*` | each value of the object `users`, with its key in a column called `key` |
+
+`source(file, { rows = "users.*", key = "id" })` names that column `id`. A value that
+is not an object gives a row of `key` and `value`. YAML takes the same paths. If no document of a file has anything
 at that path, it is an error. Output is one row per line.
 
 Nested values are Lua tables, with arrays starting at 1:

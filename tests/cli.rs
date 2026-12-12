@@ -2222,11 +2222,8 @@ fn yaml_documents_and_a_rows_path_give_rows() {
     let program = format!("source('{path}', {{ rows = 'items' }}):write()");
     let run = hawk(&["-o", "csv", &program], "");
     assert_eq!(run.stdout, "n\n1\n2\n", "{}", run.stderr);
-    let error = failure(&["-i", "yaml", "where 'a'"], "- 1\n");
-    assert!(
-        error.contains("a row must be a mapping or a sequence, got a number"),
-        "{error}"
-    );
+    let run = hawk(&["-i", "yaml", "-o", "json", "{ total = sum(1) }"], "- 1\n- 2\n");
+    assert_eq!(run.stdout, "{\"total\":3}\n", "{}", run.stderr);
     let error = failure(&["-i", "yaml", "where 'a'"], "a: [1\nb: 2\n");
     assert!(
         error.contains("cannot read standard input") && error.contains("line 2"),
@@ -2977,4 +2974,103 @@ fn numbers_of_every_kind_group_and_sort_together() {
     assert_eq!(run.stdout, "code,n\n7,4\nx,1\n", "{}", run.stderr);
     let run = hawk(&["-i", "csv", "-o", "csv", "sort { 'v' }"], "v\nx\n9\n1.5\n1e1\n");
     assert_eq!(run.stdout, "v\n1.5\n9\n1e1\nx\n", "{}", run.stderr);
+}
+
+#[test]
+fn a_rows_path_crosses_arrays_and_objects() {
+    let json = "{\"data\":[{\"id\":1,\"items\":[{\"p\":1},{\"p\":2}]},{\"id\":2,\"items\":[{\"p\":3}]}],\
+        \"users\":{\"u1\":{\"n\":1},\"u2\":{\"n\":2}},\"tags\":{\"a\":1},\"nums\":[1,2]}";
+    let rows = |path: &str, options: &str| hawk(&[&format!("source('-', {{ rows = '{path}'{options} }})")], json);
+    assert_eq!(rows("data[].items[]", "").stdout, "{\"p\":1}\n{\"p\":2}\n{\"p\":3}\n");
+    assert_eq!(
+        rows("users.*", "").stdout,
+        "{\"key\":\"u1\",\"n\":1}\n{\"key\":\"u2\",\"n\":2}\n"
+    );
+    assert_eq!(
+        rows("users.*", ", key = 'id'").stdout,
+        "{\"id\":\"u1\",\"n\":1}\n{\"id\":\"u2\",\"n\":2}\n"
+    );
+    assert_eq!(rows("tags.*", "").stdout, "{\"key\":\"a\",\"value\":1}\n");
+    assert_eq!(rows("nums[]", "").stdout, "[1]\n[2]\n");
+    assert_eq!(rows("nums", "").stdout, "[1,2]\n");
+    assert!(rows("data.items", "")
+        .stderr
+        .contains("expected an object with the key \"items\", found an array"));
+    assert!(rows("users[]", "")
+        .stderr
+        .contains("expected an array, found an object"));
+    assert!(rows("a..b", "").stderr.contains("bad \"rows\" path"));
+    let clash = hawk(
+        &["source('-', { rows = 'users.*' })"],
+        "{\"users\":{\"u1\":{\"key\":1}}}",
+    );
+    assert!(
+        clash.stderr.contains("already has a field called \"key\""),
+        "{}",
+        clash.stderr
+    );
+    let yaml = "users:\n  u1: {n: 1}\ndata:\n  - items: [{p: 1}, {p: 2}]\n";
+    let run = hawk(
+        &["-o", "json", "source('-', { format = 'yaml', rows = 'users.*' })"],
+        yaml,
+    );
+    assert_eq!(run.stdout, "{\"key\":\"u1\",\"n\":1}\n", "{}", run.stderr);
+    let run = hawk(
+        &[
+            "-o",
+            "json",
+            "source('-', { format = 'yaml', rows = 'data[].items[]' })",
+        ],
+        yaml,
+    );
+    assert_eq!(run.stdout, "{\"p\":1}\n{\"p\":2}\n", "{}", run.stderr);
+}
+
+#[test]
+fn head_ends_the_reading_of_the_input() {
+    // The rows after the first are not valid, and are never read.
+    let run = hawk(&["-i", "json", "head(1)"], "{\"a\":1}\n{oops\n");
+    assert_eq!(run.stdout, "{\"a\":1}\n", "{}", run.stderr);
+    let run = hawk(
+        &["-i", "json", "where |a > 1| :head(1) { 'a' }"],
+        "{\"a\":1}\n{\"a\":2}\n{oops\n",
+    );
+    assert_eq!(run.stdout, "{\"a\":2}\n", "{}", run.stderr);
+    let run = hawk(
+        &["source('-', { format = 'json', rows = 'r[]' }) :head(1)"],
+        "{\"r\":[{\"a\":1},{oops",
+    );
+    assert_eq!(run.stdout, "{\"a\":1}\n", "{}", run.stderr);
+    // An aggregate of the same stream needs every row, so the input is read to its end.
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "-o",
+            "csv",
+            "input:head(1):write() input:select { n = count() }:write()",
+        ],
+        "a\n1\n2\n3\n",
+    );
+    assert_eq!(run.stdout, "a\n1\nn\n3\n", "{}", run.stderr);
+    let program = "n = 0 return match(|a > 0|)(function(r) n = n + 1 return r end) :head(1) \
+        :finish(function() print('seen ' .. n) end)";
+    let run = hawk(&["-i", "csv", "-o", "csv", program], "a\n1\n2\n3\n");
+    assert_eq!(run.stdout, "a\n1\nseen 3\n", "{}", run.stderr);
+}
+
+#[test]
+fn a_sort_before_head_gives_the_same_rows_as_a_full_sort() {
+    let rows: String = (0..5000).map(|n| format!("{},{}\n", (n * 7919) % 1000, n)).collect();
+    let csv = format!("k,n\n{rows}");
+    let top = hawk(&["-i", "csv", "-o", "csv", "sort { 'k', desc 'n' } :head(7)"], &csv);
+    let all = hawk(&["-i", "csv", "-o", "csv", "sort { 'k', desc 'n' }"], &csv);
+    let first: String = all.stdout.lines().take(8).map(|line| format!("{line}\n")).collect();
+    assert_eq!(top.stdout, first, "{}", top.stderr);
+    // Rows equal in the key keep their input order.
+    let tied = hawk(
+        &["-i", "csv", "-o", "csv", "sort { 'k' } :head(3)"],
+        "k,n\n1,a\n0,b\n1,c\n0,d\n0,e\n",
+    );
+    assert_eq!(tied.stdout, "k,n\n0,b\n0,d\n0,e\n", "{}", tied.stderr);
 }

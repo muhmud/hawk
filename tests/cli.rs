@@ -1121,11 +1121,57 @@ fn an_ordered_window_does_not_reorder_the_output() {
 fn window_options_are_checked() {
     let error = |program: &str| failure(&["-i", "csv", program], AMOUNTS);
     assert!(error("{ sum('amount'), sum('amount'):window() }").contains("cannot be mixed"));
-    assert!(error("{ rank() }").contains("a rank needs an order"));
+    assert!(error("{ rank() }").contains("rank needs an order"));
+    assert!(error("{ cume_dist() }").contains("cume_dist needs an order"));
+    assert!(error("{ ntile(0) }").contains("ntile: needs at least 1 bucket"));
+    assert!(error("{ nth_value('id', 0) }").contains("rows are counted from 1"));
+    assert!(error("{ sum('id'):window { preceding = { 1, 2 } } }").contains("needs a >= b"));
+    assert!(error("{ sum('id'):window { following = { 2, 1 } } }").contains("needs a <= b"));
+    assert!(error("{ sum('id'):window { preceding = { 2, 1 }, following = 1 } }").contains("a pair gives both ends"));
     assert!(error("{ lag('id'):window { preceding = 2 } }").contains("lag: takes no preceding or following"));
     assert!(error("{ sum('id'):window { preceding = -2 } }").contains("preceding must be a number of rows"));
     assert!(error("{ sum('id'):window { rows = 2 } }").contains(r#"unknown option "rows""#));
     assert!(error("{ sum('id'):window { by = desc 'id' } }").contains("desc() is for order"));
     assert!(error("{ lag() }").contains("lag: expected a column"));
     assert!(error("{ sum('customer'):window() }").contains(r#"sum: "ann" is not a number"#));
+}
+
+#[test]
+fn a_pair_gives_a_frame_on_one_side_of_the_row() {
+    assert_eq!(
+        amounts("{ 'id', prior = sum('amount'):window { preceding = { 2, 1 } }, before = sum('amount'):window { preceding = { unbounded, 1 } } }"),
+        "id,before,prior\n1,0,0\n2,10,10\n3,15,15\n4,35,25\n5,40,25\n6,40,5\n"
+    );
+    assert_eq!(
+        amounts("{ 'id', next2 = sum('amount'):window { following = { 1, 2 } }, left = count():window { following = { 1, unbounded } } }"),
+        "id,left,next2\n1,5,25\n2,4,25\n3,3,5\n4,2,7\n5,1,7\n6,0,0\n"
+    );
+    assert_eq!(
+        amounts("{ 'id', low = min('amount'):window { by = 'customer', preceding = { 1, 1 } } }"),
+        "id,low\n1,\n2,\n3,10\n4,5\n5,20\n6,\n"
+    );
+}
+
+#[test]
+fn ntile_percent_rank_and_cume_dist_place_a_row_in_its_window() {
+    let program =
+        "{ 'id', tile = ntile(4):window { order = 'amount' }, pr = percent_rank():window { order = 'amount' },
+        cd = cume_dist():window { order = 'amount' } }";
+    assert_eq!(
+        amounts(program),
+        "id,cd,pr,tile\n1,0.6666666666666666,0.6,2\n2,0.3333333333333333,0,1\n3,0.8333333333333334,0.8,3\n\
+         4,0.3333333333333333,0,1\n5,1,1,4\n6,0.5,0.4,2\n"
+    );
+    assert_eq!(
+        amounts("where 'id < 3' { 'id', tile = ntile(5) }"),
+        "id,tile\n1,1\n2,2\n"
+    );
+}
+
+#[test]
+fn nth_value_reads_a_row_of_the_frame() {
+    assert_eq!(
+        amounts("{ 'id', second = nth_value('id', 2):window { order = 'amount', following = unbounded }, so_far = nth_value('id', 2) }"),
+        "id,second,so_far\n1,4,\n2,4,2\n3,4,2\n4,4,2\n5,4,2\n6,4,2\n"
+    );
 }

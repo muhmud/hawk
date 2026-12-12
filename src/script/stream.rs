@@ -10,7 +10,7 @@ use super::row::{RowFunction, State};
 use crate::format::{Format, Source};
 use crate::group::Kind;
 use crate::io::{Input, Output};
-use crate::window::{Bound, Function as WindowFunction};
+use crate::window::Function as WindowFunction;
 
 /// The Lua object for a stream. Its methods read no data: each returns a new stream
 /// that adds a step, and `write()` registers the stream as an output of the session.
@@ -209,14 +209,13 @@ impl Stream {
                 .any(|column| matches!(&column.expr, SelectExpr::Aggregate(_, _, frame) if frame.is_some() == windowed))
         };
         for column in &columns {
-            let ranked = matches!(
-                &column.expr,
-                SelectExpr::Aggregate(WindowFunction::Rank | WindowFunction::DenseRank, _, Some(frame)) if frame.order.is_empty()
-            );
-            if ranked {
-                return Err(Error::runtime(
-                    "select: a rank needs an order, e.g. rank():window { order = { \"total\" } }",
-                ));
+            if let SelectExpr::Aggregate(function, _, Some(frame)) = &column.expr {
+                if function.ranks() && frame.order.is_empty() {
+                    return Err(Error::runtime(format!(
+                        "select: {name} needs an order, e.g. {name}():window {{ order = {{ \"total\" }} }}",
+                        name = function.name()
+                    )));
+                }
             }
         }
         Ok(self.derive(match (any(false), any(true)) {
@@ -481,21 +480,38 @@ impl Aggregate {
         )))
     }
 
-    /// `row_number()`, `rank()` and `dense_rank()`.
+    /// `nth_value(column, nth)`, where `nth` counts the rows of the frame from 1.
+    pub fn nth(lua: &Lua, column: Value, nth: usize) -> mlua::Result<Self> {
+        if nth == 0 {
+            return Err(Error::runtime("nth_value: rows are counted from 1"));
+        }
+        let of = Some(Box::new(column_of(lua, "nth_value", column)?));
+        let function = WindowFunction::Nth(nth);
+        Ok(Aggregate(SelectExpr::Aggregate(
+            function,
+            of,
+            Some(Box::new(whole_frame())),
+        )))
+    }
+
+    /// `row_number()`, `rank()` and the other functions that read no column.
     pub fn place(function: WindowFunction) -> Self {
         Aggregate(SelectExpr::Aggregate(function, None, Some(Box::new(whole_frame()))))
     }
 
     /// `:window([options])`, which makes the aggregate windowed. The options are `by`,
-    /// `order`, `preceding` and `following`; see `window::Over`.
+    /// `order`, `preceding` and `following`; see `window::Over`. `preceding = 9` is a
+    /// frame from 9 rows before the row to `following`, which is 0 if left out. A pair
+    /// gives both ends on one side of the row, e.g. `preceding = { 3, 1 }` is from 3
+    /// rows before it to 1 row before it.
     fn window(&self, lua: &Lua, options: Option<Table>) -> mlua::Result<Self> {
         let SelectExpr::Aggregate(function, of, _) = &self.0 else {
             unreachable!("an Aggregate always holds SelectExpr::Aggregate");
         };
         let mut frame = whole_frame();
+        let (mut preceding, mut following) = (None, None);
         for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
             let (key, value) = pair?;
-            let framed = matches!(function, WindowFunction::Aggregate(_));
             match key.as_str() {
                 "by" => {
                     frame.by = match order_keys(lua, "window", listed(lua, value)?) {
@@ -507,17 +523,58 @@ impl Aggregate {
                     }
                 }
                 "order" => frame.order = order_keys(lua, "window", listed(lua, value)?)?,
-                "preceding" | "following" if !framed => {
+                "preceding" | "following" if !function.framed() => {
                     return Err(Error::runtime(format!(
                         "{}: takes no preceding or following",
                         function.name()
                     )))
                 }
-                "preceding" => frame.preceding = bound(&key, value)?,
-                "following" => frame.following = bound(&key, value)?,
+                "preceding" => preceding = Some(value),
+                "following" => following = Some(value),
                 _ => return Err(Error::runtime(format!("window: unknown option \"{key}\""))),
             }
         }
+        (frame.start, frame.end) = match (preceding, following) {
+            (Some(Value::Table(_)), Some(_)) | (Some(_), Some(Value::Table(_))) => {
+                return Err(Error::runtime(
+                    "window: a pair gives both ends of the frame, so the other option cannot be given",
+                ))
+            }
+            (Some(Value::Table(pair)), None) => {
+                let (far, near) = (bound("preceding", pair.get(1)?)?, bound("preceding", pair.get(2)?)?);
+                match (far, near) {
+                    (far, Some(near)) if pair.raw_len() == 2 && far.is_none_or(|far| far >= near) => {
+                        (far.map(|far| -far), Some(-near))
+                    }
+                    _ => {
+                        return Err(Error::runtime(
+                            "window: preceding = { a, b } needs a >= b, and b a number of rows",
+                        ))
+                    }
+                }
+            }
+            (None, Some(Value::Table(pair))) => {
+                let (near, far) = (bound("following", pair.get(1)?)?, bound("following", pair.get(2)?)?);
+                match (near, far) {
+                    (Some(near), far) if pair.raw_len() == 2 && far.is_none_or(|far| far >= near) => (Some(near), far),
+                    _ => {
+                        return Err(Error::runtime(
+                            "window: following = { a, b } needs a <= b, and a a number of rows",
+                        ))
+                    }
+                }
+            }
+            (preceding, following) => (
+                match preceding {
+                    Some(rows) => bound("preceding", rows)?.map(|rows| -rows),
+                    None => None,
+                },
+                match following {
+                    Some(rows) => bound("following", rows)?,
+                    None => Some(0),
+                },
+            ),
+        };
         Ok(Aggregate(SelectExpr::Aggregate(
             *function,
             of.clone(),
@@ -532,8 +589,8 @@ fn whole_frame() -> Frame {
     Frame {
         by: Vec::new(),
         order: Vec::new(),
-        preceding: Bound::Unbounded,
-        following: Bound::Rows(0),
+        start: None,
+        end: Some(0),
     }
 }
 
@@ -550,11 +607,12 @@ fn column_of(lua: &Lua, aggregate: &str, column: Value) -> mlua::Result<SelectEx
     }
 }
 
-/// One end of a frame: a number of rows, or `unbounded`, which is `math.huge`.
-fn bound(option: &str, value: Value) -> mlua::Result<Bound> {
+/// A distance from the current row that the window option called `option` gives: a
+/// number of rows, or `None` for `unbounded`, which is `math.huge`.
+fn bound(option: &str, value: Value) -> mlua::Result<Option<i64>> {
     match value {
-        Value::Integer(rows) if rows >= 0 => Ok(Bound::Rows(rows as usize)),
-        Value::Number(rows) if rows == f64::INFINITY => Ok(Bound::Unbounded),
+        Value::Integer(rows) if rows >= 0 => Ok(Some(rows)),
+        Value::Number(rows) if rows == f64::INFINITY => Ok(None),
         _ => Err(Error::runtime(format!(
             "window: {option} must be a number of rows, 0 or more, or unbounded"
         ))),

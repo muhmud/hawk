@@ -181,10 +181,23 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
             Aggregate::neighbour(lua, WindowFunction::Lead, column, rows)
         })?,
     )?;
+    env.set(
+        "nth_value",
+        lua.create_function(|lua, (column, nth): (Value, usize)| Aggregate::nth(lua, column, nth))?,
+    )?;
+    env.set(
+        "ntile",
+        lua.create_function(|_, buckets: usize| match buckets {
+            0 => Err(mlua::Error::runtime("ntile: needs at least 1 bucket")),
+            buckets => Ok(Aggregate::place(WindowFunction::Ntile(buckets))),
+        })?,
+    )?;
     for function in [
         WindowFunction::RowNumber,
         WindowFunction::Rank,
         WindowFunction::DenseRank,
+        WindowFunction::PercentRank,
+        WindowFunction::CumeDist,
     ] {
         env.set(
             function.name(),

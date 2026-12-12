@@ -72,16 +72,23 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   - `preceding` and `following` are how many rows before and after the row an
     aggregate takes in, or `unbounded`. Left out, they are `unbounded` and `0`, which
     is a running value. Near the ends of the input a frame has fewer rows.
+  - A pair puts both ends of the frame on one side of the row: `preceding = { 3, 1 }`
+    is from 3 rows before the row to 1 row before it, and `following = { 1, unbounded }`
+    is every row after it.
   - `by` gives each key its own window. It takes a column or a list of them.
   - `order` orders the rows of a window, as `sort` does, without changing the order
     of the output. Left out, it is the order the rows arrive in.
   - `lag(column, n)` and `lead(column, n)` give the value `n` rows before and after,
     1 if `n` is left out. `row_number()` is the row's place in its window. `rank()`
     and `dense_rank()` need an `order`; rows that are equal in it share a place, and
-    `rank()` then skips places where `dense_rank()` does not.
+    `rank()` then skips places where `dense_rank()` does not. `percent_rank()` and
+    `cume_dist()` give a row's place as a fraction of its window, and `ntile(4)`
+    gives the number of its quarter. `nth_value(column, n)` gives the value of the
+    `n`th row of the frame.
   - Aggregates with and without `:window()` cannot be mixed in one `select`.
-  - Rows are written as they arrive unless a column has an `order`, a `following`
-    other than 0, `lead` or a rank. Those hold the input in memory until it ends.
+  - Rows are written as they arrive when every windowed column is an aggregate, a
+    `lag` or a `row_number` with no `order` and no rows following. Anything else holds
+    the input in memory until it ends.
 - `sort { "customer", desc "total" }` orders rows by the listed columns, where `desc`
   means from high to low. A column may also be a position or a function of the row.
   Numbers are ordered by value and text by its bytes, a missing value comes last in

@@ -14,7 +14,7 @@ use crate::sort::{Head, Sort, SortKey};
 use crate::stage::{
     self, Act, Begin, Column, Expect, Expr, Fanout, Filter, Finish, Match, Rule, Select, Stage, Stop, Test,
 };
-use crate::window::{Bound, Function as WindowFunction, Over, Window, WindowColumn, WindowExpr};
+use crate::window::{Function as WindowFunction, Over, Window, WindowColumn, WindowExpr};
 
 /// One step of a stream, as a program describes it. A stream is the chain of nodes from
 /// a `Source` down to the node the program holds.
@@ -161,8 +161,8 @@ pub struct Frame {
     pub by: Vec<SelectExpr>,
     /// The columns to order by, each with whether it is descending.
     pub order: Vec<(SelectExpr, bool)>,
-    pub preceding: Bound,
-    pub following: Bound,
+    pub start: Option<i64>,
+    pub end: Option<i64>,
 }
 
 /// What a running program shares between its streams.
@@ -410,8 +410,8 @@ fn window_column(column: &SelectColumn) -> WindowColumn {
             of: of.as_deref().map(expr),
             by: frame.by.iter().map(expr).collect(),
             order: frame.order.iter().map(sort_key).collect(),
-            preceding: frame.preceding,
-            following: frame.following,
+            start: frame.start,
+            end: frame.end,
         }),
         plain => WindowExpr::Plain(expr(plain)),
     };

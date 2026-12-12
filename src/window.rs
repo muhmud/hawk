@@ -4,7 +4,8 @@
 //!   partition  the rows that have the same `by` values. Without `by` every row is in
 //!              one partition.
 //!   frame      the rows of a partition that an aggregate takes in for one row, e.g.
-//!              that row and the 9 before it for `{ preceding = 9 }`
+//!              that row and the 9 before it for `{ preceding = 9 }`. Its ends are
+//!              offsets from the row, here `start = -9` and `end = 0`.
 //!   order      the columns a partition is ordered by before frames, ranks and
 //!              neighbours are worked out. Without one it is the order rows arrived in.
 
@@ -35,6 +36,15 @@ pub enum Function {
     Rank,
     /// As `Rank`, without skipping, e.g. 1, 1, 2.
     DenseRank,
+    /// `Rank` as a fraction of the partition, from 0 for the first place to 1.
+    PercentRank,
+    /// The fraction of the partition's rows that are at or before the row's place.
+    CumeDist,
+    /// The 1-based number of the row's bucket when the partition is cut into this many
+    /// buckets of as equal a size as possible, larger ones first.
+    Ntile(usize),
+    /// The value of this row of the frame, counted from 1.
+    Nth(usize),
 }
 
 impl Function {
@@ -46,15 +56,26 @@ impl Function {
             Function::RowNumber => "row_number",
             Function::Rank => "rank",
             Function::DenseRank => "dense_rank",
+            Function::PercentRank => "percent_rank",
+            Function::CumeDist => "cume_dist",
+            Function::Ntile(_) => "ntile",
+            Function::Nth(_) => "nth_value",
         }
     }
-}
 
-/// One end of a frame, counted in rows from the current row.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Bound {
-    Unbounded,
-    Rows(usize),
+    /// Whether the function works over a frame. The others ignore `Over::start` and
+    /// `Over::end`.
+    pub fn framed(self) -> bool {
+        matches!(self, Function::Aggregate(_) | Function::Nth(_))
+    }
+
+    /// Whether the function means nothing without an order.
+    pub fn ranks(self) -> bool {
+        matches!(
+            self,
+            Function::Rank | Function::DenseRank | Function::PercentRank | Function::CumeDist
+        )
+    }
 }
 
 /// A column of a `Window`.
@@ -64,16 +85,18 @@ pub enum WindowExpr {
     Over(Over),
 }
 
-/// A windowed column as a program describes it. Only an aggregate uses `preceding` and
-/// `following`.
+/// A windowed column as a program describes it.
 pub struct Over {
     pub function: Function,
     /// The column the function reads. A count, a row number and a rank have none.
     pub of: Option<Expr>,
     pub by: Vec<Expr>,
     pub order: Vec<SortKey>,
-    pub preceding: Bound,
-    pub following: Bound,
+    /// The first row of the frame, as an offset from the current row, e.g. -9 for the
+    /// ninth row before it. `None` is the first row of the partition.
+    pub start: Option<i64>,
+    /// The last row of the frame, as an offset. `None` is the last row of the partition.
+    pub end: Option<i64>,
 }
 
 pub struct WindowColumn {
@@ -86,9 +109,9 @@ pub struct WindowColumn {
 /// Passes on one row for each input row, in input order, built from plain and windowed
 /// columns.
 ///
-/// NOTE: rows are passed on as they arrive only if no windowed column has an order,
-/// reads following rows, or is a rank. Otherwise every row is held in memory until the
-/// input ends.
+/// NOTE: rows are passed on as they arrive only if every windowed column is an
+/// aggregate, a lag or a row number, with no order and a frame that ends at the current
+/// row or before it. Otherwise every row is held in memory until the input ends.
 pub struct Window {
     columns: Vec<WindowColumn>,
     readers: Vec<Column>,
@@ -112,8 +135,8 @@ struct Resolved {
     order: Vec<Reader>,
     /// Whether each order column is descending.
     descending: Vec<bool>,
-    preceding: Bound,
-    following: Bound,
+    start: Option<i64>,
+    end: Option<i64>,
     /// The state of each partition, by its key, when rows are passed on as they arrive.
     partitions: HashMap<String, Running>,
 }
@@ -122,10 +145,10 @@ struct Resolved {
 /// arrive.
 struct Running {
     rows: i64,
-    /// Takes in every row, for an aggregate with an unbounded `preceding`.
+    /// Takes in every row that has entered the frame, for a frame with no start.
     all: Option<Accumulator>,
-    /// The values of the most recent rows, oldest first: as many as the frame or the lag
-    /// needs.
+    /// The values of the most recent rows, oldest first: those a frame with a start
+    /// reaches back to, those yet to enter a frame without one, or those a lag needs.
     recent: VecDeque<Option<Value<'static>>>,
 }
 
@@ -159,8 +182,11 @@ impl Window {
 
 impl Resolved {
     fn streams(&self) -> bool {
-        let function = !matches!(self.function, Function::Lead(_) | Function::Rank | Function::DenseRank);
-        function && self.order.is_empty() && self.following == Bound::Rows(0)
+        let function = matches!(
+            self.function,
+            Function::Aggregate(_) | Function::Lag(_) | Function::RowNumber
+        );
+        function && self.order.is_empty() && self.end.is_some_and(|end| end <= 0)
     }
 
     fn read(&mut self, row: Row<'_>) -> Result<Read> {
@@ -192,7 +218,9 @@ impl Resolved {
             recent: VecDeque::new(),
         });
         running.rows += 1;
-        Ok(match (self.function, self.preceding) {
+        // How many rows arrive after a row before it enters the frame.
+        let behind = self.end.map_or(0, |end| end.unsigned_abs() as usize);
+        Ok(match (self.function, self.start) {
             (Function::RowNumber, _) => Value::Int(running.rows),
             (Function::Lag(back), _) => {
                 running.recent.push_back(read.value);
@@ -201,21 +229,23 @@ impl Resolved {
                     false => Value::Null,
                 }
             }
-            (Function::Aggregate(kind), Bound::Unbounded) => {
+            (Function::Aggregate(kind), None) => {
+                running.recent.push_back(read.value);
                 let all = running.all.get_or_insert_with(|| Accumulator::new(kind));
-                all.step(read.value)?;
+                while running.recent.len() > behind {
+                    all.step(running.recent.pop_front().flatten())?;
+                }
                 all.value()
             }
-            (Function::Aggregate(kind), Bound::Rows(preceding)) => {
+            (Function::Aggregate(kind), Some(start)) => {
                 running.recent.push_back(read.value);
-                if running.recent.len() > preceding + 1 {
+                if running.recent.len() > start.unsigned_abs() as usize + 1 {
                     running.recent.pop_front();
                 }
-                aggregate(kind, running.recent.iter())?
+                let framed = running.recent.len().saturating_sub(behind);
+                aggregate(kind, running.recent.iter().take(framed))?
             }
-            (Function::Lead(_) | Function::Rank | Function::DenseRank, _) => {
-                unreachable!("a column that does not stream is worked out by over()")
-            }
+            _ => unreachable!("a column that does not stream is worked out by over()"),
         })
     }
 
@@ -242,11 +272,22 @@ impl Resolved {
                     Ok(Ordering::Equal)
                 )
         };
+        // The first and last place of the frame of the row at `place`, if it has any rows.
+        let frame = |place: usize| {
+            let first = self.start.map_or(0, |start| (place as i64 + start).max(0));
+            let end = self
+                .end
+                .map_or(last as i64, |end| (place as i64 + end).min(last as i64));
+            (first <= end).then_some((first as usize, end as usize))
+        };
+        let count = rows.len() as f64;
         let mut ordered = Vec::with_capacity(rows.len());
-        // Takes in rows up to `taken`, for an aggregate with an unbounded `preceding`.
+        // Takes in rows before `taken`, for an aggregate whose frame has no start.
         let mut all = None;
         let mut taken = 0;
         let mut rank = 0;
+        // The last place that is tied with the current one.
+        let mut peers = 0;
         for place in 0..rows.len() {
             ordered.push(match self.function {
                 Function::RowNumber => Value::Int(place as i64 + 1),
@@ -266,26 +307,45 @@ impl Resolved {
                     }
                     Value::Int(rank)
                 }
-                Function::Aggregate(kind) => {
-                    let end = match self.following {
-                        Bound::Unbounded => last,
-                        Bound::Rows(following) => last.min(place + following),
-                    };
-                    match self.preceding {
-                        Bound::Unbounded => {
-                            let all = all.get_or_insert_with(|| Accumulator::new(kind));
-                            while taken <= end {
-                                all.step(rows[taken].value.as_ref().map(Value::borrowed))?;
-                                taken += 1;
-                            }
-                            all.value()
-                        }
-                        Bound::Rows(preceding) => {
-                            let start = place.saturating_sub(preceding);
-                            aggregate(kind, rows[start..=end].iter().map(|read| &read.value))?
+                Function::PercentRank => {
+                    if !tied(place) {
+                        rank = place as i64;
+                    }
+                    Value::Float(if last == 0 { 0.0 } else { rank as f64 / last as f64 })
+                }
+                Function::CumeDist => {
+                    if place == 0 || place > peers {
+                        peers = place;
+                        while peers < last && tied(peers + 1) {
+                            peers += 1;
                         }
                     }
+                    Value::Float((peers + 1) as f64 / count)
                 }
+                Function::Ntile(buckets) => {
+                    let (size, larger) = (rows.len() / buckets, rows.len() % buckets);
+                    let bucket = match place < larger * (size + 1) {
+                        true => place / (size + 1),
+                        false => larger + (place - larger * (size + 1)) / size,
+                    };
+                    Value::Int(bucket as i64 + 1)
+                }
+                Function::Nth(nth) => match frame(place) {
+                    Some((first, end)) if first + nth - 1 <= end => value(first + nth - 1),
+                    _ => Value::Null,
+                },
+                Function::Aggregate(kind) => match (frame(place), self.start) {
+                    (framed, None) => {
+                        let all = all.get_or_insert_with(|| Accumulator::new(kind));
+                        while framed.is_some_and(|(_, end)| taken <= end) {
+                            all.step(rows[taken].value.as_ref().map(Value::borrowed))?;
+                            taken += 1;
+                        }
+                        all.value()
+                    }
+                    (Some((first, end)), Some(_)) => aggregate(kind, rows[first..=end].iter().map(|read| &read.value))?,
+                    (None, Some(_)) => aggregate(kind, [].iter())?,
+                },
             });
         }
         // Puts the values back in the order the rows arrived.
@@ -331,8 +391,8 @@ impl Stage for Window {
                         by: over.by.into_iter().map(reader).collect::<Result<_>>()?,
                         order,
                         descending,
-                        preceding: over.preceding,
-                        following: over.following,
+                        start: over.start,
+                        end: over.end,
                         partitions: HashMap::new(),
                     };
                     self.streaming &= resolved.streams();

@@ -1286,32 +1286,37 @@ fn payments(program: &str) -> String {
 }
 
 #[test]
-fn cast_converts_columns_and_writes_them_in_one_form() {
+fn cast_converts_a_column_and_it_is_written_in_one_form() {
     assert_eq!(
-        payments("cast { id = uuid, [5] = ip } { 'id', 'addr' }"),
-        "id,addr\n0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b,10.1.2.3\n0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c,192.168.0.9\n\
-         0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d,10.9.9.9\n"
+        payments("{ id = cast('id', uuid), addr = cast(5, ip) }"),
+        "addr,id\n10.1.2.3,0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b\n192.168.0.9,0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c\n\
+         10.9.9.9,0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d\n"
     );
-    let error = failure(&["-i", "csv", "cast { amount = uuid }"], PAYMENTS);
-    assert!(error.contains(r#"cast: column amount: "0.1" is not a uuid"#), "{error}");
-    let error = failure(&["-i", "csv", "cast { amount = 'decimal' }"], PAYMENTS);
-    assert!(error.contains("cast: expected a type for each column"), "{error}");
-    let error = failure(&["-i", "csv", "cast { total = decimal }"], PAYMENTS);
-    assert!(error.contains("cast: a row has no column total"), "{error}");
+    assert_eq!(
+        payments("head(1) { net = cast('amount', money, 'usd', 2), none = cast('missing', decimal) }"),
+        "net,none\n0.10 USD,\n"
+    );
+    let error = failure(&["-i", "csv", "{ a = cast('amount', uuid) }"], PAYMENTS);
+    assert!(error.contains(r#""0.1" is not a uuid"#), "{error}");
+    let error = failure(&["-i", "csv", "{ a = cast('amount', 'decimal') }"], PAYMENTS);
+    assert!(error.contains("cast: expected a column and a type"), "{error}");
 }
 
 #[test]
 fn decimals_and_money_aggregate_exactly() {
     assert_eq!(
-        payments("cast { amount = decimal, price = money } { 'customer', a = sum('amount'), p = sum('price'), mean = avg('price'), top = max('price') }"),
+        payments(
+            "{ 'customer', a = sum(cast('amount', decimal)), p = sum(cast('price', money)),
+            mean = avg(cast('price', money)), top = max(cast('price', money)) }"
+        ),
         "customer,a,mean,p,top\nann,0.8,2.25 EUR,4.50 EUR,3.00 EUR\nbob,0.2,2.25 EUR,2.25 EUR,2.25 EUR\n"
     );
     assert_eq!(
-        payments("cast { price = money }:sort { desc 'price' } { 'price' }"),
+        payments("select { price = cast('price', money) }:sort { desc 'price' }"),
         "price\n3.00 EUR\n2.25 EUR\n1.50 EUR\n"
     );
     assert_eq!(
-        payments("cast { amount = decimal }:update(function(r) r.amount = r.amount * 0 + decimal('1.50') end) { 'amount', n = count() }"),
+        payments("select { amount = function(r) return decimal(r.amount) * 0 + decimal('1.50') end }:select { 'amount', n = count() }"),
         "amount,n\n1.50,3\n"
     );
 }
@@ -1320,24 +1325,27 @@ fn decimals_and_money_aggregate_exactly() {
 fn scalars_take_arithmetic_and_comparison_in_functions() {
     assert_eq!(
         payments(
-            "cast { price = money, amount = decimal } { 'customer', gross = function(r) return r.price * 1.2 end,
-            currency = function(r) return r.price.currency end, more = function(r) return r.amount + 1 end }"
+            "select { 'customer', price = cast('price', money), amount = cast('amount', decimal) }
+            :select { 'customer', gross = function(r) return r.price * 1.2 end,
+                currency = function(r) return r.price.currency end, more = function(r) return r.amount + 1 end }"
         ),
         "customer,currency,gross,more\nann,EUR,1.800 EUR,1.1\nbob,EUR,2.700 EUR,1.2\nann,EUR,3.600 EUR,1.7\n"
     );
     assert_eq!(
-        payments("cast { addr = ip, amount = decimal }:where(function(r) return r.addr:within('10.0.0.0/8') and r.amount > 0.5 end) { 'addr' }"),
+        payments(
+            "where(function(r) return ip(r.addr):within('10.0.0.0/8') and decimal(r.amount) > 0.5 end) { 'addr' }"
+        ),
         "addr\n10.9.9.9\n"
     );
     assert_eq!(
-        payments("cast { amount = decimal }:where 'amount >= decimal(\"0.2\")' { 'amount' }"),
+        payments("select { amount = cast('amount', decimal) }:where 'amount >= decimal(\"0.2\")'"),
         "amount\n0.2\n0.7\n"
     );
     let error = failure(
         &[
             "-i",
             "csv",
-            "cast { price = money }:update(function(r) r.t = r.price + money(1, 'USD') end)",
+            "update(function(r) r.t = money(r.price) + money(1, 'USD') end)",
         ],
         PAYMENTS,
     );
@@ -1345,6 +1353,29 @@ fn scalars_take_arithmetic_and_comparison_in_functions() {
         error.contains("cannot work out EUR + USD: the currencies differ"),
         "{error}"
     );
+}
+
+#[test]
+fn money_with_decimal_places_is_rounded_to_them() {
+    assert_eq!(
+        payments("{ gross = function(r) return money(r.amount, 'EUR', 2) * 1.25 end, third = function(r) return money(10, 'EUR', 2) / 3 end }"),
+        "gross,third\n0.13 EUR,3.33 EUR\n0.25 EUR,3.33 EUR\n0.88 EUR,3.33 EUR\n"
+    );
+}
+
+#[test]
+fn format_writes_a_value_in_a_chosen_form() {
+    assert_eq!(
+        payments("head(1) { price = function(r) return format(money(r.price) * 1000, 2, '%c %a') end,
+            amount = function(r) return format(r.amount, 3) end, id = function(r) return format(uuid(r.id), 'plain') end,
+            raw = function(r) return format(bytes(r.customer), 'base64') end, none = function(r) return format(r.missing, 2) end }"),
+        "amount,id,none,price,raw\n0.100,0188a1b2c3d47e5f8a9b0c1d2e3f4a5b,,EUR 1500.00,YW5u\n"
+    );
+    let error = failure(
+        &["-i", "csv", "{ a = function(r) return format(r.customer, 2) end }"],
+        PAYMENTS,
+    );
+    assert!(error.contains("format: string has no decimal places"), "{error}");
 }
 
 #[test]
@@ -1370,13 +1401,13 @@ fn a_128_bit_integer_holds_what_a_lua_integer_cannot() {
 #[test]
 fn json_writes_scalars_as_strings_and_big_integers_as_numbers() {
     let run = hawk(
-        &["-i", "csv", "-o", "json", "head(1):cast { id = uuid, amount = decimal, price = money } { 'id', 'amount', 'price',
+        &["-i", "csv", "-o", "json", "head(1) { id = cast('id', uuid), amount = cast('amount', decimal), price = cast('price', money),
             n = function() return int128(2) * int128('9223372036854775807') end, b = function() return bytes('hi') end }"],
         PAYMENTS,
     );
     assert_eq!(
         run.stdout,
-        "{\"id\":\"0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b\",\"amount\":\"0.1\",\"price\":\"1.50 EUR\",\"b\":\"6869\",\"n\":18446744073709551614}\n",
+        "{\"amount\":\"0.1\",\"b\":\"6869\",\"id\":\"0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b\",\"n\":18446744073709551614,\"price\":\"1.50 EUR\"}\n",
         "{}",
         run.stderr
     );

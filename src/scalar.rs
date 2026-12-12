@@ -16,7 +16,7 @@ use std::net::IpAddr;
 use std::str::FromStr;
 
 use anyhow::{anyhow, bail, Result};
-use bigdecimal::{BigDecimal, ToPrimitive, Zero};
+use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive, Zero};
 
 use crate::value::Value;
 
@@ -59,7 +59,10 @@ pub enum Scalar {
     Decimal(BigDecimal),
     /// An amount in one currency. Amounts in different currencies cannot be added or
     /// ordered.
-    Money(BigDecimal, Currency),
+    /// With a number of decimal places the amount is rounded to them, half away from
+    /// zero, when the money is made and after arithmetic. Of two amounts the result
+    /// takes the larger number of places.
+    Money(BigDecimal, Currency, Option<u8>),
     Uuid(u128),
     Ip(Ip),
     Bytes(Vec<u8>),
@@ -144,7 +147,7 @@ impl fmt::Display for Scalar {
         match self {
             Scalar::Int128(value) => write!(formatter, "{value}"),
             Scalar::Decimal(value) => write!(formatter, "{}", value.to_plain_string()),
-            Scalar::Money(amount, currency) => write!(formatter, "{} {currency}", amount.to_plain_string()),
+            Scalar::Money(amount, currency, _) => write!(formatter, "{} {currency}", amount.to_plain_string()),
             Scalar::Uuid(value) => {
                 let hex = format!("{value:032x}");
                 write!(
@@ -184,7 +187,7 @@ impl Scalar {
     pub fn canonical(&self) -> String {
         match self {
             Scalar::Decimal(value) => value.normalized().to_plain_string(),
-            Scalar::Money(amount, currency) => format!("{} {currency}", amount.normalized().to_plain_string()),
+            Scalar::Money(amount, currency, _) => format!("{} {currency}", amount.normalized().to_plain_string()),
             other => other.to_string(),
         }
     }
@@ -233,13 +236,13 @@ pub fn convert(kind: Kind, value: &Value<'_>) -> Result<Value<'static>> {
         (Kind::Decimal, Value::Int(value)) => Scalar::Decimal(BigDecimal::from(*value)),
         (Kind::Decimal, Value::Float(value)) => Scalar::Decimal(decimal_of(*value)?),
         (Kind::Decimal, Value::Scalar(Scalar::Int128(value))) => Scalar::Decimal(BigDecimal::from(*value)),
-        (Kind::Decimal, Value::Scalar(Scalar::Money(amount, _))) => Scalar::Decimal(amount.clone()),
+        (Kind::Decimal, Value::Scalar(Scalar::Money(amount, ..))) => Scalar::Decimal(amount.clone()),
         (Kind::Decimal, Value::Str(text) | Value::Text(text)) => {
             Scalar::Decimal(BigDecimal::from_str(text.trim()).map_err(|_| invalid())?)
         }
         (Kind::Money, Value::Str(text) | Value::Text(text)) => {
             let (amount, currency) = money_of(text).ok_or_else(invalid)?;
-            Scalar::Money(amount, currency)
+            Scalar::Money(amount, currency, None)
         }
         (Kind::Uuid, Value::Str(text) | Value::Text(text)) => Scalar::Uuid(uuid_of(text.trim()).ok_or_else(invalid)?),
         (Kind::Ip, Value::Str(text) | Value::Text(text)) => Scalar::Ip(Ip::parse(text.trim()).ok_or_else(invalid)?),
@@ -257,12 +260,76 @@ fn article(kind: Kind) -> &'static str {
     }
 }
 
-/// Money of `amount`, which is anything that converts to a decimal, in `currency`.
-pub fn money(amount: &Value<'_>, currency: &str) -> Result<Value<'static>> {
+/// Money of `amount`, which is anything that converts to a decimal, in `currency`,
+/// rounded to `places` if they are given.
+pub fn money(amount: &Value<'_>, currency: &str, places: Option<u8>) -> Result<Value<'static>> {
     match convert(Kind::Decimal, amount)? {
-        Value::Scalar(Scalar::Decimal(amount)) => Ok(Value::Scalar(Scalar::Money(amount, Currency::new(currency)?))),
+        Value::Scalar(Scalar::Decimal(amount)) => Ok(Value::Scalar(priced(amount, Currency::new(currency)?, places))),
         _ => Ok(Value::Null),
     }
+}
+
+fn rounded(amount: &BigDecimal, places: u8) -> BigDecimal {
+    amount.with_scale_round(i64::from(places), RoundingMode::HalfUp)
+}
+
+fn priced(amount: BigDecimal, currency: Currency, places: Option<u8>) -> Scalar {
+    let amount = places.map_or(amount.clone(), |places| rounded(&amount, places));
+    Scalar::Money(amount, currency, places)
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for chunk in bytes.chunks(3) {
+        let bits = chunk.iter().fold(0u32, |bits, byte| bits << 8 | u32::from(*byte)) << (8 * (3 - chunk.len()));
+        for place in 0..4 {
+            text.push(match place <= chunk.len() {
+                true => LETTERS[(bits >> (18 - 6 * place) & 63) as usize] as char,
+                false => '=',
+            });
+        }
+    }
+    text
+}
+
+/// The text of `value`, which must be inferred, in a form a program chooses. `places`
+/// rounds a number or money to that many decimal places, and `style` is:
+///   money   a pattern in which `%a` is the amount and `%c` the currency, e.g. `%c %a`
+///   bytes   `hex`, `base64` or `text`, which needs the bytes to be UTF-8
+///   uuid    `plain`, without hyphens, or `upper`
+pub fn format(value: &Value<'_>, places: Option<u8>, style: Option<&str>) -> Result<String> {
+    let unknown = || {
+        anyhow!(
+            "format: {} has no style \"{}\"",
+            value.kind(),
+            style.unwrap_or_default()
+        )
+    };
+    let number = |amount: &BigDecimal| {
+        places
+            .map_or(amount.clone(), |places| rounded(amount, places))
+            .to_plain_string()
+    };
+    Ok(match (value, style) {
+        (Value::Scalar(Scalar::Money(amount, currency, _)), style) => style
+            .unwrap_or("%a %c")
+            .replace("%a", &number(amount))
+            .replace("%c", &currency.to_string()),
+        (Value::Scalar(Scalar::Bytes(bytes)), Some("base64")) => base64(bytes),
+        (Value::Scalar(Scalar::Bytes(bytes)), Some("text")) => {
+            String::from_utf8(bytes.clone()).map_err(|_| anyhow!("format: the bytes are not UTF-8 text"))?
+        }
+        (Value::Scalar(Scalar::Bytes(_)), Some("hex") | None) => value.text().into_owned(),
+        (Value::Scalar(Scalar::Uuid(uuid)), Some("plain")) => format!("{uuid:032x}"),
+        (Value::Scalar(Scalar::Uuid(_)), Some("upper")) => value.text().to_uppercase(),
+        (_, Some(_)) => return Err(unknown()),
+        (value, None) => match (Number::of(value)?, places) {
+            (Some(number), Some(places)) => rounded(&number.decimal(), places).to_plain_string(),
+            (None, Some(_)) => bail!("format: {} has no decimal places", value.kind()),
+            (_, None) => value.text().into_owned(),
+        },
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -336,7 +403,7 @@ pub fn arithmetic(op: Op, a: &Value<'_>, b: &Value<'_>) -> Result<Value<'static>
         )
     };
     let scalar = match (a, b) {
-        (Value::Scalar(Scalar::Money(a, currency)), Value::Scalar(Scalar::Money(b, other))) => {
+        (Value::Scalar(Scalar::Money(a, currency, places)), Value::Scalar(Scalar::Money(b, other, others))) => {
             if currency != other {
                 bail!(
                     "cannot work out {currency} {} {other}: the currencies differ",
@@ -344,18 +411,18 @@ pub fn arithmetic(op: Op, a: &Value<'_>, b: &Value<'_>) -> Result<Value<'static>
                 );
             }
             match op {
-                Op::Add | Op::Sub => Scalar::Money(decimals(op, a.clone(), b.clone())?, *currency),
+                Op::Add | Op::Sub => priced(decimals(op, a.clone(), b.clone())?, *currency, *places.max(others)),
                 Op::Div => Scalar::Decimal(decimals(op, a.clone(), b.clone())?),
                 Op::Mul => return Err(invalid()),
             }
         }
-        (Value::Scalar(Scalar::Money(amount, currency)), number) if matches!(op, Op::Mul | Op::Div) => {
+        (Value::Scalar(Scalar::Money(amount, currency, places)), number) if matches!(op, Op::Mul | Op::Div) => {
             let number = Number::of(number)?.ok_or_else(invalid)?;
-            Scalar::Money(decimals(op, amount.clone(), number.decimal())?, *currency)
+            priced(decimals(op, amount.clone(), number.decimal())?, *currency, *places)
         }
-        (number, Value::Scalar(Scalar::Money(amount, currency))) if op == Op::Mul => {
+        (number, Value::Scalar(Scalar::Money(amount, currency, places))) if op == Op::Mul => {
             let number = Number::of(number)?.ok_or_else(invalid)?;
-            Scalar::Money(decimals(op, number.decimal(), amount.clone())?, *currency)
+            priced(decimals(op, number.decimal(), amount.clone())?, *currency, *places)
         }
         _ => match (Number::of(a)?.ok_or_else(invalid)?, Number::of(b)?.ok_or_else(invalid)?) {
             (Number::Int(a), Number::Int(b)) if op != Op::Div => {
@@ -377,7 +444,7 @@ pub fn arithmetic(op: Op, a: &Value<'_>, b: &Value<'_>) -> Result<Value<'static>
 /// is compared as a float.
 pub fn compare(a: &Value<'_>, b: &Value<'_>) -> Result<Option<Ordering>> {
     Ok(match (a, b) {
-        (Value::Scalar(Scalar::Money(a, currency)), Value::Scalar(Scalar::Money(b, other))) => {
+        (Value::Scalar(Scalar::Money(a, currency, _)), Value::Scalar(Scalar::Money(b, other, _))) => {
             if currency != other {
                 bail!("cannot order {currency} and {other}: the currencies differ");
             }
@@ -476,10 +543,40 @@ mod tests {
         );
         assert_eq!(work(Op::Mul, &Value::Int(3), &money("1.50 EUR")).unwrap(), "4.50 EUR");
         assert_eq!(work(Op::Div, &money("3 EUR"), &money("1.5 EUR")).unwrap(), "2");
+        let rounded = |amount: &str| super::money(&text(amount), "EUR", Some(2)).unwrap();
+        assert_eq!(
+            work(Op::Mul, &rounded("1.50"), &Value::Float(1.215)).unwrap(),
+            "1.82 EUR"
+        );
+        assert_eq!(work(Op::Div, &rounded("10"), &Value::Int(3)).unwrap(), "3.33 EUR");
+        assert_eq!(
+            work(Op::Add, &rounded("1.005"), &money("1.001 EUR")).unwrap(),
+            "2.01 EUR"
+        );
         assert!(work(Op::Add, &money("1 EUR"), &money("1 USD")).is_err());
         assert!(work(Op::Add, &money("1 EUR"), &Value::Int(1)).is_err());
         assert!(work(Op::Div, &decimal("1"), &Value::Int(0)).is_err());
         let big = convert(Kind::Int128, &text("170141183460469231731687303715884105727")).unwrap();
         assert!(work(Op::Add, &big, &Value::Int(1)).is_err());
+    }
+
+    #[test]
+    fn format_writes_a_value_in_a_chosen_form() {
+        let money = super::money(&text("1234.5"), "EUR", None).unwrap();
+        assert_eq!(format(&money, Some(2), Some("%c %a")).unwrap(), "EUR 1234.50");
+        assert_eq!(format(&money, Some(0), None).unwrap(), "1235 EUR");
+        assert_eq!(format(&Value::Float(2.345), Some(2), None).unwrap(), "2.35");
+        assert_eq!(format(&Value::Int(7), Some(2), None).unwrap(), "7.00");
+        let bytes = Value::Scalar(Scalar::Bytes(b"hawk!".to_vec()));
+        assert_eq!(format(&bytes, None, Some("base64")).unwrap(), "aGF3ayE=");
+        assert_eq!(format(&bytes, None, Some("text")).unwrap(), "hawk!");
+        assert_eq!(format(&bytes, None, None).unwrap(), "6861776b21");
+        let uuid = convert(Kind::Uuid, &text("0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")).unwrap();
+        assert_eq!(
+            format(&uuid, None, Some("plain")).unwrap(),
+            "0188a1b2c3d47e5f8a9b0c1d2e3f4a5b"
+        );
+        assert!(format(&uuid, None, Some("base64")).is_err());
+        assert!(format(&uuid, Some(2), None).is_err());
     }
 }

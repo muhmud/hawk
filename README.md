@@ -107,13 +107,14 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   - Rows are written as they arrive when every windowed column is an aggregate, a
     `lag` or a `row_number` with no `order`, `unit` or `exclude`, and no rows
     following. Anything else holds the input in memory until it ends.
-- `cast { column = type }` converts columns to a type that CSV, text and JSON have no
-  way to write down. A column is a name or a position:
+- Types that CSV, text and JSON have no way to write down are made by converting.
+  Each type is a function of a value, and `cast(column, type)` converts a column
+  wherever a column is named:
 
   ```lua
-  cast { id = uuid, amount = decimal, price = money, [5] = ip }
-    :where(function(r) return r.addr:within("10.0.0.0/8") and r.amount > 0.5 end)
-    { "customer", total = sum("price") }
+  select { "customer", id = cast("id", uuid), price = cast("price", money) }
+  { "customer", total = sum(cast("net", money, "EUR", 2)) }
+  where(function(r) return ip(r.addr):within("10.0.0.0/8") and decimal(r.amount) > 0.5 end)
   ```
 
   | Type | Holds | Read from and written as |
@@ -125,14 +126,21 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   | `ip` | an IPv4 or IPv6 address, or a network | `10.1.2.3`, `10.0.0.0/8` |
   | `bytes` | bytes | the bytes of the text; written as hex, `6869` |
 
-  - Each type is also a function that converts one value: `decimal("0.1")`,
-    `uuid(r.id)`, `money(r.net, "EUR")`.
+  - `cast` passes anything after the type on to it, such as the currency above.
   - `+`, `-`, `*` and `/` on an `int128` or a `decimal` are exact, and dividing gives
     a `decimal`. A plain number that meets one is taken as written, so
     `decimal("10") * 1.1` is `11.0`.
   - Money adds to and compares with money of its own currency, and is multiplied and
     divided by numbers. Mixing currencies is an error. `m.amount` and `m.currency`
     give its parts.
+  - `money(amount, currency, places)` keeps the money to that many decimal places.
+    It is rounded when made and after each sum, half away from zero, so
+    `money(10, "EUR", 2) / 3` is `3.33 EUR`. Without `places` nothing is rounded.
+  - `format(value, places, style)` gives the text of a value in a chosen form, where
+    either of `places` and `style` can be left out. `places` rounds a number or
+    money. `style` is a pattern for money, in which `%a` is the amount and `%c` the
+    currency; `"hex"`, `"base64"` or `"text"` for bytes; `"plain"` or `"upper"` for a
+    uuid. `format(m, 2, "%c %a")` is `EUR 1234.50`.
   - `sum`, `avg`, `min`, `max`, `sort` and grouping work on all of them, where they
     make sense. `1.5` and `1.50` are one group.
   - `a:within(network)` says whether an address is in a network.

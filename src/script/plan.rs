@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::Result;
 use mlua::{Function, Table};
 
 use super::row::{self, RowFunction, State};
@@ -10,12 +10,10 @@ use crate::format::{Cursor, Format, Source};
 use crate::group::{Distinct, Group, GroupColumn, GroupExpr};
 use crate::io::Output;
 use crate::record::{Layout, Row};
-use crate::scalar::{self, Kind as ScalarKind};
 use crate::sort::{Head, Sort, SortKey};
 use crate::stage::{
-    self, Act, Acted, Begin, Column, Expect, Expr, Fanout, Filter, Finish, Match, Rule, Select, Stage, Stop, Test,
+    self, Act, Begin, Column, Expect, Expr, Fanout, Filter, Finish, Match, Rule, Select, Stage, Stop, Test,
 };
-use crate::value::Value;
 use crate::window::{Exclude, Function as WindowFunction, Over, Unit, Window, WindowColumn, WindowExpr};
 
 /// One step of a stream, as a program describes it. A stream is the chain of nodes from
@@ -86,11 +84,6 @@ pub enum Node {
         parent: Rc<Node>,
         count: u64,
     },
-    /// Converts the listed columns to scalars; see `scalar::convert()`.
-    Cast {
-        parent: Rc<Node>,
-        columns: Vec<(CastColumn, ScalarKind)>,
-    },
     /// Calls `function` with `value` and each row, and keeps what it returns in `value`.
     /// Its only output is one row, made from the last `value`.
     Reduce {
@@ -118,7 +111,6 @@ impl Node {
             | Node::Distinct { parent, .. }
             | Node::Sort { parent, .. }
             | Node::Head { parent, .. }
-            | Node::Cast { parent, .. }
             | Node::Reduce { parent, .. } => Some(parent),
         }
     }
@@ -345,10 +337,6 @@ fn stage_after(
                     Node::Distinct { columns, .. } => Box::new(Distinct::new(columns.iter().map(expr).collect(), next)),
                     Node::Sort { keys, .. } => Box::new(Sort::new(keys.iter().map(sort_key).collect(), next)),
                     Node::Head { count, .. } => Box::new(Head::new(*count, next)),
-                    Node::Cast { columns, .. } => {
-                        let columns = columns.clone();
-                        Box::new(Act::new(Box::new(move |row, _| cast(&columns, row)), next))
-                    }
                     Node::Reduce { function, value, .. } => {
                         let (function, held) = (function.clone(), value.clone());
                         let step = move |row: Row<'_>, _: &mut Vec<_>| {
@@ -470,43 +458,4 @@ fn expr(expr: &SelectExpr) -> Expr {
         }
         SelectExpr::Aggregate(..) => unreachable!("an aggregate is only allowed as a column of a select"),
     }
-}
-
-/// A column that a `cast` converts.
-#[derive(Clone)]
-pub enum CastColumn {
-    Name(String),
-    /// A 1-based position.
-    Position(usize),
-}
-
-/// The row with each of `columns` converted to its kind.
-fn cast(columns: &[(CastColumn, ScalarKind)], row: Row<'_>) -> Result<Acted> {
-    let mut fields = row.fields();
-    for (column, kind) in columns {
-        let (label, found) = match (column, &mut fields) {
-            (CastColumn::Name(name), Value::Object(fields)) => (
-                name.clone(),
-                fields
-                    .to_mut()
-                    .iter_mut()
-                    .find(|(known, _)| known == name)
-                    .map(|(_, value)| value),
-            ),
-            (CastColumn::Position(position), Value::Object(fields)) => (
-                position.to_string(),
-                fields.to_mut().get_mut(position - 1).map(|(_, value)| value),
-            ),
-            (CastColumn::Position(position), Value::Array(items)) => {
-                (position.to_string(), items.to_mut().get_mut(position - 1))
-            }
-            (CastColumn::Name(name), _) => (name.clone(), None),
-            (CastColumn::Position(position), _) => (position.to_string(), None),
-        };
-        let Some(value) = found else {
-            bail!("cast: a row has no column {label}");
-        };
-        *value = scalar::convert(*kind, value).map_err(|error| anyhow!("cast: column {label}: {error}"))?;
-    }
-    Ok(Acted::Row(fields))
 }

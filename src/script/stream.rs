@@ -5,7 +5,7 @@ use std::cell::RefCell;
 
 use mlua::{Error, Function, Lua, MetaMethod, Table, UserData, UserDataMethods, Value};
 
-use super::plan::{CastColumn, Frame, MatchOutput, MatchRule, Node, SelectColumn, SelectExpr, Session};
+use super::plan::{Frame, MatchOutput, MatchRule, Node, SelectColumn, SelectExpr, Session};
 use super::row::{RowFunction, State};
 use crate::format::{Format, Source};
 use crate::group::Kind;
@@ -315,30 +315,6 @@ impl Stream {
         });
         stream.state = Some(state);
         stream
-    }
-
-    /// `cast { column = kind, ... }`, where a column is a name or a position and a kind
-    /// is the global of one, e.g. `cast { amount = decimal, [3] = ip }`.
-    pub fn cast(&self, kinds: Table) -> mlua::Result<Self> {
-        let mut columns = Vec::new();
-        for pair in kinds.pairs::<Value, Value>() {
-            let (column, kind) = pair?;
-            let column = match column {
-                Value::String(name) => CastColumn::Name(name.to_str()?.to_string()),
-                Value::Integer(position) if position >= 1 => CastColumn::Position(position as usize),
-                _ => return Err(Error::runtime("cast: a column is a name or a position from 1")),
-            };
-            let Some(kind) = super::typed::kind_of(&kind) else {
-                return Err(Error::runtime(
-                    "cast: expected a type for each column, e.g. cast { amount = decimal }",
-                ));
-            };
-            columns.push((column, kind));
-        }
-        Ok(self.derive(Node::Cast {
-            parent: self.node.clone(),
-            columns,
-        }))
     }
 
     /// `update(function)`; see `RowFunction::update()`.
@@ -821,7 +797,6 @@ impl UserData for Stream {
             this.distinct(lua, columns)
         });
         methods.add_method("sort", |lua, this, columns: Table| this.sort(lua, columns));
-        methods.add_method("cast", |_, this, kinds: Table| this.cast(kinds));
         methods.add_method("head", |_, this, count: u64| Ok(this.head(count)));
         methods.add_method("reduce", |lua, this, (start, function): (Value, Function)| {
             this.reduce(lua, start, function)

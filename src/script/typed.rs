@@ -1,5 +1,5 @@
 //! Scalars in Lua: `Typed` is a scalar value, and `Type` is the global that names a kind,
-//! e.g. `decimal`, which converts a value when called and names the kind for `cast`.
+//! e.g. `decimal`, which converts a value when called.
 
 use mlua::{Error, Lua, MetaMethod, UserData, UserDataFields, UserDataMethods, UserDataRef};
 
@@ -27,11 +27,15 @@ impl UserData for Typed {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_field_method_get("kind", |_, this| Ok(this.0.kind().name()));
         fields.add_field_method_get("amount", |lua, this| match &this.0 {
-            Scalar::Money(amount, _) => to_lua(lua, Value::Scalar(Scalar::Decimal(amount.clone()))),
+            Scalar::Money(amount, ..) => to_lua(lua, Value::Scalar(Scalar::Decimal(amount.clone()))),
             _ => Ok(mlua::Value::Nil),
         });
         fields.add_field_method_get("currency", |_, this| match &this.0 {
-            Scalar::Money(_, currency) => Ok(Some(currency.to_string())),
+            Scalar::Money(_, currency, _) => Ok(Some(currency.to_string())),
+            _ => Ok(None),
+        });
+        fields.add_field_method_get("places", |_, this| match &this.0 {
+            Scalar::Money(_, _, places) => Ok(*places),
             _ => Ok(None),
         });
         fields.add_field_method_get("prefix", |_, this| match &this.0 {
@@ -103,7 +107,7 @@ impl UserData for Typed {
 }
 
 /// The global for a kind. `decimal(value)` converts a value as `scalar::convert()` does,
-/// and `money(amount, currency)` makes money from an amount.
+/// and `money(amount, currency [, places])` makes money from an amount.
 pub struct Type(pub Kind);
 
 impl UserData for Type {
@@ -111,13 +115,13 @@ impl UserData for Type {
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.0.name()));
         methods.add_meta_method(
             MetaMethod::Call,
-            |lua, this, (value, currency): (mlua::Value, Option<String>)| {
+            |lua, this, (value, currency, places): (mlua::Value, Option<String>, Option<u8>)| {
                 let value = match (&value, this.0) {
                     (mlua::Value::String(text), Kind::Bytes) => Value::Scalar(Scalar::Bytes(text.as_bytes().to_vec())),
                     _ => operand(value)?,
                 };
                 let converted = match (this.0, currency) {
-                    (Kind::Money, Some(currency)) => scalar::money(&value, &currency),
+                    (Kind::Money, Some(currency)) => scalar::money(&value, &currency, places),
                     (kind, Some(_)) => return Err(Error::runtime(format!("{}: takes one value", kind.name()))),
                     (kind, None) => scalar::convert(kind, &value),
                 };
@@ -135,8 +139,46 @@ pub fn kind_of(value: &mlua::Value) -> Option<Kind> {
     data.borrow::<Type>().ok().map(|kind: UserDataRef<Type>| kind.0)
 }
 
-/// Sets the global of every kind in `env`.
+/// `cast(column, type, ...)` in Lua: a function of the row that gives the column
+/// converted by the type, which is passed anything after it, e.g. the currency of
+/// `cast("net", money, "EUR", 2)`.
+const CAST: &str = "local kind_of = ...
+return function(column, type, ...)
+    if kind_of(type) == nil then
+        error('cast: expected a column and a type, e.g. cast(\"amount\", decimal)', 2)
+    end
+    local rest = table.pack(...)
+    return function(r) return type(r[column], table.unpack(rest, 1, rest.n)) end
+end";
+
+/// `format(value, [places], [style])`; see `scalar::format()`. Null gives nil.
+fn format(_: &Lua, (value, first, second): (mlua::Value, mlua::Value, mlua::Value)) -> mlua::Result<Option<String>> {
+    let (mut places, mut style) = (None, None);
+    for option in [first, second] {
+        match option {
+            mlua::Value::Nil => {}
+            mlua::Value::Integer(count) if (0..=255).contains(&count) && places.is_none() => places = Some(count as u8),
+            mlua::Value::String(text) if style.is_none() => style = Some(text.to_str()?.to_string()),
+            _ => {
+                return Err(Error::runtime(
+                    "format: expected a value, then a number of decimal places, a style or both",
+                ))
+            }
+        }
+    }
+    match operand(value)?.infer() {
+        Value::Null => Ok(None),
+        value => scalar::format(&value, places, style.as_deref())
+            .map(Some)
+            .map_err(failed),
+    }
+}
+
+/// Sets the global of every kind in `env`, with `cast` and `format`.
 pub fn define(lua: &Lua, env: &mlua::Table) -> mlua::Result<()> {
+    let kind_of = lua.create_function(|_, value: mlua::Value| Ok(kind_of(&value).map(Kind::name)))?;
+    env.set("cast", lua.load(CAST).set_name("cast").call::<mlua::Function>(kind_of)?)?;
+    env.set("format", lua.create_function(format)?)?;
     Kind::ALL
         .iter()
         .try_for_each(|kind| env.set(kind.name(), lua.create_userdata(Type(*kind))?))

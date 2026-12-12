@@ -54,6 +54,12 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   counts rows. A null value is skipped. With no values, `sum` and `count` give 0 and
   the others give nothing. `sum` and `avg` fail on a value that is not a number.
   Groups come out in the order they were first seen.
+- An aggregate followed by `:where(condition)` takes in only the rows that pass the
+  condition, which is written as for `where`. It works with and without `:window()`:
+
+  ```lua
+  select { "customer", orders = count(), large = count():where "amount > 100" }
+  ```
 - An aggregate followed by `:window()` is worked out for each row, from the rows
   around it, and the `select` then gives one row for each input row:
 
@@ -75,6 +81,15 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   - A pair puts both ends of the frame on one side of the row: `preceding = { 3, 1 }`
     is from 3 rows before the row to 1 row before it, and `following = { 1, unbounded }`
     is every row after it.
+  - `unit` says what `preceding` and `following` count. `"rows"` is the default.
+    `"groups"` counts groups of rows that are equal in the `order`. `"range"` is a
+    distance in the value of the one `order` column, so
+    `{ order = "price", unit = "range", preceding = 10 }` takes in the rows priced up to
+    10 below the row. With `"groups"` and `"range"` a frame that ends at the row takes in
+    the rows equal to it too.
+  - `exclude` leaves rows out of the frame: `"current"` the row itself, `"group"` the
+    row and those equal to it in the `order`, `"ties"` those equal to it and not the
+    row.
   - `by` gives each key its own window. It takes a column or a list of them.
   - `order` orders the rows of a window, as `sort` does, without changing the order
     of the output. Left out, it is the order the rows arrive in.
@@ -84,11 +99,14 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
     `rank()` then skips places where `dense_rank()` does not. `percent_rank()` and
     `cume_dist()` give a row's place as a fraction of its window, and `ntile(4)`
     gives the number of its quarter. `nth_value(column, n)` gives the value of the
-    `n`th row of the frame.
+    `n`th row of the frame, and `first_value(column)` and `last_value(column)` its
+    first and last.
+  - `ignore_nulls = true` makes `lag`, `lead`, `first_value`, `last_value` and
+    `nth_value` pass over rows where the column is missing. Aggregates always do.
   - Aggregates with and without `:window()` cannot be mixed in one `select`.
   - Rows are written as they arrive when every windowed column is an aggregate, a
-    `lag` or a `row_number` with no `order` and no rows following. Anything else holds
-    the input in memory until it ends.
+    `lag` or a `row_number` with no `order`, `unit` or `exclude`, and no rows
+    following. Anything else holds the input in memory until it ends.
 - `sort { "customer", desc "total" }` orders rows by the listed columns, where `desc`
   means from high to low. A column may also be a position or a function of the row.
   Numbers are ordered by value and text by its bytes, a missing value comes last in

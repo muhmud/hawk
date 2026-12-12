@@ -31,6 +31,9 @@ use crate::format::{Cursor, Format, Source};
 use crate::group::Kind;
 use crate::window::Function as WindowFunction;
 
+/// The name under which the Lua registry holds the environment a program runs in.
+const ENVIRONMENT: &str = "hawk.environment";
+
 pub struct Program {
     /// The Lua chunk name: `@path` for a file, or `=name` for text given directly.
     pub name: String,
@@ -181,6 +184,13 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
             Aggregate::neighbour(lua, WindowFunction::Lead, column, rows)
         })?,
     )?;
+    lua.set_named_registry_value(ENVIRONMENT, env)?;
+    for function in [WindowFunction::Nth(1), WindowFunction::LastValue] {
+        env.set(
+            function.name(),
+            lua.create_function(move |lua, column: Value| Aggregate::end(lua, function, column))?,
+        )?;
+    }
     env.set(
         "nth_value",
         lua.create_function(|lua, (column, nth): (Value, usize)| Aggregate::nth(lua, column, nth))?,

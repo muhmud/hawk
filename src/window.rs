@@ -6,13 +6,15 @@
 //!   frame      the rows of a partition that an aggregate takes in for one row, e.g.
 //!              that row and the 9 before it for `{ preceding = 9 }`. Its ends are
 //!              offsets from the row, here `start = -9` and `end = 0`.
+//!   peers      the rows of a partition that are equal in every order column. Without an
+//!              order no two rows are peers.
 //!   order      the columns a partition is ordered by before frames, ranks and
 //!              neighbours are worked out. Without one it is the order rows arrived in.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 
 use crate::group::{key, Accumulator, Kind};
 use crate::record::{Layout, Record, Row};
@@ -31,8 +33,8 @@ pub enum Function {
     Lead(usize),
     /// The 1-based place of the row in its partition.
     RowNumber,
-    /// The place of the row among those with different order values, where rows that
-    /// are equal share a place and the next place is skipped, e.g. 1, 1, 3.
+    /// The place of the row among those with different order values, where peers share
+    /// a place and the next place is skipped, e.g. 1, 1, 3.
     Rank,
     /// As `Rank`, without skipping, e.g. 1, 1, 2.
     DenseRank,
@@ -45,6 +47,8 @@ pub enum Function {
     Ntile(usize),
     /// The value of this row of the frame, counted from 1.
     Nth(usize),
+    /// The value of the last row of the frame.
+    LastValue,
 }
 
 impl Function {
@@ -59,14 +63,16 @@ impl Function {
             Function::PercentRank => "percent_rank",
             Function::CumeDist => "cume_dist",
             Function::Ntile(_) => "ntile",
+            Function::Nth(1) => "first_value",
             Function::Nth(_) => "nth_value",
+            Function::LastValue => "last_value",
         }
     }
 
-    /// Whether the function works over a frame. The others ignore `Over::start` and
-    /// `Over::end`.
+    /// Whether the function works over a frame. The others ignore the frame of their
+    /// `Over`.
     pub fn framed(self) -> bool {
-        matches!(self, Function::Aggregate(_) | Function::Nth(_))
+        matches!(self, Function::Aggregate(_) | Function::Nth(_) | Function::LastValue)
     }
 
     /// Whether the function means nothing without an order.
@@ -76,6 +82,40 @@ impl Function {
             Function::Rank | Function::DenseRank | Function::PercentRank | Function::CumeDist
         )
     }
+
+    /// Whether the function reads the value of one row, and so can be told to pass over
+    /// rows where it is null.
+    pub fn reads_a_row(self) -> bool {
+        matches!(
+            self,
+            Function::Lag(_) | Function::Lead(_) | Function::Nth(_) | Function::LastValue
+        )
+    }
+}
+
+/// What the ends of a frame count.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Unit {
+    /// Rows, e.g. `start = -2` is the second row before the current one.
+    Rows,
+    /// Groups of peers, e.g. `start = -2` is the first row of the second group before
+    /// the current row's, and `end = 0` is the last of its peers.
+    Groups,
+    /// Distance in the value of the order column, of which there must be one, e.g.
+    /// `start = -2` is the first row whose value is within 2 before the current row's.
+    /// An end of 0 is the first or last of the row's peers.
+    Range,
+}
+
+/// The rows near the current one that are left out of its frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Exclude {
+    Nothing,
+    Current,
+    /// The current row and its peers.
+    Group,
+    /// The peers of the current row, and not the row itself.
+    Ties,
 }
 
 /// A column of a `Window`.
@@ -92,11 +132,16 @@ pub struct Over {
     pub of: Option<Expr>,
     pub by: Vec<Expr>,
     pub order: Vec<SortKey>,
-    /// The first row of the frame, as an offset from the current row, e.g. -9 for the
-    /// ninth row before it. `None` is the first row of the partition.
+    pub unit: Unit,
+    /// The first row of the frame, as an offset from the current row in `unit`, e.g. -9
+    /// rows. `None` is the first row of the partition.
     pub start: Option<i64>,
     /// The last row of the frame, as an offset. `None` is the last row of the partition.
     pub end: Option<i64>,
+    pub exclude: Exclude,
+    /// Whether a function that reads the value of one row passes over rows where it is
+    /// null.
+    pub ignore_nulls: bool,
 }
 
 pub struct WindowColumn {
@@ -109,9 +154,8 @@ pub struct WindowColumn {
 /// Passes on one row for each input row, in input order, built from plain and windowed
 /// columns.
 ///
-/// NOTE: rows are passed on as they arrive only if every windowed column is an
-/// aggregate, a lag or a row number, with no order and a frame that ends at the current
-/// row or before it. Otherwise every row is held in memory until the input ends.
+/// NOTE: rows are passed on as they arrive only if every windowed column streams; see
+/// `Resolved::streams()`. Otherwise every row is held in memory until the input ends.
 pub struct Window {
     columns: Vec<WindowColumn>,
     readers: Vec<Column>,
@@ -135,8 +179,11 @@ struct Resolved {
     order: Vec<Reader>,
     /// Whether each order column is descending.
     descending: Vec<bool>,
+    unit: Unit,
     start: Option<i64>,
     end: Option<i64>,
+    exclude: Exclude,
+    ignore_nulls: bool,
     /// The state of each partition, by its key, when rows are passed on as they arrive.
     partitions: HashMap<String, Running>,
 }
@@ -167,6 +214,12 @@ struct Read {
     order: Vec<Value<'static>>,
 }
 
+impl Read {
+    fn is_null(&self) -> bool {
+        matches!(self.value, None | Some(Value::Null))
+    }
+}
+
 impl Window {
     pub fn new(columns: Vec<WindowColumn>, next: Box<dyn Stage>) -> Self {
         Window {
@@ -180,13 +233,39 @@ impl Window {
     }
 }
 
+/// A partition in its order, with what is needed to find the frame of each row.
+struct Ordered<'a> {
+    rows: Vec<&'a Read>,
+    /// For each row, the number of its group of peers, counted from 0.
+    group: Vec<usize>,
+    /// For each group of peers, its first and last row.
+    groups: Vec<(usize, usize)>,
+    /// For a `Unit::Range` frame, the order value of each row that has one. Rows without
+    /// one are last.
+    numbers: Vec<f64>,
+}
+
+impl Ordered<'_> {
+    /// The first and last of the peers of the row at `place`.
+    fn peers(&self, place: usize) -> (usize, usize) {
+        self.groups[self.group[place]]
+    }
+}
+
 impl Resolved {
+    /// Whether the column can be worked out as rows arrive: an aggregate, a lag or a
+    /// row number, over rows in the order they arrive, with a frame counted in rows that
+    /// ends at the current row or before it and leaves nothing out.
     fn streams(&self) -> bool {
         let function = matches!(
             self.function,
             Function::Aggregate(_) | Function::Lag(_) | Function::RowNumber
         );
-        function && self.order.is_empty() && self.end.is_some_and(|end| end <= 0)
+        function
+            && self.order.is_empty()
+            && self.unit == Unit::Rows
+            && self.exclude == Exclude::Nothing
+            && self.end.is_some_and(|end| end <= 0)
     }
 
     fn read(&mut self, row: Row<'_>) -> Result<Read> {
@@ -212,22 +291,32 @@ impl Resolved {
     /// The column's value for a row that has just arrived, which is the last row of its
     /// partition so far.
     fn next(&mut self, read: Read) -> Result<Value<'static>> {
-        let running = self.partitions.entry(read.partition).or_insert_with(|| Running {
-            rows: 0,
-            all: None,
-            recent: VecDeque::new(),
-        });
+        let running = self
+            .partitions
+            .entry(read.partition.clone())
+            .or_insert_with(|| Running {
+                rows: 0,
+                all: None,
+                recent: VecDeque::new(),
+            });
         running.rows += 1;
         // How many rows arrive after a row before it enters the frame.
         let behind = self.end.map_or(0, |end| end.unsigned_abs() as usize);
         Ok(match (self.function, self.start) {
             (Function::RowNumber, _) => Value::Int(running.rows),
+            (Function::Lag(0), _) => read.value.unwrap_or(Value::Null),
             (Function::Lag(back), _) => {
-                running.recent.push_back(read.value);
-                match running.recent.len() > back {
-                    true => running.recent.pop_front().flatten().unwrap_or(Value::Null),
+                let found = match running.recent.len() == back {
+                    true => running.recent.front().cloned().flatten().unwrap_or(Value::Null),
                     false => Value::Null,
+                };
+                if !(self.ignore_nulls && read.is_null()) {
+                    running.recent.push_back(read.value);
+                    if running.recent.len() > back {
+                        running.recent.pop_front();
+                    }
                 }
+                found
             }
             (Function::Aggregate(kind), None) => {
                 running.recent.push_back(read.value);
@@ -249,10 +338,8 @@ impl Resolved {
         })
     }
 
-    /// The column's value for every row of one partition. `rows` are the partition's
-    /// rows in the order they arrived, and the result is in that order too.
-    fn over(&self, mut rows: Vec<&Read>) -> Result<Vec<Value<'static>>> {
-        let arrived: Vec<*const Read> = rows.iter().map(|read| *read as *const Read).collect();
+    /// Puts the rows of a partition in the window's order and finds their peers.
+    fn ordered<'a>(&self, mut rows: Vec<&'a Read>) -> Result<Ordered<'a>> {
         let mut failure = None;
         rows.sort_by(|a, b| {
             order(self.function.name(), &a.order, &b.order, &self.descending).unwrap_or_else(|error| {
@@ -263,65 +350,144 @@ impl Resolved {
         if let Some(failure) = failure {
             return Err(failure);
         }
+        let mut group = Vec::with_capacity(rows.len());
+        let mut groups: Vec<(usize, usize)> = Vec::new();
+        for place in 0..rows.len() {
+            let tied = place > 0
+                && !self.order.is_empty()
+                && order("window", &rows[place - 1].order, &rows[place].order, &self.descending)? == Ordering::Equal;
+            match groups.last_mut().filter(|_| tied) {
+                Some(peers) => peers.1 = place,
+                None => groups.push((place, place)),
+            }
+            group.push(groups.len() - 1);
+        }
+        let mut numbers = Vec::new();
+        let measured =
+            self.unit == Unit::Range && [self.start, self.end].iter().any(|end| !matches!(end, None | Some(0)));
+        if measured {
+            for row in &rows {
+                match row.order.first() {
+                    Some(Value::Int(value)) => numbers.push(*value as f64),
+                    Some(Value::Float(value)) => numbers.push(*value),
+                    Some(Value::Null) => {}
+                    other => bail!(
+                        "{}: a range frame needs numbers to order by, got \"{}\"",
+                        self.function.name(),
+                        other.map(Value::text).unwrap_or_default()
+                    ),
+                }
+            }
+        }
+        Ok(Ordered {
+            rows,
+            group,
+            groups,
+            numbers,
+        })
+    }
+
+    /// The first and last place of the frame of the row at `place`, before anything is
+    /// left out, if it has any rows.
+    fn frame(&self, ordered: &Ordered<'_>, place: usize) -> Option<(usize, usize)> {
+        let last = ordered.rows.len() as i64 - 1;
+        let (first, end) = match self.unit {
+            Unit::Rows => (
+                self.start.map_or(0, |start| place as i64 + start),
+                self.end.map_or(last, |end| place as i64 + end),
+            ),
+            Unit::Groups => {
+                let group = ordered.group[place] as i64;
+                let groups = ordered.groups.len() as i64 - 1;
+                let first = self.start.map_or(0, |start| group + start);
+                let end = self.end.map_or(groups, |end| group + end);
+                if first > end || first > groups || end < 0 {
+                    return None;
+                }
+                (
+                    ordered.groups[first.max(0) as usize].0 as i64,
+                    ordered.groups[end.min(groups) as usize].1 as i64,
+                )
+            }
+            Unit::Range => {
+                let peers = ordered.peers(place);
+                let numbers = &ordered.numbers;
+                // The value of the row, and the direction values run in along the rows.
+                let measure = numbers.get(place).map(|value| match self.descending.first() {
+                    Some(true) => (*value, -1.0),
+                    _ => (*value, 1.0),
+                });
+                let first = match (self.start, measure) {
+                    (None, _) => 0,
+                    (Some(0), _) | (Some(_), None) => peers.0,
+                    (Some(start), Some((value, way))) => {
+                        let bound = value + way * start as f64;
+                        numbers.partition_point(|other| (bound - other) * way > 0.0)
+                    }
+                };
+                let end = match (self.end, measure) {
+                    (None, _) => last,
+                    (Some(0), _) | (Some(_), None) => peers.1 as i64,
+                    (Some(end), Some((value, way))) => {
+                        let bound = value + way * end as f64;
+                        numbers.partition_point(|other| (bound - other) * way >= 0.0) as i64 - 1
+                    }
+                };
+                (first as i64, end)
+            }
+        };
+        let (first, end) = (first.max(0), end.min(last));
+        (first <= end).then_some((first as usize, end as usize))
+    }
+
+    /// The column's value for every row of one partition. `rows` are the partition's
+    /// rows in the order they arrived, and the result is in that order too.
+    fn over(&self, rows: Vec<&Read>) -> Result<Vec<Value<'static>>> {
+        let arrived: Vec<*const Read> = rows.iter().map(|read| *read as *const Read).collect();
+        let ordered = self.ordered(rows)?;
+        let rows = &ordered.rows;
         let last = rows.len() - 1;
         let value = |place: usize| rows[place].value.clone().unwrap_or(Value::Null);
-        let tied = |place: usize| {
-            place > 0
-                && matches!(
-                    order("rank", &rows[place - 1].order, &rows[place].order, &self.descending),
-                    Ok(Ordering::Equal)
-                )
+        // Whether a function that reads the value of one row may read the row at `place`.
+        let readable = |place: &usize| !(self.ignore_nulls && rows[*place].is_null());
+        // The places of the frame of the row at `place`, less those that are left out.
+        let framed = |place: usize| {
+            let peers = ordered.peers(place);
+            let kept = move |other: &usize| match self.exclude {
+                Exclude::Nothing => true,
+                Exclude::Current => *other != place,
+                Exclude::Group => *other < peers.0 || *other > peers.1,
+                Exclude::Ties => *other == place || *other < peers.0 || *other > peers.1,
+            };
+            let (first, end) = self.frame(&ordered, place).unwrap_or((1, 0));
+            (first..=end).filter(kept)
         };
-        // The first and last place of the frame of the row at `place`, if it has any rows.
-        let frame = |place: usize| {
-            let first = self.start.map_or(0, |start| (place as i64 + start).max(0));
-            let end = self
-                .end
-                .map_or(last as i64, |end| (place as i64 + end).min(last as i64));
-            (first <= end).then_some((first as usize, end as usize))
-        };
-        let count = rows.len() as f64;
-        let mut ordered = Vec::with_capacity(rows.len());
-        // Takes in rows before `taken`, for an aggregate whose frame has no start.
+        let mut values = Vec::with_capacity(rows.len());
+        // Takes in rows before `taken`, for an aggregate whose frame has no start and
+        // leaves nothing out.
         let mut all = None;
         let mut taken = 0;
-        let mut rank = 0;
-        // The last place that is tied with the current one.
-        let mut peers = 0;
         for place in 0..rows.len() {
-            ordered.push(match self.function {
+            let peers = ordered.peers(place);
+            values.push(match self.function {
                 Function::RowNumber => Value::Int(place as i64 + 1),
-                Function::Lag(back) => place.checked_sub(back).map_or(Value::Null, value),
-                Function::Lead(ahead) => Some(place + ahead)
-                    .filter(|place| *place <= last)
+                Function::Lag(0) | Function::Lead(0) => value(place),
+                Function::Lag(back) => (0..place)
+                    .rev()
+                    .filter(readable)
+                    .nth(back - 1)
                     .map_or(Value::Null, value),
-                Function::Rank => {
-                    if !tied(place) {
-                        rank = place as i64 + 1;
-                    }
-                    Value::Int(rank)
-                }
-                Function::DenseRank => {
-                    if !tied(place) {
-                        rank += 1;
-                    }
-                    Value::Int(rank)
-                }
-                Function::PercentRank => {
-                    if !tied(place) {
-                        rank = place as i64;
-                    }
-                    Value::Float(if last == 0 { 0.0 } else { rank as f64 / last as f64 })
-                }
-                Function::CumeDist => {
-                    if place == 0 || place > peers {
-                        peers = place;
-                        while peers < last && tied(peers + 1) {
-                            peers += 1;
-                        }
-                    }
-                    Value::Float((peers + 1) as f64 / count)
-                }
+                Function::Lead(ahead) => (place + 1..=last)
+                    .filter(readable)
+                    .nth(ahead - 1)
+                    .map_or(Value::Null, value),
+                Function::Rank => Value::Int(peers.0 as i64 + 1),
+                Function::DenseRank => Value::Int(ordered.group[place] as i64 + 1),
+                Function::PercentRank => Value::Float(match last {
+                    0 => 0.0,
+                    last => peers.0 as f64 / last as f64,
+                }),
+                Function::CumeDist => Value::Float((peers.1 + 1) as f64 / rows.len() as f64),
                 Function::Ntile(buckets) => {
                     let (size, larger) = (rows.len() / buckets, rows.len() % buckets);
                     let bucket = match place < larger * (size + 1) {
@@ -330,22 +496,18 @@ impl Resolved {
                     };
                     Value::Int(bucket as i64 + 1)
                 }
-                Function::Nth(nth) => match frame(place) {
-                    Some((first, end)) if first + nth - 1 <= end => value(first + nth - 1),
-                    _ => Value::Null,
-                },
-                Function::Aggregate(kind) => match (frame(place), self.start) {
-                    (framed, None) => {
-                        let all = all.get_or_insert_with(|| Accumulator::new(kind));
-                        while framed.is_some_and(|(_, end)| taken <= end) {
-                            all.step(rows[taken].value.as_ref().map(Value::borrowed))?;
-                            taken += 1;
-                        }
-                        all.value()
+                Function::Nth(nth) => framed(place).filter(readable).nth(nth - 1).map_or(Value::Null, value),
+                Function::LastValue => framed(place).rev().find(readable).map_or(Value::Null, value),
+                Function::Aggregate(kind) if self.start.is_none() && self.exclude == Exclude::Nothing => {
+                    let all = all.get_or_insert_with(|| Accumulator::new(kind));
+                    let end = self.frame(&ordered, place).map(|(_, end)| end);
+                    while end.is_some_and(|end| taken <= end) {
+                        all.step(rows[taken].value.as_ref().map(Value::borrowed))?;
+                        taken += 1;
                     }
-                    (Some((first, end)), Some(_)) => aggregate(kind, rows[first..=end].iter().map(|read| &read.value))?,
-                    (None, Some(_)) => aggregate(kind, [].iter())?,
-                },
+                    all.value()
+                }
+                Function::Aggregate(kind) => aggregate(kind, framed(place).map(|place| &rows[place].value))?,
             });
         }
         // Puts the values back in the order the rows arrived.
@@ -354,7 +516,7 @@ impl Resolved {
             .enumerate()
             .map(|(place, read)| (*read as *const Read, place))
             .collect();
-        Ok(arrived.iter().map(|read| ordered[places[read]].clone()).collect())
+        Ok(arrived.iter().map(|read| values[places[read]].clone()).collect())
     }
 }
 
@@ -391,8 +553,11 @@ impl Stage for Window {
                         by: over.by.into_iter().map(reader).collect::<Result<_>>()?,
                         order,
                         descending,
+                        unit: over.unit,
                         start: over.start,
                         end: over.end,
+                        exclude: over.exclude,
+                        ignore_nulls: over.ignore_nulls,
                         partitions: HashMap::new(),
                     };
                     self.streaming &= resolved.streams();

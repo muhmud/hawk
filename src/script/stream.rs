@@ -10,7 +10,7 @@ use super::row::{RowFunction, State};
 use crate::format::{Format, Source};
 use crate::group::Kind;
 use crate::io::{Input, Output};
-use crate::window::Function as WindowFunction;
+use crate::window::{Exclude, Function as WindowFunction, Unit};
 
 /// The Lua object for a stream. Its methods read no data: each returns a new stream
 /// that adds a step, and `write()` registers the stream as an output of the session.
@@ -445,6 +445,7 @@ pub struct Aggregate(SelectExpr);
 impl UserData for Aggregate {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("window", |lua, this, options: Option<Table>| this.window(lua, options));
+        methods.add_method("where", |lua, this, condition: Value| this.filtered(lua, condition));
     }
 }
 
@@ -494,13 +495,24 @@ impl Aggregate {
         )))
     }
 
+    /// `first_value(column)` and `last_value(column)`.
+    pub fn end(lua: &Lua, function: WindowFunction, column: Value) -> mlua::Result<Self> {
+        let of = Some(Box::new(column_of(lua, function.name(), column)?));
+        Ok(Aggregate(SelectExpr::Aggregate(
+            function,
+            of,
+            Some(Box::new(whole_frame())),
+        )))
+    }
+
     /// `row_number()`, `rank()` and the other functions that read no column.
     pub fn place(function: WindowFunction) -> Self {
         Aggregate(SelectExpr::Aggregate(function, None, Some(Box::new(whole_frame()))))
     }
 
     /// `:window([options])`, which makes the aggregate windowed. The options are `by`,
-    /// `order`, `preceding` and `following`; see `window::Over`. `preceding = 9` is a
+    /// `order`, `preceding`, `following`, `unit`, `exclude` and `ignore_nulls`; see
+    /// `window::Over`. `preceding = 9` is a
     /// frame from 9 rows before the row to `following`, which is 0 if left out. A pair
     /// gives both ends on one side of the row, e.g. `preceding = { 3, 1 }` is from 3
     /// rows before it to 1 row before it.
@@ -531,6 +543,36 @@ impl Aggregate {
                 }
                 "preceding" => preceding = Some(value),
                 "following" => following = Some(value),
+                "unit" | "exclude" if !function.framed() => {
+                    return Err(Error::runtime(format!("{}: takes no {key}", function.name())))
+                }
+                "unit" => {
+                    frame.unit = match value.as_string().and_then(|unit| unit.to_str().ok()).as_deref() {
+                        Some("rows") => Unit::Rows,
+                        Some("groups") => Unit::Groups,
+                        Some("range") => Unit::Range,
+                        _ => return Err(Error::runtime("window: unit must be \"rows\", \"groups\" or \"range\"")),
+                    }
+                }
+                "exclude" => {
+                    frame.exclude = match value.as_string().and_then(|exclude| exclude.to_str().ok()).as_deref() {
+                        Some("current") => Exclude::Current,
+                        Some("group") => Exclude::Group,
+                        Some("ties") => Exclude::Ties,
+                        _ => {
+                            return Err(Error::runtime(
+                                "window: exclude must be \"current\", \"group\" or \"ties\"",
+                            ))
+                        }
+                    }
+                }
+                "ignore_nulls" if !function.reads_a_row() => {
+                    return Err(Error::runtime(format!(
+                        "{}: takes no ignore_nulls; an aggregate always skips nulls",
+                        function.name()
+                    )))
+                }
+                "ignore_nulls" => frame.ignore_nulls = !matches!(value, Value::Nil | Value::Boolean(false)),
                 _ => return Err(Error::runtime(format!("window: unknown option \"{key}\""))),
             }
         }
@@ -575,11 +617,44 @@ impl Aggregate {
                 },
             ),
         };
+        let measured = [frame.start, frame.end]
+            .iter()
+            .any(|end| !matches!(end, None | Some(0)));
+        if frame.unit == Unit::Range && measured && frame.order.len() != 1 {
+            return Err(Error::runtime(
+                "window: a range frame with a distance needs exactly one order column",
+            ));
+        }
         Ok(Aggregate(SelectExpr::Aggregate(
             *function,
             of.clone(),
             Some(Box::new(frame)),
         )))
+    }
+
+    /// `:where(condition)`, which makes the aggregate take in only the rows that pass the
+    /// condition: a function of the row, or an expression in a string.
+    fn filtered(&self, lua: &Lua, condition: Value) -> mlua::Result<Self> {
+        let SelectExpr::Aggregate(function, of, frame) = &self.0 else {
+            unreachable!("an Aggregate always holds SelectExpr::Aggregate");
+        };
+        if !matches!(function, WindowFunction::Aggregate(_)) {
+            return Err(Error::runtime(format!("{}: takes no where", function.name())));
+        }
+        let test = match condition {
+            Value::Function(test) => RowFunction::new(lua, test)?,
+            Value::String(text) => {
+                RowFunction::expression(lua, &text.to_str()?, lua.named_registry_value(super::ENVIRONMENT)?)?
+            }
+            other => {
+                return Err(Error::runtime(format!(
+                    "where: expected a function or a string, got {}",
+                    other.type_name()
+                )))
+            }
+        };
+        let of = Some(Box::new(SelectExpr::Filtered(test, of.clone())));
+        Ok(Aggregate(SelectExpr::Aggregate(*function, of, frame.clone())))
     }
 }
 
@@ -589,8 +664,11 @@ fn whole_frame() -> Frame {
     Frame {
         by: Vec::new(),
         order: Vec::new(),
+        unit: Unit::Rows,
         start: None,
         end: Some(0),
+        exclude: Exclude::Nothing,
+        ignore_nulls: false,
     }
 }
 

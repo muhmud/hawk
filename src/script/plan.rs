@@ -14,7 +14,7 @@ use crate::sort::{Head, Sort, SortKey};
 use crate::stage::{
     self, Act, Begin, Column, Expect, Expr, Fanout, Filter, Finish, Match, Rule, Select, Stage, Stop, Test,
 };
-use crate::window::{Function as WindowFunction, Over, Window, WindowColumn, WindowExpr};
+use crate::window::{Exclude, Function as WindowFunction, Over, Unit, Window, WindowColumn, WindowExpr};
 
 /// One step of a stream, as a program describes it. A stream is the chain of nodes from
 /// a `Source` down to the node the program holds.
@@ -148,6 +148,9 @@ pub enum SelectExpr {
     FromEnd(usize),
     /// The whole row.
     Whole,
+    /// The column of an aggregate that takes in only the rows that pass a test; see
+    /// `Expr::Filtered`.
+    Filtered(RowFunction, Option<Box<SelectExpr>>),
     /// An aggregate of a column, e.g. `sum("qty")`, or another function of several
     /// rows, e.g. `lag("qty")`. The column is left out where the function reads none.
     /// With a frame it is windowed, and without one it is an aggregate of a group.
@@ -161,8 +164,11 @@ pub struct Frame {
     pub by: Vec<SelectExpr>,
     /// The columns to order by, each with whether it is descending.
     pub order: Vec<(SelectExpr, bool)>,
+    pub unit: Unit,
     pub start: Option<i64>,
     pub end: Option<i64>,
+    pub exclude: Exclude,
+    pub ignore_nulls: bool,
 }
 
 /// What a running program shares between its streams.
@@ -410,8 +416,11 @@ fn window_column(column: &SelectColumn) -> WindowColumn {
             of: of.as_deref().map(expr),
             by: frame.by.iter().map(expr).collect(),
             order: frame.order.iter().map(sort_key).collect(),
+            unit: frame.unit,
             start: frame.start,
             end: frame.end,
+            exclude: frame.exclude,
+            ignore_nulls: frame.ignore_nulls,
         }),
         plain => WindowExpr::Plain(expr(plain)),
     };
@@ -436,6 +445,13 @@ fn expr(expr: &SelectExpr) -> Expr {
         SelectExpr::Position(position) => Expr::Position(*position),
         SelectExpr::FromEnd(back) => Expr::FromEnd(*back),
         SelectExpr::Whole => Expr::Whole,
+        SelectExpr::Filtered(test, of) => {
+            let test = test.clone();
+            Expr::Filtered(
+                Box::new(move |row| test.test(row)),
+                of.as_deref().map(|of| Box::new(self::expr(of))),
+            )
+        }
         SelectExpr::Compute(function) => {
             let function = function.clone();
             Expr::Compute(Box::new(move |row| function.compute(row)))

@@ -74,6 +74,10 @@ pub enum Expr {
     /// The whole row; see `Row::whole()`.
     Whole,
     Compute(Compute),
+    /// The value of the `Expr` for a row that passes the test, and null for any other
+    /// row. Without an `Expr` the value is true. An aggregate skips nulls, so this is
+    /// how one takes in only some rows.
+    Filtered(Test, Option<Box<Expr>>),
 }
 
 pub struct Column {
@@ -100,6 +104,7 @@ enum Source {
     Whole,
     Path(Path),
     Compute(Compute),
+    Filtered(Test, Option<Box<Reader>>),
 }
 
 /// A value inside a record: the field at `head`, then `rest` followed into it.
@@ -199,6 +204,11 @@ impl Reader {
                 None => (Source::FromEnd(back), None),
             },
             Expr::Whole => (Source::Whole, None),
+            Expr::Filtered(test, None) => (Source::Filtered(test, None), None),
+            Expr::Filtered(test, Some(expr)) => {
+                let (reader, name) = Reader::new(*expr, layout)?;
+                (Source::Filtered(test, Some(Box::new(reader))), name)
+            }
             Expr::Compute(compute) => (Source::Compute(compute), None),
         };
         Ok((Reader(source), name))
@@ -212,6 +222,11 @@ impl Reader {
                 None => Value::Null,
             },
             Source::Whole => row.whole(),
+            Source::Filtered(test, reader) => match (test(row)?, reader) {
+                (false, _) => Value::Null,
+                (true, None) => Value::Bool(true),
+                (true, Some(reader)) => reader.read(row)?,
+            },
             Source::Path(path) => path.read(row.record),
             Source::Compute(compute) => compute(row)?,
         })

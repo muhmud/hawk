@@ -1175,3 +1175,73 @@ fn nth_value_reads_a_row_of_the_frame() {
         "id,second,so_far\n1,4,\n2,4,2\n3,4,2\n4,4,2\n5,4,2\n6,4,2\n"
     );
 }
+
+#[test]
+fn an_aggregate_with_where_takes_in_only_some_rows() {
+    assert_eq!(
+        amounts("{ 'customer', n = count(), big = count():where 'amount > 5', top = max('amount'):where(function(r) return r.id < 3 end) }"),
+        "customer,big,n,top\nann,2,3,10\nbob,0,2,5\ncat,1,1,\n"
+    );
+    assert_eq!(
+        amounts("{ 'id', big = sum('amount'):where('amount > 5'):window() }"),
+        "id,big\n1,10\n2,10\n3,30\n4,30\n5,30\n6,37\n"
+    );
+}
+
+#[test]
+fn exclude_leaves_rows_near_the_current_one_out_of_the_frame() {
+    let program = "{ 'id',
+        others = sum('amount'):window { preceding = unbounded, following = unbounded, exclude = 'current' },
+        group = count():window { order = 'amount', preceding = unbounded, following = unbounded, exclude = 'group' },
+        ties = count():window { order = 'amount', preceding = unbounded, following = unbounded, exclude = 'ties' } }";
+    assert_eq!(
+        amounts(program),
+        "id,group,others,ties\n1,5,37,6\n2,4,42,5\n3,5,27,6\n4,4,42,5\n5,5,47,6\n6,5,40,6\n"
+    );
+}
+
+#[test]
+fn a_range_frame_measures_the_order_column() {
+    let program = "{ 'id',
+        near = count():window { order = 'amount', unit = 'range', preceding = 3, following = 3 },
+        upto = sum('amount'):window { order = 'amount', unit = 'range' },
+        above = count():window { order = { desc 'amount' }, unit = 'range', preceding = 5 } }";
+    assert_eq!(
+        amounts(program),
+        "id,above,near,upto\n1,1,2,27\n2,4,3,10\n3,1,1,47\n4,4,3,10\n5,1,1,47\n6,2,4,17\n"
+    );
+}
+
+#[test]
+fn a_groups_frame_counts_groups_of_equal_rows() {
+    assert_eq!(
+        amounts("{ 'id', g = sum('amount'):window { order = 'amount', unit = 'groups', preceding = 1 } }"),
+        "id,g\n1,17\n2,10\n3,30\n4,10\n5,20\n6,17\n"
+    );
+}
+
+#[test]
+fn ignore_nulls_passes_over_rows_without_a_value() {
+    let program = "{ 'id', prev = lag('amount'):window { ignore_nulls = true }, kept = last_value('amount'):window { ignore_nulls = true },
+        last = last_value('amount'), first = first_value('id'):window { by = 'customer' } }";
+    assert_eq!(
+        amounts(program),
+        "id,first,kept,last,prev\n1,1,10,10,\n2,2,5,5,10\n3,1,20,20,5\n4,2,5,5,20\n5,1,5,,5\n6,6,7,7,5\n"
+    );
+}
+
+#[test]
+fn frame_options_are_checked() {
+    let error = |program: &str| failure(&["-i", "csv", program], AMOUNTS);
+    assert!(error("{ sum('id'):window { unit = 'range', preceding = 2 } }").contains("needs exactly one order column"));
+    assert!(
+        error("{ sum('id'):window { order = 'customer', unit = 'range', preceding = 2 } }")
+            .contains("needs numbers to order by")
+    );
+    assert!(error("{ sum('id'):window { unit = 'days' } }").contains("unit must be"));
+    assert!(error("{ sum('id'):window { exclude = 'all' } }").contains("exclude must be"));
+    assert!(error("{ sum('id'):window { ignore_nulls = true } }").contains("an aggregate always skips nulls"));
+    assert!(error("{ rank():window { order = 'id', exclude = 'ties' } }").contains("rank: takes no exclude"));
+    assert!(error("{ rank():where 'id > 1' }").contains("rank: takes no where"));
+    assert!(error("{ sum('id'):where(3) }").contains("expected a function or a string"));
+}

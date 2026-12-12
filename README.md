@@ -248,6 +248,28 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   `capture(text, pattern)`, which gives the groups of the first find,
   `replace(text, pattern, with)`, where `$1` is the first group, and
   `split(text, pattern)`. `like(text, "a%_")` takes a SQL `LIKE` pattern.
+- A SQLite database is a source. Files ending `.db`, `.sqlite` or `.sqlite3` are read
+  as one, or any file with `-i sqlite`:
+
+  ```sh
+  hawk --table orders 'where "total > 10" { "id", "total" }' shop.db
+  hawk --query 'select * from orders where paid' '{ "customer", spent = sum("total") }' shop.db
+  ```
+
+  ```lua
+  orders = source("shop.db", { table = "orders" })
+  people = source("shop.db", { query = "select name as customer, city from people" })
+  orders:join(people, "customer"):write()
+  ```
+
+  - A database with one table needs neither `table` nor `query`.
+  - Columns keep their types. Text in a column declared `DECIMAL` or `NUMERIC` is a
+    `decimal`, `DATE` a `date`, `TIME` a `time`, `UUID` a `uuid`, and `JSON` an array or
+    object. `DATETIME` and `TIMESTAMP` give a `timestamp` if the text has an offset
+    and a `datetime` if not. `BOOLEAN` gives true and false, and a blob gives `bytes`.
+    Text that does not fit its declared type stays text. SQLite itself keeps a
+    number in a `DECIMAL` column as a float, so `12.50` is read as the decimal `12.5`.
+  - The database is opened read-only. Output is CSV unless another format is given.
 - `sort { "customer", desc "total" }` orders rows by the listed columns, where `desc`
   means from high to low. A column may also be a position or a function of the row.
   Numbers are ordered by value and text by its bytes, a missing value comes last in

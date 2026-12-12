@@ -6,6 +6,7 @@ use anyhow::{bail, Result};
 use crate::csv;
 use crate::io::{Input, Output};
 use crate::json::{self, JsonSink};
+use crate::sqlite;
 use crate::stage::Stage;
 use crate::text;
 
@@ -16,6 +17,8 @@ pub enum Format {
     Json,
     /// Lines of fields divided by spaces, as awk reads them.
     Text,
+    /// A SQLite database file, which is only read.
+    Sqlite,
 }
 
 impl Format {
@@ -25,6 +28,7 @@ impl Format {
             "csv" => Some(Format::Csv),
             "json" => Some(Format::Json),
             "text" => Some(Format::Text),
+            "sqlite" => Some(Format::Sqlite),
             _ => None,
         }
     }
@@ -35,6 +39,7 @@ impl Format {
             "csv" => Some(Format::Csv),
             "json" | "jsonl" | "ndjson" => Some(Format::Json),
             "txt" | "log" => Some(Format::Text),
+            "db" | "sqlite" | "sqlite3" => Some(Format::Sqlite),
             _ => None,
         }
     }
@@ -48,6 +53,7 @@ impl Format {
             Format::Csv => Box::new(csv::sink(writer)),
             Format::Json => Box::new(JsonSink::new(writer)),
             Format::Text => Box::new(text::sink(writer, header)),
+            Format::Sqlite => bail!("a SQLite database cannot be written; give another format with -o or write()"),
         })
     }
 }
@@ -117,6 +123,10 @@ pub struct Source {
     pub separator: Option<String>,
     /// JSON: the dotted path of the array that holds the rows, e.g. `data.orders`.
     pub rows: Option<String>,
+    /// A database: the query whose rows are read.
+    pub query: Option<String>,
+    /// A database: the table whose rows are read, when there is no `query`.
+    pub table: Option<String>,
 }
 
 impl Source {
@@ -145,7 +155,11 @@ impl Source {
         if self.separator.is_some() && format != Format::Text {
             bail!("source: \"separator\" (-F) applies to text only");
         }
+        if (self.query.is_some() || self.table.is_some()) && format != Format::Sqlite {
+            bail!("source: \"query\" and \"table\" apply to a database only");
+        }
         match format {
+            Format::Sqlite => sqlite::read(self, cursor, stage),
             Format::Csv => csv::read(self, cursor, stage),
             Format::Json => json::read(self, cursor, stage),
             Format::Text => text::read(self, cursor, stage),

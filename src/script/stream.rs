@@ -66,6 +66,8 @@ impl Stream {
             columns: None,
             separator: None,
             rows: None,
+            query: None,
+            table: None,
         };
         for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
             let (key, value) = pair?;
@@ -77,7 +79,9 @@ impl Stream {
                 }
                 ("rows", Value::String(rows)) => source.rows = Some(rows.to_str()?.to_string()),
                 ("separator", Value::String(separator)) => source.separator = Some(separator.to_str()?.to_string()),
-                ("format" | "header" | "columns" | "separator" | "rows", value) => {
+                ("query", Value::String(query)) => source.query = Some(query.to_str()?.to_string()),
+                ("table", Value::String(table)) => source.table = Some(table.to_str()?.to_string()),
+                ("format" | "header" | "columns" | "separator" | "rows" | "query" | "table", value) => {
                     return Err(Error::runtime(format!(
                         "source: bad value for {key}: {}",
                         value.type_name()

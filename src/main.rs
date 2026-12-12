@@ -9,6 +9,7 @@ mod record;
 mod scalar;
 mod script;
 mod sort;
+mod sqlite;
 mod stage;
 mod table;
 mod temporal;
@@ -58,6 +59,14 @@ struct Args {
     #[arg(short = 'i', long = "input-format", value_name = "FORMAT")]
     input_format: Option<Format>,
 
+    /// A database: the query whose rows are read
+    #[arg(long, value_name = "SQL")]
+    query: Option<String>,
+
+    /// A database: the table whose rows are read
+    #[arg(long, value_name = "NAME")]
+    table: Option<String>,
+
     /// The format of standard output (default: the format of the input)
     #[arg(short = 'o', long = "output-format", value_name = "FORMAT")]
     output_format: Option<Format>,
@@ -96,7 +105,12 @@ fn run(args: Args) -> Result<()> {
             None => bail!("no program given; see --help"),
         },
     };
-    let mut inputs: Vec<Input> = files.map(|file| Input::File(PathBuf::from(file))).collect();
+    let mut inputs: Vec<Input> = files
+        .map(|file| match file.as_str() {
+            "-" => Input::Stdin,
+            _ => Input::File(PathBuf::from(file)),
+        })
+        .collect();
     if inputs.is_empty() {
         inputs.push(Input::Stdin);
     }
@@ -114,6 +128,8 @@ fn run(args: Args) -> Result<()> {
             columns: None,
             separator: args.separator,
             rows: None,
+            query: args.query,
+            table: args.table,
         },
         header,
         args.output_format,

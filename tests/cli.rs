@@ -1845,3 +1845,81 @@ fn unnest_gives_a_row_for_each_item_of_an_array() {
     );
     assert_eq!(quarters("unnest 'region':head(1) { 'region' }"), "region\nnorth\n");
 }
+
+/// Makes a SQLite database in the directory of `test` with an `orders` table that has a
+/// column of each declared type that is converted, and returns its path.
+fn database(test: &str, extra: &str) -> String {
+    let path = dir(test).join("shop.db");
+    let _ = fs::remove_file(&path);
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute_batch(&format!(
+            "create table orders (id integer, customer text, total decimal(10,2), paid boolean, at timestamp,
+                day date, ref uuid, tags json, raw blob);
+             insert into orders values
+                (1, 'ann', '12.50', 1, '2024-03-01T12:00:00Z', '2024-03-01', '0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b', '[\"a\",\"b\"]', x'6869'),
+                (2, 'bob', '0.10', 0, '2024-03-02 08:30:00', 'soon', null, '{{\"k\":1}}', null),
+                (3, 'ann', '7.25', 1, null, null, null, null, null);
+             {extra}"
+        ))
+        .unwrap();
+    path.to_str().unwrap().to_string()
+}
+
+#[test]
+fn a_sqlite_table_is_read_with_its_types() {
+    let path = database("sqlite_types", "");
+    let run = hawk(&["{ 'id', 'total', 'paid', 'at', 'day', 'ref', 'raw' }", &path], "");
+    assert_eq!(
+        run.stdout,
+        "id,total,paid,at,day,ref,raw\n\
+         1,12.5,true,2024-03-01T12:00:00Z,2024-03-01,0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b,6869\n\
+         2,0.1,false,2024-03-02T08:30:00,soon,,\n3,7.25,true,,,,\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["-o", "json", "where 'id < 3' { 'id', 'tags', kind = function(r) return r.at.kind end, sum = function(r) return r.total + r.total end }", &path], "");
+    assert_eq!(
+        run.stdout,
+        "{\"id\":1,\"tags\":[\"a\",\"b\"],\"kind\":\"timestamp\",\"sum\":\"25.0\"}\n{\"id\":2,\"tags\":{\"k\":1},\"kind\":\"datetime\",\"sum\":\"0.2\"}\n",
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_sqlite_source_takes_a_query_or_a_table() {
+    let path = database(
+        "sqlite_query",
+        "create table people (name text, city text); insert into people values ('ann', 'Paris');",
+    );
+    let run = hawk(
+        &[
+            "--query",
+            "select customer, sum(total) as spent from orders group by customer",
+            "where 'spent > 1'",
+            &path,
+        ],
+        "",
+    );
+    assert_eq!(run.stdout, "customer,spent\nann,19.75\n", "{}", run.stderr);
+    let run = hawk(&["--table", "people", "{ 'city' }", &path], "");
+    assert_eq!(run.stdout, "city\nParis\n", "{}", run.stderr);
+    let program = format!(
+        "source('{path}', {{ table = 'orders' }}):join(source('{path}', {{ query = 'select name as customer, city from people' }}), 'customer') {{ 'id', 'city' }}:write()"
+    );
+    let run = hawk(&[&program], "");
+    assert_eq!(run.stdout, "id,city\n1,Paris\n3,Paris\n", "{}", run.stderr);
+    let error = hawk(&["{ 'id' }", &path], "").stderr;
+    assert!(
+        error.contains("has more than one table (orders, people); give a table or a query"),
+        "{error}"
+    );
+    let error = hawk(&["--table", "missing", "{ 'id' }", &path], "").stderr;
+    assert!(error.contains("cannot query"), "{error}");
+    let error = hawk(&["--table", "orders", "{ 'id' }"], "id\n1\n").stderr;
+    assert!(
+        error.contains(r#""query" and "table" apply to a database only"#),
+        "{error}"
+    );
+}

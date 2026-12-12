@@ -293,13 +293,17 @@ impl Session {
 
     /// The format an output is written in: the one `write()` was given, or the one the
     /// file's extension stands for, or for standard output the one given on the command
-    /// line. Failing those, it is the format of the source the stream reads.
+    /// line. Failing those, it is the format of the source the stream reads, or CSV if
+    /// that is a database.
     fn format(&self, node: &Rc<Node>, output: &Output, format: Option<Format>) -> Format {
         let implied = || match output {
             Output::Stdout => self.output,
             Output::File(path) => Format::of_path(path),
         };
-        format.or_else(implied).unwrap_or_else(|| source(node).format())
+        format.or_else(implied).unwrap_or_else(|| match source(node).format() {
+            Format::Sqlite => Format::Csv,
+            format => format,
+        })
     }
 
     pub fn has_outputs(&self) -> bool {

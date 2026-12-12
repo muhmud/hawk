@@ -14,7 +14,8 @@ use crate::pair::{Combine, Join, JoinKind, Pair, Port, SetOp};
 use crate::record::{Kept, Layout, Record, Row};
 use crate::sort::{Direction, Head, Keep, KeptRows, Sample, Skip, Sort, SortKey};
 use crate::stage::{
-    self, Act, Acted, Begin, Column, Expect, Expr, Fanout, Filter, Finish, Match, Rule, Select, Stage, Stop, Test,
+    self, Act, Acted, Begin, Column, Drop, Dropped, Expect, Expr, Fanout, Filter, Finish, Mark, Match, Rule, Select,
+    Spread, Stage, Stop, Test,
 };
 use crate::value::Value;
 use crate::window::{Exclude, Function as WindowFunction, Over, Unit, Window, WindowColumn, WindowExpr};
@@ -63,6 +64,17 @@ pub enum Node {
         parent: Rc<Node>,
         function: Function,
         state: Rc<State>,
+    },
+    /// `update { ... }`: the rows of the parent with the columns added; see
+    /// `stage::Spread`.
+    Extend {
+        parent: Rc<Node>,
+        columns: Vec<SelectColumn>,
+    },
+    /// `drop { ... }`: the 0-based positions and the names of the columns left out.
+    Drop {
+        parent: Rc<Node>,
+        columns: Vec<SelectExpr>,
     },
     /// See `RowFunction::update()`.
     Update {
@@ -119,9 +131,9 @@ pub enum Node {
     Pivot {
         parent: Rc<Node>,
         keys: Vec<SelectColumn>,
-        on: SelectExpr,
+        on: Box<SelectExpr>,
         kind: GroupKind,
-        of: Option<SelectExpr>,
+        of: Option<Box<SelectExpr>>,
         columns: Option<Vec<String>>,
     },
     /// Gives a row for each of `columns`, with the column's name in `name` and its value
@@ -174,6 +186,8 @@ impl Node {
             | Node::Expect { parent, .. }
             | Node::Begin { parent, .. }
             | Node::Update { parent, .. }
+            | Node::Extend { parent, .. }
+            | Node::Drop { parent, .. }
             | Node::Finish { parent, .. }
             | Node::Stop { parent, .. }
             | Node::Group { parent, .. }
@@ -612,6 +626,40 @@ fn stage_after(
                         };
                         Box::new(Begin::new(Box::new(begin), next))
                     }
+                    Node::Extend { columns, .. } => {
+                        let original = Rc::new(RefCell::new(Layout::unknown()));
+                        let spread = Box::new(Spread::new(original.clone(), next));
+                        let windowed = columns
+                            .iter()
+                            .any(|column| matches!(column.expr, SelectExpr::Aggregate(..)));
+                        let extended: Box<dyn Stage> = match windowed {
+                            true => {
+                                let row = WindowColumn {
+                                    name: None,
+                                    expr: WindowExpr::Plain(Expr::Fields),
+                                };
+                                let columns = std::iter::once(row).chain(columns.iter().map(window_column));
+                                Box::new(Window::new(columns.collect(), spread))
+                            }
+                            false => {
+                                let row = Column {
+                                    name: None,
+                                    expr: Expr::Fields,
+                                };
+                                let columns = std::iter::once(row).chain(columns.iter().map(column));
+                                Box::new(Select::new(columns.collect(), spread))
+                            }
+                        };
+                        Box::new(Mark::new(original, extended))
+                    }
+                    Node::Drop { columns, .. } => {
+                        let dropped = |column: &SelectExpr| match column {
+                            SelectExpr::Name(name) => Dropped::Name(name.clone()),
+                            SelectExpr::Position(position) => Dropped::Position(*position),
+                            _ => unreachable!("drop takes only names and positions"),
+                        };
+                        Box::new(Drop::new(columns.iter().map(dropped).collect(), next))
+                    }
                     Node::Update { function, .. } => {
                         let function = function.clone();
                         Box::new(Act::new(
@@ -646,7 +694,7 @@ fn stage_after(
                         keys.iter().map(group_column).collect(),
                         expr(on),
                         *kind,
-                        of.as_ref().map(expr),
+                        of.as_deref().map(expr),
                         columns.clone(),
                         next,
                     )),

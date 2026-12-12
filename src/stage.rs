@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -78,6 +79,8 @@ pub enum Expr {
     FromEnd(usize),
     /// The whole row; see `Row::whole()`.
     Whole,
+    /// The row as one value; see `Row::fields()`.
+    Fields,
     Compute(Compute),
     /// The value of the `Expr` for a row that passes the test, and null for any other
     /// row. Without an `Expr` the value is true. An aggregate skips nulls, so this is
@@ -107,6 +110,7 @@ enum Source {
     Position(usize),
     FromEnd(usize),
     Whole,
+    Fields,
     Path(Path),
     Compute(Compute),
     Filtered(Test, Option<Box<Reader>>),
@@ -209,6 +213,7 @@ impl Reader {
                 None => (Source::FromEnd(back), None),
             },
             Expr::Whole => (Source::Whole, None),
+            Expr::Fields => (Source::Fields, None),
             Expr::Filtered(test, None) => (Source::Filtered(test, None), None),
             Expr::Filtered(test, Some(expr)) => {
                 let (reader, name) = Reader::new(*expr, layout)?;
@@ -227,6 +232,7 @@ impl Reader {
                 None => Value::Null,
             },
             Source::Whole => row.whole(),
+            Source::Fields => row.fields(),
             Source::Filtered(test, reader) => match (test(row)?, reader) {
                 (false, _) => Value::Null,
                 (true, None) => Value::Bool(true),
@@ -260,6 +266,199 @@ impl Stage for Select {
             values.push(reader.read(row)?);
         }
         self.next.push(&values)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.next.finish()
+    }
+}
+
+/// Notes the layout of the stream passing through it for a `Spread` further on.
+pub struct Mark {
+    layout: Rc<RefCell<Layout>>,
+    next: Box<dyn Stage>,
+}
+
+impl Mark {
+    pub fn new(layout: Rc<RefCell<Layout>>, next: Box<dyn Stage>) -> Self {
+        Mark { layout, next }
+    }
+}
+
+impl Stage for Mark {
+    fn start(&mut self, layout: &Layout) -> Result<()> {
+        *self.layout.borrow_mut() = layout.clone();
+        self.next.start(layout)
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        self.next.push(record)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.next.finish()
+    }
+}
+
+/// Gives each row of a stream more columns, for `update { total = ... }`. A record it
+/// is pushed holds a row of the stream as `Row::fields()` gives it, and then the value
+/// of each added column. A column whose name the row already has replaces that one in
+/// place, and any other is added after the last.
+///
+/// NOTE: the stream it adds to has to pass through a `Mark` that shares `original`
+/// before it reaches the stage that builds these records.
+pub struct Spread {
+    original: Rc<RefCell<Layout>>,
+    added: Vec<String>,
+    /// Where each added column goes in the output row, when the columns are the same
+    /// for every row, and the number of columns of the output.
+    places: Option<(Vec<usize>, usize)>,
+    next: Box<dyn Stage>,
+}
+
+impl Spread {
+    pub fn new(original: Rc<RefCell<Layout>>, next: Box<dyn Stage>) -> Self {
+        Spread {
+            original,
+            added: Vec::new(),
+            places: None,
+            next,
+        }
+    }
+}
+
+impl Stage for Spread {
+    fn start(&mut self, layout: &Layout) -> Result<()> {
+        let added = layout.columns().unwrap_or_default().iter().skip(1);
+        self.added = added.map(|name| name.clone().unwrap_or_default()).collect();
+        let original = self.original.borrow().clone();
+        let Some(columns) = original.columns() else {
+            return self.next.start(&original);
+        };
+        let mut columns = columns.to_vec();
+        let mut places = Vec::new();
+        for name in &self.added {
+            places.push(original.position(name).unwrap_or(columns.len()));
+            if original.position(name).is_none() {
+                columns.push(Some(name.clone()));
+            }
+        }
+        self.places = Some((places, columns.len()));
+        self.next.start(&Layout::new(columns))
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        let row = record.get(0);
+        let added = (0..self.added.len()).map(|position| record.get(position + 1));
+        match (&self.places, row) {
+            (Some((places, width)), row) => {
+                let mut values: Vec<Value> = (0..*width).map(|position| row.get(position)).collect();
+                for (place, value) in places.iter().zip(added) {
+                    values[*place] = value;
+                }
+                self.next.push(&values)
+            }
+            (None, Value::Object(fields)) => {
+                let mut fields = fields.into_owned();
+                for (name, value) in self.added.iter().zip(added) {
+                    match fields.iter_mut().find(|(field, _)| field == name) {
+                        Some((_, field)) => *field = value.owned(),
+                        None => fields.push((name.clone(), value.owned())),
+                    }
+                }
+                self.next.push(&Value::Object(Cow::Owned(fields)))
+            }
+            (None, row) => {
+                let mut values: Vec<Value> = (0..row.len()).map(|position| row.get(position)).collect();
+                values.extend(added);
+                self.next.push(&values)
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.next.finish()
+    }
+}
+
+/// A column for `Drop` to leave out: a name, or a 0-based position.
+pub enum Dropped {
+    Name(String),
+    Position(usize),
+}
+
+/// Passes on each row without some of its columns.
+pub struct Drop {
+    columns: Vec<Dropped>,
+    /// The positions left out, when the names are not in the records.
+    positions: Vec<usize>,
+    layout: Layout,
+    next: Box<dyn Stage>,
+}
+
+impl Drop {
+    pub fn new(columns: Vec<Dropped>, next: Box<dyn Stage>) -> Self {
+        Drop {
+            columns,
+            positions: Vec::new(),
+            layout: Layout::unknown(),
+            next,
+        }
+    }
+}
+
+impl Stage for Drop {
+    fn start(&mut self, layout: &Layout) -> Result<()> {
+        self.layout = layout.clone();
+        if layout.names_in_records() {
+            return self.next.start(layout);
+        }
+        for column in &self.columns {
+            self.positions.push(match column {
+                Dropped::Position(position) => *position,
+                Dropped::Name(name) => layout
+                    .position(name)
+                    .with_context(|| format!("drop: no column named \"{name}\"; {}", describe(layout)))?,
+            });
+        }
+        match layout.columns() {
+            None => self.next.start(layout),
+            Some(columns) => {
+                let kept = columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(position, _)| !self.positions.contains(position));
+                self.next
+                    .start(&Layout::new(kept.map(|(_, name)| name.clone()).collect()))
+            }
+        }
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        let row = Row {
+            layout: &self.layout,
+            record,
+        };
+        let dropped = |position: usize| match self.layout.names_in_records() {
+            false => self.positions.contains(&position),
+            true => self.columns.iter().any(|column| match column {
+                Dropped::Position(dropped) => *dropped == position,
+                Dropped::Name(name) => row.name(position) == Some(name),
+            }),
+        };
+        let kept = (0..record.len()).filter(|position| !dropped(*position));
+        match record.named() {
+            false => self
+                .next
+                .push(&kept.map(|position| record.get(position)).collect::<Vec<_>>()),
+            true => {
+                let field = |position: usize| {
+                    let name = record.name(position).unwrap_or_default().to_string();
+                    (name, record.get(position).owned())
+                };
+                self.next.push(&Value::Object(Cow::Owned(kept.map(field).collect())))
+            }
+        }
     }
 
     fn finish(&mut self) -> Result<()> {

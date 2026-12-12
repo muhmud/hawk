@@ -15,7 +15,18 @@ a later Lua. Each change is marked `hawk:` in the source.
   (`lparser.c`). `{ "id", total = f, "name" }` iterates as `1, total, 2`.
 - **`==` asks a full userdata** (`lvm.c`). When one side is a full userdata and the
   other a number or a string, `__eq` is called.
-- **Lambdas** (`lparser.c`). `|r| r.qty * 2` is `function(r) return r.qty * 2 end`.
+- **Lambdas** (`lparser.c`, `llex.h`). `|r => r.qty * 2|` is
+  `function(r) return r.qty * 2 end`. With no parameters before a `=>`, as in
+  `|qty * 2|`, it is `function(_ENV) return qty * 2 end`, so every free name is a
+  field of the argument. hawk tells the two apart by the name of the first
+  parameter; see `scoped()` in `src/script/row.rs`.
+- **A call takes a lambda without parentheses** (`lparser.c`, `lparser.h`), as in
+  `where |qty > 1|`. A `|` is read this way after a name known to hold a function,
+  after a method name, and after a call written without parentheses. A local is
+  known if it was declared with a function. A global is known if it is in the table
+  at `hawk.functions` in the registry, which hawk fills in `functions()` of
+  `src/script/mod.rs` and Lua adds to at `function f` and `f = function`. Without
+  that table, as when running Lua's tests, only locals are known.
 
 NOTE: `mlua-sys` compiles Lua in its build script, which does not watch these files.
 After changing them, run `cargo clean -p mlua-sys`, and `cargo clean --release -p

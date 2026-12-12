@@ -18,16 +18,16 @@ hawk -f report.lua                                      # a full program
 
 A program is Lua. `input` is the stream of rows from the files on the command line,
 or from standard input. `where`, `select`, `match`, `match_all`, `expect`, `begin`,
-`update`, `finish`, `stop`, `distinct`, `sort`, `head`, `reduce` and `write` act on `input` when
+`update`, `drop`, `finish`, `stop`, `distinct`, `sort`, `head`, `reduce` and `write` act on `input` when
 called on their own.
 
 ```lua
 local orders = source("orders.csv")
 
-local big = orders:where(|r| r.qty * r.price > 100)
+local big = orders:where |qty * price > 100|
 
 big:write("big.csv")
-big:select { "id", who = "customer", total = |r| r.qty * r.price }:write()
+big:select { "id", who = "customer", total = |qty * price| }:write()
 ```
 
 - `where` takes a function of the row, or a string holding a Lua expression in which
@@ -37,11 +37,32 @@ big:select { "id", who = "customer", total = |r| r.qty * r.price }:write()
 - `select` takes a table. A string is a column name and a number is a 1-based
   position, where `-1` is the last column and `0` is the whole row. `name = "column"` renames, and `name = function(r) ... end` computes.
   Columns come out in the order written, listed and named alike:
-  `{ "id", total = |r| r.qty * 2, "customer" }` gives `id`, `total`, `customer`.
-- `|r| r.qty * 2` is a function of one expression, short for
-  `function(r) return r.qty * 2 end`. It takes any number of parameters, as in
-  `|a, b| a + b` and `|| 0`, and reads local variables around it, which a string
-  such as `where "qty > 1"` cannot. A call needs its brackets: `where(|r| r.qty > 1)`.
+  `{ "id", total = |qty * 2|, "customer" }` gives `id`, `total`, `customer`.
+- `|qty * 2|` is a function of the row, written as one expression between bars. A
+  name in it is a column of the row if the row has one that is not nil, and
+  otherwise the name as the rest of the program sees it, so it reads local
+  variables and calls functions: `local min = 5; where |qty > min|`.
+  - `|r => r.qty * 2|` names the row, for reading a field by position or passing
+    the row on: `|r => r[3] > 1|`, `|r => #r|`. It is short for
+    `function(r) return r.qty * 2 end`, and a name in it is not a column.
+  - `|a, b => a + b|` takes several parameters and `|=> 0|` takes none.
+  - A call takes one without brackets, as it takes a string or a table:
+    `where |qty > 1| { "id" }`, `sum |qty * price|`, `orders:where |qty > 1|`. This
+    holds after the name of a function of hawk's or Lua's, after one the program
+    defines with `function` or assigns a function to, after a method name, and
+    after a call written without brackets. After anything else, such as a function
+    held in a table field, `|` is Lua's bitwise or, and the call needs brackets:
+    `t.check(|qty > 1|)`.
+  - A `|` inside the bars ends the function, so a bitwise or there goes in
+    brackets: `|(flags | 4) > 0|`.
+  - A misspelt column is nil, which makes a comparison false.
+- `update { total = |qty * price| }` keeps every column of the row and adds the
+  ones in the table, which are written as the named columns of a `select`. A column
+  whose name the row already has replaces it in place. An aggregate needs
+  `window()`: `update { rank = row_number():window { order = { desc "qty" } } }`.
+  `update` with a function is described under state below.
+- `drop { "secret", 3 }` keeps every column but the ones listed, by name or 1-based
+  position.
 - Calling a stream with a table is a `select`: `where "qty > 1" { "customer" }`.
 - A `select` with an aggregate among its columns gives one row for each group of
   rows, and its other columns are what the rows are grouped by. With no other columns
@@ -50,7 +71,7 @@ big:select { "id", who = "customer", total = |r| r.qty * r.price }:write()
   ```lua
   select { "customer", spend = sum("total"), orders = count() }   -- per customer
   select { sum("qty"), count() }                                  -- one row
-  select { 1, total = sum(|r| r[2] * r[3]) }   -- text, by position
+  select { 1, total = sum |r => r[2] * r[3]| }   -- text, by position
   ```
 
   The aggregates are `sum`, `count`, `avg`, `min`, `max`, `first` and `last`. Each
@@ -124,7 +145,7 @@ big:select { "id", who = "customer", total = |r| r.qty * r.price }:write()
   ```lua
   select { "customer", id = cast("id", uuid), price = cast("price", money) }
   { "customer", total = sum(cast("net", money, "EUR", 2)) }
-  where(|r| ip(r.addr):within("10.0.0.0/8") and decimal(r.amount) > 0.5)
+  where |ip(addr):within("10.0.0.0/8") and decimal(amount) > 0.5|
   ```
 
   | Type | Holds | Read from and written as |
@@ -359,7 +380,7 @@ big:select { "id", who = "customer", total = |r| r.qty * r.price }:write()
   input with `-i yaml`, and `-o yaml` writes it:
 
   ```sh
-  hawk -o csv '{ "kind", name = |r| r.metadata.name }' manifests.yaml
+  hawk -o csv '{ "kind", name = |metadata.name| }' manifests.yaml
   hawk -i csv -o yaml 'where "total > 100"' orders.csv
   ```
 
@@ -378,7 +399,7 @@ big:select { "id", who = "customer", total = |r| r.qty * r.price }:write()
   means from high to low. A column may also be a position or a function of the row.
   Numbers are ordered by value and text by its bytes, a missing value comes last in
   either direction unless the column is given as `nulls_first "total"`, and in a column that holds both numbers and text, the numbers come first: `007, 10, 9` sorts as `9, 10, 007`.
-- `reduce(0, |total, r| total + r[2])` works out one value from
+- `reduce(0, |total, r => total + r[2]|)` works out one value from
   all the rows. The function is given the value so far and a row, and returns the new
   value, starting from the first argument. The stream is one row holding the last
   value, or the value itself as the row if it is a table.
@@ -411,7 +432,7 @@ big:select { "id", who = "customer", total = |r| r.qty * r.price }:write()
   ```
 
   A string condition with nothing after it passes the row on unchanged. A function
-  after a condition is always its action, so write `match(f)(|r| r)`
+  after a condition is always its action, so write `match(f) |r => r|`
   to pass rows on under a function condition.
 - `match_all` is `match`, except that a row goes to every rule it passes, so it may be
   written more than once. Its last table still takes only the rows no rule took.
@@ -422,7 +443,7 @@ big:select { "id", who = "customer", total = |r| r.qty * r.price }:write()
 
   ```lua
   orders
-    :begin(|columns| { spend = {} })
+    :begin |columns => { spend = {} }|
     :update(function(r, s)
       s.spend[r.customer] = (s.spend[r.customer] or 0) + r.qty * r.price
       return false
@@ -512,9 +533,9 @@ Nested values are Lua tables, with arrays starting at 1:
 
 ```lua
 where "customer.country == 'UK' and items[2].qty > 1"
-where(|r| #r.items > 3)
+where |#items > 3|
 select { "id", "customer.country", last = "items[-1].sku" }
-select { id = "id", size = |r| { w = r.width, h = r.height } }
+select { id = "id", size = |{ w = width, h = height }| }
 ```
 
 - A string in `select` may be a path. Its column is named after the last key, so

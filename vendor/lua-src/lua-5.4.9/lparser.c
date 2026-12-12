@@ -201,6 +201,7 @@ static int new_localvar (LexState *ls, TString *name) {
                   dyd->actvar.size, Vardesc, SHRT_MAX, "local variables");
   var = &dyd->actvar.arr[dyd->actvar.n++];
   var->vd.kind = VDKREG;  /* default */
+  var->vd.isfunc = 0;
   var->vd.name = name;
   return dyd->actvar.n - 1 - fs->firstlocal;
 }
@@ -460,6 +461,68 @@ static void singlevaraux (FuncState *fs, TString *n, expdesc *var, int base) {
 ** Find a variable with the given name 'n', handling global variables
 ** too.
 */
+/*
+** hawk: the names that are known to hold functions.
+**
+** After such a name a '|' opens a lambda that is the argument of a call,
+** as in 'where |qty > 1|'; see 'suffixedexp'. After any other expression
+** it is the bitwise or. A local variable is known to hold a function if
+** it was declared with one ('local function f', 'local f = function',
+** 'local f = |x => x|'). A global name is known if it is in the table at
+** HAWK_FUNCTIONS in the registry, which the host fills with its own
+** functions, and to which 'function f' and 'f = function' add 'f'.
+** Without that table no global name is known.
+*/
+#define HAWK_FUNCTIONS	"hawk.functions"
+
+static Table *knownfuncs (LexState *ls) {
+  lua_State *L = ls->L;
+  const TValue *registry = &G(L)->l_registry;
+  const TValue *known = luaH_getstr(hvalue(registry),
+                                    luaS_new(L, HAWK_FUNCTIONS));
+  return ttistable(known) ? hvalue(known) : NULL;
+}
+
+
+/* is the last instruction the creation of a function? */
+static int endsinclosure (FuncState *fs) {
+  return fs->pc > 0 && GET_OPCODE(fs->f->code[fs->pc - 1]) == OP_CLOSURE;
+}
+
+
+/* records that the global variable 'v', if it is one, holds a function */
+static void globalfunc (LexState *ls, expdesc *v) {
+  FuncState *fs = ls->fs;
+  Table *known = knownfuncs(ls);
+  if (known != NULL && v->k == VINDEXUP &&
+      fs->f->upvalues[v->u.ind.t].name == ls->envn) {
+    TValue key, value;
+    setsvalue(ls->L, &key, tsvalue(&fs->f->k[v->u.ind.idx]));
+    setbtvalue(&value);
+    luaH_set(ls->L, known, &key, &value);
+    luaC_barrierback(ls->L, obj2gco(known), &key);
+  }
+}
+
+
+/* is 'name', as the code being read sees it, known to hold a function? */
+static int holdsfunc (LexState *ls, TString *name) {
+  FuncState *fs;
+  for (fs = ls->fs; fs != NULL; fs = fs->prev) {
+    expdesc var;
+    int kind = searchvar(fs, name, &var);
+    if (kind == VLOCAL)
+      return getlocalvardesc(fs, var.u.var.vidx)->vd.isfunc;
+    else if (kind >= 0)
+      return 0;  /* a compile-time constant */
+  }
+  {
+    Table *known = knownfuncs(ls);
+    return known != NULL && !isempty(luaH_getstr(known, name));
+  }
+}
+
+
 static void singlevar (LexState *ls, expdesc *var) {
   TString *varname = str_checkname(ls);
   FuncState *fs = ls->fs;
@@ -821,9 +884,12 @@ static void fieldsel (LexState *ls, expdesc *v) {
 
 static void yindex (LexState *ls, expdesc *v) {
   /* index -> '[' expr ']' */
+  int inbars = ls->inbars;
+  ls->inbars = 0;  /* hawk */
   luaX_next(ls);  /* skip the '[' */
   expr(ls, v);
   luaK_exp2val(ls->fs, v);
+  ls->inbars = inbars;
   checknext(ls, ']');
 }
 
@@ -974,6 +1040,8 @@ static void constructor (LexState *ls, expdesc *t) {
   int line = ls->linenumber;
   int pc = luaK_codeABC(fs, OP_NEWTABLE, 0, 0, 0);
   ConsControl cc;
+  int inbars = ls->inbars;
+  ls->inbars = 0;  /* hawk */
   luaK_code(fs, 0);  /* space for extra arg. */
   cc.na = cc.nh = cc.tostore = 0;
   cc.mixed = cc.nkeyed = 0;
@@ -990,6 +1058,7 @@ static void constructor (LexState *ls, expdesc *t) {
     checklimit(fs, cc.tostore + cc.na + cc.nh + cc.nkeyed, INT_MAX/2,
                "items in a constructor");
   } while (testnext(ls, ',') || testnext(ls, ';'));
+  ls->inbars = inbars;
   check_match(ls, '}', '{', line);
   lastlistfield(fs, &cc);
   luaK_settablesize(fs, pc, t->u.info, cc.na, cc.nh + cc.nkeyed);
@@ -1039,6 +1108,8 @@ static void body (LexState *ls, expdesc *e, int ismethod, int line) {
   /* body ->  '(' parlist ')' block END */
   FuncState new_fs;
   BlockCnt bl;
+  int inbars = ls->inbars;
+  ls->inbars = 0;  /* hawk */
   new_fs.f = addprototype(ls);
   new_fs.f->linedefined = line;
   open_func(ls, &new_fs, &bl);
@@ -1051,6 +1122,7 @@ static void body (LexState *ls, expdesc *e, int ismethod, int line) {
   checknext(ls, ')');
   statlist(ls);
   new_fs.f->lastlinedefined = ls->linenumber;
+  ls->inbars = inbars;
   check_match(ls, TK_END, TK_FUNCTION, line);
   codeclosure(ls, e);
   close_func(ls);
@@ -1058,32 +1130,55 @@ static void body (LexState *ls, expdesc *e, int ismethod, int line) {
 
 
 /*
-** hawk: lambda -> '|' [NAME {',' NAME}] '|' expr
-** A function that returns the value of one expression, so that
-** '|r| r.qty * 2' is 'function (r) return r.qty * 2 end'.
+** hawk: lambda -> '|' [ [NAME {',' NAME}] '=' '>' ] expr '|'
+** A function that returns the value of one expression.
+** '|r => r.qty * 2|' is 'function (r) return r.qty * 2 end'.
+** Without parameters before a '=>', as in '|qty * 2|', the function
+** takes one parameter and every free name in the expression is a
+** field of it: 'function (_ENV) return qty * 2 end'.
+** Inside the bars a '|' ends the lambda, so a bitwise or there needs
+** parentheses.
 */
 static void lambda (LexState *ls, expdesc *e, int line) {
   FuncState new_fs;
   BlockCnt bl;
   expdesc result;
   int nparams = 0;
+  int inbars = ls->inbars;
   new_fs.f = addprototype(ls);
   new_fs.f->linedefined = line;
   open_func(ls, &new_fs, &bl);
   checknext(ls, '|');
-  if (ls->t.token != '|') {
-    do {
-      new_localvar(ls, str_checkname(ls));
-      nparams++;
-    } while (testnext(ls, ','));
+  if (ls->t.token == '=') {  /* '|=> expr|': no parameters */
+    luaX_next(ls);
+    checknext(ls, '>');
+  }
+  else {
+    int ahead = (ls->t.token == TK_NAME) ? luaX_lookahead(ls) : 0;
+    if (ahead == '=' || ahead == ',') {  /* named parameters */
+      do {
+        new_localvar(ls, str_checkname(ls));
+        nparams++;
+      } while (testnext(ls, ','));
+      checknext(ls, '=');
+      checknext(ls, '>');
+    }
+    else {  /* the parameter is the environment of the expression */
+      new_localvar(ls, ls->envn);
+      nparams = 1;
+    }
   }
   adjustlocalvars(ls, nparams);
   new_fs.f->numparams = cast_byte(new_fs.nactvar);
   luaK_reserveregs(&new_fs, new_fs.nactvar);
-  checknext(ls, '|');
+  ls->inbars = 1;
+  ls->inlambda++;
   expr(ls, &result);
+  ls->inlambda--;
+  ls->inbars = inbars;
   luaK_ret(&new_fs, luaK_exp2anyreg(&new_fs, &result), 1);
   new_fs.f->lastlinedefined = ls->linenumber;
+  check_match(ls, '|', '|', line);
   codeclosure(ls, e);
   close_func(ls);
 }
@@ -1109,6 +1204,8 @@ static void funcargs (LexState *ls, expdesc *f) {
   int line = ls->linenumber;
   switch (ls->t.token) {
     case '(': {  /* funcargs -> '(' [ explist ] ')' */
+      int inbars = ls->inbars;
+      ls->inbars = 0;  /* hawk */
       luaX_next(ls);
       if (ls->t.token == ')')  /* arg list is empty? */
         args.k = VVOID;
@@ -1117,6 +1214,7 @@ static void funcargs (LexState *ls, expdesc *f) {
         if (hasmultret(args.k))
           luaK_setmultret(fs, &args);
       }
+      ls->inbars = inbars;
       check_match(ls, ')', '(', line);
       break;
     }
@@ -1127,6 +1225,10 @@ static void funcargs (LexState *ls, expdesc *f) {
     case TK_STRING: {  /* funcargs -> STRING */
       codestring(&args, ls->t.seminfo.ts);
       luaX_next(ls);  /* must use 'seminfo' before 'next' */
+      break;
+    }
+    case '|': {  /* hawk: funcargs -> lambda */
+      lambda(ls, &args, line);
       break;
     }
     default: {
@@ -1163,8 +1265,11 @@ static void primaryexp (LexState *ls, expdesc *v) {
   switch (ls->t.token) {
     case '(': {
       int line = ls->linenumber;
+      int inbars = ls->inbars;
+      ls->inbars = 0;  /* hawk */
       luaX_next(ls);
       expr(ls, v);
+      ls->inbars = inbars;
       check_match(ls, ')', '(', line);
       luaK_dischargevars(ls->fs, v);
       return;
@@ -1184,15 +1289,22 @@ static void suffixedexp (LexState *ls, expdesc *v) {
   /* suffixedexp ->
        primaryexp { '.' NAME | '[' exp ']' | ':' NAME funcargs | funcargs } */
   FuncState *fs = ls->fs;
+  /* hawk: can a '|' here open a lambda that is the argument of a call?
+     It can after a name known to hold a function, and after a call of
+     such a name or of a method that is written without parentheses, as
+     in 'match |qty > 10| { "id" } |active| { "name" }'. */
+  int isfunc = (ls->t.token == TK_NAME && holdsfunc(ls, ls->t.seminfo.ts));
   primaryexp(ls, v);
   for (;;) {
     switch (ls->t.token) {
       case '.': {  /* fieldsel */
+        isfunc = 0;
         fieldsel(ls, v);
         break;
       }
       case '[': {  /* '[' exp ']' */
         expdesc key;
+        isfunc = 0;
         luaK_exp2anyregup(fs, v);
         yindex(ls, &key);
         luaK_indexed(fs, v, &key);
@@ -1203,10 +1315,20 @@ static void suffixedexp (LexState *ls, expdesc *v) {
         luaX_next(ls);
         codename(ls, &key);
         luaK_self(fs, v, &key);
+        isfunc = (ls->t.token != '(');
         funcargs(ls, v);
         break;
       }
       case '(': case TK_STRING: case '{': {  /* funcargs */
+        if (ls->t.token == '(')
+          isfunc = 0;
+        luaK_exp2nextreg(fs, v);
+        funcargs(ls, v);
+        break;
+      }
+      case '|': {  /* hawk: funcargs -> lambda, as in 'where |qty > 1|' */
+        if (!isfunc || ls->inlambda)
+          return;  /* a binary '|', or the end of a lambda */
         luaK_exp2nextreg(fs, v);
         funcargs(ls, v);
         break;
@@ -1355,6 +1477,8 @@ static BinOpr subexpr (LexState *ls, expdesc *v, int limit) {
   else simpleexp(ls, v);
   /* expand while operators have priorities higher than 'limit' */
   op = getbinopr(ls->t.token);
+  if (ls->t.token == '|' && ls->inbars)  /* hawk: the end of a lambda */
+    op = OPR_NOBINOPR;
   while (op != OPR_NOBINOPR && priority[op].left > limit) {
     expdesc v2;
     BinOpr nextop;
@@ -1477,6 +1601,8 @@ static void restassign (LexState *ls, struct LHS_assign *lh, int nvars) {
     if (nexps != nvars)
       adjust_assign(ls, nvars, nexps, &e);
     else {
+      if (nvars == 1 && endsinclosure(ls->fs))  /* hawk */
+        globalfunc(ls, &lh->v);
       luaK_setoneret(ls->fs, &e);  /* close last expression */
       luaK_storevar(ls->fs, &lh->v, &e);
       return;  /* avoid default */
@@ -1774,7 +1900,7 @@ static void localfunc (LexState *ls) {
   expdesc b;
   FuncState *fs = ls->fs;
   int fvar = fs->nactvar;  /* function's variable index */
-  new_localvar(ls, str_checkname(ls));  /* new local variable */
+  getlocalvardesc(fs, new_localvar(ls, str_checkname(ls)))->vd.isfunc = 1;
   adjustlocalvars(ls, 1);  /* enter its scope */
   body(ls, &b, 0, ls->linenumber);  /* function created in next register */
   /* debug information will only see the variable after this point! */
@@ -1827,8 +1953,11 @@ static void localstat (LexState *ls) {
     }
     nvars++;
   } while (testnext(ls, ','));
-  if (testnext(ls, '='))
+  if (testnext(ls, '=')) {
     nexps = explist(ls, &e);
+    if (nvars == 1 && nexps == 1 && endsinclosure(fs))  /* hawk */
+      getlocalvardesc(fs, vidx)->vd.isfunc = 1;
+  }
   else {
     e.k = VVOID;
     nexps = 0;
@@ -1869,6 +1998,8 @@ static void funcstat (LexState *ls, int line) {
   expdesc v, b;
   luaX_next(ls);  /* skip FUNCTION */
   ismethod = funcname(ls, &v);
+  if (!ismethod)  /* hawk */
+    globalfunc(ls, &v);
   body(ls, &b, ismethod, line);
   check_readonly(ls, &v);
   luaK_storevar(ls->fs, &v, &b);

@@ -99,6 +99,7 @@ typedef union Vardesc {
     lu_byte kind;
     lu_byte ridx;  /* register holding the variable */
     short pidx;  /* index of the variable in the Proto's 'locvars' array */
+    lu_byte isfunc;  /* hawk: declared with a function as its value */
     TString *name;  /* variable name */
   } vd;
   TValue k;  /* constant value (if any) */

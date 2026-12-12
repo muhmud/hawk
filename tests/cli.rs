@@ -125,7 +125,7 @@ fn passed_through_fields_are_written_unchanged() {
 #[test]
 fn zero_padded_digits_are_text() {
     let run = hawk(
-        &["-i", "csv", "-o", "json", "where(|r| r.code == '007' or r.code == 8)"],
+        &["-i", "csv", "-o", "json", "where |code == '007' or code == 8|"],
         "code,n\n007,-01\n8,0.5\n7,0\n",
     );
     assert_eq!(
@@ -139,7 +139,7 @@ fn zero_padded_digits_are_text() {
 fn text_ordered_against_a_number_is_false() {
     let run = hawk(&["where 'r[2] > 5'"], "a 10\nb n/a\nc 7\n");
     assert_eq!(run.stdout, "a 10\nc 7\n", "{}", run.stderr);
-    let run = hawk(&["where(|r| r[2] <= 5 or 5 <= r[2])"], "a 10\nb n/a\n");
+    let run = hawk(&["where |r => r[2] <= 5 or 5 <= r[2]|"], "a 10\nb n/a\n");
     assert_eq!(run.stdout, "a 10\n", "{}", run.stderr);
 }
 
@@ -1275,7 +1275,7 @@ fn update_keeps_fields_that_are_null() {
         run.stderr
     );
     let run = hawk(
-        &["-o", "json", "{ a = |r| has(r, 'a'), z = |r| has(r, 'z') }"],
+        &["-o", "json", "{ a = |r => has(r, 'a')|, z = |r => has(r, 'z')| }"],
         "{\"a\":null}\n",
     );
     assert_eq!(run.stdout, "{\"a\":true,\"z\":false}\n", "{}", run.stderr);
@@ -2306,11 +2306,11 @@ fn an_output_that_is_an_input_is_replaced_at_the_end() {
 #[test]
 fn tables_keep_the_order_written() {
     let run = hawk(
-        &["-i", "csv", "{ 'id', total = |r| r.qty * 2, 'customer', z = 'qty', 3 }"],
+        &["-i", "csv", "{ 'id', total = |qty * 2|, 'customer', z = 'qty', 3 }"],
         "id,customer,qty\n1,ann,2\n",
     );
     assert_eq!(run.stdout, "id,total,customer,z,qty\n1,4,ann,2,2\n", "{}", run.stderr);
-    let program = "select { v = |r| { zeta = 1, alpha = { q = 1, b = 2 }, mid = r.a } }";
+    let program = "select { v = |{ zeta = 1, alpha = { q = 1, b = 2 }, mid = a }| }";
     let run = hawk(&["-o", "json", program], "{\"a\":1}\n");
     assert_eq!(
         run.stdout, "{\"v\":{\"zeta\":1,\"alpha\":{\"q\":1,\"b\":2},\"mid\":1}}\n",
@@ -2331,7 +2331,7 @@ fn tables_keep_the_order_written() {
 #[test]
 fn a_lambda_is_a_function_of_one_expression() {
     let run = hawk(
-        &["-i", "csv", "-o", "csv", "local min = 1; return where(|r| r.qty > min) { 'id', pair = |r| (|a, b| a .. '-' .. b)(r.id, r.qty), k = || 7 }"],
+        &["-i", "csv", "-o", "csv", "local min = 1; return where |qty > min| { 'id', pair = |r => (|a, b => a .. '-' .. b|)(r.id, r.qty)|, k = |=> 7| }"],
         "id,qty\n1,1\n2,5\n",
     );
     assert_eq!(run.stdout, "id,pair,k\n2,2-5,7\n", "{}", run.stderr);
@@ -2341,8 +2341,8 @@ fn a_lambda_is_a_function_of_one_expression() {
 
 #[test]
 fn a_typed_value_equals_a_number_or_text_of_its_kind() {
-    let program = "select { a = |r| decimal(r.a) == 1.5, b = |r| decimal('2') == 2, c = |r| 2 == decimal('2'), \
-                   d = |r| decimal(r.a) ~= 1.5, e = |r| int128('7') == 7.0, f = |r| decimal('1') == money('1', 'USD') }";
+    let program = "select { a = |decimal(a) == 1.5|, b = |decimal('2') == 2|, c = |2 == decimal('2')|, \
+                   d = |r => decimal(r.a) ~= 1.5|, e = |int128('7') == 7.0|, f = |decimal('1') == money('1', 'USD')| }";
     let run = hawk(&["-o", "json", program], "{\"a\":\"1.50\"}\n");
     assert_eq!(
         run.stdout, "{\"a\":true,\"b\":true,\"c\":true,\"d\":false,\"e\":true,\"f\":false}\n",
@@ -2350,7 +2350,7 @@ fn a_typed_value_equals_a_number_or_text_of_its_kind() {
         run.stderr
     );
     let error = failure(
-        &["-o", "json", "where(|r| date(r.day) == '2024-03-01')"],
+        &["-o", "json", "where |date(day) == '2024-03-01'|"],
         "{\"day\":\"2024-03-01\"}\n",
     );
     assert!(
@@ -2358,7 +2358,7 @@ fn a_typed_value_equals_a_number_or_text_of_its_kind() {
         "{error}"
     );
     let run = hawk(
-        &["-o", "json", "where(|r| date(r.day) == date('2024-03-01'))"],
+        &["-o", "json", "where |date(day) == date('2024-03-01')|"],
         "{\"day\":\"2024-03-01\"}\n",
     );
     assert_eq!(run.stdout, "{\"day\":\"2024-03-01\"}\n", "{}", run.stderr);
@@ -2418,15 +2418,15 @@ fn a_row_can_be_iterated_and_read_whole_in_update() {
 
 #[test]
 fn print_is_written_in_order_with_the_rows() {
-    let program = "begin(|| print('BEGIN')):update(function(r) if r[1] == 'b' then print('saw', 'b') io.write('x', 'y\\n') end end)\
-                   :finish(|| print('END'))";
+    let program = "begin |print('BEGIN')|:update(function(r) if r[1] == 'b' then print('saw', 'b') io.write('x', 'y\\n') end end)\
+                   :finish |=> print('END')|";
     let run = hawk(&[program], "a 1\nb 2\nc 3\n");
     assert_eq!(run.stdout, "BEGIN\na 1\nsaw\tb\nxy\nb 2\nc 3\nEND\n", "{}", run.stderr);
 }
 
 #[test]
 fn exit_finishes_the_streams_and_sets_the_status() {
-    let program = "update(function(r) if r[1] == 'b' then exit(4) end end):finish(|| print('END'))";
+    let program = "update(function(r) if r[1] == 'b' then exit(4) end end):finish |print('END')|";
     let run = hawk(&[program], "a 1\nb 2\nc 3\n");
     assert_eq!(
         (run.stdout.as_str(), run.code),
@@ -2434,13 +2434,13 @@ fn exit_finishes_the_streams_and_sets_the_status() {
         "{}",
         run.stderr
     );
-    let run = hawk(&["{ n = count(|r| r[1] == 'b' and os.exit(false)) }"], "a 1\nb 2\n");
+    let run = hawk(&["{ n = count |r => r[1] == 'b' and os.exit(false)| }"], "a 1\nb 2\n");
     assert_eq!(
         (run.stdout.as_str(), run.code, run.stderr.as_str()),
         ("1\n", Some(1), "")
     );
     let run = hawk(
-        &["finish(|| print('F')):sort { 2 }:update(function(r) exit(2) end)"],
+        &["finish |print('F')| :sort { 2 }:update(function(r) exit(2) end)"],
         "a 1\n",
     );
     assert_eq!((run.stdout.as_str(), run.code), ("F\n", Some(2)), "{}", run.stderr);
@@ -2459,4 +2459,117 @@ fn bytes_that_are_not_utf8_are_replaced() {
         "{\"id\":1,\"n\":\"caf\u{e9}\"}\n{\"id\":2,\"n\":\"\u{fffd}x\"}\n"
     );
     assert!(run.stderr.contains("standard input is not all UTF-8"), "{}", run.stderr);
+}
+
+#[test]
+fn a_lambda_without_parameters_reads_columns_by_name() {
+    let input = "id,qty,price\n1,20,2\n2,3,5\n";
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "-o",
+            "csv",
+            "local min = 5; return where |qty > min| { 'id', total = |qty * price|, up = |tostring(id):rep(2)| }",
+        ],
+        input,
+    );
+    assert_eq!(run.stdout, "id,total,up\n1,40,11\n", "{}", run.stderr);
+    let run = hawk(&["-i", "csv", "-o", "csv", "where |nosuch > 1|"], input);
+    assert_eq!(run.stdout, "id,qty,price\n", "{}", run.stderr);
+}
+
+#[test]
+fn a_call_takes_a_lambda_without_brackets_however_it_is_spaced() {
+    let input = "id,qty\n1,20\n2,3\n";
+    for program in [
+        "where |qty > 5| { 'id' }",
+        "where|qty > 5|{ 'id' }",
+        "where | qty > 5 | { 'id' }",
+        "input:where |qty > 5| :select { 'id' }",
+        "local function big(f) return where(f) end; return big |qty > 5| { 'id' }",
+        "local big = function(f) return where(f) end; return big |qty > 5| { 'id' }",
+        "function big(f) return where(f) end; return big |qty > 5| { 'id' }",
+        "match |qty > 5| { 'id' } |qty > 100| { 'id' }",
+    ] {
+        let run = hawk(&["-i", "csv", "-o", "csv", program], input);
+        assert_eq!(run.stdout, "id\n1\n", "{program}: {}", run.stderr);
+    }
+}
+
+#[test]
+fn a_bar_after_a_value_is_a_bitwise_or() {
+    let program = "local a, b = 4, 1; local t = { n = 2 }; local function f() return 8 end \
+                   local x, y, z, w = a | b, a|b, t.n | 1, f() | 1 \
+                   return { x = |=> x|, y = |=> y|, z = |=> z|, w = |=> w|, v = |(flags | 1) + 0| }";
+    let run = hawk(&["-i", "csv", "-o", "csv", program], "flags\n6\n");
+    assert_eq!(run.stdout, "x,y,z,w,v\n5,5,3,9,7\n", "{}", run.stderr);
+}
+
+#[test]
+fn begin_and_finish_take_a_lambda_without_parameters() {
+    let run = hawk(&["begin |print('B')| :finish |print('F')|"], "a\n");
+    assert_eq!(run.stdout, "B\na\nF\n", "{}", run.stderr);
+}
+
+#[test]
+fn update_with_a_table_keeps_every_column() {
+    let csv = "id,qty,price\n1,20,2\n2,3,5\n";
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "-o",
+            "csv",
+            "update { total = |qty * price|, qty = |qty + 1|, was = 'qty' }",
+        ],
+        csv,
+    );
+    assert_eq!(
+        run.stdout, "id,qty,price,total,was\n1,21,2,40,20\n2,4,5,15,3\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "-o",
+            "csv",
+            "update { rank = row_number():window { order = { desc 'qty' } } }",
+        ],
+        csv,
+    );
+    assert_eq!(run.stdout, "id,qty,price,rank\n1,20,2,1\n2,3,5,2\n", "{}", run.stderr);
+    let run = hawk(
+        &["-o", "json", "update { total = |qty * 2|, id = |id * 10| }"],
+        "{\"id\":1,\"qty\":2,\"tag\":\"a\"}\n{\"qty\":5,\"id\":2}\n",
+    );
+    assert_eq!(
+        run.stdout, "{\"id\":10,\"qty\":2,\"tag\":\"a\",\"total\":4}\n{\"qty\":5,\"id\":20,\"total\":10}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["update { next = |r => r[2] + 1| }"], "a 3\nb 4\n");
+    assert_eq!(run.stdout, "a 3 4\nb 4 5\n", "{}", run.stderr);
+    let error = failure(&["-i", "csv", "update { 'id' }"], csv);
+    assert!(error.contains("every column needs a name"), "{error}");
+    let error = failure(&["-i", "csv", "update { n = count() }"], csv);
+    assert!(error.contains("needs window()"), "{error}");
+}
+
+#[test]
+fn drop_leaves_columns_out() {
+    let csv = "id,qty,price\n1,20,2\n";
+    let run = hawk(&["-i", "csv", "-o", "csv", "drop { 'qty', 3 }"], csv);
+    assert_eq!(run.stdout, "id\n1\n", "{}", run.stderr);
+    let run = hawk(
+        &["-o", "json", "drop { 'tag', 'nosuch' }"],
+        "{\"id\":1,\"tag\":\"a\"}\n{\"tag\":\"b\",\"qty\":5}\n",
+    );
+    assert_eq!(run.stdout, "{\"id\":1}\n{\"qty\":5}\n", "{}", run.stderr);
+    let run = hawk(&["drop { 2 }"], "a b c\n");
+    assert_eq!(run.stdout, "a c\n", "{}", run.stderr);
+    let error = failure(&["-i", "csv", "drop { 'nosuch' }"], csv);
+    assert!(error.contains("no column named \"nosuch\""), "{error}");
 }

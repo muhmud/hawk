@@ -53,6 +53,7 @@ pub fn run(program: &Program, input: Source, header: Option<bool>, output: Optio
     let session = Rc::new(Session::new(env.clone(), header, output));
     let input = Stream::source(&session, input);
     define(&lua, &env, &session, &input)?;
+    lua.set_named_registry_value(FUNCTIONS, functions(&lua, &env)?)?;
     match compile(&lua, program, &env)?.call::<Value>(())? {
         Value::Nil => {}
         Value::Table(columns) => input.select(&lua, columns)?.print(),
@@ -66,6 +67,27 @@ pub fn run(program: &Program, input: Source, header: Option<bool>, output: Optio
         eprintln!("hawk: warning: the program built a stream but did not return it or call write()");
     }
     session.execute()
+}
+
+/// The registry key of the names that hawk's Lua reads as functions before a `|`; see
+/// `functions()`.
+///
+/// NOTE: `HAWK_FUNCTIONS` in `lparser.c` of `vendor/lua-src` has to be the same.
+const FUNCTIONS: &str = "hawk.functions";
+
+/// The names a program starts with that hold functions: those of `env`, and Lua's own.
+/// After one of them a `|` opens a lambda, as in `where |qty > 1|`, and after any
+/// other name it is a bitwise or. Lua adds the functions that the program defines.
+fn functions(lua: &Lua, env: &Table) -> mlua::Result<Table> {
+    let names = lua.create_table()?;
+    for table in [env.clone(), lua.globals()] {
+        for pair in table.pairs::<Value, Value>() {
+            if let (Value::String(name), Value::Function(_)) = pair? {
+                names.raw_set(name, true)?;
+            }
+        }
+    }
+    Ok(names)
 }
 
 /// Makes `nil` stand for a missing value: indexing it gives `nil`, and `<`, `<=`, `>` and
@@ -146,12 +168,17 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     let stream = input.clone();
     env.set(
         "begin",
-        lua.create_function(move |_, function: Function| Ok(stream.begin(function)))?,
+        lua.create_function(move |lua, function: Function| stream.begin(lua, function))?,
     )?;
     let stream = input.clone();
     env.set(
         "update",
-        lua.create_function(move |lua, function: Function| stream.update(lua, function))?,
+        lua.create_function(move |lua, change: Value| stream.updated(lua, change))?,
+    )?;
+    let stream = input.clone();
+    env.set(
+        "drop",
+        lua.create_function(move |_, columns: Table| stream.drop(columns))?,
     )?;
     let stream = input.clone();
     env.set(
@@ -269,6 +296,7 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
         )?;
     }
     env.set("unbounded", f64::INFINITY)?;
+    lua.set_named_registry_value(row::GLOBALS, env)?;
     env.set("null", Value::NULL)?;
     let tostring: Function = lua.globals().get("tostring")?;
     let print = lua.create_function(move |_, values: MultiValue| {

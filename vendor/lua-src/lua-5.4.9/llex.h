@@ -75,6 +75,8 @@ typedef struct LexState {
   struct Dyndata *dyd;  /* dynamic structures used by the parser */
   TString *source;  /* current source name */
   TString *envn;  /* environment variable name */
+  int inbars;  /* hawk: true while reading the body of a lambda, where a '|' ends it */
+  int inlambda;  /* hawk: how many lambdas enclose the code being read */
 } LexState;
 
 

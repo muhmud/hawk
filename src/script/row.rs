@@ -31,6 +31,9 @@ pub struct RowFunction {
     /// The metatables of `copy_meta()`, for a row that is an object and one that is an
     /// array, made when first needed.
     copy_metas: Rc<RefCell<[Option<Table>; 2]>>,
+    /// For a lambda written without parameters, such as `|qty > 1|`, the table it is
+    /// called with in place of the row; see `scope()`.
+    scope: Option<Table>,
 }
 
 /// What `begin` returned for a stream. It is nil until the stream starts.
@@ -59,6 +62,10 @@ impl RowFunction {
     pub fn new(lua: &Lua, function: Function) -> mlua::Result<Self> {
         let slot = Rc::new(RowSlot::default());
         let handle = lua.create_userdata(RowHandle(slot.clone()))?;
+        let scope = match scoped(lua, &function)? {
+            true => Some(scope(lua, &slot)?),
+            false => None,
+        };
         Ok(RowFunction {
             lua: lua.clone(),
             function,
@@ -68,6 +75,7 @@ impl RowFunction {
             state: None,
             emitter: None,
             copy_metas: Default::default(),
+            scope,
         })
     }
 
@@ -133,7 +141,10 @@ impl RowFunction {
         self.slot.with(row, || match self.takes_row {
             true => {
                 let (state, emit) = self.extras();
-                self.function.call((&self.handle, state, emit))
+                match &self.scope {
+                    Some(scope) => self.function.call((scope, state, emit)),
+                    None => self.function.call((&self.handle, state, emit)),
+                }
             }
             false => self.function.call(()),
         })
@@ -330,6 +341,54 @@ impl UserData for RowHandle {
             Ok((lua.globals().get::<Function>("next")?, copy))
         });
     }
+}
+
+/// The registry key of the table that holds the names a program sees; see `scope()`.
+pub(super) const GLOBALS: &str = "hawk.globals";
+
+/// Whether `function` is a lambda written without parameters, such as `|qty > 1|`.
+/// hawk's Lua compiles one as a function whose only parameter is called `_ENV`.
+fn scoped(lua: &Lua, function: &Function) -> mlua::Result<bool> {
+    // SAFETY: the closure reads the name of a parameter of the function on the stack
+    // and replaces the function with a boolean, neither of which can raise an error.
+    unsafe {
+        lua.exec_raw::<bool>(function, |state| {
+            let name = mlua::ffi::lua_getlocal(state, std::ptr::null(), 1);
+            let scoped = !name.is_null() && std::ffi::CStr::from_ptr(name).to_bytes() == b"_ENV";
+            mlua::ffi::lua_pop(state, 1);
+            mlua::ffi::lua_pushboolean(state, scoped as i32);
+        })
+    }
+}
+
+/// `function` in a form to call where there is no row, as `begin` and `finish` do. A
+/// lambda written without parameters, such as `|print("done")|`, is called with the
+/// names a program sees and no other argument.
+pub(super) fn rowless(lua: &Lua, function: Function) -> mlua::Result<Function> {
+    if !scoped(lua, &function)? {
+        return Ok(function);
+    }
+    let globals: Table = lua.named_registry_value(GLOBALS)?;
+    lua.create_function(move |_, _: mlua::MultiValue| function.call::<mlua::Value>(&globals))
+}
+
+/// The table a lambda without parameters is called with. A name read from it is the
+/// field of the row in `slot` if the row has one that is not nil, and otherwise the
+/// name as the program sees it, such as a function of hawk's.
+fn scope(lua: &Lua, slot: &Rc<RowSlot>) -> mlua::Result<Table> {
+    let globals: Table = lua.named_registry_value(GLOBALS)?;
+    let slot = slot.clone();
+    let index = lua.create_function(
+        move |lua, (_, key): (Table, mlua::Value)| match slot.field(lua, &key)? {
+            mlua::Value::Nil => globals.get::<mlua::Value>(key),
+            value => Ok(value),
+        },
+    )?;
+    let meta = lua.create_table()?;
+    meta.set("__index", index)?;
+    let scope = lua.create_table()?;
+    scope.set_metatable(Some(meta))?;
+    Ok(scope)
 }
 
 thread_local! {

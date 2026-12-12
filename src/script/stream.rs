@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use mlua::{Error, Function, Lua, MetaMethod, Table, UserData, UserDataMethods, Value};
 
 use super::plan::{Frame, MatchOutput, MatchRule, Node, SelectColumn, SelectExpr, Session};
-use super::row::{RowFunction, State};
+use super::row::{self, RowFunction, State};
 use crate::format::{Format, Source};
 use crate::group::{Kind, Sets};
 use crate::io::{Input, Output};
@@ -214,16 +214,7 @@ impl Stream {
                 .iter()
                 .any(|column| matches!(&column.expr, SelectExpr::Aggregate(_, _, frame) if frame.is_some() == windowed))
         };
-        for column in &columns {
-            if let SelectExpr::Aggregate(function, _, Some(frame)) = &column.expr {
-                if function.ranks() && frame.order.is_empty() {
-                    return Err(Error::runtime(format!(
-                        "select: {name} needs an order, e.g. {name}():window {{ order = {{ \"total\" }} }}",
-                        name = function.name()
-                    )));
-                }
-            }
-        }
+        ordered(&columns, "select")?;
         Ok(self.derive(match (any(false), any(true)) {
             (true, true) => {
                 return Err(Error::runtime(
@@ -350,9 +341,9 @@ impl Stream {
         Ok(self.derive(Node::Pivot {
             parent: self.node.clone(),
             keys,
-            on,
+            on: Box::new(on),
             kind,
-            of,
+            of: of.map(Box::new),
             columns: names,
         }))
     }
@@ -460,15 +451,15 @@ impl Stream {
     /// `begin(function)`. The function is called with the column names, if they are
     /// known, before the first row. What it returns is the state that the functions of
     /// later steps are passed.
-    pub fn begin(&self, function: Function) -> Self {
+    pub fn begin(&self, lua: &Lua, function: Function) -> mlua::Result<Self> {
         let state = Rc::new(RefCell::new(Value::Nil));
         let mut stream = self.derive(Node::Begin {
             parent: self.node.clone(),
-            function,
+            function: row::rowless(lua, function)?,
             state: state.clone(),
         });
         stream.state = Some(state);
-        stream
+        Ok(stream)
     }
 
     /// `join(other, on)` or `join(other, options)`; see `pair::Join`. `on` names the key
@@ -571,11 +562,68 @@ impl Stream {
         }))
     }
 
+    /// `update(function)` or `update { ... }`. The table gives columns as the named
+    /// entries of a `select` do, and every row keeps the columns it has. A column in
+    /// the table replaces one of the same name in place, and is otherwise added after
+    /// the last, e.g. `update { total = |qty * price| }`.
+    pub fn updated(&self, lua: &Lua, change: Value) -> mlua::Result<Self> {
+        let table = match change {
+            Value::Function(function) => return self.update(lua, function),
+            Value::Table(table) => table,
+            other => {
+                return Err(Error::runtime(format!(
+                    "update: expected a function or a table of columns, got {}",
+                    other.type_name()
+                )))
+            }
+        };
+        let columns = self.columns(lua, table)?;
+        for column in &columns {
+            match (&column.name, &column.expr) {
+                (None, _) => {
+                    return Err(Error::runtime(
+                        "update: every column needs a name, e.g. update { total = |qty * price| }",
+                    ))
+                }
+                (Some(name), SelectExpr::Aggregate(function, _, None)) => {
+                    return Err(Error::runtime(format!(
+                        "update: {function} for \"{name}\" needs window(); select is the step that groups rows",
+                        function = function.name()
+                    )))
+                }
+                _ => {}
+            }
+        }
+        ordered(&columns, "update")?;
+        Ok(self.derive(Node::Extend {
+            parent: self.node.clone(),
+            columns,
+        }))
+    }
+
+    /// `drop { ... }`: every column but the ones listed, by name or 1-based position.
+    pub fn drop(&self, columns: Table) -> mlua::Result<Self> {
+        let mut dropped = Vec::new();
+        for column in columns.sequence_values::<Value>() {
+            dropped.push(match reference(column?)? {
+                column @ (SelectExpr::Name(_) | SelectExpr::Position(_)) => column,
+                _ => return Err(Error::runtime("drop: expected a column name or a position from 1")),
+            });
+        }
+        if dropped.is_empty() {
+            return Err(Error::runtime("drop: no columns given"));
+        }
+        Ok(self.derive(Node::Drop {
+            parent: self.node.clone(),
+            columns: dropped,
+        }))
+    }
+
     /// `finish(function)`; see `RowFunction::end()`.
     pub fn finish(&self, lua: &Lua, function: Function) -> mlua::Result<Self> {
         Ok(self.derive(Node::Finish {
             parent: self.node.clone(),
-            function: self.function(lua, function)?.with_emit()?,
+            function: self.function(lua, row::rowless(lua, function)?)?.with_emit()?,
         }))
     }
 
@@ -645,6 +693,22 @@ impl Stream {
 /// The columns that a table given to `select` or `match` describes, in the order
 /// written. NOTE: this relies on hawk's Lua, whose tables keep that order; see
 /// `vendor/README.md`.
+/// Checks that each ranking function among the columns of the step called `step` has an
+/// order to rank by.
+fn ordered(columns: &[SelectColumn], step: &str) -> mlua::Result<()> {
+    for column in columns {
+        if let SelectExpr::Aggregate(function, _, Some(frame)) = &column.expr {
+            if function.ranks() && frame.order.is_empty() {
+                return Err(Error::runtime(format!(
+                    "{step}: {name} needs an order, e.g. {name}():window {{ order = {{ \"total\" }} }}",
+                    name = function.name()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn columns(lua: &Lua, table: Table) -> mlua::Result<Vec<SelectColumn>> {
     let mut columns = Vec::new();
     let listed = table.raw_len();
@@ -1066,8 +1130,9 @@ impl UserData for Stream {
         methods.add_method("match_all", |lua, this, condition: Value| {
             this.matched(lua, condition, true)
         });
-        methods.add_method("begin", |_, this, function: Function| Ok(this.begin(function)));
-        methods.add_method("update", |lua, this, function: Function| this.update(lua, function));
+        methods.add_method("begin", |lua, this, function: Function| this.begin(lua, function));
+        methods.add_method("update", |lua, this, change: Value| this.updated(lua, change));
+        methods.add_method("drop", |_, this, columns: Table| this.drop(columns));
         methods.add_method("finish", |lua, this, function: Function| this.finish(lua, function));
         methods.add_method("distinct", |lua, this, columns: Option<Table>| {
             this.distinct(lua, columns)

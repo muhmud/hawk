@@ -24,10 +24,10 @@ called on their own.
 ```lua
 local orders = source("orders.csv")
 
-local big = orders:where(function(r) return r.qty * r.price > 100 end)
+local big = orders:where(|r| r.qty * r.price > 100)
 
 big:write("big.csv")
-big:select { "id", who = "customer", total = function(r) return r.qty * r.price end }:write()
+big:select { "id", who = "customer", total = |r| r.qty * r.price }:write()
 ```
 
 - `where` takes a function of the row, or a string holding a Lua expression in which
@@ -36,8 +36,12 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   number of fields, and `r[0]` is the whole row.
 - `select` takes a table. A string is a column name and a number is a 1-based
   position, where `-1` is the last column and `0` is the whole row. `name = "column"` renames, and `name = function(r) ... end` computes.
-  Named columns come after listed ones, in alphabetical order. To fix the order,
-  list one-entry tables: `{ { id = 1 }, { total = f } }`.
+  Columns come out in the order written, listed and named alike:
+  `{ "id", total = |r| r.qty * 2, "customer" }` gives `id`, `total`, `customer`.
+- `|r| r.qty * 2` is a function of one expression, short for
+  `function(r) return r.qty * 2 end`. It takes any number of parameters, as in
+  `|a, b| a + b` and `|| 0`, and reads local variables around it, which a string
+  such as `where "qty > 1"` cannot. A call needs its brackets: `where(|r| r.qty > 1)`.
 - Calling a stream with a table is a `select`: `where "qty > 1" { "customer" }`.
 - A `select` with an aggregate among its columns gives one row for each group of
   rows, and its other columns are what the rows are grouped by. With no other columns
@@ -46,7 +50,7 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   ```lua
   select { "customer", spend = sum("total"), orders = count() }   -- per customer
   select { sum("qty"), count() }                                  -- one row
-  select { 1, total = sum(function(r) return r[2] * r[3] end) }   -- text, by position
+  select { 1, total = sum(|r| r[2] * r[3]) }   -- text, by position
   ```
 
   The aggregates are `sum`, `count`, `avg`, `min`, `max`, `first` and `last`. Each
@@ -120,7 +124,7 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   ```lua
   select { "customer", id = cast("id", uuid), price = cast("price", money) }
   { "customer", total = sum(cast("net", money, "EUR", 2)) }
-  where(function(r) return ip(r.addr):within("10.0.0.0/8") and decimal(r.amount) > 0.5 end)
+  where(|r| ip(r.addr):within("10.0.0.0/8") and decimal(r.amount) > 0.5)
   ```
 
   | Type | Holds | Read from and written as |
@@ -354,7 +358,7 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   input with `-i yaml`, and `-o yaml` writes it:
 
   ```sh
-  hawk -o csv '{ "kind", name = function(r) return r.metadata.name end }' manifests.yaml
+  hawk -o csv '{ "kind", name = |r| r.metadata.name }' manifests.yaml
   hawk -i csv -o yaml 'where "total > 100"' orders.csv
   ```
 
@@ -373,7 +377,7 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   means from high to low. A column may also be a position or a function of the row.
   Numbers are ordered by value and text by its bytes, a missing value comes last in
   either direction unless the column is given as `nulls_first "total"`, and a column that holds both numbers and text is an error.
-- `reduce(0, function(total, r) return total + r[2] end)` works out one value from
+- `reduce(0, |total, r| total + r[2])` works out one value from
   all the rows. The function is given the value so far and a row, and returns the new
   value, starting from the first argument. The stream is one row holding the last
   value, or the value itself as the row if it is a table.
@@ -406,7 +410,7 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   ```
 
   A string condition with nothing after it passes the row on unchanged. A function
-  after a condition is always its action, so write `match(f)(function(r) return r end)`
+  after a condition is always its action, so write `match(f)(|r| r)`
   to pass rows on under a function condition.
 - `match_all` is `match`, except that a row goes to every rule it passes, so it may be
   written more than once. Its last table still takes only the rows no rule took.
@@ -417,7 +421,7 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
 
   ```lua
   orders
-    :begin(function(columns) return { spend = {} } end)
+    :begin(|columns| { spend = {} })
     :update(function(r, s)
       s.spend[r.customer] = (s.spend[r.customer] or 0) + r.qty * r.price
       return false
@@ -504,16 +508,19 @@ Nested values are Lua tables, with arrays starting at 1:
 
 ```lua
 where "customer.country == 'UK' and items[2].qty > 1"
-where(function(r) return #r.items > 3 end)
+where(|r| #r.items > 3)
 select { "id", "customer.country", last = "items[-1].sku" }
-select { id = "id", size = function(r) return { w = r.width, h = r.height } end }
+select { id = "id", size = |r| { w = r.width, h = r.height } }
 ```
 
 - A string in `select` may be a path. Its column is named after the last key, so
   `"customer.country"` gives `country`. A key that matches the whole string wins.
 - A row that is an array is read by position: `r[1]`.
 - A computed column may return a table. One with the keys `1..n` is written as an
-  array, and any other as an object with its keys in alphabetical order.
+  array, and any other as an object with its keys in the order they were added.
+- A typed value equals a number, or text, that it can be compared with:
+  `decimal("1.50") == 1.5` is true. Where the two cannot be compared, `==` is an
+  error, so a date is compared with a date: `r.day == date("2024-03-01")`.
 - A null field of a row reads as `nil`. A null inside an array or object reads as
   `null`, which is not `nil` and counts as true in a condition, so test it with
   `r.tags[2] == null`. Arrays, empty arrays and nulls inside them are written back as

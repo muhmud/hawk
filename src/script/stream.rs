@@ -642,37 +642,21 @@ impl Stream {
     }
 }
 
-/// The columns that a table given to `select` or `match` describes: the list entries in
-/// the order written, then the named keys in alphabetical order, as Lua does not keep
-/// their order.
+/// The columns that a table given to `select` or `match` describes, in the order
+/// written. NOTE: this relies on hawk's Lua, whose tables keep that order; see
+/// `vendor/README.md`.
 fn columns(lua: &Lua, table: Table) -> mlua::Result<Vec<SelectColumn>> {
     let mut columns = Vec::new();
     let listed = table.raw_len();
-    for index in 1..=listed {
-        match table.raw_get::<Value>(index)? {
-            // A one-entry table, `{ name = value }`, is a named column with a place
-            // in the order.
-            Value::Table(entry) => {
-                for pair in entry.pairs::<Value, Value>() {
-                    let (key, value) = pair?;
-                    columns.push(named_column(lua, key, value)?);
-                }
-            }
-            value => columns.push(SelectColumn {
+    for pair in table.pairs::<Value, Value>() {
+        columns.push(match pair? {
+            (Value::Integer(index), value) if index >= 1 && index as usize <= listed => SelectColumn {
                 name: None,
                 expr: reference(value)?,
-            }),
-        }
+            },
+            (key, value) => named_column(lua, key, value)?,
+        });
     }
-    let mut named = Vec::new();
-    for pair in table.pairs::<Value, Value>() {
-        let (key, value) = pair?;
-        if !matches!(key, Value::Integer(index) if index >= 1 && index as usize <= listed) {
-            named.push(named_column(lua, key, value)?);
-        }
-    }
-    named.sort_by(|a, b| a.name.cmp(&b.name));
-    columns.extend(named);
     if columns.is_empty() {
         return Err(Error::runtime("select: no columns given"));
     }

@@ -21,3 +21,7 @@ serde-saphyr = "3.0.0"
 serde_json = "1"
 terminal_size = "0.4.4"
 unicode-width = "0.2.3"
+
+# Lua with hawk's changes; see vendor/README.md.
+[patch.crates-io]
+lua-src = { path = "vendor/lua-src" }

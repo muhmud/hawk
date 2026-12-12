@@ -97,15 +97,15 @@ fn select_renames_and_computes() {
     let program = r#"{ "id", who = "customer", first = 1, total = function(r) return (r.qty or 0) * r.price end }"#;
     assert_eq!(
         orders(program),
-        "id,first,total,who\n1,1,10,ann\n2,2,20,bob\n3,3,10,\"Smith, J\"\n4,4,0,ann\n"
+        "id,who,first,total\n1,ann,1,10\n2,bob,2,20\n3,\"Smith, J\",3,10\n4,ann,4,0\n"
     );
 }
 
 #[test]
-fn one_entry_tables_fix_the_column_order() {
+fn select_keeps_the_order_written() {
     assert_eq!(
-        orders(r#"{ { z = "id" }, { a = "customer" } }"#).lines().next(),
-        Some("z,a")
+        orders(r#"{ z = "id", "qty", a = "customer" }"#).lines().next(),
+        Some("z,qty,a")
     );
 }
 
@@ -171,10 +171,7 @@ fn headerless_input_is_addressed_by_position() {
 
 #[test]
 fn headerless_columns_can_be_named_in_select() {
-    assert_eq!(
-        headerless("{ { id = 1 }, { customer = 2 } }"),
-        "id,customer\n1,ann\n2,bob\n"
-    );
+    assert_eq!(headerless("{ id = 1, customer = 2 }"), "id,customer\n1,ann\n2,bob\n");
 }
 
 #[test]
@@ -333,16 +330,7 @@ fn where_function_reads_nested_values() {
 #[test]
 fn select_follows_paths() {
     assert_eq!(
-        nested(&[r#"{ "id", "customer.country", last = "items[-1].sku", "a.b" }"#]),
-        concat!(
-            r#"{"id":1,"country":"UK","b":null,"last":"b"}"#,
-            "\n",
-            r#"{"id":2,"country":"FR","b":null,"last":null}"#,
-            "\n",
-            r#"{"id":3,"country":null,"b":7,"last":null}"#,
-            "\n"
-        )
-    );
+        nested(&[r#"{ "id", "customer.country", last = "items[-1].sku", "a.b" }"#]), "{\"id\":1,\"country\":\"UK\",\"last\":\"b\",\"b\":null}\n{\"id\":2,\"country\":\"FR\",\"last\":null,\"b\":null}\n{\"id\":3,\"country\":null,\"last\":null,\"b\":7}\n");
 }
 
 #[test]
@@ -356,7 +344,7 @@ fn computed_column_may_return_a_table() {
                    object = function(r) return { n = #r.items, country = r.customer.country } end }";
     assert_eq!(
         nested(&[program]),
-        "{\"list\":[1,\"x\"],\"object\":{\"country\":\"UK\",\"n\":2}}\n"
+        "{\"list\":[1,\"x\"],\"object\":{\"n\":2,\"country\":\"UK\"}}\n"
     );
 }
 
@@ -805,7 +793,7 @@ fn at_describes_the_row_being_processed() {
     let a = file(&dir, "a.txt", "x\ny\n");
     let b = file(&dir, "b.txt", "z\n");
     let program = "where 'at.row > 1' { 1, n = function() return at.row end, i = function() return at.input_row end }";
-    assert_eq!(hawk(&[program, &a, &b], "").stdout, "y 2 2\nz 1 3\n");
+    assert_eq!(hawk(&[program, &a, &b], "").stdout, "y 2 2\nz 3 1\n");
     let run = hawk(&["where(function() return at.input:find('b.txt') end)", &a, &b], "");
     assert_eq!(run.stdout, "z\n");
     assert_eq!(log("where 'at.input == [[-]] and at.row == 4' { 1 }"), "cat\n");
@@ -942,7 +930,7 @@ fn other_columns_of_an_aggregating_select_are_the_groups() {
     assert_eq!(sales("{ 1, n = count(), total = sum(2) }"), "ann 2 5\nbob 1 5\n");
     assert_eq!(
         orders("{ 'customer', spend = sum(function(r) return (r.qty or 0) * r.price end), sold = count('qty') }"),
-        "customer,sold,spend\nann,1,10\nbob,1,20\n\"Smith, J\",1,10\n"
+        "customer,spend,sold\nann,10,1\nbob,20,1\n\"Smith, J\",10,1\n"
     );
     assert_eq!(
         hawk(
@@ -1023,7 +1011,7 @@ fn reduce_gives_one_row_from_a_running_value() {
     assert_eq!(sales("reduce(0, function(total, r) return total + r[2] end)"), "10\n");
     assert_eq!(
         sales("reduce({ n = 0, most = 0 }, function(t, r) t.n = t.n + 1 t.most = math.max(t.most, r[2]) return t end)"),
-        "5 3\n"
+        "3 5\n"
     );
     assert_eq!(
         hawk(&["reduce('none', function(_, r) return r[1] end)"], "").stdout,
@@ -1093,7 +1081,7 @@ fn window_over_a_whole_partition_gives_each_row_its_share() {
 fn lag_and_lead_read_other_rows() {
     assert_eq!(
         amounts("{ 'id', before = lag('amount'), after = lead('id', 2), same = lag('id'):window { by = 'customer' } }"),
-        "id,after,before,same\n1,3,,\n2,4,10,\n3,5,5,1\n4,6,20,2\n5,,5,3\n6,,,\n"
+        "id,before,after,same\n1,,3,\n2,10,4,\n3,5,5,1\n4,20,6,2\n5,5,,3\n6,,,\n"
     );
 }
 
@@ -1101,7 +1089,7 @@ fn lag_and_lead_read_other_rows() {
 fn ranks_follow_the_order_of_the_window() {
     assert_eq!(
         amounts("{ 'id', r = rank():window { order = { desc 'amount' } }, d = dense_rank():window { order = { desc 'amount' } } }"),
-        "id,d,r\n1,2,2\n2,4,4\n3,1,1\n4,4,4\n5,5,6\n6,3,3\n"
+        "id,r,d\n1,2,2\n2,4,4\n3,1,1\n4,4,4\n5,6,5\n6,3,3\n"
     );
     assert_eq!(
         amounts("{ 'id', place = row_number():window { by = 'customer', order = 'amount' } }"),
@@ -1140,11 +1128,11 @@ fn window_options_are_checked() {
 fn a_pair_gives_a_frame_on_one_side_of_the_row() {
     assert_eq!(
         amounts("{ 'id', prior = sum('amount'):window { preceding = { 2, 1 } }, before = sum('amount'):window { preceding = { unbounded, 1 } } }"),
-        "id,before,prior\n1,0,0\n2,10,10\n3,15,15\n4,35,25\n5,40,25\n6,40,5\n"
+        "id,prior,before\n1,0,0\n2,10,10\n3,15,15\n4,25,35\n5,25,40\n6,5,40\n"
     );
     assert_eq!(
         amounts("{ 'id', next2 = sum('amount'):window { following = { 1, 2 } }, left = count():window { following = { 1, unbounded } } }"),
-        "id,left,next2\n1,5,25\n2,4,25\n3,3,5\n4,2,7\n5,1,7\n6,0,0\n"
+        "id,next2,left\n1,25,5\n2,25,4\n3,5,3\n4,7,2\n5,7,1\n6,0,0\n"
     );
     assert_eq!(
         amounts("{ 'id', low = min('amount'):window { by = 'customer', preceding = { 1, 1 } } }"),
@@ -1158,10 +1146,7 @@ fn ntile_percent_rank_and_cume_dist_place_a_row_in_its_window() {
         "{ 'id', tile = ntile(4):window { order = 'amount' }, pr = percent_rank():window { order = 'amount' },
         cd = cume_dist():window { order = 'amount' } }";
     assert_eq!(
-        amounts(program),
-        "id,cd,pr,tile\n1,0.6666666666666666,0.6,2\n2,0.3333333333333333,0,1\n3,0.8333333333333334,0.8,3\n\
-         4,0.3333333333333333,0,1\n5,1,1,4\n6,0.5,0.4,2\n"
-    );
+        amounts(program), "id,tile,pr,cd\n1,2,0.6,0.6666666666666666\n2,1,0,0.3333333333333333\n3,3,0.8,0.8333333333333334\n4,1,0,0.3333333333333333\n5,4,1,1\n6,2,0.4,0.5\n");
     assert_eq!(
         amounts("where 'id < 3' { 'id', tile = ntile(5) }"),
         "id,tile\n1,1\n2,2\n"
@@ -1180,7 +1165,7 @@ fn nth_value_reads_a_row_of_the_frame() {
 fn an_aggregate_with_where_takes_in_only_some_rows() {
     assert_eq!(
         amounts("{ 'customer', n = count(), big = count():where 'amount > 5', top = max('amount'):where(function(r) return r.id < 3 end) }"),
-        "customer,big,n,top\nann,2,3,10\nbob,0,2,5\ncat,1,1,\n"
+        "customer,n,big,top\nann,3,2,10\nbob,2,0,5\ncat,1,1,\n"
     );
     assert_eq!(
         amounts("{ 'id', big = sum('amount'):where('amount > 5'):window() }"),
@@ -1196,7 +1181,7 @@ fn exclude_leaves_rows_near_the_current_one_out_of_the_frame() {
         ties = count():window { order = 'amount', preceding = unbounded, following = unbounded, exclude = 'ties' } }";
     assert_eq!(
         amounts(program),
-        "id,group,others,ties\n1,5,37,6\n2,4,42,5\n3,5,27,6\n4,4,42,5\n5,5,47,6\n6,5,40,6\n"
+        "id,others,group,ties\n1,37,5,6\n2,42,4,5\n3,27,5,6\n4,42,4,5\n5,47,5,6\n6,40,5,6\n"
     );
 }
 
@@ -1208,7 +1193,7 @@ fn a_range_frame_measures_the_order_column() {
         above = count():window { order = { desc 'amount' }, unit = 'range', preceding = 5 } }";
     assert_eq!(
         amounts(program),
-        "id,above,near,upto\n1,1,2,27\n2,4,3,10\n3,1,1,47\n4,4,3,10\n5,1,1,47\n6,2,4,17\n"
+        "id,near,upto,above\n1,2,27,1\n2,3,10,4\n3,1,47,1\n4,3,10,4\n5,1,47,1\n6,4,17,2\n"
     );
 }
 
@@ -1226,7 +1211,7 @@ fn ignore_nulls_passes_over_rows_without_a_value() {
         last = last_value('amount'), first = first_value('id'):window { by = 'customer' } }";
     assert_eq!(
         amounts(program),
-        "id,first,kept,last,prev\n1,1,10,10,\n2,2,5,5,10\n3,1,20,20,5\n4,2,5,5,20\n5,1,5,,5\n6,6,7,7,5\n"
+        "id,prev,kept,last,first\n1,,10,10,1\n2,10,5,5,2\n3,5,20,20,1\n4,20,5,5,2\n5,5,5,,1\n6,5,7,7,6\n"
     );
 }
 
@@ -1288,10 +1273,7 @@ fn payments(program: &str) -> String {
 #[test]
 fn cast_converts_a_column_and_it_is_written_in_one_form() {
     assert_eq!(
-        payments("{ id = cast('id', uuid), addr = cast(5, ip) }"),
-        "addr,id\n10.1.2.3,0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b\n192.168.0.9,0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c\n\
-         10.9.9.9,0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d\n"
-    );
+        payments("{ id = cast('id', uuid), addr = cast(5, ip) }"), "id,addr\n0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b,10.1.2.3\n0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c,192.168.0.9\n0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d,10.9.9.9\n");
     assert_eq!(
         payments("head(1) { net = cast('amount', money, 'usd', 2), none = cast('missing', decimal) }"),
         "net,none\n0.10 USD,\n"
@@ -1309,7 +1291,7 @@ fn decimals_and_money_aggregate_exactly() {
             "{ 'customer', a = sum(cast('amount', decimal)), p = sum(cast('price', money)),
             mean = avg(cast('price', money)), top = max(cast('price', money)) }"
         ),
-        "customer,a,mean,p,top\nann,0.8,2.25 EUR,4.50 EUR,3.00 EUR\nbob,0.2,2.25 EUR,2.25 EUR,2.25 EUR\n"
+        "customer,a,p,mean,top\nann,0.8,4.50 EUR,2.25 EUR,3.00 EUR\nbob,0.2,2.25 EUR,2.25 EUR,2.25 EUR\n"
     );
     assert_eq!(
         payments("select { price = cast('price', money) }:sort { desc 'price' }"),
@@ -1329,7 +1311,7 @@ fn scalars_take_arithmetic_and_comparison_in_functions() {
             :select { 'customer', gross = function(r) return r.price * 1.2 end,
                 currency = function(r) return r.price.currency end, more = function(r) return r.amount + 1 end }"
         ),
-        "customer,currency,gross,more\nann,EUR,1.800 EUR,1.1\nbob,EUR,2.700 EUR,1.2\nann,EUR,3.600 EUR,1.7\n"
+        "customer,gross,currency,more\nann,1.800 EUR,EUR,1.1\nbob,2.700 EUR,EUR,1.2\nann,3.600 EUR,EUR,1.7\n"
     );
     assert_eq!(
         payments(
@@ -1370,7 +1352,7 @@ fn format_writes_a_value_in_a_chosen_form() {
             plain = function(r) return format(money(r.amount, 'EUR', 2), '%c %a') end,
             amount = function(r) return format(r.amount, 3) end, id = function(r) return format(uuid(r.id), 'plain') end,
             raw = function(r) return format(bytes(r.customer), 'base64') end, none = function(r) return format(r.missing, 2) end }"),
-        "amount,id,none,plain,price,raw\n0.100,0188a1b2c3d47e5f8a9b0c1d2e3f4a5b,,EUR 0.10,EUR 1500.00,YW5u\n"
+        "price,plain,amount,id,raw,none\nEUR 1500.00,EUR 0.10,0.100,0188a1b2c3d47e5f8a9b0c1d2e3f4a5b,YW5u,\n"
     );
     let error = failure(
         &["-i", "csv", "{ a = function(r) return format(r.customer, 2) end }"],
@@ -1408,7 +1390,7 @@ fn json_writes_scalars_as_strings_and_big_integers_as_numbers() {
     );
     assert_eq!(
         run.stdout,
-        "{\"amount\":\"0.1\",\"b\":\"6869\",\"id\":\"0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b\",\"n\":18446744073709551614,\"price\":\"1.50 EUR\"}\n",
+        "{\"id\":\"0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b\",\"amount\":\"0.1\",\"price\":\"1.50 EUR\",\"n\":18446744073709551614,\"b\":\"6869\"}\n",
         "{}",
         run.stderr
     );
@@ -1467,10 +1449,7 @@ fn dates_and_times_take_arithmetic_parts_and_formats() {
         year = function(r) return r.ts.year end, day = function(r) return date(r.ts) end,
         text = function(r) return format(r.ts, '%d/%m/%Y %H:%M') end, late = function(r) return time(r.ts) > time('12:01') end }";
     assert_eq!(
-        events(program),
-        "day,late,later,since,text,year\n2024-03-01,false,2024-03-01T13:30:10Z,12h 10s,01/03/2024 12:00,2024\n\
-         2024-03-01,true,2024-03-01T13:31:20Z,12h 1m 20s,01/03/2024 12:01,2024\n"
-    );
+        events(program), "later,since,year,day,text,late\n2024-03-01T13:30:10Z,12h 10s,2024,2024-03-01,01/03/2024 12:00,false\n2024-03-01T13:31:20Z,12h 1m 20s,2024,2024-03-01,01/03/2024 12:01,true\n");
     assert_eq!(
         hawk(
             &["{ at = cast(1, timestamp, '%d/%b/%Y:%H:%M:%S') }"],
@@ -1490,7 +1469,7 @@ fn an_enum_orders_by_its_list() {
     assert_eq!(events(program), "ms,level\n30,high\n50,high\n20,medium\n");
     let program = "level = enum { 'low', 'medium', 'high' }
         return select { top = max(cast('level', level)), least = min(cast('level', level)) }";
-    assert_eq!(events(program), "least,top\nlow,high\n");
+    assert_eq!(events(program), "top,least\nhigh,low\n");
     let error = failure(&["-i", "csv", "{ l = cast('level', enum { 'low', 'high' }) }"], EVENTS);
     assert!(error.contains(r#""medium" is not one of low, high"#), "{error}");
     let error = failure(&["-i", "csv", "{ l = cast('level', enum { 'low', 'low' }) }"], EVENTS);
@@ -1514,11 +1493,7 @@ fn moments(program: &str) -> String {
 fn a_zone_reads_the_clock_somewhere() {
     assert_eq!(
         moments("{ at = cast('ts', timestamp, 'Europe/London'), wall = function(r) return datetime(timestamp(r.ts), 'America/New_York') end,
-            day = function(r) return date(timestamp(r.ts), 'Europe/London') end, text = function(r) return format(timestamp(r.ts), '%H:%M %Z', 'Asia/Tokyo') end }"),
-        "at,day,text,wall\n2024-07-01T12:00:00Z,2024-07-01,21:00 JST,2024-07-01T08:00:00\n\
-         2024-06-30T23:30:00Z,2024-07-01,08:30 JST,2024-06-30T19:30:00\n\
-         2024-07-01T08:00:00Z,2024-07-01,18:00 JST,2024-07-01T05:00:00\n"
-    );
+            day = function(r) return date(timestamp(r.ts), 'Europe/London') end, text = function(r) return format(timestamp(r.ts), '%H:%M %Z', 'Asia/Tokyo') end }"), "at,wall,day,text\n2024-07-01T12:00:00Z,2024-07-01T08:00:00,2024-07-01,21:00 JST\n2024-06-30T23:30:00Z,2024-06-30T19:30:00,2024-07-01,08:30 JST\n2024-07-01T08:00:00Z,2024-07-01T05:00:00,2024-07-01,18:00 JST\n");
     assert_eq!(
         moments("where 'at.row < 3' { day = function(r) return bucket(datetime(timestamp(r.ts), 'Europe/London'), days(1)) end, n = count() }"),
         "day,n\n2024-07-01T00:00:00,2\n"
@@ -1540,7 +1515,7 @@ fn money_rounds_by_the_mode_it_is_given() {
             "{ even = cast('amount', money, 'EUR', 0, 'half_even'), up = cast('amount', money, 'EUR', 0),
             cut = cast('amount', money, 'EUR', 2, 'down') }"
         ),
-        "cut,even,up\n2.50 EUR,2 EUR,3 EUR\n3.50 EUR,4 EUR,4 EUR\n0.12 EUR,0 EUR,0 EUR\n"
+        "even,up,cut\n2 EUR,3 EUR,2.50 EUR\n4 EUR,4 EUR,3.50 EUR\n0 EUR,0 EUR,0.12 EUR\n"
     );
     let error = failure(
         &["-i", "csv", "{ a = cast('amount', money, 'EUR', 2, 'nearest') }"],
@@ -1553,7 +1528,7 @@ fn money_rounds_by_the_mode_it_is_given() {
 fn lag_and_lead_take_a_default_and_nth_value_counts_from_the_end() {
     assert_eq!(
         amounts("{ 'id', before = lag('amount', 1, 0), after = lead('id', 2, 'none'), last2 = nth_value('id', -2):window { following = unbounded } }"),
-        "id,after,before,last2\n1,3,0,5\n2,4,10,5\n3,5,5,5\n4,6,20,5\n5,none,5,5\n6,none,,5\n"
+        "id,before,after,last2\n1,0,3,5\n2,10,4,5\n3,5,5,5\n4,20,6,5\n5,5,none,5\n6,,none,5\n"
     );
 }
 
@@ -1562,7 +1537,7 @@ fn a_range_frame_takes_fractions_and_exact_numbers() {
     assert_eq!(
         payments("{ near = count():window { order = 'amount', unit = 'range', preceding = 0.15 },
             exact = count():window { order = cast('amount', decimal), unit = 'range', preceding = 0.5, following = 0.5 } }"),
-        "exact,near\n2,1\n3,2\n2,1\n"
+        "near,exact\n1,2\n2,3\n1,2\n"
     );
     assert_eq!(
         events("{ 'ms', recent = count():window { order = cast('ts', timestamp), unit = 'range', preceding = seconds(30.5) } }"),
@@ -1688,14 +1663,9 @@ fn more_aggregates_describe_a_group() {
     assert_eq!(
         amounts("{ 'customer', kinds = count_distinct('amount'), mid = median('amount'), p90 = percentile('amount', 0.9),
             all = collect('id'), ids = string_agg('id', '+'), big = any(function(r) return r.amount and r.amount > 9 end),
-            every = all(function(r) return r.id > 1 end) }"),
-        "customer,all,big,every,ids,kinds,mid,p90\nann,\"[1,3,5]\",true,false,1+3+5,2,15,19\nbob,\"[2,4]\",false,true,2+4,1,5,5\n\
-         cat,[6],false,true,6,1,7,7\n"
-    );
+            every = all(function(r) return r.id > 1 end) }"), "customer,kinds,mid,p90,all,ids,big,every\nann,2,15,19,\"[1,3,5]\",1+3+5,true,false\nbob,1,5,5,\"[2,4]\",2+4,false,true\ncat,1,7,7,[6],6,false,true\n");
     assert_eq!(
-        amounts("{ sd = stddev('amount'), var = variance('amount'), one = stddev(function(r) return r.id == 1 and 1 or nil end) }"),
-        "one,sd,var\n,6.268971207462991,39.3\n"
-    );
+        amounts("{ sd = stddev('amount'), var = variance('amount'), one = stddev(function(r) return r.id == 1 and 1 or nil end) }"), "sd,var,one\n6.268971207462991,39.3,\n");
     let error = failure(&["-i", "csv", "{ percentile('amount', 90) }"], AMOUNTS);
     assert!(error.contains("the fraction is from 0 to 1"), "{error}");
     let error = failure(&["-i", "csv", "{ median('customer') }"], AMOUNTS);
@@ -1769,7 +1739,7 @@ fn text_is_matched_with_regular_expressions() {
             whole = function(r) return capture(r.customer, 'n+') end, none = function(r) return capture(r.customer, 'z') end,
             swap = function(r) return replace('ann lee', '(\\\\w+) (\\\\w+)', '$2 $1') end,
             parts = function(r) return #split('a, b,c', ',\\\\s*') end, missing = function(r) return matches(r.nothing, 'a') end }"),
-        "both,first,missing,none,parts,swap,whole\n2024/03,2024,false,,3,lee ann,nn\n"
+        "first,both,whole,none,swap,parts,missing\n2024,2024/03,nn,,lee ann,3,false\n"
     );
     let error = failure(&["-i", "csv", "where 'matches(customer, \"(\")'"], AMOUNTS);
     assert!(error.contains(r#""(" is not a pattern"#), "{error}");
@@ -2240,7 +2210,7 @@ fn arrays_and_nulls_survive_a_trip_through_lua() {
                    d = function(r) return r.m.d == null end, n = function(r) return r.n == nil end }";
     let run = hawk(&["-o", "json", program], row);
     assert_eq!(
-        run.stdout, "{\"b\":[1,null,3],\"d\":true,\"e\":[],\"n\":true}\n",
+        run.stdout, "{\"b\":[1,null,3],\"e\":[],\"d\":true,\"n\":true}\n",
         "{}",
         run.stderr
     );
@@ -2286,4 +2256,65 @@ fn an_output_that_is_an_input_is_replaced_at_the_end() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(left.len(), 2, "{left:?}");
+}
+
+#[test]
+fn tables_keep_the_order_written() {
+    let run = hawk(
+        &["-i", "csv", "{ 'id', total = |r| r.qty * 2, 'customer', z = 'qty', 3 }"],
+        "id,customer,qty\n1,ann,2\n",
+    );
+    assert_eq!(run.stdout, "id,total,customer,z,qty\n1,4,ann,2,2\n", "{}", run.stderr);
+    let program = "select { v = |r| { zeta = 1, alpha = { q = 1, b = 2 }, mid = r.a } }";
+    let run = hawk(&["-o", "json", program], "{\"a\":1}\n");
+    assert_eq!(
+        run.stdout, "{\"v\":{\"zeta\":1,\"alpha\":{\"q\":1,\"b\":2},\"mid\":1}}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(
+        &[
+            "-o",
+            "json",
+            "update(function(r) r.zz = 1; r.aa = 2; r.m = nil; r.m = 3 end)",
+        ],
+        "{\"m\":1,\"k\":2}\n",
+    );
+    assert_eq!(run.stdout, "{\"m\":3,\"k\":2,\"zz\":1,\"aa\":2}\n", "{}", run.stderr);
+}
+
+#[test]
+fn a_lambda_is_a_function_of_one_expression() {
+    let run = hawk(
+        &["-i", "csv", "-o", "csv", "local min = 1; return where(|r| r.qty > min) { 'id', pair = |r| (|a, b| a .. '-' .. b)(r.id, r.qty), k = || 7 }"],
+        "id,qty\n1,1\n2,5\n",
+    );
+    assert_eq!(run.stdout, "id,pair,k\n2,2-5,7\n", "{}", run.stderr);
+    let error = failure(&["-i", "csv", "where(|r r.qty)"], "id,qty\n1,1\n");
+    assert!(error.contains("'|' expected"), "{error}");
+}
+
+#[test]
+fn a_typed_value_equals_a_number_or_text_of_its_kind() {
+    let program = "select { a = |r| decimal(r.a) == 1.5, b = |r| decimal('2') == 2, c = |r| 2 == decimal('2'), \
+                   d = |r| decimal(r.a) ~= 1.5, e = |r| int128('7') == 7.0, f = |r| decimal('1') == money('1', 'USD') }";
+    let run = hawk(&["-o", "json", program], "{\"a\":\"1.50\"}\n");
+    assert_eq!(
+        run.stdout, "{\"a\":true,\"b\":true,\"c\":true,\"d\":false,\"e\":true,\"f\":false}\n",
+        "{}",
+        run.stderr
+    );
+    let error = failure(
+        &["-o", "json", "where(|r| date(r.day) == '2024-03-01')"],
+        "{\"day\":\"2024-03-01\"}\n",
+    );
+    assert!(
+        error.contains("cannot compare \"2024-03-01\" (date) and \"2024-03-01\" (string) with =="),
+        "{error}"
+    );
+    let run = hawk(
+        &["-o", "json", "where(|r| date(r.day) == date('2024-03-01'))"],
+        "{\"day\":\"2024-03-01\"}\n",
+    );
+    assert_eq!(run.stdout, "{\"day\":\"2024-03-01\"}\n", "{}", run.stderr);
 }

@@ -349,8 +349,8 @@ fn convert(
 }
 
 /// Puts the fields of every object in `updated` in the order they have in `original`,
-/// the value it was made from. Fields that `original` lacks follow in alphabetical
-/// order, which is how `from_table()` leaves them.
+/// the value it was made from. Fields that `original` lacks follow in the order they
+/// were added.
 fn arrange(updated: &mut Value<'static>, original: &Value<'_>) {
     match (updated, original) {
         (Value::Object(fields), Value::Object(known)) => {
@@ -443,7 +443,7 @@ pub(super) fn from_lua(value: mlua::Value, depth: usize) -> Result<Value<'static
 /// A table made from an array, or by `array()`, is an array as long as its keys are
 /// positive integers, and a place with no entry is null. So is any other table whose
 /// keys are exactly `1..n`. Any other table, including an empty one, is an object with
-/// its keys in alphabetical order, as Lua does not keep their order.
+/// its keys in the order they were added; see `vendor/README.md`.
 fn from_table(table: Table, depth: usize) -> Result<Value<'static>> {
     let marked = table
         .metatable()
@@ -472,10 +472,7 @@ fn from_table(table: Table, depth: usize) -> Result<Value<'static>> {
             }
             Ok(Value::Array(Cow::Owned(items)))
         }
-        _ => {
-            fields.sort_by(|a, b| a.0.cmp(&b.0));
-            Ok(Value::Object(Cow::Owned(fields)))
-        }
+        _ => Ok(Value::Object(Cow::Owned(fields))),
     }
 }
 

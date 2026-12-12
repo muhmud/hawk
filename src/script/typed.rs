@@ -75,8 +75,22 @@ impl UserData for Typed {
             )
         });
         methods.add_meta_function(MetaMethod::Eq, |_, (a, b): (mlua::Value, mlua::Value)| {
-            let order = scalar::compare(&operand(a)?, &operand(b)?);
-            Ok(matches!(order, Ok(Some(std::cmp::Ordering::Equal))))
+            let (a, b) = (operand(a)?, operand(b)?);
+            let typed = matches!(a, Value::Scalar(_)) && matches!(b, Value::Scalar(_));
+            match scalar::compare(&a, &b) {
+                Ok(Some(order)) => Ok(order.is_eq()),
+                // Two typed values that have no order are simply not equal. A number
+                // or a string that cannot be compared is an error, as it would
+                // otherwise never match, e.g. `r.day == "2024-03-01"`.
+                _ if typed => Ok(false),
+                _ => Err(Error::runtime(format!(
+                    "cannot compare \"{}\" ({}) and \"{}\" ({}) with ==; convert one to the type of the other",
+                    a.text(),
+                    a.kind(),
+                    b.text(),
+                    b.kind()
+                ))),
+            }
         });
         for (meta, holds) in [
             (

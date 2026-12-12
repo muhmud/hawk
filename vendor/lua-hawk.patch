@@ -1,0 +1,383 @@
+diff -ru a/lobject.h b/lobject.h
+--- a/lobject.h	2026-12-12 20:29:19.804519267 +0300
++++ b/lobject.h	2026-12-12 20:30:36.889184038 +0300
+@@ -702,6 +702,8 @@
+     lu_byte key_tt;  /* key type */
+     int next;  /* for chaining */
+     Value key_val;  /* key value */
++    int oprev;  /* hawk: previous node in insertion order (index + 1; 0 = none) */
++    int onext;  /* hawk: next node in insertion order (index + 1; 0 = none) */
+   } u;
+   TValue i_val;  /* direct access to node's value as a proper 'TValue' */
+ } Node;
+@@ -744,6 +746,8 @@
+   Node *lastfree;  /* any free position is before this position */
+   struct Table *metatable;
+   GCObject *gclist;
++  int ofirst;  /* hawk: first node in insertion order (index + 1; 0 = none) */
++  int olast;  /* hawk: last node in insertion order */
+ } Table;
+ 
+ 
+diff -ru a/lparser.c b/lparser.c
+--- a/lparser.c	2026-12-12 20:29:19.804680975 +0300
++++ b/lparser.c	2026-12-12 20:41:49.753234427 +0300
+@@ -841,14 +841,25 @@
+   int nh;  /* total number of 'record' elements */
+   int na;  /* number of array elements already stored */
+   int tostore;  /* number of array elements pending to be stored */
++  int mixed;  /* hawk: true once a 'record' element has been read */
++  int nkeyed;  /* hawk: number of list items stored by key; see keyedlistfield */
+ } ConsControl;
+ 
+ 
+ static void recfield (LexState *ls, ConsControl *cc) {
+   /* recfield -> (NAME | '['exp']') = exp */
+   FuncState *fs = ls->fs;
+-  int reg = ls->fs->freereg;
++  int reg;
+   expdesc tab, key, val;
++  if (!cc->mixed) {  /* hawk: first record element? */
++    if (cc->tostore > 0) {  /* store the list items read so far */
++      luaK_setlist(fs, cc->t->u.info, cc->na, cc->tostore);
++      cc->na += cc->tostore;
++      cc->tostore = 0;
++    }
++    cc->mixed = 1;
++  }
++  reg = ls->fs->freereg;
+   if (ls->t.token == TK_NAME)
+     codename(ls, &key);
+   else  /* ls->t.token == '[' */
+@@ -864,8 +875,32 @@
+ }
+ 
+ 
++/*
++** hawk: stores the pending list item as 't[i] = v'. A list item that
++** follows a record element is stored this way, so that it goes to the
++** hash part, which keeps insertion order, and a traversal gives the
++** fields of '{ "id", total = f, "name" }' in the order written.
++*/
++static void keyedlistfield (FuncState *fs, ConsControl *cc) {
++  expdesc tab = *cc->t;
++  expdesc key;
++  init_exp(&key, VKINT, 0);
++  key.u.ival = cc->na + cc->nkeyed + 1;
++  luaK_exp2nextreg(fs, &cc->v);
++  luaK_indexed(fs, &tab, &key);
++  luaK_storevar(fs, &tab, &cc->v);
++  fs->freereg = cc->t->u.info + 1;  /* free registers */
++  cc->v.k = VVOID;
++  cc->nkeyed++;
++}
++
++
+ static void closelistfield (FuncState *fs, ConsControl *cc) {
+   if (cc->v.k == VVOID) return;  /* there is no list item */
++  if (cc->mixed) {  /* hawk */
++    keyedlistfield(fs, cc);
++    return;
++  }
+   luaK_exp2nextreg(fs, &cc->v);
+   cc->v.k = VVOID;
+   if (cc->tostore == LFIELDS_PER_FLUSH) {
+@@ -877,6 +912,16 @@
+ 
+ 
+ static void lastlistfield (FuncState *fs, ConsControl *cc) {
++  if (cc->mixed) {  /* hawk */
++    if (cc->v.k == VVOID) return;
++    if (hasmultret(cc->v.k)) {
++      luaK_setmultret(fs, &cc->v);
++      luaK_setlist(fs, cc->t->u.info, cc->na + cc->nkeyed, LUA_MULTRET);
++    }
++    else
++      keyedlistfield(fs, cc);
++    return;
++  }
+   if (cc->tostore == 0) return;
+   if (hasmultret(cc->v.k)) {
+     luaK_setmultret(fs, &cc->v);
+@@ -895,7 +940,8 @@
+ static void listfield (LexState *ls, ConsControl *cc) {
+   /* listfield -> exp */
+   expr(ls, &cc->v);
+-  cc->tostore++;
++  if (!cc->mixed)  /* hawk: otherwise stored by keyedlistfield */
++    cc->tostore++;
+ }
+ 
+ 
+@@ -930,6 +976,7 @@
+   ConsControl cc;
+   luaK_code(fs, 0);  /* space for extra arg. */
+   cc.na = cc.nh = cc.tostore = 0;
++  cc.mixed = cc.nkeyed = 0;
+   cc.t = t;
+   init_exp(t, VNONRELOC, fs->freereg);  /* table will be at stack top */
+   luaK_reserveregs(fs, 1);
+@@ -940,12 +987,12 @@
+     if (ls->t.token == '}') break;
+     closelistfield(fs, &cc);
+     field(ls, &cc);
+-    checklimit(fs, cc.tostore + cc.na + cc.nh, INT_MAX/2,
++    checklimit(fs, cc.tostore + cc.na + cc.nh + cc.nkeyed, INT_MAX/2,
+                "items in a constructor");
+   } while (testnext(ls, ',') || testnext(ls, ';'));
+   check_match(ls, '}', '{', line);
+   lastlistfield(fs, &cc);
+-  luaK_settablesize(fs, pc, t->u.info, cc.na, cc.nh);
++  luaK_settablesize(fs, pc, t->u.info, cc.na, cc.nh + cc.nkeyed);
+ }
+ 
+ /* }====================================================================== */
+@@ -1010,6 +1057,38 @@
+ }
+ 
+ 
++/*
++** hawk: lambda -> '|' [NAME {',' NAME}] '|' expr
++** A function that returns the value of one expression, so that
++** '|r| r.qty * 2' is 'function (r) return r.qty * 2 end'.
++*/
++static void lambda (LexState *ls, expdesc *e, int line) {
++  FuncState new_fs;
++  BlockCnt bl;
++  expdesc result;
++  int nparams = 0;
++  new_fs.f = addprototype(ls);
++  new_fs.f->linedefined = line;
++  open_func(ls, &new_fs, &bl);
++  checknext(ls, '|');
++  if (ls->t.token != '|') {
++    do {
++      new_localvar(ls, str_checkname(ls));
++      nparams++;
++    } while (testnext(ls, ','));
++  }
++  adjustlocalvars(ls, nparams);
++  new_fs.f->numparams = cast_byte(new_fs.nactvar);
++  luaK_reserveregs(&new_fs, new_fs.nactvar);
++  checknext(ls, '|');
++  expr(ls, &result);
++  luaK_ret(&new_fs, luaK_exp2anyreg(&new_fs, &result), 1);
++  new_fs.f->lastlinedefined = ls->linenumber;
++  codeclosure(ls, e);
++  close_func(ls);
++}
++
++
+ static int explist (LexState *ls, expdesc *v) {
+   /* explist -> expr { ',' expr } */
+   int n = 1;  /* at least one expression */
+@@ -1184,6 +1263,10 @@
+       body(ls, v, 0, ls->linenumber);
+       return;
+     }
++    case '|': {  /* hawk */
++      lambda(ls, v, ls->linenumber);
++      return;
++    }
+     default: {
+       suffixedexp(ls, v);
+       return;
+diff -ru a/ltable.c b/ltable.c
+--- a/ltable.c	2026-12-12 20:29:19.804923795 +0300
++++ b/ltable.c	2026-12-12 20:30:36.889462395 +0300
+@@ -92,7 +92,7 @@
+ 
+ static const Node dummynode_ = {
+   {{NULL}, LUA_VEMPTY,  /* value's value and type */
+-   LUA_VNIL, 0, {NULL}}  /* key type, next, and key value */
++   LUA_VNIL, 0, {NULL}, 0, 0}  /* key type, next, key value, order links */
+ };
+ 
+ 
+@@ -346,19 +346,29 @@
+ }
+ 
+ 
++/*
++** hawk: the hash part is traversed in the order its keys were inserted,
++** by following the 'onext' links from 't->ofirst'.
++*/
+ int luaH_next (lua_State *L, Table *t, StkId key) {
+   unsigned int asize = luaH_realasize(t);
+   unsigned int i = findindex(L, t, s2v(key), asize);  /* find original key */
+-  for (; i < asize; i++) {  /* try first array part */
+-    if (!isempty(&t->array[i])) {  /* a non-empty entry? */
+-      setivalue(s2v(key), i + 1);
+-      setobj2s(L, key + 1, &t->array[i]);
+-      return 1;
++  int o;
++  if (i <= asize) {  /* start of traversal, or key in array part? */
++    for (; i < asize; i++) {  /* try first array part */
++      if (!isempty(&t->array[i])) {  /* a non-empty entry? */
++        setivalue(s2v(key), i + 1);
++        setobj2s(L, key + 1, &t->array[i]);
++        return 1;
++      }
+     }
++    o = t->ofirst;
+   }
+-  for (i -= asize; cast_int(i) < sizenode(t); i++) {  /* hash part */
+-    if (!isempty(gval(gnode(t, i)))) {  /* a non-empty entry? */
+-      Node *n = gnode(t, i);
++  else
++    o = gnode(t, i - asize - 1)->u.onext;
++  for (; o != 0; o = gnode(t, o - 1)->u.onext) {  /* hash part */
++    Node *n = gnode(t, o - 1);
++    if (!isempty(gval(n))) {  /* a non-empty entry? */
+       getnodekey(L, s2v(key), n);
+       setobj2s(L, key + 1, gval(n));
+       return 1;
+@@ -368,6 +378,37 @@
+ }
+ 
+ 
++/* hawk: takes node 'n' out of the insertion-order list of 't' */
++static void orderunlink (Table *t, Node *n) {
++  if (n->u.oprev != 0) gnode(t, n->u.oprev - 1)->u.onext = n->u.onext;
++  else t->ofirst = n->u.onext;
++  if (n->u.onext != 0) gnode(t, n->u.onext - 1)->u.oprev = n->u.oprev;
++  else t->olast = n->u.oprev;
++  n->u.oprev = n->u.onext = 0;
++}
++
++
++/* hawk: puts node 'n' at the end of the insertion-order list of 't' */
++static void orderappend (Table *t, Node *n) {
++  int self = cast_int(n - gnode(t, 0)) + 1;
++  n->u.oprev = t->olast;
++  n->u.onext = 0;
++  if (t->olast != 0) gnode(t, t->olast - 1)->u.onext = self;
++  else t->ofirst = self;
++  t->olast = self;
++}
++
++
++/* hawk: makes the neighbours of 'n' point at it, after it moved */
++static void orderrelink (Table *t, Node *n) {
++  int self = cast_int(n - gnode(t, 0)) + 1;
++  if (n->u.oprev != 0) gnode(t, n->u.oprev - 1)->u.onext = self;
++  else t->ofirst = self;
++  if (n->u.onext != 0) gnode(t, n->u.onext - 1)->u.oprev = self;
++  else t->olast = self;
++}
++
++
+ static void freehash (lua_State *L, Table *t) {
+   if (!isdummy(t))
+     luaM_freearray(L, t->node, cast_sizet(sizenode(t)));
+@@ -478,6 +519,7 @@
+ ** overflow.
+ */
+ static void setnodevector (lua_State *L, Table *t, unsigned int size) {
++  t->ofirst = t->olast = 0;
+   if (size == 0) {  /* no elements to hash part? */
+     t->node = cast(Node *, dummynode);  /* use common 'dummynode' */
+     t->lsizenode = 0;
+@@ -493,6 +535,7 @@
+     for (i = 0; i < cast_int(size); i++) {
+       Node *n = gnode(t, i);
+       gnext(n) = 0;
++      n->u.oprev = n->u.onext = 0;
+       setnilkey(n);
+       setempty(gval(n));
+     }
+@@ -506,10 +549,9 @@
+ ** (Re)insert all elements from the hash part of 'ot' into table 't'.
+ */
+ static void reinsert (lua_State *L, Table *ot, Table *t) {
+-  int j;
+-  int size = sizenode(ot);
+-  for (j = 0; j < size; j++) {
+-    Node *old = gnode(ot, j);
++  int o;
++  for (o = ot->ofirst; o != 0; o = gnode(ot, o - 1)->u.onext) {
++    Node *old = gnode(ot, o - 1);  /* hawk: in insertion order */
+     if (!isempty(gval(old))) {
+       /* doesn't need barrier/invalidate cache, as entry was
+          already present in the table */
+@@ -528,6 +570,12 @@
+   lu_byte lsizenode = t1->lsizenode;
+   Node *node = t1->node;
+   Node *lastfree = t1->lastfree;
++  int ofirst = t1->ofirst;
++  int olast = t1->olast;
++  t1->ofirst = t2->ofirst;
++  t1->olast = t2->olast;
++  t2->ofirst = ofirst;
++  t2->olast = olast;
+   t1->lsizenode = t2->lsizenode;
+   t1->node = t2->node;
+   t1->lastfree = t2->lastfree;
+@@ -702,6 +750,9 @@
+         gnext(f) += cast_int(mp - f);  /* correct 'next' */
+         gnext(mp) = 0;  /* now 'mp' is free */
+       }
++      orderrelink(t, f);  /* hawk: the moved node keeps its place */
++      mp->u.oprev = mp->u.onext = 0;
++      setnilkey(mp);
+       setempty(gval(mp));
+     }
+     else {  /* colliding node is in its own main position */
+@@ -713,7 +764,10 @@
+       mp = f;
+     }
+   }
++  if (!keyisnil(mp))  /* hawk: reusing the node of a removed key? */
++    orderunlink(t, mp);
+   setnodekey(L, mp, key);
++  orderappend(t, mp);
+   luaC_barrierback(L, obj2gco(t), key);
+   lua_assert(isempty(gval(mp)));
+   setobj2t(L, gval(mp), value);
+diff -ru a/lvm.c b/lvm.c
+--- a/lvm.c	2026-12-12 20:29:19.805225721 +0300
++++ b/lvm.c	2026-12-12 20:30:55.569529982 +0300
+@@ -577,6 +577,18 @@
+ int luaV_equalobj (lua_State *L, const TValue *t1, const TValue *t2) {
+   const TValue *tm;
+   if (ttypetag(t1) != ttypetag(t2)) {  /* not the same variant? */
++    if (L != NULL && ttype(t1) != ttype(t2)) {
++      /* hawk: a full userdata is asked, through '__eq', whether it equals
++         a number or a string */
++      const TValue *u = ttisfulluserdata(t1) ? t1 : t2;
++      const TValue *o = ttisfulluserdata(t1) ? t2 : t1;
++      if (ttisfulluserdata(u) && (ttisnumber(o) || ttisstring(o))) {
++        tm = fasttm(L, uvalue(u)->metatable, TM_EQ);
++        if (tm == NULL) return 0;
++        luaT_callTMres(L, tm, t1, t2, L->top.p);
++        return !l_isfalse(s2v(L->top.p));
++      }
++    }
+     if (ttype(t1) != ttype(t2) || ttype(t1) != LUA_TNUMBER)
+       return 0;  /* only numbers can be equal with different variants */
+     else {  /* two numbers with different variants */
+@@ -1628,7 +1640,11 @@
+         StkId ra = RA(i);
+         TValue *rb = KB(i);
+         /* basic types do not use '__eq'; we can use raw equality */
+-        int cond = luaV_rawequalobj(s2v(ra), rb);
++        int cond;
++        if (ttisfulluserdata(s2v(ra)))  /* hawk: see luaV_equalobj */
++          Protect(cond = luaV_equalobj(L, s2v(ra), rb));
++        else
++          cond = luaV_rawequalobj(s2v(ra), rb);
+         docondjump();
+         vmbreak;
+       }
+@@ -1640,6 +1656,11 @@
+           cond = (ivalue(s2v(ra)) == im);
+         else if (ttisfloat(s2v(ra)))
+           cond = luai_numeq(fltvalue(s2v(ra)), cast_num(im));
++        else if (ttisfulluserdata(s2v(ra))) {  /* hawk: see luaV_equalobj */
++          TValue n;
++          setivalue(&n, im);
++          Protect(cond = luaV_equalobj(L, s2v(ra), &n));
++        }
+         else
+           cond = 0;  /* other types cannot be equal to a number */
+         docondjump();

@@ -481,7 +481,14 @@ impl Session {
             let (format, fallback) = self.format(node, output, *chosen);
             // Text is written with the separator it was read with, unless one is chosen.
             let read_with = || crate::text::written_separator(source(node));
+            let read = source(node);
+            let yaml = read.format() == Format::Yaml;
             let look = Look {
+                edits: match (&read.inputs[..], &read.rows) {
+                    ([Input::File(path)], None) if yaml => Some(path.clone()),
+                    _ => None,
+                },
+                documents: yaml.then(|| read.documents.clone()),
                 lone_as_text: fallback,
                 separator: look
                     .separator

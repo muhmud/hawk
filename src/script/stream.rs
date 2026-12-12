@@ -70,6 +70,7 @@ impl Stream {
             query: None,
             table: None,
             connections: None,
+            documents: Default::default(),
         };
         for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
             let (key, value) = pair?;

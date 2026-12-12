@@ -3,6 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use anyhow::{bail, Result};
@@ -19,7 +20,7 @@ use crate::sqlite;
 use crate::stage::{Expr, Reader, Stage};
 use crate::text;
 use crate::value::Value;
-use crate::yaml::{self, YamlSink};
+use crate::yaml::{self, Editor, YamlSink};
 
 /// How one output is written, beyond its format. A `None` leaves the choice to the
 /// command line, and failing that to the format.
@@ -35,6 +36,12 @@ pub struct Look {
     pub pretty: Option<bool>,
     /// Whether the output already holds rows, so that a header row is not written again.
     pub resumed: bool,
+    /// YAML: the file the rows were read from, if they are the rows of one YAML file
+    /// read without a `rows` path. An output that replaces it is edited; see
+    /// `yaml::Editor`.
+    pub edits: Option<PathBuf>,
+    /// YAML: `Source::documents` of the source of the rows, if it is YAML.
+    pub documents: Option<Rc<Cell<bool>>>,
 }
 
 /// What the command line says about every output.
@@ -135,7 +142,14 @@ impl Format {
                 let pretty = look.pretty.or(CHOSEN.get().and_then(|chosen| chosen.pretty));
                 Box::new(JsonSink::new(writer, pretty.unwrap_or(on_screen), coloured(output)))
             }
-            Format::Yaml => Box::new(YamlSink::new(writer, coloured(output))),
+            Format::Yaml => match (output, &look.edits) {
+                (Output::Replace { target, .. }, Some(read))
+                    if read.canonicalize().is_ok_and(|read| read == *target) =>
+                {
+                    Box::new(Editor::new(writer, target.clone()))
+                }
+                _ => Box::new(YamlSink::new(writer, coloured(output), look.documents.clone())),
+            },
             Format::Text => Box::new(text::sink(
                 writer,
                 header && !look.resumed,
@@ -360,6 +374,10 @@ pub struct Source {
     /// A listening input: how many connections to read before the input ends. When
     /// `None`, it ends at Ctrl-C.
     pub connections: Option<u64>,
+    /// YAML: set by `yaml::read()` when every document of the first input is a mapping,
+    /// as in a file of Kubernetes manifests. `YamlSink` then writes each row as a
+    /// document.
+    pub documents: Rc<Cell<bool>>,
 }
 
 /// One step of the `rows` path of a source, which leads from a document to its rows.

@@ -3097,8 +3097,8 @@ fn yaml_is_coloured_when_asked() {
         "\u{1b}[0m",
     );
     let expected = format!(
-        "- {key}a{reset}: {text}\"x: y\"{reset}\n  {key}b{reset}: |\n    {text}one{reset}\n    {text}k: v{reset}\n  \
-         {key}c{reset}:\n  - {number}1{reset}\n  - {null}null{reset}\n  - {bool}true{reset}\n  {key}\"k: 1\"{reset}: {{}}\n"
+        "{key}a{reset}: {text}\"x: y\"{reset}\n{key}b{reset}: |\n  {text}one{reset}\n  {text}k: v{reset}\n\
+         {key}c{reset}:\n- {number}1{reset}\n- {null}null{reset}\n- {bool}true{reset}\n{key}\"k: 1\"{reset}: {{}}\n"
     );
     assert_eq!(run.stdout, expected, "{}", run.stderr);
     // Without the colour the text is what it was.
@@ -3113,4 +3113,135 @@ fn yaml_is_coloured_when_asked() {
             .replace(reset, ""),
         plain.stdout
     );
+}
+
+#[test]
+fn a_yaml_file_of_mappings_is_written_as_documents() {
+    let one = "name: api\nports:\n- 80\n";
+    assert_eq!(hawk(&["-i", "yaml", "."], one).stdout, one);
+    let two = "kind: A\n---\nkind: B\n";
+    assert_eq!(hawk(&["-i", "yaml", "."], two).stdout, two);
+    assert_eq!(hawk(&["-i", "yaml", "where |kind == 'B'|"], two).stdout, "kind: B\n");
+    assert_eq!(hawk(&["-i", "yaml", "where |kind == 'C'|"], two).stdout, "");
+    // A sequence stays a sequence, and so do the rows that a path leads to.
+    assert_eq!(hawk(&["-i", "yaml", "."], "- a: 1\n").stdout, "- a: 1\n");
+    let run = hawk(
+        &["source('-', { format = 'yaml', rows = 'items' })"],
+        "items: [{a: 1}]\n",
+    );
+    assert_eq!(run.stdout, "- a: 1\n", "{}", run.stderr);
+}
+
+/// Runs `program` on a file that holds `text`, with `{}` in the program standing for
+/// the file, and gives what the file then holds and what the run wrote to stderr.
+fn edit_yaml(test: &str, text: &str, program: &str) -> (String, String) {
+    let dir = dir(test);
+    let path = file(&dir, "in.yaml", text);
+    let run = hawk(&[&program.replace("{}", &path), &path], "");
+    assert_eq!(run.stdout, "", "{}", run.stderr);
+    (fs::read_to_string(&path).unwrap(), run.stderr)
+}
+
+const MANIFESTS: &str = "# The api.
+kind: Deployment
+metadata:
+  name: api          # matches the Service
+  labels: {app: api,   tier: backend}
+spec:
+  replicas: 3   # scaled by hand
+
+  image: \"api:1.4\"
+  env:
+    - name: LEVEL
+      value: info
+    # set by the store
+    - name: TOKEN
+      value: 'abc'
+---
+# The Service.
+kind: Service
+spec:
+  port: 80
+";
+
+#[test]
+fn a_yaml_file_written_back_keeps_what_was_not_changed() {
+    let program = "update(function(r) if r.kind == 'Deployment' then
+        r.spec.replicas = 5; r.spec.image = 'api:1.5'; r.metadata.labels.team = 'core'
+        r.spec.env[2].value = 'it\\'s'; r.spec.strategy = { type = 'Rolling' }; table.remove(r.spec.env, 1)
+    end end):write('{}')";
+    let (text, stderr) = edit_yaml("yaml_edit", MANIFESTS, program);
+    let expected = MANIFESTS
+        .replace("replicas: 3 ", "replicas: 5 ")
+        .replace("\"api:1.4\"", "\"api:1.5\"")
+        .replace("tier: backend}", "tier: backend,   team: core}")
+        .replace("    - name: LEVEL\n      value: info\n", "")
+        .replace("'abc'\n", "'it''s'\n  strategy:\n    type: Rolling\n");
+    assert_eq!(text, expected, "{stderr}");
+    assert_eq!(stderr, "");
+    // A run that changes nothing leaves the file as it is.
+    let (text, _) = edit_yaml("yaml_edit_none", MANIFESTS, "write('{}')");
+    assert_eq!(text, MANIFESTS);
+}
+
+#[test]
+fn documents_and_items_are_removed_from_a_yaml_file() {
+    let (text, stderr) = edit_yaml(
+        "yaml_edit_documents",
+        MANIFESTS,
+        "where(|kind == 'Service'|):write('{}')",
+    );
+    assert_eq!(
+        text, "---\n# The Service.\nkind: Service\nspec:\n  port: 80\n",
+        "{stderr}"
+    );
+    let list = "# ids\n- {id: 1, n: a}   # one\n- {id: 2, n: b}   # two\n- {id: 3, n: c}   # three\n";
+    let (text, stderr) = edit_yaml(
+        "yaml_edit_items",
+        list,
+        "where(|id ~= 2|):update({ id = |id * 10| }):write('{}')",
+    );
+    assert_eq!(
+        text, "# ids\n- {id: 10, n: a}   # one\n- {id: 30, n: c}   # three\n",
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_change_to_a_value_with_an_anchor_shows_through_its_aliases() {
+    let yaml = "base: &base\n  timeout: 30   # seconds\nweb:\n  <<: *base\n  port: 80\nall: *base\n";
+    let (text, stderr) = edit_yaml(
+        "yaml_edit_anchor",
+        yaml,
+        "update(function(r) r.base.timeout = 60 end):write('{}')",
+    );
+    assert_eq!(text, yaml.replace("30", "60"), "{stderr}");
+    // A key that a merge brings in is set beside the merge.
+    let (text, stderr) = edit_yaml(
+        "yaml_edit_merge",
+        yaml,
+        "update(function(r) r.web.timeout = 5 end):write('{}')",
+    );
+    assert_eq!(
+        text,
+        yaml.replace("  port: 80\n", "  port: 80\n  timeout: 5\n"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_yaml_file_that_cannot_be_edited_is_written_again_with_a_warning() {
+    let list = "# ids\n- id: 1   # one\n- id: 2\n";
+    let (text, stderr) = edit_yaml("yaml_edit_sorted", list, "sort({ desc 'id' }):write('{}')");
+    assert_eq!(text, "- id: 2\n- id: 1\n");
+    assert!(stderr.contains("written again without its comments"), "{stderr}");
+    // A part put in another order is written again, and the rest is kept.
+    let nested = "# top\nports: [80, 443]   # open\nname: x   # kept\n";
+    let program = "update(function(r) r.ports = { 443, 80 } end):write('{}')";
+    let (text, stderr) = edit_yaml("yaml_edit_part", nested, program);
+    assert_eq!(
+        text, "# top\nports:   # open\n  - 443\n  - 80\nname: x   # kept\n",
+        "{stderr}"
+    );
+    assert_eq!(stderr, "");
 }

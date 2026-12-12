@@ -5,10 +5,18 @@
 //!            a mapping. With `source.rows`, the rows are those that the path leads
 //!            to, as for JSON; see `format::Hop`.
 //!
+//! shape      how the documents of a file lie: a file of mappings gives a row for each,
+//!            and is written back as documents and not as one sequence.
+//! edit       writing rows back to the YAML file they were read from by changing its
+//!            text; see `Editor` and `patch`.
+//!
 //! NOTE: an input is read whole before its first row is pushed, as the parser works on
 //! text in memory.
 
+use std::cell::Cell;
 use std::io::{BufWriter, Read, Write};
+use std::path::PathBuf;
+use std::rc::Rc;
 
 use anyhow::{bail, Context, Result};
 use serde_saphyr::{Budget, Options};
@@ -16,6 +24,7 @@ use serde_saphyr::{Budget, Options};
 use crate::format::{self, Cursor, Hop, Source};
 use crate::json::{Line, BOOL, KEY, NULL, NUMBER, RESET, TEXT};
 use crate::listen;
+use crate::patch;
 use crate::record::{Layout, Record};
 use crate::stage::Stage;
 use crate::value::Value;
@@ -37,6 +46,11 @@ fn options() -> Options {
     options
 }
 
+/// The documents of `text`.
+fn documents(text: &str) -> Result<Vec<Value<'static>>, serde_saphyr::Error> {
+    serde_saphyr::from_multiple_with_options(text, options())
+}
+
 /// Pushes every row of every input of `source` into `stage`.
 pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<()> {
     let path = source.hops()?;
@@ -48,9 +62,12 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
             .open(input, false)?
             .read_to_string(&mut text)
             .with_context(|| format!("cannot read {input}"))?;
-        let documents: Vec<Value<'static>> = serde_saphyr::from_multiple_with_options(&text, options())
-            .map_err(|error| anyhow::anyhow!("cannot read {input}: {error}"))?;
+        let documents = documents(&text).map_err(|error| anyhow::anyhow!("cannot read {input}: {error}"))?;
         let (count, mut any) = (documents.len(), false);
+        if std::ptr::eq(input, &source.inputs[0]) {
+            let mappings = count > 0 && documents.iter().all(|document| matches!(document, Value::Object(_)));
+            source.documents.set(path.is_empty() && mappings);
+        }
         for document in documents {
             let mut rows = Vec::new();
             any |= found(document, &path, source.key(), &mut rows)?;
@@ -126,7 +143,7 @@ fn paint(text: &str) -> String {
         let value = rest.trim_start_matches(' ');
         painted.push_str(&rest[..rest.len() - value.len()]);
         let colour = match value {
-            "" | "[]" | "{}" => None,
+            "" | "[]" | "{}" | "---" => None,
             "null" | "~" => Some(NULL),
             "true" | "false" => Some(BOOL),
             value if value.starts_with(['|', '>']) => {
@@ -190,7 +207,8 @@ fn found(value: Value<'static>, path: &[Hop], key: &str, rows: &mut Vec<Value<'s
     Ok(any)
 }
 
-/// Writes the rows pushed into it as one YAML sequence, a row to an item.
+/// Writes the rows pushed into it as one YAML sequence, a row to an item. If
+/// `documents` is set, each row is written as a document, with `---` between them.
 pub struct YamlSink {
     writer: BufWriter<Box<dyn Write>>,
     /// The key of each column, when the stream's layout names any.
@@ -198,16 +216,23 @@ pub struct YamlSink {
     written: bool,
     /// Whether the text is coloured for a terminal; see `paint()`.
     colour: bool,
+    /// `Source::documents` of the source of the rows, if it is YAML.
+    documents: Option<Rc<Cell<bool>>>,
 }
 
 impl YamlSink {
-    pub fn new(writer: Box<dyn Write>, colour: bool) -> Self {
+    pub fn new(writer: Box<dyn Write>, colour: bool, documents: Option<Rc<Cell<bool>>>) -> Self {
         YamlSink {
             writer: BufWriter::new(writer),
             names: None,
             written: false,
             colour,
+            documents,
         }
+    }
+
+    fn documents(&self) -> bool {
+        self.documents.as_ref().is_some_and(|documents| documents.get())
     }
 }
 
@@ -222,13 +247,14 @@ impl Stage for YamlSink {
             names: self.names.as_deref(),
             record,
         };
-        let item = match crate::format::sort_keys() {
-            true => {
-                let mut value = row.value();
-                crate::json::sort_keys(&mut value);
-                serde_saphyr::to_string(&[value])?
-            }
-            false => serde_saphyr::to_string(&[row])?,
+        let mut value = row.value();
+        if crate::format::sort_keys() {
+            crate::json::sort_keys(&mut value);
+        }
+        let item = match (self.documents(), self.written) {
+            (true, false) => serde_saphyr::to_string(&value)?,
+            (true, true) => format!("---\n{}", serde_saphyr::to_string(&value)?),
+            (false, _) => serde_saphyr::to_string(&[value])?,
         };
         match self.colour {
             true => self.writer.write_all(paint(&item).as_bytes())?,
@@ -241,17 +267,162 @@ impl Stage for YamlSink {
         Ok(())
     }
 
-    /// A stream with no rows is written as the empty sequence, so that the output is
-    /// still a sequence when read back.
     fn flush(&mut self) -> Result<()> {
         self.writer.flush()?;
         Ok(())
     }
 
+    /// A stream with no rows is written as the empty sequence, so that the output is
+    /// still a sequence when read back. Written as documents, it is no document.
     fn finish(&mut self) -> Result<()> {
-        if !self.written {
+        if !self.written && !self.documents() {
             self.writer.write_all(b"[]\n")?;
         }
+        self.writer.flush()?;
+        Ok(())
+    }
+}
+
+/// The largest file that is edited, in bytes. An edit takes about 60 times the size of
+/// the file in memory.
+const EDIT_LIMIT: usize = 16 << 20;
+
+/// Writes the rows pushed into it back to `target`, the YAML file they were read from,
+/// by editing its text; see `patch`.
+///
+/// The file is written again from its values, which drops its comments, when it
+/// cannot be edited: it is over `EDIT_LIMIT`, `patch::edited()` gives `None`, or the
+/// edited text does not read back as the rows; see `patch::holds()`. A warning says so if
+/// the file has comments.
+pub struct Editor {
+    writer: BufWriter<Box<dyn Write>>,
+    target: PathBuf,
+    names: Option<Vec<String>>,
+    rows: Vec<Value<'static>>,
+}
+
+impl Editor {
+    pub fn new(writer: Box<dyn Write>, target: PathBuf) -> Self {
+        Editor {
+            writer: BufWriter::new(writer),
+            target,
+            names: None,
+            rows: Vec::new(),
+        }
+    }
+
+    /// The documents that `rows` make of a file whose documents are `before`. If there
+    /// are as many rows as `before` gave, each takes the place of the one at its
+    /// position. If not, a file of mappings takes each row as a document, and any
+    /// other file takes the rows as the items of one sequence. E.g. two rows for a
+    /// file of three mappings are two documents.
+    fn after(before: &[Value<'static>], rows: Vec<Value<'static>>) -> Vec<Value<'static>> {
+        let count = |document: &Value| match document {
+            Value::Array(items) => items.len(),
+            Value::Null => 0,
+            _ => 1,
+        };
+        // `read()` pushes a value that is not a mapping or a sequence as a row of one
+        // field, which comes back as a sequence of one item. `row` is the value that
+        // takes the place of `was`.
+        let plain = |was: &Value, row: Value<'static>| match (was, row) {
+            (Value::Array(_) | Value::Object(_), row) => row,
+            (_, Value::Array(fields)) if fields.len() == 1 => fields[0].clone(),
+            (_, row) => row,
+        };
+        let sequence = |rows: Vec<Value<'static>>| Value::Array(rows.into());
+        if before.iter().map(count).sum::<usize>() == rows.len() {
+            let mut rows = rows.into_iter();
+            let after = before.iter().map(|document| match document {
+                Value::Array(items) => sequence(
+                    items
+                        .iter()
+                        .zip(rows.by_ref())
+                        .map(|(was, row)| plain(was, row))
+                        .collect(),
+                ),
+                Value::Null => Value::Null,
+                was => plain(was, rows.next().unwrap_or(Value::Null)),
+            });
+            return after.collect();
+        }
+        // Rows were added or removed. They are plain values if every item was.
+        let first = before.iter().find_map(|document| match document {
+            Value::Array(items) => items
+                .iter()
+                .find(|item| matches!(item, Value::Array(_) | Value::Object(_))),
+            other => Some(other),
+        });
+        let rows: Vec<Value<'static>> = match first {
+            Some(_) => rows,
+            None => rows.into_iter().map(|row| plain(&Value::Null, row)).collect(),
+        };
+        match before {
+            _ if before.iter().all(|document| matches!(document, Value::Object(_))) => rows,
+            _ => vec![sequence(rows)],
+        }
+    }
+}
+
+impl Stage for Editor {
+    fn start(&mut self, layout: &Layout) -> Result<()> {
+        self.names = Line::names(layout);
+        Ok(())
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        let row = Line {
+            names: self.names.as_deref(),
+            record,
+        };
+        let mut value = row.value();
+        if crate::format::sort_keys() {
+            crate::json::sort_keys(&mut value);
+        }
+        self.rows.push(value);
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        let name = self.target.display();
+        let text = std::fs::read_to_string(&self.target).with_context(|| format!("cannot read {name}"))?;
+        let before = documents(&text).map_err(|error| anyhow::anyhow!("cannot read {name}: {error}"))?;
+        let after = Self::after(&before, std::mem::take(&mut self.rows));
+        let aliased = before.len() == after.len() && text.contains('*');
+        let reads_back = |edited: &String| {
+            documents(edited).is_ok_and(|read| {
+                read.len() == after.len()
+                    && (0..read.len()).all(|place| match aliased {
+                        true => patch::holds(&before[place], &after[place], &read[place], true),
+                        false => patch::same(&read[place], &after[place]),
+                    })
+            })
+        };
+        let unchanged =
+            before.len() == after.len() && before.iter().zip(&after).all(|(was, now)| patch::same(was, now));
+        let edited = match unchanged {
+            true => Some(text.clone()),
+            false => (text.len() <= EDIT_LIMIT)
+                .then(|| patch::edited(&text, &before, &after))
+                .flatten()
+                .filter(reads_back),
+        };
+        let written = match edited {
+            Some(edited) => edited,
+            None => {
+                if text
+                    .lines()
+                    .any(|line| line.trim_start().starts_with('#') || line.contains(" #"))
+                {
+                    eprintln!(
+                        "hawk: warning: {name} could not be edited in place and was written again without its comments"
+                    );
+                }
+                let documents: Vec<String> = after.iter().map(serde_saphyr::to_string).collect::<Result<_, _>>()?;
+                documents.join("---\n")
+            }
+        };
+        self.writer.write_all(written.as_bytes())?;
         self.writer.flush()?;
         Ok(())
     }

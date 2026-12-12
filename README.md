@@ -414,12 +414,33 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
     mapping is one row. A file may hold several documents divided by `---`.
   - `source("values.yaml", { rows = "spec.containers" })` takes its rows from a value
     inside each document, as for JSON.
-  - Anchors, aliases and merge keys (`<<`) are resolved. Comments are dropped.
+  - Anchors, aliases and merge keys (`<<`) are resolved.
   - Types follow YAML 1.2: only `true` and `false` are booleans, so `yes` and `on`
     are strings. A date such as `2024-03-01` is a string until `cast` or `date()`
     makes it a date.
   - Output is one sequence with an item for each row, which reads back as the same
-    rows. A stream with no rows is written as `[]`.
+    rows. A stream with no rows is written as `[]`. Rows read from a file whose
+    documents are all mappings are written as documents, with `---` between them, so
+    `hawk . config.yaml` gives a mapping back and not a sequence of one item.
+  - A YAML file written back to itself is edited in place: only the lines that hold a
+    change are touched, and comments, blank lines, quoting, anchors and the digits of
+    numbers stay as they were written.
+
+    ```sh
+    hawk 'update(function(r) r.spec.replicas = 5 end):write("deploy.yaml")' deploy.yaml
+    hawk 'where(|kind ~= "Secret"|):write("all.yaml")' all.yaml
+    ```
+
+    - A change to a value that has an anchor shows through each alias of it. A key
+      that a merge brings in is set beside the merge when it is changed.
+    - A part that cannot be edited is written again, without the comments inside it:
+      a list put in another order, keys put in another order, a mapping that becomes
+      a list. The rest of the file is kept.
+    - The whole file is written again, with a warning if it had comments, when its
+      rows are sorted, when documents are added to it, and when it is over 16 MB. An
+      edit takes about 60 times the size of the file in memory.
+    - A file read with a `rows` path is not edited. Written back, it holds only the
+      rows.
   - An input is read whole before its first row is used.
 - `sort { "customer", desc "total" }` orders rows by the listed columns, where `desc`
   means from high to low. A column may also be a position or a function of the row.

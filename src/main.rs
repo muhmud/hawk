@@ -6,6 +6,7 @@ mod io;
 mod json;
 mod listen;
 mod pair;
+mod patch;
 mod path;
 mod record;
 mod scalar;
@@ -250,6 +251,7 @@ fn run(args: Args) -> Result<()> {
         query: args.query,
         table: args.table,
         connections: args.connections,
+        documents: Default::default(),
     };
     match (args.repl, &program) {
         (true, first) => script::repl::run(first.as_ref(), source, header, args.output_format, &args.vars),

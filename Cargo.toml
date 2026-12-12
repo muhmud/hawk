@@ -10,6 +10,7 @@ anyhow = "1"
 bigdecimal = "0.4.11"
 clap = { version = "4", features = ["derive"] }
 csv = "1"
+jiff = "1.1.1"
 mlua = { version = "0.12", features = ["lua54", "vendored", "anyhow"] }
 serde = "1"
 serde_json = "1"

@@ -13,11 +13,13 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::net::IpAddr;
+use std::rc::Rc;
 use std::str::FromStr;
 
 use anyhow::{anyhow, bail, Result};
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive, Zero};
 
+use crate::temporal;
 use crate::value::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,10 +30,22 @@ pub enum Kind {
     Uuid,
     Ip,
     Bytes,
+    Timestamp,
+    DateTime,
+    Date,
+    Time,
+    Duration,
+    /// A kind that a program defines, so it has no global and is not in `ALL`.
+    Enum,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [
+    pub const ALL: [Kind; 11] = [
+        Kind::Timestamp,
+        Kind::DateTime,
+        Kind::Date,
+        Kind::Time,
+        Kind::Duration,
         Kind::Int128,
         Kind::Decimal,
         Kind::Money,
@@ -49,6 +63,12 @@ impl Kind {
             Kind::Uuid => "uuid",
             Kind::Ip => "ip",
             Kind::Bytes => "bytes",
+            Kind::Timestamp => "timestamp",
+            Kind::DateTime => "datetime",
+            Kind::Date => "date",
+            Kind::Time => "time",
+            Kind::Duration => "duration",
+            Kind::Enum => "enum",
         }
     }
 }
@@ -66,6 +86,15 @@ pub enum Scalar {
     Uuid(u128),
     Ip(Ip),
     Bytes(Vec<u8>),
+    Timestamp(jiff::Timestamp),
+    DateTime(jiff::civil::DateTime),
+    Date(jiff::civil::Date),
+    Time(jiff::civil::Time),
+    Duration(jiff::SignedDuration),
+    /// One of a list of labels, by its place in the list, e.g. `medium` of `low`,
+    /// `medium`, `high`. It orders by that place, against another of the same list or
+    /// against the text of a label.
+    Enum(Rc<Vec<String>>, usize),
 }
 
 /// An ISO 4217 code in upper case, e.g. `EUR`. Any three letters are accepted.
@@ -166,6 +195,12 @@ impl fmt::Display for Scalar {
                 prefix: Some(prefix),
             }) => write!(formatter, "{addr}/{prefix}"),
             Scalar::Bytes(bytes) => bytes.iter().try_for_each(|byte| write!(formatter, "{byte:02x}")),
+            Scalar::Timestamp(timestamp) => write!(formatter, "{timestamp}"),
+            Scalar::DateTime(datetime) => write!(formatter, "{datetime}"),
+            Scalar::Date(date) => write!(formatter, "{date}"),
+            Scalar::Time(time) => write!(formatter, "{time}"),
+            Scalar::Duration(duration) => write!(formatter, "{duration:#}"),
+            Scalar::Enum(labels, place) => write!(formatter, "{}", labels[*place]),
         }
     }
 }
@@ -179,6 +214,12 @@ impl Scalar {
             Scalar::Uuid(_) => Kind::Uuid,
             Scalar::Ip(_) => Kind::Ip,
             Scalar::Bytes(_) => Kind::Bytes,
+            Scalar::Timestamp(_) => Kind::Timestamp,
+            Scalar::DateTime(_) => Kind::DateTime,
+            Scalar::Date(_) => Kind::Date,
+            Scalar::Time(_) => Kind::Time,
+            Scalar::Duration(_) => Kind::Duration,
+            Scalar::Enum(..) => Kind::Enum,
         }
     }
 
@@ -247,9 +288,23 @@ pub fn convert(kind: Kind, value: &Value<'_>) -> Result<Value<'static>> {
         (Kind::Uuid, Value::Str(text) | Value::Text(text)) => Scalar::Uuid(uuid_of(text.trim()).ok_or_else(invalid)?),
         (Kind::Ip, Value::Str(text) | Value::Text(text)) => Scalar::Ip(Ip::parse(text.trim()).ok_or_else(invalid)?),
         (Kind::Bytes, Value::Str(text) | Value::Text(text)) => Scalar::Bytes(text.as_bytes().to_vec()),
-        _ => return Err(invalid()),
+        _ => temporal::convert(kind, value)?.ok_or_else(invalid)?,
     };
     Ok(Value::Scalar(scalar))
+}
+
+/// Converts `value` to the enum of `labels`: the text of a label, or a value of that
+/// enum already.
+pub fn enumerate(labels: &Rc<Vec<String>>, value: &Value<'_>) -> Result<Value<'static>> {
+    let place = match value {
+        Value::Null => return Ok(Value::Null),
+        Value::Scalar(Scalar::Enum(others, place)) if others == labels => Some(*place),
+        other => labels.iter().position(|label| *label == other.text()),
+    };
+    match place {
+        Some(place) => Ok(Value::Scalar(Scalar::Enum(labels.clone(), place))),
+        None => bail!("\"{}\" is not one of {}", value.text(), labels.join(", ")),
+    }
 }
 
 fn article(kind: Kind) -> &'static str {
@@ -298,6 +353,7 @@ fn base64(bytes: &[u8]) -> String {
 ///   money   a pattern in which `%a` is the amount and `%c` the currency, e.g. `%c %a`
 ///   bytes   `hex`, `base64` or `text`, which needs the bytes to be UTF-8
 ///   uuid    `plain`, without hyphens, or `upper`
+///   a date or time   a `strftime` pattern, e.g. `%Y-%m-%d`
 pub fn format(value: &Value<'_>, places: Option<u8>, style: Option<&str>) -> Result<String> {
     let unknown = || {
         anyhow!(
@@ -323,6 +379,7 @@ pub fn format(value: &Value<'_>, places: Option<u8>, style: Option<&str>) -> Res
         (Value::Scalar(Scalar::Bytes(_)), Some("hex") | None) => value.text().into_owned(),
         (Value::Scalar(Scalar::Uuid(uuid)), Some("plain")) => format!("{uuid:032x}"),
         (Value::Scalar(Scalar::Uuid(_)), Some("upper")) => value.text().to_uppercase(),
+        (Value::Scalar(scalar), Some(pattern)) => temporal::format(scalar, pattern)?.ok_or_else(unknown)?,
         (_, Some(_)) => return Err(unknown()),
         (value, None) => match (Number::of(value)?, places) {
             (Some(number), Some(places)) => rounded(&number.decimal(), places).to_plain_string(),
@@ -341,7 +398,7 @@ pub enum Op {
 }
 
 impl Op {
-    fn symbol(self) -> &'static str {
+    pub fn symbol(self) -> &'static str {
         match self {
             Op::Add => "+",
             Op::Sub => "-",
@@ -402,6 +459,9 @@ pub fn arithmetic(op: Op, a: &Value<'_>, b: &Value<'_>) -> Result<Value<'static>
             b.kind()
         )
     };
+    if let Some(result) = temporal::arithmetic(op, a, b)? {
+        return Ok(result);
+    }
     let scalar = match (a, b) {
         (Value::Scalar(Scalar::Money(a, currency, places)), Value::Scalar(Scalar::Money(b, other, others))) => {
             if currency != other {
@@ -453,6 +513,25 @@ pub fn compare(a: &Value<'_>, b: &Value<'_>) -> Result<Option<Ordering>> {
         (Value::Scalar(Scalar::Uuid(a)), Value::Scalar(Scalar::Uuid(b))) => Some(a.cmp(b)),
         (Value::Scalar(Scalar::Ip(a)), Value::Scalar(Scalar::Ip(b))) => Some(a.cmp(b)),
         (Value::Scalar(Scalar::Bytes(a)), Value::Scalar(Scalar::Bytes(b))) => Some(a.cmp(b)),
+        (Value::Scalar(Scalar::Enum(labels, a)), Value::Scalar(Scalar::Enum(others, b))) => {
+            if labels != others {
+                bail!(
+                    "cannot order {} and {}: they are of different enums",
+                    labels[*a],
+                    others[*b]
+                );
+            }
+            Some(a.cmp(b))
+        }
+        (Value::Scalar(Scalar::Enum(labels, _)), other @ Value::Str(_))
+        | (other @ Value::Str(_), Value::Scalar(Scalar::Enum(labels, _))) => {
+            let other = enumerate(labels, other)?;
+            match matches!(a, Value::Str(_)) {
+                true => compare(&other, b)?,
+                false => compare(a, &other)?,
+            }
+        }
+        (Value::Scalar(a), Value::Scalar(b)) if temporal::compare(a, b).is_some() => temporal::compare(a, b),
         (Value::Float(float), other) | (other, Value::Float(float)) => {
             let Some(number) = Number::of(other)? else {
                 return Ok(None);

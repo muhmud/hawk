@@ -1236,7 +1236,7 @@ fn frame_options_are_checked() {
     assert!(error("{ sum('id'):window { unit = 'range', preceding = 2 } }").contains("needs exactly one order column"));
     assert!(
         error("{ sum('id'):window { order = 'customer', unit = 'range', preceding = 2 } }")
-            .contains("needs numbers to order by")
+            .contains("needs numbers or times to order by")
     );
     assert!(error("{ sum('id'):window { unit = 'days' } }").contains("unit must be"));
     assert!(error("{ sum('id'):window { exclude = 'all' } }").contains("exclude must be"));
@@ -1367,9 +1367,10 @@ fn money_with_decimal_places_is_rounded_to_them() {
 fn format_writes_a_value_in_a_chosen_form() {
     assert_eq!(
         payments("head(1) { price = function(r) return format(money(r.price) * 1000, 2, '%c %a') end,
+            plain = function(r) return format(money(r.amount, 'EUR', 2), '%c %a') end,
             amount = function(r) return format(r.amount, 3) end, id = function(r) return format(uuid(r.id), 'plain') end,
             raw = function(r) return format(bytes(r.customer), 'base64') end, none = function(r) return format(r.missing, 2) end }"),
-        "amount,id,none,price,raw\n0.100,0188a1b2c3d47e5f8a9b0c1d2e3f4a5b,,EUR 1500.00,YW5u\n"
+        "amount,id,none,plain,price,raw\n0.100,0188a1b2c3d47e5f8a9b0c1d2e3f4a5b,,EUR 0.10,EUR 1500.00,YW5u\n"
     );
     let error = failure(
         &["-i", "csv", "{ a = function(r) return format(r.customer, 2) end }"],
@@ -1410,5 +1411,91 @@ fn json_writes_scalars_as_strings_and_big_integers_as_numbers() {
         "{\"amount\":\"0.1\",\"b\":\"6869\",\"id\":\"0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b\",\"n\":18446744073709551614,\"price\":\"1.50 EUR\"}\n",
         "{}",
         run.stderr
+    );
+}
+
+/// Events with a time, a level and a length in milliseconds. The fourth has no offset
+/// and the last no time.
+const EVENTS: &str = "ts,level,ms\n2024-03-01T12:00:10Z,low,10\n2024-03-01T12:01:20Z,high,30\n\
+    2024-03-01T12:01:50Z,medium,20\n2024-03-01 12:07:30,high,50\n,low,5\n";
+
+/// Runs a program over `EVENTS` on standard input and returns its output.
+fn events(program: &str) -> String {
+    let run = hawk(&["-i", "csv", program], EVENTS);
+    assert!(run.success, "{}", run.stderr);
+    run.stdout
+}
+
+#[test]
+fn bucket_groups_rows_by_spans_of_time() {
+    assert_eq!(
+        events("{ minute = bucket('ts', minutes(1)), n = count(), total = sum('ms') }"),
+        "minute,n,total\n2024-03-01T12:00:00Z,1,10\n2024-03-01T12:01:00Z,2,50\n2024-03-01T12:07:00Z,1,50\n,1,5\n"
+    );
+    assert_eq!(
+        events("head(1) { day = function(r) return bucket(date(timestamp(r.ts)), days(7)) end }"),
+        "day\n2024-02-29\n"
+    );
+    let error = failure(&["-i", "csv", "{ b = bucket('level', minutes(1)) }"], EVENTS);
+    assert!(
+        error.contains(r#"bucket: "low" is not a timestamp, a datetime or a date"#),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_range_frame_over_times_takes_a_duration() {
+    assert_eq!(
+        events("{ 'ms', recent = sum('ms'):window { order = cast('ts', timestamp), unit = 'range', preceding = minutes(2) } }"),
+        "ms,recent\n10,10\n30,40\n20,60\n50,50\n5,5\n"
+    );
+    let error = failure(
+        &[
+            "-i",
+            "csv",
+            "{ sum('ms'):window { order = 'ms', unit = 'range', preceding = seconds(0.5) } }",
+        ],
+        EVENTS,
+    );
+    assert!(error.contains("takes a duration of whole seconds"), "{error}");
+}
+
+#[test]
+fn dates_and_times_take_arithmetic_parts_and_formats() {
+    let program = "head(2):select { ts = cast('ts', timestamp) }:select {
+        later = function(r) return r.ts + hours(1.5) end, since = function(r) return r.ts - timestamp('2024-03-01') end,
+        year = function(r) return r.ts.year end, day = function(r) return date(r.ts) end,
+        text = function(r) return format(r.ts, '%d/%m/%Y %H:%M') end, late = function(r) return time(r.ts) > time('12:01') end }";
+    assert_eq!(
+        events(program),
+        "day,late,later,since,text,year\n2024-03-01,false,2024-03-01T13:30:10Z,12h 10s,01/03/2024 12:00,2024\n\
+         2024-03-01,true,2024-03-01T13:31:20Z,12h 1m 20s,01/03/2024 12:01,2024\n"
+    );
+    assert_eq!(
+        hawk(
+            &["{ at = cast(1, timestamp, '%d/%b/%Y:%H:%M:%S') }"],
+            "10/Oct/2000:13:55:36 GET\n"
+        )
+        .stdout,
+        "2000-10-10T13:55:36Z\n"
+    );
+    let error = failure(&["-i", "csv", "{ d = cast('level', date) }"], EVENTS);
+    assert!(error.contains(r#""low" is not a date"#), "{error}");
+}
+
+#[test]
+fn an_enum_orders_by_its_list() {
+    let program = "level = enum { 'low', 'medium', 'high' }
+        return select { 'ms', level = cast('level', level) }:where 'level >= \"medium\"':sort { desc 'level' }";
+    assert_eq!(events(program), "ms,level\n30,high\n50,high\n20,medium\n");
+    let program = "level = enum { 'low', 'medium', 'high' }
+        return select { top = max(cast('level', level)), least = min(cast('level', level)) }";
+    assert_eq!(events(program), "least,top\nlow,high\n");
+    let error = failure(&["-i", "csv", "{ l = cast('level', enum { 'low', 'high' }) }"], EVENTS);
+    assert!(error.contains(r#""medium" is not one of low, high"#), "{error}");
+    let error = failure(&["-i", "csv", "{ l = cast('level', enum { 'low', 'low' }) }"], EVENTS);
+    assert!(
+        error.contains("enum: expected a list of labels, each given once"),
+        "{error}"
     );
 }

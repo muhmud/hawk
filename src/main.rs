@@ -10,6 +10,7 @@ mod script;
 mod sort;
 mod stage;
 mod table;
+mod temporal;
 mod text;
 mod value;
 mod window;

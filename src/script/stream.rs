@@ -10,6 +10,7 @@ use super::row::{RowFunction, State};
 use crate::format::{Format, Source};
 use crate::group::Kind;
 use crate::io::{Input, Output};
+use crate::scalar::Scalar;
 use crate::window::{Exclude, Function as WindowFunction, Unit};
 
 /// The Lua object for a stream. Its methods read no data: each returns a new stream
@@ -686,8 +687,23 @@ fn column_of(lua: &Lua, aggregate: &str, column: Value) -> mlua::Result<SelectEx
 }
 
 /// A distance from the current row that the window option called `option` gives: a
-/// number of rows, or `None` for `unbounded`, which is `math.huge`.
+/// number of rows, or `None` for `unbounded`, which is `math.huge`. A duration of whole
+/// seconds gives that many, for a range frame over dates or times.
 fn bound(option: &str, value: Value) -> mlua::Result<Option<i64>> {
+    if let Value::UserData(data) = &value {
+        if let Ok(typed) = data.borrow::<super::typed::Typed>() {
+            match &typed.0 {
+                Scalar::Duration(duration) if duration.subsec_nanos() == 0 && duration.as_secs() >= 0 => {
+                    return Ok(Some(duration.as_secs()))
+                }
+                _ => {
+                    return Err(Error::runtime(format!(
+                        "window: {option} takes a duration of whole seconds"
+                    )))
+                }
+            }
+        }
+    }
     match value {
         Value::Integer(rows) if rows >= 0 => Ok(Some(rows)),
         Value::Number(rows) if rows == f64::INFINITY => Ok(None),

@@ -125,6 +125,12 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   | `uuid` | a UUID | `0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b` |
   | `ip` | an IPv4 or IPv6 address, or a network | `10.1.2.3`, `10.0.0.0/8` |
   | `bytes` | bytes | the bytes of the text; written as hex, `6869` |
+  | `timestamp` | a moment, the same everywhere | `2024-03-01T12:00:00Z`; a number is seconds since 1970 |
+  | `datetime` | a date and time with no zone | `2024-03-01T12:00:00` |
+  | `date` | a date | `2024-03-01` |
+  | `time` | a time of day | `12:00:00` |
+  | `duration` | a length of time | `1h 30m`, `PT90S`; a number is seconds |
+  | `enum { ... }` | one of a list of labels | the label |
 
   - `cast` passes anything after the type on to it, such as the currency above.
   - `+`, `-`, `*` and `/` on an `int128` or a `decimal` are exact, and dividing gives
@@ -136,17 +142,40 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   - `money(amount, currency, places)` keeps the money to that many decimal places.
     It is rounded when made and after each sum, half away from zero, so
     `money(10, "EUR", 2) / 3` is `3.33 EUR`. Without `places` nothing is rounded.
-  - `format(value, places, style)` gives the text of a value in a chosen form, where
-    either of `places` and `style` can be left out. `places` rounds a number or
-    money. `style` is a pattern for money, in which `%a` is the amount and `%c` the
-    currency; `"hex"`, `"base64"` or `"text"` for bytes; `"plain"` or `"upper"` for a
-    uuid. `format(m, 2, "%c %a")` is `EUR 1234.50`.
-  - `sum`, `avg`, `min`, `max`, `sort` and grouping work on all of them, where they
-    make sense. `1.5` and `1.50` are one group.
-  - `a:within(network)` says whether an address is in a network.
-  - `==` between one of these and a plain number is always false, as Lua does not ask.
-    Compare with `decimal(1)`, or use `<=` and `>=`.
-  - JSON writes an `int128` as a number and the others as strings.
+  - `format(value, style, places)` gives the text of a value in a chosen form. Either
+    of `style` and `places` can be left out. `places` rounds a number or money, and
+    money without it keeps the places it has. `style` is a pattern for money, in
+    which `%a` is the amount and `%c` the currency; `"hex"`, `"base64"` or `"text"`
+    for bytes; `"plain"` or `"upper"` for a uuid; and a `strftime` pattern for a date
+    or time. `format(m, "%c %a", 2)` is `EUR 1234.50`.
+  - Dates and times are read as ISO 8601. Any other form needs its `strptime`
+    format: `timestamp(r.at, "%d/%b/%Y:%H:%M:%S %z")`, or
+    `cast("at", timestamp, "%d/%b/%Y:%H:%M:%S %z")`. A timestamp read without an
+    offset is in UTC, and a timestamp gives its date, time and parts in UTC.
+  - Two dates or times of one type subtract to a `duration`, and take `+` and `-`
+    with one. `seconds(n)`, `minutes(n)`, `hours(n)` and `days(n)` make durations,
+    where a day is 24 hours. `t.year`, `t.month`, `t.day`, `t.weekday` (1 is Monday),
+    `t.hour`, `t.minute` and `t.second` give the parts, `t.unix` a timestamp's
+    seconds since 1970, and `d.seconds` the length of a duration.
+  - `bucket(column, size)` gives the start of the span of time a row falls in, which
+    groups rows by time. Text in the column is read as a timestamp:
+
+    ```lua
+    select { minute = bucket("ts", minutes(1)), requests = count(), slow = max("ms") }
+    ```
+  - A window can reach back by time, with a `range` frame ordered by a date or time:
+
+    ```lua
+    select { "ts", recent = sum("ms"):window { order = cast("ts", timestamp), unit = "range", preceding = minutes(5) } }
+    ```
+  - An enum is a type a program makes from a list. Its values order by their place in
+    the list, against each other and against a label, and a value outside the list is
+    an error:
+
+    ```lua
+    level = enum { "low", "medium", "high" }
+    return select { "ts", level = cast("level", level) }:where 'level >= "medium"'
+    ```
 - `sort { "customer", desc "total" }` orders rows by the listed columns, where `desc`
   means from high to low. A column may also be a position or a function of the row.
   Numbers are ordered by value and text by its bytes, a missing value comes last in

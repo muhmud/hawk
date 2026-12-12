@@ -1,10 +1,13 @@
 //! Scalars in Lua: `Typed` is a scalar value, and `Type` is the global that names a kind,
 //! e.g. `decimal`, which converts a value when called.
 
-use mlua::{Error, Lua, MetaMethod, UserData, UserDataFields, UserDataMethods, UserDataRef};
+use mlua::{Error, Lua, MetaMethod, UserData, UserDataFields, UserDataMethods};
 
 use super::row::{from_lua, to_lua};
+use std::rc::Rc;
+
 use crate::scalar::{self, Kind, Op, Scalar};
+use crate::temporal;
 use crate::value::Value;
 
 /// A scalar as a Lua value. It takes `+`, `-`, `*` and `/` as `scalar::arithmetic()`
@@ -38,6 +41,14 @@ impl UserData for Typed {
             Scalar::Money(_, _, places) => Ok(*places),
             _ => Ok(None),
         });
+        for part in [
+            "year", "month", "day", "weekday", "hour", "minute", "second", "unix", "seconds",
+        ] {
+            fields.add_field_method_get(part, move |lua, this| match temporal::part(&this.0, part) {
+                Some(value) => to_lua(lua, value),
+                None => Ok(mlua::Value::Nil),
+            });
+        }
         fields.add_field_method_get("prefix", |_, this| match &this.0 {
             Scalar::Ip(ip) => Ok(ip.prefix()),
             _ => Ok(None),
@@ -107,7 +118,8 @@ impl UserData for Typed {
 }
 
 /// The global for a kind. `decimal(value)` converts a value as `scalar::convert()` does,
-/// and `money(amount, currency [, places])` makes money from an amount.
+/// `money(amount, currency [, places])` makes money from an amount, and
+/// `date(text, format)` reads a date or time in a `strptime` format.
 pub struct Type(pub Kind);
 
 impl UserData for Type {
@@ -122,6 +134,11 @@ impl UserData for Type {
                 };
                 let converted = match (this.0, currency) {
                     (Kind::Money, Some(currency)) => scalar::money(&value, &currency, places),
+                    (kind @ (Kind::Timestamp | Kind::DateTime | Kind::Date | Kind::Time), Some(format)) => match &value
+                    {
+                        Value::Null => Ok(Value::Null),
+                        value => temporal::parse(kind, &value.text(), &format).map(Value::Scalar),
+                    },
                     (kind, Some(_)) => return Err(Error::runtime(format!("{}: takes one value", kind.name()))),
                     (kind, None) => scalar::convert(kind, &value),
                 };
@@ -131,20 +148,45 @@ impl UserData for Type {
     }
 }
 
-/// The kind that `value` names, if it is the global of one.
-pub fn kind_of(value: &mlua::Value) -> Option<Kind> {
+/// The type that `enum { labels }` gives. Called, it converts a value as
+/// `scalar::enumerate()` does.
+pub struct EnumType(Rc<Vec<String>>);
+
+impl UserData for EnumType {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("enum {}", this.0.join(", ")))
+        });
+        methods.add_meta_method(MetaMethod::Call, |lua, this, value: mlua::Value| {
+            to_lua(lua, scalar::enumerate(&this.0, &operand(value)?).map_err(failed)?)
+        });
+    }
+}
+
+fn enumeration(_: &Lua, labels: Vec<String>) -> mlua::Result<EnumType> {
+    let mut known = labels.clone();
+    known.sort();
+    known.dedup();
+    match labels.is_empty() || known.len() != labels.len() {
+        true => Err(Error::runtime("enum: expected a list of labels, each given once")),
+        false => Ok(EnumType(Rc::new(labels))),
+    }
+}
+
+/// Whether `value` is the global of a kind or an enum.
+fn is_type(value: &mlua::Value) -> bool {
     let mlua::Value::UserData(data) = value else {
-        return None;
+        return false;
     };
-    data.borrow::<Type>().ok().map(|kind: UserDataRef<Type>| kind.0)
+    data.is::<Type>() || data.is::<EnumType>()
 }
 
 /// `cast(column, type, ...)` in Lua: a function of the row that gives the column
 /// converted by the type, which is passed anything after it, e.g. the currency of
 /// `cast("net", money, "EUR", 2)`.
-const CAST: &str = "local kind_of = ...
+const CAST: &str = "local is_type = ...
 return function(column, type, ...)
-    if kind_of(type) == nil then
+    if not is_type(type) then
         error('cast: expected a column and a type, e.g. cast(\"amount\", decimal)', 2)
     end
     local rest = table.pack(...)
@@ -174,11 +216,51 @@ fn format(_: &Lua, (value, first, second): (mlua::Value, mlua::Value, mlua::Valu
     }
 }
 
-/// Sets the global of every kind in `env`, with `cast` and `format`.
+/// `bucket(of, size)` in Lua. A column name, a position or a function for `of` gives a
+/// function of the row, and anything else is the value itself; see
+/// `temporal::bucket()`.
+const BUCKET: &str = "local bucket = ...
+return function(of, size)
+    local kind = type(of)
+    if kind == 'function' then
+        return function(r) return bucket(of(r), size) end
+    elseif kind == 'string' or kind == 'number' then
+        return function(r) return bucket(r[of], size) end
+    end
+    return bucket(of, size)
+end";
+
+/// Sets the global of every kind in `env`, with `enum`, `cast`, `format`, `bucket` and
+/// the lengths of time `seconds`, `minutes`, `hours` and `days`.
 pub fn define(lua: &Lua, env: &mlua::Table) -> mlua::Result<()> {
-    let kind_of = lua.create_function(|_, value: mlua::Value| Ok(kind_of(&value).map(Kind::name)))?;
-    env.set("cast", lua.load(CAST).set_name("cast").call::<mlua::Function>(kind_of)?)?;
+    let is_type = lua.create_function(|_, value: mlua::Value| Ok(is_type(&value)))?;
+    env.set("cast", lua.load(CAST).set_name("cast").call::<mlua::Function>(is_type)?)?;
     env.set("format", lua.create_function(format)?)?;
+    env.set("enum", lua.create_function(enumeration)?)?;
+    let bucket = lua.create_function(|lua, (value, size): (mlua::Value, mlua::Value)| {
+        to_lua(
+            lua,
+            temporal::bucket(&operand(value)?.infer(), &operand(size)?).map_err(failed)?,
+        )
+    })?;
+    env.set(
+        "bucket",
+        lua.load(BUCKET).set_name("bucket").call::<mlua::Function>(bucket)?,
+    )?;
+    for (name, length) in [
+        ("seconds", 1.0),
+        ("minutes", 60.0),
+        ("hours", 3600.0),
+        ("days", 86400.0),
+    ] {
+        let unit = lua.create_function(move |lua, count: f64| {
+            to_lua(
+                lua,
+                scalar::convert(Kind::Duration, &Value::Float(count * length)).map_err(failed)?,
+            )
+        })?;
+        env.set(name, unit)?;
+    }
     Kind::ALL
         .iter()
         .try_for_each(|kind| env.set(kind.name(), lua.create_userdata(Type(*kind))?))

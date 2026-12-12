@@ -20,6 +20,7 @@ use crate::group::{key, Accumulator, Kind};
 use crate::record::{Layout, Record, Row};
 use crate::sort::{order, SortKey};
 use crate::stage::{Expr, Reader, Stage};
+use crate::temporal;
 use crate::value::Value;
 
 /// What a windowed column works out.
@@ -103,6 +104,7 @@ pub enum Unit {
     Groups,
     /// Distance in the value of the order column, of which there must be one, e.g.
     /// `start = -2` is the first row whose value is within 2 before the current row's.
+    /// For a column of dates or times the distance is in seconds.
     /// An end of 0 is the first or last of the row's peers.
     Range,
 }
@@ -371,8 +373,11 @@ impl Resolved {
                     Some(Value::Int(value)) => numbers.push(*value as f64),
                     Some(Value::Float(value)) => numbers.push(*value),
                     Some(Value::Null) => {}
+                    Some(Value::Scalar(scalar)) if temporal::seconds(scalar).is_some() => {
+                        numbers.extend(temporal::seconds(scalar))
+                    }
                     other => bail!(
-                        "{}: a range frame needs numbers to order by, got \"{}\"",
+                        "{}: a range frame needs numbers or times to order by, got \"{}\"",
                         self.function.name(),
                         other.map(Value::text).unwrap_or_default()
                     ),

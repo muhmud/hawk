@@ -2,11 +2,17 @@
 //!
 //! Glossary:
 //!   stream   a lazy sequence of rows, e.g. `input:where("qty > 1")`
-//!   node     one step of a stream: a source, a `where`, a `select`, a `match` or an
-//!            `expect`
+//!   node     one step of a stream, e.g. a source, a `where` or a `select`
 //!   rule     one condition of a `match` with its columns, e.g. `"qty > 1" { "id" }`
 //!   session  the state shared by the streams of one program, including its outputs
 //!   output   a stream registered with `write()`, and where it is written
+//!   state    what the function given to `begin` returned, which the functions of later
+//!            steps of that stream are passed after the row
+//!   emit     the function that `update`, `finish` and `match` actions are passed after
+//!            the state, which adds a row to the stream, e.g. `emit { total = 7 }`
+//!   aggregate  what `sum("qty")` and the like return. A `select` with one among its
+//!            columns gives a row for each group of rows, not for each row
+//!   at       the global that describes the row being processed, e.g. `at.row`
 
 mod plan;
 mod row;
@@ -15,11 +21,12 @@ mod stream;
 use std::rc::Rc;
 
 use anyhow::{bail, Result};
-use mlua::{ffi, Function, Lua, MultiValue, Table, Value};
+use mlua::{ffi, Function, Lua, MetaMethod, MultiValue, Table, UserData, UserDataMethods, Value};
 
 use self::plan::Session;
-use self::stream::Stream;
-use crate::format::{Format, Source};
+use self::stream::{Aggregate, Descending, Stream};
+use crate::format::{Cursor, Format, Source};
+use crate::group::Kind;
 
 pub struct Program {
     /// The Lua chunk name: `@path` for a file, or `=name` for text given directly.
@@ -98,8 +105,72 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     let stream = input.clone();
     env.set(
         "match",
-        lua.create_function(move |lua, condition: Value| stream.matched(lua, condition))?,
+        lua.create_function(move |lua, condition: Value| stream.matched(lua, condition, false))?,
     )?;
+    let stream = input.clone();
+    env.set(
+        "match_all",
+        lua.create_function(move |lua, condition: Value| stream.matched(lua, condition, true))?,
+    )?;
+    let stream = input.clone();
+    env.set(
+        "begin",
+        lua.create_function(move |_, function: Function| Ok(stream.begin(function)))?,
+    )?;
+    let stream = input.clone();
+    env.set(
+        "update",
+        lua.create_function(move |lua, function: Function| stream.update(lua, function))?,
+    )?;
+    let stream = input.clone();
+    env.set(
+        "finish",
+        lua.create_function(move |lua, function: Function| stream.finish(lua, function))?,
+    )?;
+    let stream = input.clone();
+    env.set(
+        "stop",
+        lua.create_function(move |lua, condition: Value| stream.stop(lua, condition))?,
+    )?;
+    let stream = input.clone();
+    env.set(
+        "distinct",
+        lua.create_function(move |lua, columns: Option<Table>| stream.distinct(lua, columns))?,
+    )?;
+    let stream = input.clone();
+    env.set(
+        "sort",
+        lua.create_function(move |lua, columns: Table| stream.sort(lua, columns))?,
+    )?;
+    let stream = input.clone();
+    env.set(
+        "reduce",
+        lua.create_function(move |lua, (start, function): (Value, Function)| stream.reduce(lua, start, function))?,
+    )?;
+    let stream = input.clone();
+    env.set(
+        "head",
+        lua.create_function(move |_, count: u64| Ok(stream.head(count)))?,
+    )?;
+    for kind in [
+        Kind::Count,
+        Kind::Sum,
+        Kind::Avg,
+        Kind::Min,
+        Kind::Max,
+        Kind::First,
+        Kind::Last,
+    ] {
+        env.set(
+            kind.name(),
+            lua.create_function(move |lua, column: Value| Aggregate::new(lua, kind, column))?,
+        )?;
+    }
+    env.set(
+        "desc",
+        lua.create_function(|lua, column: Value| Descending::new(lua, column))?,
+    )?;
+    env.set("at", At(session.cursor.clone()))?;
     let stream = input.clone();
     env.set(
         "select",
@@ -113,6 +184,26 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     let meta = lua.create_table()?;
     meta.set("__index", lua.globals())?;
     env.set_metatable(Some(meta))
+}
+
+/// The Lua object `at`, which describes the row being processed. After the last row of
+/// a source it keeps describing that row, so `at.row` in a `finish` is the row count.
+struct At(Rc<Cursor>);
+
+impl UserData for At {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Index, |lua, this, key: String| match key.as_str() {
+            "row" => Ok(Value::Integer(this.0.row() as i64)),
+            "input_row" => Ok(Value::Integer(this.0.input_row() as i64)),
+            "input" => match this.0.input() {
+                Some(input) => Ok(Value::String(lua.create_string(input)?)),
+                None => Ok(Value::Nil),
+            },
+            _ => Err(mlua::Error::runtime(format!(
+                "at has no \"{key}\"; it has row, input_row and input"
+            ))),
+        });
+    }
 }
 
 /// Compiles the program as an expression if it is one, e.g. `{ "customer" }`, and

@@ -46,6 +46,20 @@ impl<'a> Value<'a> {
         }
     }
 
+    /// A copy that borrows nothing.
+    pub fn owned(&self) -> Value<'static> {
+        match self {
+            Value::Null => Value::Null,
+            Value::Bool(value) => Value::Bool(*value),
+            Value::Int(value) => Value::Int(*value),
+            Value::Float(value) => Value::Float(*value),
+            Value::Str(value) => Value::Str(Cow::Owned(value.to_string())),
+            Value::Text(value) => Value::Text(Cow::Owned(value.to_string())),
+            Value::Array(items) => Value::Array(Cow::Owned(items.to_vec())),
+            Value::Object(fields) => Value::Object(Cow::Owned(fields.to_vec())),
+        }
+    }
+
     /// A copy that borrows any string from `self`.
     pub fn borrowed(&self) -> Value<'_> {
         match self {

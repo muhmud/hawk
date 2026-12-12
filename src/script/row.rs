@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use anyhow::{bail, Result};
@@ -15,12 +15,40 @@ use crate::value::Value;
 /// call. It reads from whichever row is in `slot` at the time.
 #[derive(Clone)]
 pub struct RowFunction {
+    lua: Lua,
     function: Function,
     handle: AnyUserData,
     slot: Rc<RowSlot>,
     /// False for a function compiled by `expression()`, which reads the row through its
     /// environment and takes no argument.
     takes_row: bool,
+    /// The state of the stream the function belongs to, which it is passed after the
+    /// row.
+    state: Option<Rc<State>>,
+    /// Set for a function that may add rows, which is passed `emit` after the state.
+    emitter: Option<Emitter>,
+}
+
+/// What `begin` returned for a stream. It is nil until the stream starts.
+pub type State = RefCell<mlua::Value>;
+
+/// The Lua function `emit`, with the rows it has been given since they were last taken.
+#[derive(Clone)]
+struct Emitter {
+    function: Function,
+    rows: Rc<RefCell<Vec<Value<'static>>>>,
+}
+
+impl Emitter {
+    fn new(lua: &Lua) -> mlua::Result<Self> {
+        let rows = Rc::new(RefCell::new(Vec::new()));
+        let emitted = rows.clone();
+        let function = lua.create_function(move |_, row: Table| {
+            emitted.borrow_mut().push(from_table(row, 0)?);
+            Ok(())
+        })?;
+        Ok(Emitter { function, rows })
+    }
 }
 
 impl RowFunction {
@@ -28,19 +56,53 @@ impl RowFunction {
         let slot = Rc::new(RowSlot::default());
         let handle = lua.create_userdata(RowHandle(slot.clone()))?;
         Ok(RowFunction {
+            lua: lua.clone(),
             function,
             handle,
             slot,
             takes_row: true,
+            state: None,
+            emitter: None,
         })
+    }
+
+    /// The same function, passed the state of a stream after the row.
+    pub fn with_state(mut self, state: Option<Rc<State>>) -> Self {
+        self.state = state;
+        self
+    }
+
+    /// The same function, passed `emit` after the state.
+    pub fn with_emit(mut self) -> mlua::Result<Self> {
+        self.emitter = Some(Emitter::new(&self.lua)?);
+        Ok(self)
+    }
+
+    /// The arguments that follow the row: the state, then `emit` if the function has
+    /// one.
+    fn extras(&self) -> (mlua::Value, Option<Function>) {
+        let state = self
+            .state
+            .as_ref()
+            .map_or(mlua::Value::Nil, |state| state.borrow().clone());
+        (state, self.emitter.as_ref().map(|emitter| emitter.function.clone()))
+    }
+
+    /// Moves the rows given to `emit` since the last call into `rows`.
+    fn take_emitted(&self, rows: &mut Vec<Value<'static>>) {
+        if let Some(emitter) = &self.emitter {
+            rows.append(&mut emitter.rows.borrow_mut());
+        }
     }
 
     /// Compiles `text` as a Lua expression over a row. A name in it is a field of the
     /// row if the row has one that is not nil, and otherwise a name in `globals`. The
-    /// row itself is `r`, e.g. `r[3] > 1`.
+    /// row itself is `r`, e.g. `r[3] > 1`, and `at` is the one in `globals`. Neither
+    /// name can be a field.
     pub fn expression(lua: &Lua, text: &str, globals: Table) -> mlua::Result<Self> {
         let mut function = RowFunction::new(lua, lua.create_function(|_, ()| Ok(()))?)?;
         let slot = function.slot.clone();
+        let at = globals.get::<mlua::Value>("at")?;
         let index = lua.create_function(
             move |lua, (_, key): (Table, mlua::Value)| match slot.field(lua, &key)? {
                 mlua::Value::Nil => globals.get::<mlua::Value>(key),
@@ -51,6 +113,7 @@ impl RowFunction {
         meta.set("__index", index)?;
         let env = lua.create_table()?;
         env.raw_set("r", &function.handle)?;
+        env.raw_set("at", at)?;
         env.set_metatable(Some(meta))?;
         function.function = lua
             .load(format!("return {text}"))
@@ -63,7 +126,10 @@ impl RowFunction {
 
     pub fn call(&self, row: Row<'_>) -> mlua::Result<mlua::Value> {
         self.slot.with(row, || match self.takes_row {
-            true => self.function.call(&self.handle),
+            true => {
+                let (state, emit) = self.extras();
+                self.function.call((&self.handle, state, emit))
+            }
             false => self.function.call(()),
         })
     }
@@ -79,8 +145,11 @@ impl RowFunction {
 
     /// Calls the function as the action of a `match` rule. It returns a table to pass on
     /// in place of the row, the row itself to pass it on unchanged, or nil to drop it.
-    pub fn act(&self, row: Row<'_>) -> Result<Acted> {
-        Ok(match self.call(row)? {
+    /// Rows it gave to `emit` are added to `emitted`.
+    pub fn act(&self, row: Row<'_>, emitted: &mut Vec<Value<'static>>) -> Result<Acted> {
+        let result = self.call(row)?;
+        self.take_emitted(emitted);
+        Ok(match result {
             mlua::Value::Nil => Acted::Drop,
             mlua::Value::UserData(data) if data.is::<RowHandle>() => Acted::Same,
             mlua::Value::Table(table) => Acted::Row(from_table(table, 0)?),
@@ -89,6 +158,58 @@ impl RowFunction {
                 other.type_name()
             ),
         })
+    }
+
+    /// Calls the function as an `update`, with a table that is a copy of the row. The
+    /// table is passed on as the row once the function has changed it, unless the
+    /// function returns another table to pass on, or false to drop the row. Fields keep
+    /// the order they had in the row, and new ones follow in alphabetical order.
+    pub fn update(&self, row: Row<'_>, emitted: &mut Vec<Value<'static>>) -> Result<Acted> {
+        let fields = row.fields();
+        let order: Vec<String> = match &fields {
+            Value::Object(fields) => fields.iter().map(|(name, _)| name.clone()).collect(),
+            _ => Vec::new(),
+        };
+        let mlua::Value::Table(copy) = to_lua(&self.lua, fields)? else {
+            bail!("update: the row is not an object or an array");
+        };
+        let (state, emit) = self.extras();
+        let result = self
+            .slot
+            .with(row, || self.function.call::<mlua::Value>((&copy, state, emit)))?;
+        self.take_emitted(emitted);
+        let table = match result {
+            mlua::Value::Nil => copy,
+            mlua::Value::Boolean(false) => return Ok(Acted::Drop),
+            mlua::Value::Table(table) => table,
+            other => bail!(
+                "update: expected the function to return a table, false or nothing, got {}",
+                other.type_name()
+            ),
+        };
+        let mut updated = from_table(table, 0)?;
+        if let Value::Object(fields) = &mut updated {
+            let place = |name: &String| order.iter().position(|known| known == name).unwrap_or(order.len());
+            fields.to_mut().sort_by_key(|(name, _)| place(name));
+        }
+        Ok(Acted::Row(updated))
+    }
+
+    /// Calls the function as a `finish`, with the state and `emit`. The rows it gave to
+    /// `emit` are added to `emitted`.
+    pub fn end(&self, emitted: &mut Vec<Value<'static>>) -> Result<()> {
+        self.function.call::<()>(self.extras())?;
+        self.take_emitted(emitted);
+        Ok(())
+    }
+
+    /// Calls the function as a `reduce`, with `value` and the row, and replaces `value`
+    /// with what it returns.
+    pub fn reduce(&self, row: Row<'_>, value: &State) -> Result<()> {
+        let held = value.borrow().clone();
+        let next = self.slot.with(row, || self.function.call((held, &self.handle)))?;
+        *value.borrow_mut() = next;
+        Ok(())
     }
 
     pub fn compute(&self, row: Row<'_>) -> Result<Value<'static>> {
@@ -129,14 +250,15 @@ impl RowSlot {
     }
 
     /// The field for a Lua key: a string is a column name and an integer is a 1-based
-    /// position. 0 is the whole line, for a row that is an unchanged line of a text
-    /// source. Any other key gives nil.
+    /// position, or one counted back from the end, where -1 is the last field. 0 is
+    /// the whole row; see `Row::whole()`. Any other key gives nil.
     fn field(&self, lua: &Lua, key: &mlua::Value) -> mlua::Result<mlua::Value> {
         self.read(|row| match key {
             mlua::Value::String(name) => to_lua(lua, row.named(&name.to_str()?)),
             mlua::Value::Integer(position) if *position >= 1 => to_lua(lua, row.at(*position as usize - 1)),
-            mlua::Value::Integer(0) => match row.record.line() {
-                Some(line) => Ok(mlua::Value::String(lua.create_string(line)?)),
+            mlua::Value::Integer(0) => to_lua(lua, row.whole()),
+            mlua::Value::Integer(back) => match row.record.len().checked_sub(back.unsigned_abs() as usize) {
+                Some(position) => to_lua(lua, row.at(position)),
                 None => Ok(mlua::Value::Nil),
             },
             _ => Ok(mlua::Value::Nil),
@@ -149,6 +271,7 @@ struct RowHandle(Rc<RowSlot>);
 impl UserData for RowHandle {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::Index, |lua, this, key: mlua::Value| this.0.field(lua, &key));
+        methods.add_meta_method(MetaMethod::Len, |_, this, ()| this.0.read(|row| row.record.len()));
     }
 }
 
@@ -175,6 +298,15 @@ fn to_lua(lua: &Lua, value: Value<'_>) -> mlua::Result<mlua::Value> {
             }
             mlua::Value::Table(table)
         }
+    })
+}
+
+/// The row that a `reduce` gives for its last value: the value itself if it is a table,
+/// and otherwise a row with the value as its only field.
+pub fn reduced(value: mlua::Value) -> Result<Value<'static>> {
+    Ok(match from_lua(value, 0)? {
+        row @ (Value::Array(_) | Value::Object(_)) => row,
+        value => Value::Array(Cow::Owned(vec![value])),
     })
 }
 

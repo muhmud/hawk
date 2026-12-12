@@ -1,9 +1,9 @@
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use anyhow::{bail, Context, Result};
 
+use crate::format::Cursor;
 use crate::path::{self, Step};
 use crate::record::{Layout, Record, Row};
 use crate::value::Value;
@@ -69,8 +69,10 @@ pub enum Expr {
     Name(String),
     /// A 0-based input position.
     Position(usize),
-    /// The whole line of a row of a text source.
-    Line,
+    /// A position counted from the end of the row, where 1 is the last field.
+    FromEnd(usize),
+    /// The whole row; see `Row::whole()`.
+    Whole,
     Compute(Compute),
 }
 
@@ -83,15 +85,19 @@ pub struct Column {
 /// Builds each output row from the listed columns of the input row.
 pub struct Select {
     columns: Vec<Column>,
-    sources: Vec<Source>,
+    readers: Vec<Reader>,
     layout: Layout,
     next: Box<dyn Stage>,
 }
 
+/// Reads the value of an `Expr` from each row of a stream.
+pub struct Reader(Source);
+
 /// An `Expr` with its name resolved against the input layout.
 enum Source {
     Position(usize),
-    Line,
+    FromEnd(usize),
+    Whole,
     Path(Path),
     Compute(Compute),
 }
@@ -127,7 +133,7 @@ impl Select {
     pub fn new(columns: Vec<Column>, next: Box<dyn Stage>) -> Self {
         Select {
             columns,
-            sources: Vec::new(),
+            readers: Vec::new(),
             layout: Layout::unknown(),
             next,
         }
@@ -169,25 +175,56 @@ fn resolve(name: String, layout: &Layout) -> Result<(Source, Option<String>)> {
     ))
 }
 
+impl Reader {
+    /// Resolves `expr` against `layout`, so that a bad column reference fails before any
+    /// row is read. Also returns the name the column has in the input, if it has one.
+    pub fn new(expr: Expr, layout: &Layout) -> Result<(Reader, Option<String>)> {
+        let (source, name) = match expr {
+            Expr::Name(name) => resolve(name, layout)?,
+            Expr::Position(position) => {
+                // Without known columns the width is not known, and a row that is
+                // too short gives a null.
+                if layout.columns().is_some_and(|columns| position >= columns.len()) {
+                    bail!("select: no column {}; {}", position + 1, describe(layout));
+                }
+                (Source::Position(position), layout.name(position).map(str::to_string))
+            }
+            // With known columns the position is fixed, and the column keeps its name.
+            Expr::FromEnd(back) => match layout.columns().map(<[_]>::len) {
+                Some(width) if back > width => bail!("select: no column -{back}; {}", describe(layout)),
+                Some(width) => (
+                    Source::Position(width - back),
+                    layout.name(width - back).map(str::to_string),
+                ),
+                None => (Source::FromEnd(back), None),
+            },
+            Expr::Whole => (Source::Whole, None),
+            Expr::Compute(compute) => (Source::Compute(compute), None),
+        };
+        Ok((Reader(source), name))
+    }
+
+    pub fn read<'a>(&mut self, row: Row<'a>) -> Result<Value<'a>> {
+        Ok(match &mut self.0 {
+            Source::Position(position) => row.record.get(*position),
+            Source::FromEnd(back) => match row.record.len().checked_sub(*back) {
+                Some(position) => row.record.get(position),
+                None => Value::Null,
+            },
+            Source::Whole => row.whole(),
+            Source::Path(path) => path.read(row.record),
+            Source::Compute(compute) => compute(row)?,
+        })
+    }
+}
+
 impl Stage for Select {
     fn start(&mut self, layout: &Layout) -> Result<()> {
         let mut names = Vec::new();
         for column in std::mem::take(&mut self.columns) {
-            let (source, inherited) = match column.expr {
-                Expr::Name(name) => resolve(name, layout)?,
-                Expr::Position(position) => {
-                    // Without known columns the width is not known, and a row that is
-                    // too short gives a null.
-                    if layout.columns().is_some_and(|columns| position >= columns.len()) {
-                        bail!("select: no column {}; {}", position + 1, describe(layout));
-                    }
-                    (Source::Position(position), layout.name(position).map(str::to_string))
-                }
-                Expr::Line => (Source::Line, None),
-                Expr::Compute(compute) => (Source::Compute(compute), None),
-            };
+            let (reader, inherited) = Reader::new(column.expr, layout)?;
             names.push(column.name.or(inherited));
-            self.sources.push(source);
+            self.readers.push(reader);
         }
         self.layout = layout.clone();
         self.next.start(&Layout::new(names))
@@ -198,17 +235,9 @@ impl Stage for Select {
             layout: &self.layout,
             record,
         };
-        let mut values = Vec::with_capacity(self.sources.len());
-        for source in &mut self.sources {
-            values.push(match source {
-                Source::Position(position) => record.get(*position),
-                Source::Line => match record.line() {
-                    Some(line) => Value::Text(Cow::Borrowed(line)),
-                    None => bail!("select: 0 is the whole line, which only an unchanged row of a text source has"),
-                },
-                Source::Path(path) => path.read(record),
-                Source::Compute(compute) => compute(row)?,
-            });
+        let mut values = Vec::with_capacity(self.readers.len());
+        for reader in &mut self.readers {
+            values.push(reader.read(row)?);
         }
         self.next.push(&values)
     }
@@ -244,7 +273,9 @@ pub enum Output {
     Action(Action),
 }
 
-pub type Action = Box<dyn FnMut(Row<'_>) -> Result<Acted>>;
+/// Decides what happens to a row. Rows added to the list it is given are passed on
+/// before the row itself.
+pub type Action = Box<dyn FnMut(Row<'_>, &mut Vec<Value<'static>>) -> Result<Acted>>;
 
 /// What an `Action` decided for one row.
 pub enum Acted {
@@ -255,9 +286,12 @@ pub enum Acted {
     Row(Value<'static>),
 }
 
-/// Gives each row to the first rule whose test it passes, and passes on what the rules
-/// produce as one stream in input order. A row that no rule takes is dropped.
+/// Gives each row to the first rule whose test it passes, or with `all` to every rule
+/// whose test it passes, and passes on what the rules produce as one stream in input
+/// order. A rule without a test takes the rows that no other rule took, and a row that
+/// no rule takes is dropped.
 pub struct Match {
+    all: bool,
     /// Each rule's test, with the stage that produces its output and ends in a `Relay`.
     rules: Vec<(Option<Test>, Box<dyn Stage>)>,
     layout: Layout,
@@ -299,7 +333,7 @@ struct Relay {
 }
 
 impl Match {
-    pub fn new(rules: Vec<Rule>, next: Box<dyn Stage>) -> Self {
+    pub fn new(rules: Vec<Rule>, all: bool, next: Box<dyn Stage>) -> Self {
         let merge = Rc::new(Merge {
             next: RefCell::new(next),
             layouts: RefCell::new(Vec::new()),
@@ -318,17 +352,13 @@ impl Match {
                 let stage: Box<dyn Stage> = match rule.output {
                     Output::Same => relay(),
                     Output::Columns(columns) => Box::new(Select::new(columns, relay())),
-                    Output::Action(action) => Box::new(Act {
-                        action,
-                        layout: Layout::unknown(),
-                        names: None,
-                        next: relay(),
-                    }),
+                    Output::Action(action) => Box::new(Act::new(action, relay())),
                 };
                 (rule.test, stage)
             })
             .collect();
         Match {
+            all,
             rules,
             layout: Layout::unknown(),
             merge,
@@ -360,13 +390,18 @@ impl Stage for Match {
             layout: &self.layout,
             record,
         };
+        let mut taken = false;
         for (test, stage) in &mut self.rules {
-            let taken = match test {
+            let takes = match test {
                 Some(test) => test(row)?,
-                None => true,
+                None => !taken,
             };
-            if taken {
-                return stage.push(record);
+            if takes {
+                stage.push(record)?;
+                taken = true;
+                if !self.all {
+                    break;
+                }
             }
         }
         Ok(())
@@ -430,14 +465,25 @@ fn names(layout: &Layout) -> Option<Vec<String>> {
     Some(columns.iter().enumerate().map(name).collect())
 }
 
-/// Runs the action of a `Rule` on each row, and passes on what it gives. Its output is a
-/// stream whose records name their own fields.
-struct Act {
+/// Runs an action on each row, and passes on what it gives. Its output is a stream whose
+/// records name their own fields.
+pub struct Act {
     action: Action,
     layout: Layout,
     /// The names that a row passed on unchanged is given; see `names()`.
     names: Option<Vec<String>>,
     next: Box<dyn Stage>,
+}
+
+impl Act {
+    pub fn new(action: Action, next: Box<dyn Stage>) -> Self {
+        Act {
+            action,
+            layout: Layout::unknown(),
+            names: None,
+            next,
+        }
+    }
 }
 
 impl Stage for Act {
@@ -452,7 +498,12 @@ impl Stage for Act {
             layout: &self.layout,
             record,
         };
-        match ((self.action)(row)?, &self.names) {
+        let mut emitted = Vec::new();
+        let acted = (self.action)(row, &mut emitted)?;
+        for row in &emitted {
+            self.next.push(row)?;
+        }
+        match (acted, &self.names) {
             (Acted::Drop, _) => Ok(()),
             (Acted::Same, Some(names)) => self.next.push(&Named { names, record }),
             (Acted::Same, None) => self.next.push(record),
@@ -491,6 +542,127 @@ impl Record for Named<'_> {
     fn field(&self, name: &str) -> Option<Value<'_>> {
         let position = self.names.iter().position(|field| field == name)?;
         Some(self.record.get(position))
+    }
+}
+
+/// Called with the layout of a stream before its first row.
+pub type Start = Box<dyn FnMut(&Layout) -> Result<()>>;
+
+/// Runs `begin` once, before the first row, and passes every row on unchanged.
+pub struct Begin {
+    begin: Start,
+    next: Box<dyn Stage>,
+}
+
+impl Begin {
+    pub fn new(begin: Start, next: Box<dyn Stage>) -> Self {
+        Begin { begin, next }
+    }
+}
+
+impl Stage for Begin {
+    fn start(&mut self, layout: &Layout) -> Result<()> {
+        (self.begin)(layout)?;
+        self.next.start(layout)
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        self.next.push(record)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.next.finish()
+    }
+}
+
+/// Fills a list with rows to add at the end of a stream.
+pub type End = Box<dyn FnMut(&mut Vec<Value<'static>>) -> Result<()>>;
+
+/// Passes every row on, then the rows that `end` gives once the input is over. Its
+/// output is a stream whose records name their own fields.
+pub struct Finish {
+    end: End,
+    /// The names that a row passed on is given; see `names()`.
+    names: Option<Vec<String>>,
+    next: Box<dyn Stage>,
+}
+
+impl Finish {
+    pub fn new(end: End, next: Box<dyn Stage>) -> Self {
+        Finish { end, names: None, next }
+    }
+}
+
+impl Stage for Finish {
+    fn start(&mut self, layout: &Layout) -> Result<()> {
+        self.names = names(layout);
+        self.next.start(&Layout::in_records())
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        match &self.names {
+            Some(names) => self.next.push(&Named { names, record }),
+            None => self.next.push(record),
+        }
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        let mut rows = Vec::new();
+        (self.end)(&mut rows)?;
+        for row in &rows {
+            self.next.push(row)?;
+        }
+        self.next.finish()
+    }
+}
+
+/// Passes rows on until one passes `test`, then drops that row and the rest of its
+/// input. Rows are passed on again from the start of the next input.
+pub struct Stop {
+    test: Test,
+    cursor: Rc<Cursor>,
+    /// `Cursor::entered()` of the input that is being dropped, if one is.
+    stopped: Option<u64>,
+    layout: Layout,
+    next: Box<dyn Stage>,
+}
+
+impl Stop {
+    pub fn new(test: Test, cursor: Rc<Cursor>, next: Box<dyn Stage>) -> Self {
+        Stop {
+            test,
+            cursor,
+            stopped: None,
+            layout: Layout::unknown(),
+            next,
+        }
+    }
+}
+
+impl Stage for Stop {
+    fn start(&mut self, layout: &Layout) -> Result<()> {
+        self.layout = layout.clone();
+        self.next.start(layout)
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        let input = self.cursor.entered();
+        if self.stopped == Some(input) {
+            return Ok(());
+        }
+        let row = Row {
+            layout: &self.layout,
+            record,
+        };
+        if (self.test)(row)? {
+            self.stopped = Some(input);
+            return Ok(());
+        }
+        self.next.push(record)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.next.finish()
     }
 }
 

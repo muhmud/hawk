@@ -17,8 +17,9 @@ hawk -f report.lua                                      # a full program
 ## Programs
 
 A program is Lua. `input` is the stream of rows from the files on the command line,
-or from standard input. `where`, `select`, `match`, `expect` and `write` act on `input`
-when called on their own.
+or from standard input. `where`, `select`, `match`, `match_all`, `expect`, `begin`,
+`update`, `finish`, `stop`, `distinct`, `sort`, `head`, `reduce` and `write` act on `input` when
+called on their own.
 
 ```lua
 local orders = source("orders.csv")
@@ -31,12 +32,39 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
 
 - `where` takes a function of the row, or a string holding a Lua expression in which
   column names are variables: `where "qty > 1"`. The row is `r`, so a column can also
-  be read by position: `where "r[3] > 1"`.
+  be read by position: `where "r[3] > 1"`. `r[-1]` is the last field, `#r` is the
+  number of fields, and `r[0]` is the whole row.
 - `select` takes a table. A string is a column name and a number is a 1-based
-  position. `name = "column"` renames, and `name = function(r) ... end` computes.
+  position, where `-1` is the last column and `0` is the whole row. `name = "column"` renames, and `name = function(r) ... end` computes.
   Named columns come after listed ones, in alphabetical order. To fix the order,
   list one-entry tables: `{ { id = 1 }, { total = f } }`.
 - Calling a stream with a table is a `select`: `where "qty > 1" { "customer" }`.
+- A `select` with an aggregate among its columns gives one row for each group of
+  rows, and its other columns are what the rows are grouped by. With no other columns
+  it gives one row for the whole input:
+
+  ```lua
+  select { "customer", spend = sum("total"), orders = count() }   -- per customer
+  select { sum("qty"), count() }                                  -- one row
+  select { 1, total = sum(function(r) return r[2] * r[3] end) }   -- text, by position
+  ```
+
+  The aggregates are `sum`, `count`, `avg`, `min`, `max`, `first` and `last`. Each
+  takes a column name, a position, or a function of the row; `count()` with nothing
+  counts rows. A null value is skipped. With no values, `sum` and `count` give 0 and
+  the others give nothing. `sum` and `avg` fail on a value that is not a number.
+  Groups come out in the order they were first seen.
+- `sort { "customer", desc "total" }` orders rows by the listed columns, where `desc`
+  means from high to low. A column may also be a position or a function of the row.
+  Numbers are ordered by value and text by its bytes, a missing value comes last, and
+  a column that holds both numbers and text is an error.
+- `reduce(0, function(total, r) return total + r[2] end)` works out one value from
+  all the rows. The function is given the value so far and a row, and returns the new
+  value, starting from the first argument. The stream is one row holding the last
+  value, or the value itself as the row if it is a table.
+- `head(5)` passes on the first 5 rows.
+- `distinct()` drops a row that repeats an earlier one. `distinct { "customer" }`
+  passes on the first row for each customer.
 - `match` gives each row to the first rule it passes. A rule is a condition, as for
   `where`, followed by a `select` table:
 
@@ -65,6 +93,40 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   A string condition with nothing after it passes the row on unchanged. A function
   after a condition is always its action, so write `match(f)(function(r) return r end)`
   to pass rows on under a function condition.
+- `match_all` is `match`, except that a row goes to every rule it passes, so it may be
+  written more than once. Its last table still takes only the rows no rule took.
+- `stop "id == 'END'"` drops the rest of an input from the first row that passes the
+  condition, including that row. Rows are passed on again from the next input. Other
+  streams on the same source are not affected.
+- `begin`, `update` and `finish` hold a stream's own state:
+
+  ```lua
+  orders
+    :begin(function(columns) return { spend = {} } end)
+    :update(function(r, s)
+      s.spend[r.customer] = (s.spend[r.customer] or 0) + r.qty * r.price
+      return false
+    end)
+    :finish(function(s, emit)
+      for customer, total in pairs(s.spend) do emit { customer = customer, spend = total } end
+    end)
+  ```
+
+  - `begin` runs before the first row and is given the column names, if they are
+    known. What it returns is the state. Every function of a later step of that
+    stream is passed it after the row.
+  - `update` is given a table that is a copy of the row, and changes it. The table is
+    then passed on as the row. Returning another table passes that on instead, and
+    returning `false` drops the row. Columns keep their order, and new ones follow.
+  - `finish` runs after the last row. The stream is the rows that reached it, then
+    the rows it gives to `emit`.
+  - `update` and `match` actions are passed `emit` after the state, to add rows
+    before the row itself: `function(r, s, emit)`.
+- `at` describes the row being processed: `at.row` is its number in its source,
+  `at.input_row` its number in its input, and `at.input` the name of the input, which
+  is the path of a file or `-` for standard input. In `finish`, `at.row` is the number
+  of rows read. In a string condition `at` and `r` are never columns; a column with
+  one of those names is `r.at` or `r.r`.
 - `expect { "id", "total" }` states the columns of a stream. A row with a column
   missing, or with one that is not listed, is an error; a null value is fine. The
   columns come out in the order listed. Where the columns are known from the program,
@@ -99,13 +161,15 @@ select { user = 1, line = 0 }
 where "r[0]:find('error')"
 ```
 
-- Position `0` is the whole line. Only a row that is still the line it was read as has
-  one, so it is not available after a `select`.
+- Position `0` is the whole line, for a row that is still the line it was read as.
+  For any other row it is the row as one value: an array, or an object if its columns
+  have names.
 - A row that is not changed is written back as it was read, with its own spacing. Any
   other row is written with one space between fields, and nothing is quoted.
 - There is no header row unless `--header` or `header = true` says so. The first line
-  then names the columns, as for CSV, and the names are written as the first line of
-  the output.
+  then names the columns, as for CSV.
+- Text output has a line of column names only when its source was said to have a
+  header row. Naming a column, as in `{ user = 1 }`, does not add one.
 - Numbers are recognised as for CSV.
 
 **CSV.** The first row is a header unless `-H` or `header = false` says otherwise. An

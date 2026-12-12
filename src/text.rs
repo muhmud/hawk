@@ -12,7 +12,7 @@ use std::ops::Range;
 
 use anyhow::{bail, Context, Result};
 
-use crate::format::Source;
+use crate::format::{Cursor, Source};
 use crate::record::{Layout, Record};
 use crate::stage::Stage;
 use crate::table::{Cells, TableSink};
@@ -21,7 +21,7 @@ use crate::value::Value;
 /// Pushes every line of every input of `source` into `stage`. The inputs have no header
 /// row unless `source.header` says they do, and then it must name the same columns in
 /// all of them.
-pub fn read(source: &Source, stage: &mut dyn Stage) -> Result<()> {
+pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<()> {
     let separator = match source.separator.as_deref() {
         None | Some(" ") => None,
         Some("") => bail!("the separator cannot be empty"),
@@ -36,6 +36,7 @@ pub fn read(source: &Source, stage: &mut dyn Stage) -> Result<()> {
             line.read(&mut reader, separator)
                 .with_context(|| format!("cannot read {input}"))
         };
+        cursor.enter(input);
         let mut header = Vec::new();
         if has_header {
             read(&mut line)?;
@@ -58,6 +59,7 @@ pub fn read(source: &Source, stage: &mut dyn Stage) -> Result<()> {
             })?;
         }
         while read(&mut line)? {
+            cursor.advance();
             stage.push(&line)?;
         }
     }
@@ -139,14 +141,16 @@ impl Record for Line {
 }
 
 /// A sink that writes the rows pushed into it as text, with one space between fields.
+/// The column names are written as a first line only with `header`.
 ///
 /// NOTE: nothing is quoted, so a field that contains a space reads back as two fields,
 /// and an empty field reads back as none.
-pub fn sink(writer: Box<dyn Write>) -> TableSink<TextCells> {
-    TableSink::new(TextCells {
+pub fn sink(writer: Box<dyn Write>, header: bool) -> TableSink<TextCells> {
+    let cells = TextCells {
         writer: BufWriter::new(writer),
         in_row: false,
-    })
+    };
+    TableSink::new(cells, header)
 }
 
 pub struct TextCells {

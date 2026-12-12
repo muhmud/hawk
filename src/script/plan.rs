@@ -3,13 +3,17 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use anyhow::Result;
-use mlua::Table;
+use mlua::{Function, Table};
 
-use super::row::RowFunction;
-use crate::format::{Format, Source};
+use super::row::{self, RowFunction, State};
+use crate::format::{Cursor, Format, Source};
+use crate::group::{Distinct, Group, GroupColumn, GroupExpr, Kind};
 use crate::io::Output;
-use crate::record::Row;
-use crate::stage::{self, Column, Expect, Expr, Fanout, Filter, Match, Rule, Select, Stage, Test};
+use crate::record::{Layout, Row};
+use crate::sort::{Head, Sort, SortKey};
+use crate::stage::{
+    self, Act, Begin, Column, Expect, Expr, Fanout, Filter, Finish, Match, Rule, Select, Stage, Stop, Test,
+};
 
 /// One step of a stream, as a program describes it. A stream is the chain of nodes from
 /// a `Source` down to the node the program holds.
@@ -26,11 +30,83 @@ pub enum Node {
     Match {
         parent: Rc<Node>,
         rules: Vec<MatchRule>,
+        /// Whether a row goes to every rule it passes, and not only the first.
+        all: bool,
     },
     Expect {
         parent: Rc<Node>,
         names: Vec<String>,
     },
+    /// Calls `function` with the column names before the first row, and keeps what it
+    /// returns in `state`.
+    Begin {
+        parent: Rc<Node>,
+        function: Function,
+        state: Rc<State>,
+    },
+    /// See `RowFunction::update()`.
+    Update {
+        parent: Rc<Node>,
+        function: RowFunction,
+    },
+    /// See `RowFunction::end()`.
+    Finish {
+        parent: Rc<Node>,
+        function: RowFunction,
+    },
+    /// See `stage::Stop`.
+    Stop {
+        parent: Rc<Node>,
+        test: RowFunction,
+    },
+    /// A `select` with an aggregate among its columns; see `group::Group`.
+    Group {
+        parent: Rc<Node>,
+        columns: Vec<SelectColumn>,
+    },
+    /// See `group::Distinct`.
+    Distinct {
+        parent: Rc<Node>,
+        columns: Vec<SelectExpr>,
+    },
+    /// The columns to order by, each with whether it is descending; see `sort::Sort`.
+    Sort {
+        parent: Rc<Node>,
+        keys: Vec<(SelectExpr, bool)>,
+    },
+    Head {
+        parent: Rc<Node>,
+        count: u64,
+    },
+    /// Calls `function` with `value` and each row, and keeps what it returns in `value`.
+    /// Its only output is one row, made from the last `value`.
+    Reduce {
+        parent: Rc<Node>,
+        function: RowFunction,
+        value: Rc<State>,
+    },
+}
+
+impl Node {
+    /// The node whose rows this one receives, which every node but a source has.
+    fn parent(&self) -> Option<&Rc<Node>> {
+        match self {
+            Node::Source(_) => None,
+            Node::Where { parent, .. }
+            | Node::Select { parent, .. }
+            | Node::Match { parent, .. }
+            | Node::Expect { parent, .. }
+            | Node::Begin { parent, .. }
+            | Node::Update { parent, .. }
+            | Node::Finish { parent, .. }
+            | Node::Stop { parent, .. }
+            | Node::Group { parent, .. }
+            | Node::Distinct { parent, .. }
+            | Node::Sort { parent, .. }
+            | Node::Head { parent, .. }
+            | Node::Reduce { parent, .. } => Some(parent),
+        }
+    }
 }
 
 /// One rule of a `match`: a condition and what to do with the rows it takes. Without a
@@ -61,8 +137,12 @@ pub enum SelectExpr {
     Name(String),
     /// A 0-based input position.
     Position(usize),
-    /// The whole line of a row of a text source.
-    Line,
+    /// A position counted from the end of the row, where 1 is the last field.
+    FromEnd(usize),
+    /// The whole row.
+    Whole,
+    /// An aggregate of a column, e.g. `sum("qty")`. Only a count may have no column.
+    Aggregate(Kind, Option<Box<SelectExpr>>),
     Compute(RowFunction),
 }
 
@@ -77,6 +157,8 @@ pub struct Session {
     /// Set once the program derives any stream, to tell a program that forgot to write
     /// its result from one that never built one.
     pub derived: Cell<bool>,
+    /// Where the source being read has got to, which the program reads through `at`.
+    pub cursor: Rc<Cursor>,
     /// The format of standard output when the program does not say.
     output: Option<Format>,
     outputs: RefCell<Vec<Written>>,
@@ -97,6 +179,7 @@ impl Session {
             header,
             output,
             derived: Cell::new(false),
+            cursor: Rc::new(Cursor::default()),
             outputs: RefCell::new(Vec::new()),
         }
     }
@@ -127,23 +210,18 @@ impl Session {
         let mut sources: Vec<Rc<Node>> = Vec::new();
         for Written { node, output, format } in self.outputs.borrow().iter() {
             let format = self.format(node, output, *format);
-            consumers
-                .entry(Rc::as_ptr(node))
-                .or_default()
-                .push(Consumer::Sink(output.clone(), format));
+            consumers.entry(Rc::as_ptr(node)).or_default().push(Consumer::Sink(
+                output.clone(),
+                format,
+                source(node).header == Some(true),
+            ));
             let mut node = node.clone();
             loop {
-                let parent = match &*node {
-                    Node::Source(_) => {
-                        if !sources.iter().any(|source| Rc::ptr_eq(source, &node)) {
-                            sources.push(node.clone());
-                        }
-                        break;
+                let Some(parent) = node.parent().cloned() else {
+                    if !sources.iter().any(|source| Rc::ptr_eq(source, &node)) {
+                        sources.push(node.clone());
                     }
-                    Node::Where { parent, .. }
-                    | Node::Select { parent, .. }
-                    | Node::Match { parent, .. }
-                    | Node::Expect { parent, .. } => parent.clone(),
+                    break;
                 };
                 let siblings = consumers.entry(Rc::as_ptr(&parent)).or_default();
                 if siblings
@@ -157,9 +235,9 @@ impl Session {
             }
         }
         for source in sources {
-            let mut stage = stage_after(&source, &mut consumers)?;
+            let mut stage = stage_after(&source, &self.cursor, &mut consumers)?;
             if let Node::Source(source) = &*source {
-                source.run(&mut *stage)?;
+                source.run(&self.cursor, &mut *stage)?;
             }
         }
         Ok(())
@@ -168,30 +246,33 @@ impl Session {
 
 /// The source that the stream ending at `node` reads.
 fn source(node: &Rc<Node>) -> &Source {
-    match &**node {
-        Node::Source(source) => source,
-        Node::Where { parent, .. }
-        | Node::Select { parent, .. }
-        | Node::Match { parent, .. }
-        | Node::Expect { parent, .. } => source(parent),
+    match (&**node, node.parent()) {
+        (Node::Source(source), _) => source,
+        (_, Some(parent)) => self::source(parent),
+        (_, None) => unreachable!("only a source has no parent"),
     }
 }
 
 /// Something that receives the rows of a node.
 enum Consumer {
     Node(Rc<Node>),
-    Sink(Output, Format),
+    /// An output, its format, and whether its source was said to have a header row.
+    Sink(Output, Format, bool),
 }
 
 /// Builds the stage that receives the rows of `node`, which fans out if `node` has
 /// more than one consumer.
-fn stage_after(node: &Rc<Node>, consumers: &mut HashMap<*const Node, Vec<Consumer>>) -> Result<Box<dyn Stage>> {
+fn stage_after(
+    node: &Rc<Node>,
+    cursor: &Rc<Cursor>,
+    consumers: &mut HashMap<*const Node, Vec<Consumer>>,
+) -> Result<Box<dyn Stage>> {
     let mut stages: Vec<Box<dyn Stage>> = Vec::new();
     for consumer in consumers.remove(&Rc::as_ptr(node)).unwrap_or_default() {
         stages.push(match consumer {
-            Consumer::Sink(output, format) => format.sink(&output)?,
+            Consumer::Sink(output, format, header) => format.sink(&output, header)?,
             Consumer::Node(child) => {
-                let next = stage_after(&child, consumers)?;
+                let next = stage_after(&child, cursor, consumers)?;
                 match &*child {
                     Node::Source(_) => unreachable!("a source is never the consumer of another node"),
                     Node::Where { test, .. } => {
@@ -199,8 +280,58 @@ fn stage_after(node: &Rc<Node>, consumers: &mut HashMap<*const Node, Vec<Consume
                         Box::new(Filter::new(Box::new(move |row| test.test(row)), next))
                     }
                     Node::Select { columns, .. } => Box::new(Select::new(columns.iter().map(column).collect(), next)),
-                    Node::Match { rules, .. } => Box::new(Match::new(rules.iter().map(rule).collect(), next)),
+                    Node::Match { rules, all, .. } => {
+                        Box::new(Match::new(rules.iter().map(rule).collect(), *all, next))
+                    }
                     Node::Expect { names, .. } => Box::new(Expect::new(names.clone(), next)),
+                    Node::Begin { function, state, .. } => {
+                        let (function, state) = (function.clone(), state.clone());
+                        let begin = move |layout: &Layout| {
+                            *state.borrow_mut() = function.call(layout.columns().map(column_names))?;
+                            Ok(())
+                        };
+                        Box::new(Begin::new(Box::new(begin), next))
+                    }
+                    Node::Update { function, .. } => {
+                        let function = function.clone();
+                        Box::new(Act::new(
+                            Box::new(move |row, emitted| function.update(row, emitted)),
+                            next,
+                        ))
+                    }
+                    Node::Finish { function, .. } => {
+                        let function = function.clone();
+                        Box::new(Finish::new(Box::new(move |emitted| function.end(emitted)), next))
+                    }
+                    Node::Group { columns, .. } => {
+                        Box::new(Group::new(columns.iter().map(group_column).collect(), next))
+                    }
+                    Node::Distinct { columns, .. } => Box::new(Distinct::new(columns.iter().map(expr).collect(), next)),
+                    Node::Sort { keys, .. } => {
+                        let key = |(key, descending): &(SelectExpr, bool)| SortKey {
+                            expr: expr(key),
+                            descending: *descending,
+                        };
+                        Box::new(Sort::new(keys.iter().map(key).collect(), next))
+                    }
+                    Node::Head { count, .. } => Box::new(Head::new(*count, next)),
+                    Node::Reduce { function, value, .. } => {
+                        let (function, held) = (function.clone(), value.clone());
+                        let step = move |row: Row<'_>, _: &mut Vec<_>| {
+                            function.reduce(row, &held)?;
+                            Ok(stage::Acted::Drop)
+                        };
+                        let held = value.clone();
+                        let end = move |rows: &mut Vec<_>| {
+                            rows.push(row::reduced(held.borrow().clone())?);
+                            Ok(())
+                        };
+                        Box::new(Act::new(Box::new(step), Box::new(Finish::new(Box::new(end), next))))
+                    }
+                    Node::Stop { test, .. } => {
+                        let test = test.clone();
+                        Box::new(Stop::new(Box::new(move |row| test.test(row)), cursor.clone(), next))
+                    }
                 }
             }
         });
@@ -209,6 +340,13 @@ fn stage_after(node: &Rc<Node>, consumers: &mut HashMap<*const Node, Vec<Consume
         1 => stages.remove(0),
         _ => Box::new(Fanout::new(stages)),
     })
+}
+
+/// The columns as `begin` is given them. A column without a name has its 1-based
+/// position as its name.
+fn column_names(columns: &[Option<String>]) -> Vec<String> {
+    let name = |(position, column): (usize, &Option<String>)| column.clone().unwrap_or((position + 1).to_string());
+    columns.iter().enumerate().map(name).collect()
 }
 
 fn rule(rule: &MatchRule) -> Rule {
@@ -223,24 +361,42 @@ fn rule(rule: &MatchRule) -> Rule {
             MatchOutput::Columns(columns) => stage::Output::Columns(columns.iter().map(column).collect()),
             MatchOutput::Action(action) => {
                 let action = action.clone();
-                stage::Output::Action(Box::new(move |row| action.act(row)))
+                stage::Output::Action(Box::new(move |row, emitted| action.act(row, emitted)))
             }
         },
     }
 }
 
 fn column(column: &SelectColumn) -> Column {
+    Column {
+        name: column.name.clone(),
+        expr: expr(&column.expr),
+    }
+}
+
+fn group_column(column: &SelectColumn) -> GroupColumn {
     let expr = match &column.expr {
+        SelectExpr::Aggregate(kind, of) => GroupExpr::Aggregate(*kind, of.as_deref().map(expr)),
+        key => GroupExpr::Key(expr(key)),
+    };
+    GroupColumn {
+        name: column.name.clone(),
+        expr,
+    }
+}
+
+/// NOTE: an aggregate has no `Expr`. `group_column()` handles one, and nothing else is
+/// given one.
+fn expr(expr: &SelectExpr) -> Expr {
+    match expr {
         SelectExpr::Name(name) => Expr::Name(name.clone()),
         SelectExpr::Position(position) => Expr::Position(*position),
-        SelectExpr::Line => Expr::Line,
+        SelectExpr::FromEnd(back) => Expr::FromEnd(*back),
+        SelectExpr::Whole => Expr::Whole,
         SelectExpr::Compute(function) => {
             let function = function.clone();
             Expr::Compute(Box::new(move |row| function.compute(row)))
         }
-    };
-    Column {
-        name: column.name.clone(),
-        expr,
+        SelectExpr::Aggregate(..) => unreachable!("an aggregate is only allowed as a column of a select"),
     }
 }

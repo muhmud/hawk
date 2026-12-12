@@ -689,9 +689,19 @@ fn position_zero_is_the_whole_line() {
 }
 
 #[test]
-fn position_zero_needs_an_unchanged_text_row() {
-    assert!(failure(&["select { 1 } { 0 }"], PROCESSES).contains("0 is the whole line"));
-    assert!(failure(&["-i", "csv", "{ 0 }"], ORDERS).contains("0 is the whole line"));
+fn position_zero_is_the_row_as_a_value_when_it_is_not_a_line() {
+    assert_eq!(
+        hawk(&["-o", "json", "select { 2, 1 } { row = 0 }"], "a b\n").stdout,
+        "{\"row\":[\"b\",\"a\"]}\n"
+    );
+    assert_eq!(
+        hawk(&["-i", "csv", "-o", "json", "where 'id == 2' { row = 0 }"], ORDERS).stdout,
+        "{\"row\":{\"id\":2,\"customer\":\"bob\",\"qty\":1,\"price\":20}}\n"
+    );
+    assert_eq!(
+        nested(&["where 'id == 3' { doc = 0 }"]),
+        "{\"doc\":{\"id\":3,\"a.b\":7}}\n"
+    );
 }
 
 #[test]
@@ -716,7 +726,7 @@ fn source_options_set_the_separator_and_header() {
     let program = format!("source({path:?}, {{ separator = ':', header = true }}) {{ 'shell' }}");
     assert_eq!(hawk(&[&program], "").stdout, "shell\nzsh\nsh\n");
     let program = format!("source({path:?}, {{ separator = ':', columns = {{ 'name', 'shell' }} }}) {{ 'name' }}");
-    assert_eq!(hawk(&[&program], "").stdout, "name\nname\nann\nbob\n");
+    assert_eq!(hawk(&[&program], "").stdout, "name\nann\nbob\n");
 }
 
 #[test]
@@ -731,9 +741,9 @@ fn text_converts_to_and_from_other_formats() {
     );
     assert_eq!(
         nested(&["-o", "text", r#"{ "id", "customer.name" }"#]),
-        "id name\n1 ann\n2 bob\n3 \n"
+        "1 ann\n2 bob\n3 \n"
     );
-    assert_eq!(orders_as_text(), "id qty\n1 2\n2 1\n3 4\n4 \n");
+    assert_eq!(orders_as_text(), "1 2\n2 1\n3 4\n4 \n");
 }
 
 fn orders_as_text() -> String {
@@ -765,5 +775,262 @@ fn text_that_starts_like_json_is_still_text() {
     assert_eq!(
         hawk(&["{ 2 }"], "[1, \"x\"]\n[2, \"y\"]\n").stdout,
         "[\"x\"]\n[\"y\"]\n"
+    );
+}
+
+const LOG: &str = "ann 2 x\nbob 5 y\nEND\ncat 3 z\n";
+
+/// Runs a program over `LOG` on standard input and returns its output.
+fn log(program: &str) -> String {
+    let run = hawk(&[program], LOG);
+    assert!(run.success, "{}", run.stderr);
+    run.stdout
+}
+
+#[test]
+fn rows_have_a_length_and_count_from_the_end() {
+    assert_eq!(log(r#"where '#r == 3' { -1, 1 }"#), "x ann\ny bob\nz cat\n");
+    assert_eq!(
+        log(r#"where "r[-1] == 'y'" { last = function(r) return r[-2] end }"#),
+        "5\n"
+    );
+    assert_eq!(log("where '#r == 1' { -3 }"), "\n");
+    assert_eq!(orders(r#"where "id == 1" { -1, -4 }"#), "price,id\n5,1\n");
+    assert!(failure(&["-i", "csv", "{ -5 }"], ORDERS).contains("no column -5"));
+}
+
+#[test]
+fn at_describes_the_row_being_processed() {
+    let dir = dir("at_describes_the_row_being_processed");
+    let a = file(&dir, "a.txt", "x\ny\n");
+    let b = file(&dir, "b.txt", "z\n");
+    let program = "where 'at.row > 1' { 1, n = function() return at.row end, i = function() return at.input_row end }";
+    assert_eq!(hawk(&[program, &a, &b], "").stdout, "y 2 2\nz 1 3\n");
+    let run = hawk(&["where(function() return at.input:find('b.txt') end)", &a, &b], "");
+    assert_eq!(run.stdout, "z\n");
+    assert_eq!(log("where 'at.input == [[-]] and at.row == 4' { 1 }"), "cat\n");
+    assert!(failure(&["where 'at.line'"], LOG).contains(r#"at has no "line""#));
+}
+
+#[test]
+fn at_wins_over_a_column_of_the_same_name() {
+    let run = hawk(
+        &["-i", "csv", "where 'at.row == 2 and r.at == [[p]]' { 'at' }"],
+        "at\no\np\n",
+    );
+    assert_eq!(run.stdout, "at\np\n");
+}
+
+#[test]
+fn begin_sets_up_state_that_finish_reports() {
+    let program = r#"begin(function() return { sum = 0 } end)
+        :match '#r == 3' (function(r, s) s.sum = s.sum + r[2] end)
+        :finish(function(s, emit) emit { s.sum, at.row } end)"#;
+    assert_eq!(log(program), "10 4\n");
+}
+
+#[test]
+fn begin_is_given_the_column_names() {
+    let program = "begin(function(columns) return columns end):where(function(r, s) return r.id == #s end) { 'id' }";
+    assert_eq!(orders(program), "id\n4\n");
+    assert_eq!(
+        log("begin(function(columns) return { columns } end):finish(function(s, emit) emit { #s } end)"),
+        "ann 2 x\nbob 5 y\nEND\ncat 3 z\n0\n"
+    );
+}
+
+#[test]
+fn state_belongs_to_the_stream_after_its_begin() {
+    let program = r#"
+        local seen = input:begin(function() return { n = 0 } end)
+        seen:update(function(r, s) s.n = s.n + 1 return { n = s.n } end):write()
+        input:where(function(r, s) return s == nil and at.row == 1 end):select { 1 }:write()
+    "#;
+    assert_eq!(
+        hawk(&["-o", "json", program], "a\nb\n").stdout,
+        "{\"n\":1}\n{\"n\":2}\n[\"a\"]\n"
+    );
+}
+
+#[test]
+fn finish_adds_rows_after_those_that_reached_it() {
+    let program = "select { 'id' }:finish(function(_, emit) emit { id = 'end' } emit { id = at.row } end)";
+    assert_eq!(orders(program), "id\n1\n2\n3\n4\nend\n4\n");
+    let error = failure(
+        &["-i", "csv", "finish(function(_, emit) emit { total = 1 } end)"],
+        ORDERS,
+    );
+    assert!(error.contains(r#"a row has the column "total""#), "{error}");
+}
+
+#[test]
+fn update_changes_a_copy_of_the_row() {
+    let program = "update(function(r) r.total = r.qty * r.price r.customer = nil r.id = r.id * 10 end)";
+    let run = hawk(
+        &["-i", "csv", program],
+        "id,customer,qty,price\n1,ann,2,5\n2,bob,1,20\n",
+    );
+    assert_eq!(run.stdout, "id,qty,price,total\n10,2,5,10\n20,1,20,20\n");
+    assert_eq!(
+        log("where '#r == 3':update(function(r) r[2] = r[2] * 2 end)"),
+        "ann 4 x\nbob 10 y\ncat 6 z\n"
+    );
+    assert_eq!(
+        nested(&["where 'id == 1':update(function(r) r.customer.country = 'IE' r.items = #r.items end) { 'id', 'customer', 'items' }"]),
+        "{\"id\":1,\"customer\":{\"country\":\"IE\",\"name\":\"ann\"},\"items\":2}\n"
+    );
+}
+
+#[test]
+fn update_may_drop_replace_or_add_rows() {
+    let program = r#"where '#r == 3':update(function(r, _, emit)
+        if r[1] == "ann" then return false end
+        if r[1] == "bob" then emit { "before", "bob" } return { "new", r[3] } end
+    end)"#;
+    assert_eq!(log(program), "before bob\nnew y\ncat 3 z\n");
+    assert!(failure(&["update(function() return 5 end)"], LOG).contains("expected the function to return a table"));
+}
+
+#[test]
+fn match_action_may_add_rows() {
+    let program = r#"match '#r == 3' (function(r, _, emit) emit { r[1], 1 } emit { r[1], 2 } end)"#;
+    assert_eq!(log(program), "ann 1\nann 2\nbob 1\nbob 2\ncat 1\ncat 2\n");
+}
+
+#[test]
+fn stop_drops_the_rest_of_each_input() {
+    let dir = dir("stop_drops_the_rest_of_each_input");
+    let a = file(&dir, "a.txt", LOG);
+    let b = file(&dir, "b.txt", "dan 1 w\nEND\neve 2 v\n");
+    assert_eq!(
+        hawk(&["stop 'r[1] == [[END]]' { 1 }", &a, &b], "").stdout,
+        "ann\nbob\ndan\n"
+    );
+    let program = "input:stop('#r == 1'):select { 1 }:write() input:where('#r == 3'):select { 3 }:write()";
+    assert_eq!(hawk(&[program, &b], "").stdout, "dan\nw\nv\n");
+}
+
+#[test]
+fn match_all_gives_a_row_to_every_rule_it_passes() {
+    let program = r#"match_all "r[2] and r[2] >= 3" { 1 } "r[2] == 5" { 3 } { 0 }"#;
+    assert_eq!(log(program), "ann 2 x\nbob\ny\nEND\ncat\n");
+    assert_eq!(log(r#"match_all "r[2] == 5" "r[3] == 'y'""#), "bob 5 y\nbob 5 y\n");
+}
+
+/// Text rows of a name, a number and a tag, where `ann` appears twice.
+const SALES: &str = "ann 2 x\nbob 5 y\nann 3 x\n";
+
+/// Runs a program over `SALES` on standard input and returns its output.
+fn sales(program: &str) -> String {
+    let run = hawk(&[program], SALES);
+    assert!(run.success, "{}", run.stderr);
+    run.stdout
+}
+
+#[test]
+fn aggregates_without_other_columns_give_one_row() {
+    assert_eq!(sales("{ sum(2), count() }"), "10 3\n");
+    assert_eq!(
+        sales("{ min(2), max(2), avg(2), first(1), last(1) }"),
+        "2 5 3.3333333333333335 ann ann\n"
+    );
+    assert_eq!(hawk(&["{ sum(1), count(), avg(1) }"], "").stdout, "0 0 \n");
+}
+
+#[test]
+fn other_columns_of_an_aggregating_select_are_the_groups() {
+    assert_eq!(sales("{ 1, n = count(), total = sum(2) }"), "ann 2 5\nbob 1 5\n");
+    assert_eq!(
+        orders("{ 'customer', spend = sum(function(r) return (r.qty or 0) * r.price end), sold = count('qty') }"),
+        "customer,sold,spend\nann,1,10\nbob,1,20\n\"Smith, J\",1,10\n"
+    );
+    assert_eq!(
+        hawk(
+            &["{ 'k', total = sum('v') }"],
+            "{\"k\":\"a\",\"v\":1}\n{\"k\":\"a\",\"v\":2.5}\n{\"k\":\"b\"}\n"
+        )
+        .stdout,
+        "{\"k\":\"a\",\"total\":3.5}\n{\"k\":\"b\",\"total\":0}\n"
+    );
+}
+
+#[test]
+fn groups_are_told_apart_by_value() {
+    let run = hawk(&["-i", "csv", "{ 'code', n = count() }"], "code\n7\n007\n7.0\nx\n");
+    assert_eq!(run.stdout, "code,n\n7,3\nx,1\n");
+}
+
+#[test]
+fn aggregates_need_values_they_can_use() {
+    assert!(failure(&["{ sum(1) }"], SALES).contains(r#"sum: "ann" is not a number"#));
+    assert!(failure(&["{ min(1) }"], "a\n1\n").contains("min: cannot order"));
+    assert!(failure(&["{ sum() }"], SALES).contains("sum: expected a column"));
+    assert!(failure(&["{ sum(count()) }"], SALES).contains("cannot be given an aggregate"));
+    assert!(failure(&["match 'true' { sum(2) }"], SALES).contains("a rule cannot have an aggregate"));
+}
+
+#[test]
+fn sort_orders_rows_and_keeps_text_lines() {
+    assert_eq!(sales("sort { desc(2) }"), "bob 5 y\nann 3 x\nann 2 x\n");
+    assert_eq!(sales("sort { 1, desc(2) }"), "ann 3 x\nann 2 x\nbob 5 y\n");
+    assert_eq!(sales("sort { function(r) return -r[2] end }:head(1)"), "bob 5 y\n");
+    assert_eq!(hawk(&["sort { 1 }"], "b   2\na 1\n").stdout, "a 1\nb   2\n");
+    assert_eq!(
+        orders("sort { desc 'qty', 'id' } { 'id', 'qty' }"),
+        "id,qty\n4,\n3,4\n1,2\n2,1\n"
+    );
+    assert!(failure(&["sort { 1 }"], "a\n1\n").contains("sort: cannot order"));
+    assert!(failure(&["sort {}"], SALES).contains("sort: no columns given"));
+}
+
+#[test]
+fn sort_keeps_json_rows() {
+    assert_eq!(nested(&["sort { desc 'id' }:head(1)"]), "{\"id\":3,\"a.b\":7}\n");
+}
+
+#[test]
+fn distinct_passes_the_first_row_with_each_key() {
+    assert_eq!(sales("distinct { 1 }"), "ann 2 x\nbob 5 y\n");
+    assert_eq!(sales("distinct { 1, 2 }"), SALES);
+    assert_eq!(hawk(&["distinct()"], "a  b\nc\na b\n").stdout, "a  b\nc\n");
+    assert_eq!(
+        sales("distinct { function(r) return r[2] > 2 end } { 1 }"),
+        "ann\nbob\n"
+    );
+}
+
+#[test]
+fn aggregates_sort_and_head_combine() {
+    assert_eq!(
+        sales("select { 1, total = sum(2) }:sort { desc 'total', 1 }:head(1)"),
+        "ann 5\n"
+    );
+    assert_eq!(sales("head(0)"), "");
+}
+
+#[test]
+fn text_output_has_a_header_only_when_its_source_has_one() {
+    assert_eq!(hawk(&["{ user = 1 }"], "ann 1\n").stdout, "ann\n");
+    assert_eq!(
+        hawk(&["--header", "{ 'user' }"], "user n\nann 1\n").stdout,
+        "user\nann\n"
+    );
+    assert_eq!(hawk(&["-o", "csv", "{ user = 1 }"], "ann 1\n").stdout, "user\nann\n");
+}
+
+#[test]
+fn reduce_gives_one_row_from_a_running_value() {
+    assert_eq!(sales("reduce(0, function(total, r) return total + r[2] end)"), "10\n");
+    assert_eq!(
+        sales("reduce({ n = 0, most = 0 }, function(t, r) t.n = t.n + 1 t.most = math.max(t.most, r[2]) return t end)"),
+        "5 3\n"
+    );
+    assert_eq!(
+        hawk(&["reduce('none', function(_, r) return r[1] end)"], "").stdout,
+        "none\n"
+    );
+    assert_eq!(
+        sales("where 'r[1] == [[ann]]':reduce(0, function(n) return n + 1 end):select { n = 1 }:write(nil, { format = 'json' })"),
+        "{\"n\":2}\n"
     );
 }

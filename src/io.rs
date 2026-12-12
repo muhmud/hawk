@@ -20,6 +20,14 @@ impl Input {
         })
     }
 
+    /// The name a program sees for the input: the path, or `-` for standard input.
+    pub fn name(&self) -> String {
+        match self {
+            Input::Stdin => "-".to_string(),
+            Input::File(path) => path.display().to_string(),
+        }
+    }
+
     /// Whether standard input starts with a JSON object or array. One that is cut off
     /// by the end of what has arrived so far counts, so a log line such as
     /// `[12:00] started` does not and `[1, 2]` does. Nothing is consumed, so the input

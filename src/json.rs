@@ -18,14 +18,14 @@ use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqA
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde::Deserialize;
 
-use crate::format::Source;
+use crate::format::{Cursor, Source};
 use crate::record::{Layout, Record};
 use crate::stage::Stage;
 use crate::value::Value;
 
 /// Pushes every row of every input of `source` into `stage`. Only one row is held in
 /// memory at a time.
-pub fn read(source: &Source, stage: &mut dyn Stage) -> Result<()> {
+pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<()> {
     let path: Vec<&str> = source.rows.iter().flat_map(|rows| rows.split('.')).collect();
     if path.iter().any(|key| key.is_empty()) {
         bail!(
@@ -34,8 +34,13 @@ pub fn read(source: &Source, stage: &mut dyn Stage) -> Result<()> {
         );
     }
     stage.start(&Layout::in_records())?;
-    let mut emit = Emit { stage, failure: None };
+    let mut emit = Emit {
+        stage,
+        cursor,
+        failure: None,
+    };
     for input in &source.inputs {
+        cursor.enter(input);
         let unread = Rc::new(Cell::new(true));
         let reader = Marked {
             reader: BufReader::new(input.open()?),
@@ -81,12 +86,14 @@ impl<R: Read> Read for Marked<R> {
 /// Where the rows found in a document go.
 struct Emit<'a> {
     stage: &'a mut dyn Stage,
+    cursor: &'a Cursor,
     /// The error from `stage`, kept here as a `serde` error cannot carry it.
     failure: Option<anyhow::Error>,
 }
 
 impl Emit<'_> {
     fn row<E: de::Error>(&mut self, row: Value<'static>) -> Result<(), E> {
+        self.cursor.advance();
         let pushed = match row {
             Value::Array(_) | Value::Object(_) => self.stage.push(&row),
             other => Err(anyhow::anyhow!(

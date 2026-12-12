@@ -1,11 +1,14 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use mlua::{Error, Lua, MetaMethod, Table, UserData, UserDataMethods, Value};
+use std::cell::RefCell;
+
+use mlua::{Error, Function, Lua, MetaMethod, Table, UserData, UserDataMethods, Value};
 
 use super::plan::{MatchOutput, MatchRule, Node, SelectColumn, SelectExpr, Session};
-use super::row::RowFunction;
+use super::row::{RowFunction, State};
 use crate::format::{Format, Source};
+use crate::group::Kind;
 use crate::io::{Input, Output};
 
 /// The Lua object for a stream. Its methods read no data: each returns a new stream
@@ -16,6 +19,9 @@ pub struct Stream {
     session: Rc<Session>,
     /// Set while the stream is a `match` that can still be given rules.
     matching: Option<Matching>,
+    /// The state that the last `begin` before this step set up, which the functions of
+    /// later steps are passed.
+    state: Option<Rc<State>>,
 }
 
 /// A `match` that is being written, e.g. after `match "qty > 1" { "id" }`.
@@ -24,6 +30,8 @@ struct Matching {
     /// The stream whose rows are matched.
     parent: Rc<Node>,
     rules: Vec<MatchRule>,
+    /// Whether this is a `match_all`.
+    all: bool,
     /// Whether the last rule is a condition that has not been given its columns or
     /// action.
     pending: bool,
@@ -35,6 +43,7 @@ impl Stream {
             node: Rc::new(Node::Source(source)),
             session: session.clone(),
             matching: None,
+            state: None,
         }
     }
 
@@ -82,14 +91,20 @@ impl Stream {
             node: Rc::new(node),
             session: self.session.clone(),
             matching: None,
+            state: self.state.clone(),
         }
+    }
+
+    /// A function that is called for each row of this stream.
+    fn function(&self, lua: &Lua, function: Function) -> mlua::Result<RowFunction> {
+        Ok(RowFunction::new(lua, function)?.with_state(self.state.clone()))
     }
 
     /// The Lua function for a condition: a function of the row, or an expression in a
     /// string. `function` is the name of the hawk function it was given to.
     fn condition(&self, lua: &Lua, function: &str, condition: Value) -> mlua::Result<RowFunction> {
         match condition {
-            Value::Function(test) => RowFunction::new(lua, test),
+            Value::Function(test) => self.function(lua, test),
             Value::String(text) => RowFunction::expression(lua, &text.to_str()?, self.session.env.clone()),
             other => Err(Error::runtime(format!(
                 "{function}: expected a function or a string, got {}",
@@ -98,12 +113,13 @@ impl Stream {
         }
     }
 
-    /// `match(condition)`, which starts a `match` on this stream. Calling the result adds
-    /// to it; see `call()`.
-    pub fn matched(&self, lua: &Lua, condition: Value) -> mlua::Result<Self> {
+    /// `match(condition)` or, with `all`, `match_all(condition)`, which starts a `match`
+    /// on this stream. Calling the result adds to it; see `call()`.
+    pub fn matched(&self, lua: &Lua, condition: Value, all: bool) -> mlua::Result<Self> {
         let matching = Matching {
             parent: self.node.clone(),
             rules: Vec::new(),
+            all,
             pending: false,
         };
         self.extend(matching, lua, condition)
@@ -119,7 +135,15 @@ impl Stream {
     fn extend(&self, mut matching: Matching, lua: &Lua, argument: Value) -> mlua::Result<Self> {
         let open = match argument {
             Value::Table(table) => {
-                let output = MatchOutput::Columns(columns(lua, table)?);
+                let output = MatchOutput::Columns(self.columns(lua, table)?);
+                if let MatchOutput::Columns(columns) = &output {
+                    if columns
+                        .iter()
+                        .any(|column| matches!(column.expr, SelectExpr::Aggregate(..)))
+                    {
+                        return Err(Error::runtime("match: a rule cannot have an aggregate"));
+                    }
+                }
                 let open = matching.pending;
                 match matching.rules.last_mut().filter(|_| open) {
                     Some(rule) => rule.output = output,
@@ -130,7 +154,7 @@ impl Stream {
             }
             Value::Function(action) if matching.pending => {
                 if let Some(rule) = matching.rules.last_mut() {
-                    rule.output = MatchOutput::Action(RowFunction::new(lua, action)?);
+                    rule.output = MatchOutput::Action(self.function(lua, action)?.with_emit()?);
                 }
                 matching.pending = false;
                 true
@@ -146,6 +170,7 @@ impl Stream {
         let mut stream = self.derive(Node::Match {
             parent: matching.parent.clone(),
             rules: matching.rules.clone(),
+            all: matching.all,
         });
         stream.matching = open.then_some(matching);
         Ok(stream)
@@ -175,9 +200,128 @@ impl Stream {
 
     /// `select { ... }`. See `columns()` for the table.
     pub fn select(&self, lua: &Lua, table: Table) -> mlua::Result<Self> {
-        Ok(self.derive(Node::Select {
+        let parent = self.node.clone();
+        let columns = self.columns(lua, table)?;
+        let grouped = columns
+            .iter()
+            .any(|column| matches!(column.expr, SelectExpr::Aggregate(..)));
+        Ok(self.derive(match grouped {
+            true => Node::Group { parent, columns },
+            false => Node::Select { parent, columns },
+        }))
+    }
+
+    /// `distinct()` or `distinct { columns }`; see `group::Distinct`.
+    pub fn distinct(&self, lua: &Lua, columns: Option<Table>) -> mlua::Result<Self> {
+        let mut keys = Vec::new();
+        for column in columns.iter().flat_map(|columns| columns.sequence_values::<Value>()) {
+            keys.push(self.key(lua, "distinct", column?)?);
+        }
+        Ok(self.derive(Node::Distinct {
             parent: self.node.clone(),
-            columns: columns(lua, table)?,
+            columns: keys,
+        }))
+    }
+
+    /// `sort { columns }`, where `desc(column)` orders by a column from high to low.
+    pub fn sort(&self, lua: &Lua, columns: Table) -> mlua::Result<Self> {
+        let mut keys = Vec::new();
+        for column in columns.sequence_values::<Value>() {
+            keys.push(match column? {
+                Value::UserData(data) if data.is::<Descending>() => (data.borrow::<Descending>()?.0.clone(), true),
+                column => (self.key(lua, "sort", column)?, false),
+            });
+        }
+        if keys.is_empty() {
+            return Err(Error::runtime("sort: no columns given"));
+        }
+        Ok(self.derive(Node::Sort {
+            parent: self.node.clone(),
+            keys,
+        }))
+    }
+
+    /// `reduce(start, function)`. The function is called with a value and each row, and
+    /// returns the value for the next row, starting from `start`. The stream is one row
+    /// made from the last value.
+    pub fn reduce(&self, lua: &Lua, start: Value, function: Function) -> mlua::Result<Self> {
+        Ok(self.derive(Node::Reduce {
+            parent: self.node.clone(),
+            function: RowFunction::new(lua, function)?,
+            value: Rc::new(RefCell::new(start)),
+        }))
+    }
+
+    /// `head(count)`, which passes on the first `count` rows.
+    pub fn head(&self, count: u64) -> Self {
+        self.derive(Node::Head {
+            parent: self.node.clone(),
+            count,
+        })
+    }
+
+    /// A column that the function called `function` tells rows apart by: a column
+    /// reference, or a function of the row.
+    fn key(&self, lua: &Lua, function: &str, column: Value) -> mlua::Result<SelectExpr> {
+        match computed(lua, column)? {
+            SelectExpr::Aggregate(..) => Err(Error::runtime(format!("{function}: an aggregate is not a column"))),
+            SelectExpr::Compute(compute) => Ok(SelectExpr::Compute(compute.with_state(self.state.clone()))),
+            key => Ok(key),
+        }
+    }
+
+    /// The columns that a table given to `select` or `match` describes; see `columns()`.
+    fn columns(&self, lua: &Lua, table: Table) -> mlua::Result<Vec<SelectColumn>> {
+        let mut columns = columns(lua, table)?;
+        for column in &mut columns {
+            let expr = match &mut column.expr {
+                SelectExpr::Aggregate(_, Some(of)) => &mut **of,
+                expr => expr,
+            };
+            if let SelectExpr::Compute(function) = expr {
+                *function = function.clone().with_state(self.state.clone());
+            }
+        }
+        Ok(columns)
+    }
+
+    /// `begin(function)`. The function is called with the column names, if they are
+    /// known, before the first row. What it returns is the state that the functions of
+    /// later steps are passed.
+    pub fn begin(&self, function: Function) -> Self {
+        let state = Rc::new(RefCell::new(Value::Nil));
+        let mut stream = self.derive(Node::Begin {
+            parent: self.node.clone(),
+            function,
+            state: state.clone(),
+        });
+        stream.state = Some(state);
+        stream
+    }
+
+    /// `update(function)`; see `RowFunction::update()`.
+    pub fn update(&self, lua: &Lua, function: Function) -> mlua::Result<Self> {
+        Ok(self.derive(Node::Update {
+            parent: self.node.clone(),
+            function: self.function(lua, function)?.with_emit()?,
+        }))
+    }
+
+    /// `finish(function)`; see `RowFunction::end()`.
+    pub fn finish(&self, lua: &Lua, function: Function) -> mlua::Result<Self> {
+        Ok(self.derive(Node::Finish {
+            parent: self.node.clone(),
+            function: self.function(lua, function)?.with_emit()?,
+        }))
+    }
+
+    /// `stop(condition)`, which drops the rest of an input from the first row that
+    /// passes the condition.
+    pub fn stop(&self, lua: &Lua, condition: Value) -> mlua::Result<Self> {
+        let test = self.condition(lua, "stop", condition)?;
+        Ok(self.derive(Node::Stop {
+            parent: self.node.clone(),
+            test,
         }))
     }
 
@@ -276,16 +420,67 @@ fn format(function: &str, name: &str) -> mlua::Result<Format> {
     Format::named(name).ok_or_else(|| Error::runtime(format!("{function}: unknown format \"{name}\"")))
 }
 
-/// A reference to an input column: a name, or a 1-based position. Position 0 is the
-/// whole line of a row of a text source.
+/// The Lua object for an aggregate, e.g. what `sum("qty")` returns.
+#[derive(Clone)]
+pub struct Aggregate(SelectExpr);
+
+impl UserData for Aggregate {}
+
+impl Aggregate {
+    /// `sum(column)` and the like. The column is a column reference or a function of the
+    /// row, and only a count may leave it out.
+    pub fn new(lua: &Lua, kind: Kind, column: Value) -> mlua::Result<Self> {
+        let of = match (kind, column) {
+            (Kind::Count, Value::Nil) => None,
+            (_, Value::Nil) => return Err(Error::runtime(format!("{}: expected a column", kind.name()))),
+            (_, column) => match computed(lua, column)? {
+                SelectExpr::Aggregate(..) => {
+                    return Err(Error::runtime(format!(
+                        "{}: an aggregate cannot be given an aggregate",
+                        kind.name()
+                    )))
+                }
+                of => Some(Box::new(of)),
+            },
+        };
+        Ok(Aggregate(SelectExpr::Aggregate(kind, of)))
+    }
+}
+
+/// The Lua object that `desc(column)` returns, for `sort`.
+#[derive(Clone)]
+pub struct Descending(SelectExpr);
+
+impl UserData for Descending {}
+
+impl Descending {
+    pub fn new(lua: &Lua, column: Value) -> mlua::Result<Self> {
+        match computed(lua, column)? {
+            SelectExpr::Aggregate(..) => Err(Error::runtime("desc: an aggregate is not a column")),
+            column => Ok(Descending(column)),
+        }
+    }
+}
+
+/// What a column takes its value from: a function of the row, or anything `reference()`
+/// takes.
+fn computed(lua: &Lua, value: Value) -> mlua::Result<SelectExpr> {
+    match value {
+        Value::Function(function) => Ok(SelectExpr::Compute(RowFunction::new(lua, function)?)),
+        value => reference(value),
+    }
+}
+
+/// A reference to an input column: a name, or a 1-based position. A negative position
+/// counts back from the last column, which is -1, and position 0 is the whole row. An
+/// aggregate is taken too, e.g. `sum("qty")`.
 fn reference(value: Value) -> mlua::Result<SelectExpr> {
     match value {
+        Value::UserData(data) if data.is::<Aggregate>() => Ok(data.borrow::<Aggregate>()?.0.clone()),
         Value::String(name) => Ok(SelectExpr::Name(name.to_str()?.to_string())),
         Value::Integer(position) if position >= 1 => Ok(SelectExpr::Position(position as usize - 1)),
-        Value::Integer(0) => Ok(SelectExpr::Line),
-        Value::Integer(position) => Err(Error::runtime(format!(
-            "select: column positions start at 1, got {position}"
-        ))),
+        Value::Integer(0) => Ok(SelectExpr::Whole),
+        Value::Integer(position) => Ok(SelectExpr::FromEnd(position.unsigned_abs() as usize)),
         other => Err(Error::runtime(format!(
             "select: expected a column name or position, got {}",
             other.type_name()
@@ -300,13 +495,9 @@ fn named_column(lua: &Lua, key: Value, value: Value) -> mlua::Result<SelectColum
             key.type_name()
         )));
     };
-    let expr = match value {
-        Value::Function(function) => SelectExpr::Compute(RowFunction::new(lua, function)?),
-        value => reference(value)?,
-    };
     Ok(SelectColumn {
         name: Some(name.to_str()?.to_string()),
-        expr,
+        expr: computed(lua, value)?,
     })
 }
 
@@ -317,7 +508,24 @@ impl UserData for Stream {
         methods.add_method("write", |_, this, (path, options): (Option<String>, Option<Table>)| {
             this.write(path, options)
         });
-        methods.add_method("match", |lua, this, condition: Value| this.matched(lua, condition));
+        methods.add_method("match", |lua, this, condition: Value| {
+            this.matched(lua, condition, false)
+        });
+        methods.add_method("match_all", |lua, this, condition: Value| {
+            this.matched(lua, condition, true)
+        });
+        methods.add_method("begin", |_, this, function: Function| Ok(this.begin(function)));
+        methods.add_method("update", |lua, this, function: Function| this.update(lua, function));
+        methods.add_method("finish", |lua, this, function: Function| this.finish(lua, function));
+        methods.add_method("distinct", |lua, this, columns: Option<Table>| {
+            this.distinct(lua, columns)
+        });
+        methods.add_method("sort", |lua, this, columns: Table| this.sort(lua, columns));
+        methods.add_method("head", |_, this, count: u64| Ok(this.head(count)));
+        methods.add_method("reduce", |lua, this, (start, function): (Value, Function)| {
+            this.reduce(lua, start, function)
+        });
+        methods.add_method("stop", |lua, this, condition: Value| this.stop(lua, condition));
         methods.add_method("expect", |_, this, names: Table| this.expect(names));
         methods.add_meta_method(MetaMethod::Call, |lua, this, argument: Value| this.call(lua, argument));
     }

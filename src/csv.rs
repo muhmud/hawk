@@ -4,7 +4,7 @@ use std::io::Write;
 use anyhow::{bail, Context, Result};
 use csv::StringRecord;
 
-use crate::format::Source;
+use crate::format::{Cursor, Source};
 use crate::record::{Layout, Record};
 use crate::stage::Stage;
 use crate::table::{Cells, TableSink};
@@ -12,7 +12,7 @@ use crate::value::Value;
 
 /// Pushes every row of every input of `source` into `stage`. The inputs have a header
 /// row unless `source.header` says otherwise, and it must be the same in all of them.
-pub fn read(source: &Source, stage: &mut dyn Stage) -> Result<()> {
+pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<()> {
     let mut first_header: Option<StringRecord> = None;
     let mut record = StringRecord::new();
     let has_header = source.header.unwrap_or(true);
@@ -21,6 +21,7 @@ pub fn read(source: &Source, stage: &mut dyn Stage) -> Result<()> {
             .has_headers(false)
             .flexible(true)
             .from_reader(input.open()?);
+        cursor.enter(input);
         let mut header = StringRecord::new();
         if has_header {
             reader
@@ -45,6 +46,7 @@ pub fn read(source: &Source, stage: &mut dyn Stage) -> Result<()> {
             .read_record(&mut record)
             .with_context(|| format!("cannot read {input}"))?
         {
+            cursor.advance();
             stage.push(&record)?;
         }
     }
@@ -67,7 +69,10 @@ impl Record for StringRecord {
 
 /// A sink that writes the rows pushed into it as CSV.
 pub fn sink(writer: Box<dyn Write>) -> TableSink<CsvCells> {
-    TableSink::new(CsvCells(csv::WriterBuilder::new().flexible(true).from_writer(writer)))
+    TableSink::new(
+        CsvCells(csv::WriterBuilder::new().flexible(true).from_writer(writer)),
+        true,
+    )
 }
 
 pub struct CsvCells(csv::Writer<Box<dyn Write>>);

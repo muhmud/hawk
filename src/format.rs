@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 
 use anyhow::{bail, Result};
@@ -38,14 +39,65 @@ impl Format {
         }
     }
 
-    /// A stage that writes the rows pushed into it to `output` in this format.
-    pub fn sink(self, output: &Output) -> Result<Box<dyn Stage>> {
+    /// A stage that writes the rows pushed into it to `output` in this format. `header`
+    /// says whether the source of the rows was said to have a header row, and text is
+    /// only written with one if so.
+    pub fn sink(self, output: &Output, header: bool) -> Result<Box<dyn Stage>> {
         let writer = output.create()?;
         Ok(match self {
             Format::Csv => Box::new(csv::sink(writer)),
             Format::Json => Box::new(JsonSink::new(writer)),
-            Format::Text => Box::new(text::sink(writer)),
+            Format::Text => Box::new(text::sink(writer, header)),
         })
+    }
+}
+
+/// Where the source being read has got to. A reader keeps it up to date, and it is what
+/// a program reads through `at`.
+///
+/// NOTE: a row is processed by every stage before the next one is read, so this
+/// describes the row that any running stage or Lua function was given.
+#[derive(Default)]
+pub struct Cursor {
+    row: Cell<u64>,
+    input_row: Cell<u64>,
+    /// How many inputs have been entered since the program started. It tells one input
+    /// from the next, including across sources.
+    entered: Cell<u64>,
+    input: RefCell<Option<String>>,
+}
+
+impl Cursor {
+    /// Called when a reader starts on `input`.
+    pub fn enter(&self, input: &Input) {
+        self.entered.set(self.entered.get() + 1);
+        self.input_row.set(0);
+        *self.input.borrow_mut() = Some(input.name());
+    }
+
+    /// Called before a reader pushes a row.
+    pub fn advance(&self) {
+        self.row.set(self.row.get() + 1);
+        self.input_row.set(self.input_row.get() + 1);
+    }
+
+    /// The 1-based number of the current row among those of its source.
+    pub fn row(&self) -> u64 {
+        self.row.get()
+    }
+
+    /// The 1-based number of the current row among those of its input.
+    pub fn input_row(&self) -> u64 {
+        self.input_row.get()
+    }
+
+    pub fn entered(&self) -> u64 {
+        self.entered.get()
+    }
+
+    /// The name of the current input; see `Input::name()`.
+    pub fn input(&self) -> Option<String> {
+        self.input.borrow().clone()
     }
 }
 
@@ -80,8 +132,9 @@ impl Source {
         self.format.or_else(detected).unwrap_or(Format::Text)
     }
 
-    /// Pushes every row of every input into `stage`.
-    pub fn run(&self, stage: &mut dyn Stage) -> Result<()> {
+    /// Pushes every row of every input into `stage`, keeping `cursor` up to date.
+    pub fn run(&self, cursor: &Cursor, stage: &mut dyn Stage) -> Result<()> {
+        cursor.row.set(0);
         let format = self.format();
         if self.rows.is_some() && format != Format::Json {
             bail!("source: \"rows\" applies to JSON only");
@@ -93,9 +146,9 @@ impl Source {
             bail!("source: \"separator\" (-F) applies to text only");
         }
         match format {
-            Format::Csv => csv::read(self, stage),
-            Format::Json => json::read(self, stage),
-            Format::Text => text::read(self, stage),
+            Format::Csv => csv::read(self, cursor, stage),
+            Format::Json => json::read(self, cursor, stage),
+            Format::Text => text::read(self, cursor, stage),
         }
     }
 }

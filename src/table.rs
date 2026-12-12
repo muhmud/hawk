@@ -24,6 +24,8 @@ pub trait Cells {
 /// Writes the rows pushed into it through `cells`.
 pub struct TableSink<C> {
     cells: C,
+    /// Whether to write the column names as a first row.
+    header: bool,
     fields: Fields,
 }
 
@@ -38,16 +40,17 @@ enum Fields {
 }
 
 impl<C: Cells> TableSink<C> {
-    pub fn new(cells: C) -> Self {
+    pub fn new(cells: C, header: bool) -> Self {
         TableSink {
             cells,
+            header,
             fields: Fields::Positional,
         }
     }
 }
 
 impl<C: Cells> Stage for TableSink<C> {
-    /// Writes a header row if any column has a name. An unnamed column is given its
+    /// Writes a header row if `header` is set and any column has a name. An unnamed column is given its
     /// 1-based position as its name, e.g. `select { 1, total = f }` on an input without
     /// a header writes `1,total` as CSV.
     fn start(&mut self, layout: &Layout) -> Result<()> {
@@ -57,7 +60,7 @@ impl<C: Cells> Stage for TableSink<C> {
         let Some(columns) = layout.columns() else {
             return Ok(());
         };
-        if columns.iter().all(Option::is_none) {
+        if !self.header || columns.iter().all(Option::is_none) {
             return Ok(());
         }
         for (position, name) in columns.iter().enumerate() {
@@ -79,10 +82,12 @@ impl<C: Cells> Stage for TableSink<C> {
                     let names: Vec<String> = (0..record.len())
                         .filter_map(|position| record.name(position).map(str::to_string))
                         .collect();
-                    for name in &names {
-                        self.cells.cell(name)?;
+                    if self.header {
+                        for name in &names {
+                            self.cells.cell(name)?;
+                        }
+                        self.cells.end_row()?;
                     }
-                    self.cells.end_row()?;
                     Fields::Named(names)
                 }
                 false => Fields::Positional,
@@ -95,6 +100,13 @@ impl<C: Cells> Stage for TableSink<C> {
                     let extra = (0..record.len())
                         .filter_map(|position| record.name(position))
                         .find(|name| !names.iter().any(|column| column == name));
+                    if !record.named() {
+                        bail!(
+                            "a row has no column names, and the rows before it have the columns {}; \
+                             use expect or select to set the columns",
+                            names.join(", ")
+                        );
+                    }
                     bail!(
                         "a row has the column \"{}\", which is not in the header ({}) taken from the first row; \
                          use expect or select to set the columns",

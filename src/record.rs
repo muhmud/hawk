@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::value::Value;
 
 /// One row of a stream. Fields are addressed by 0-based position. Their names live in
@@ -73,6 +75,40 @@ impl Record for Value<'_> {
 
     fn field(&self, name: &str) -> Option<Value<'_>> {
         self.borrowed().field(name)
+    }
+}
+
+/// A row that a stage holds on to after the call that pushed it. It reads as the record
+/// it was copied from.
+pub struct Kept {
+    /// An object if the record named its own fields, and otherwise an array.
+    fields: Value<'static>,
+    line: Option<String>,
+}
+
+impl Record for Kept {
+    fn len(&self) -> usize {
+        self.fields.len()
+    }
+
+    fn get(&self, position: usize) -> Value<'_> {
+        self.fields.get(position)
+    }
+
+    fn named(&self) -> bool {
+        self.fields.named()
+    }
+
+    fn name(&self, position: usize) -> Option<&str> {
+        self.fields.name(position)
+    }
+
+    fn field(&self, name: &str) -> Option<Value<'_>> {
+        Record::field(&self.fields, name)
+    }
+
+    fn line(&self) -> Option<&str> {
+        self.line.as_deref()
     }
 }
 
@@ -176,5 +212,56 @@ impl<'a> Row<'a> {
 
     pub fn at(&self, position: usize) -> Value<'a> {
         self.record.get(position)
+    }
+
+    /// The name of the field at `position`, from the record if it names its own fields
+    /// and otherwise from the layout.
+    pub fn name(&self, position: usize) -> Option<&'a str> {
+        match self.layout.names_in_records() {
+            true => self.record.name(position),
+            false => self.layout.name(position),
+        }
+    }
+
+    /// The row as one value: an object if any field has a name, and otherwise an array.
+    /// An unnamed field of an object has its 1-based position as its name.
+    pub fn fields(&self) -> Value<'static> {
+        let count = self.record.len();
+        if (0..count).all(|position| self.name(position).is_none()) {
+            return Value::Array(Cow::Owned(
+                (0..count).map(|position| self.at(position).owned()).collect(),
+            ));
+        }
+        let field = |position: usize| {
+            let name = self.name(position).map_or((position + 1).to_string(), str::to_string);
+            (name, self.at(position).owned())
+        };
+        Value::Object(Cow::Owned((0..count).map(field).collect()))
+    }
+
+    /// A copy of the row that borrows nothing.
+    pub fn kept(&self) -> Kept {
+        let count = self.record.len();
+        let values = (0..count).map(|position| self.at(position).owned());
+        let fields = match self.record.named() {
+            true => {
+                let names = (0..count).map(|position| self.record.name(position).unwrap_or_default().to_string());
+                Value::Object(Cow::Owned(names.zip(values).collect()))
+            }
+            false => Value::Array(Cow::Owned(values.collect())),
+        };
+        Kept {
+            fields,
+            line: self.record.line().map(str::to_string),
+        }
+    }
+
+    /// The whole row: the line for an unchanged row of a text source, and `fields()` for
+    /// any other.
+    pub fn whole(&self) -> Value<'a> {
+        match self.record.line() {
+            Some(line) => Value::Text(Cow::Borrowed(line)),
+            None => self.fields(),
+        }
     }
 }

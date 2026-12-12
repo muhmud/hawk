@@ -7,7 +7,8 @@ use anyhow::{bail, Result};
 use mlua::{Function, Table};
 
 use super::row::{self, RowFunction, State};
-use crate::format::{Cursor, Format, Source};
+use crate::format::{self, Cursor, Format, Source};
+use crate::grid::{Look, Style};
 use crate::group::{Distinct, Group, GroupColumn, GroupExpr, Kind as GroupKind, Pivot, Sets};
 use crate::io::{Input, Output};
 use crate::pair::{Combine, Join, JoinKind, Pair, Port, SetOp};
@@ -334,6 +335,8 @@ struct Written {
     output: Output,
     /// The format `write()` was given, if any.
     format: Option<Format>,
+    /// The table style `write()` was given, if any.
+    style: Option<Style>,
 }
 
 impl Session {
@@ -348,23 +351,34 @@ impl Session {
         }
     }
 
-    pub fn write(&self, node: Rc<Node>, output: Output, format: Option<Format>) {
-        self.outputs.borrow_mut().push(Written { node, output, format });
+    pub fn write(&self, node: Rc<Node>, output: Output, format: Option<Format>, style: Option<Style>) {
+        self.outputs.borrow_mut().push(Written {
+            node,
+            output,
+            format,
+            style,
+        });
     }
 
-    /// The format an output is written in: the one `write()` was given, or the one the
-    /// file's extension stands for, or for standard output the one given on the command
-    /// line. Failing those, it is the format of the source the stream reads, or CSV if
-    /// that is a database.
-    fn format(&self, node: &Rc<Node>, output: &Output, format: Option<Format>) -> Format {
+    /// The format an output is written in, and whether nothing chose it. It is the one
+    /// `write()` was given, or the one the file's extension stands for, or for standard
+    /// output the one given on the command line. Failing those, it is a table if the
+    /// output is a terminal, and otherwise the format of the source the stream reads,
+    /// or CSV if that is a database.
+    fn format(&self, node: &Rc<Node>, output: &Output, format: Option<Format>) -> (Format, bool) {
         let implied = || match output {
             Output::Stdout => self.output.get(),
             output => output.path().and_then(Format::of_path),
         };
-        format.or_else(implied).unwrap_or_else(|| match source(node).format() {
-            Format::Sqlite | Format::Table | Format::Box => Format::Csv,
-            format => format,
-        })
+        if let Some(format) = format.or_else(implied) {
+            return (format, false);
+        }
+        let fallback = match (output, source(node).format()) {
+            (Output::Stdout, _) if format::on_terminal() => Format::Table,
+            (_, Format::Sqlite | Format::Table) => Format::Csv,
+            (_, format) => format,
+        };
+        (fallback, true)
     }
 
     /// Makes `format` the format of standard output when the program does not say.
@@ -412,12 +426,23 @@ impl Session {
     fn run(&self, outputs: &[Output]) -> Result<()> {
         let mut consumers: HashMap<*const Node, Vec<Consumer>> = HashMap::new();
         let mut sources: Vec<Rc<Node>> = Vec::new();
-        for (Written { node, format, .. }, output) in self.outputs.borrow().iter().zip(outputs) {
-            let format = self.format(node, output, *format);
+        for (
+            Written {
+                node, format, style, ..
+            },
+            output,
+        ) in self.outputs.borrow().iter().zip(outputs)
+        {
+            let (format, fallback) = self.format(node, output, *format);
+            let look = Look {
+                style: *style,
+                lone_as_text: fallback,
+            };
             consumers.entry(Rc::as_ptr(node)).or_default().push(Consumer::Sink(
                 output.clone(),
                 format,
                 source(node).header == Some(true),
+                look,
             ));
             let mut pending = vec![node.clone()];
             while let Some(node) = pending.pop() {
@@ -529,8 +554,9 @@ enum Consumer {
     Node(Rc<Node>),
     /// A node that takes two streams, as the consumer of its right side.
     Right(Rc<Node>),
-    /// An output, its format, and whether its source was said to have a header row.
-    Sink(Output, Format, bool),
+    /// An output, its format, whether its source was said to have a header row, and
+    /// how a table is drawn.
+    Sink(Output, Format, bool, Look),
 }
 
 impl Consumer {
@@ -590,7 +616,7 @@ fn stage_after(
     let mut stages: Vec<Box<dyn Stage>> = Vec::new();
     for consumer in consumers.remove(&Rc::as_ptr(node)).unwrap_or_default() {
         stages.push(match consumer {
-            Consumer::Sink(output, format, header) => format.sink(&output, header)?,
+            Consumer::Sink(output, format, header, look) => format.sink(&output, header, look)?,
             Consumer::Right(child) => Box::new(Port::right(&pair_of(&child, cursor, consumers, pairs)?)),
             Consumer::Node(child) if child.other().is_some() => {
                 Box::new(Port::left(&pair_of(&child, cursor, consumers, pairs)?))

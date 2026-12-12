@@ -318,25 +318,34 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
   - Rows are written as they arrive. The input ends at Ctrl-C, or once
     `--connections N` (`connections = N`) connections have closed. Steps that need
     every row, such as `sort` and aggregates, give their result then.
-- `-o table` draws the result as a table to read, and `-o box` does so with
-  box-drawing characters. Both are also formats for `write()`:
+- `-o table` draws the result as a table to read. It is also a format for `write()`.
+  `--table-style` chooses how it is drawn: `box`, which is the default, `ascii` or
+  `markdown`. `write { format = "table", style = "ascii" }` does so for one output.
 
   ```
-  +----+----------+--------+        ╭────┬──────────┬────────╮
-  | id | customer | amount |        │ id │ customer │ amount │
-  +----+----------+--------+        ├────┼──────────┼────────┤
-  |  1 | ann      |   12.5 |        │  1 │ ann      │   12.5 │
-  |  2 | bob      |        |        │  2 │ bob      │        │
-  +----+----------+--------+        ╰────┴──────────┴────────╯
+  ╭────┬──────────┬────────╮    +----+----------+--------+    | id | customer | amount |
+  │ id │ customer │ amount │    | id | customer | amount |    |---:|----------|-------:|
+  ├────┼──────────┼────────┤    +----+----------+--------+    |  1 | ann      |   12.5 |
+  │  1 │ ann      │   12.5 │    |  1 | ann      |   12.5 |    |  2 | bob      |        |
+  │  2 │ bob      │        │    |  2 | bob      |        |
+  ╰────┴──────────┴────────╯    +----+----------+--------+
   ```
 
+  - When standard output is a terminal and nothing chooses a format, the result is
+    drawn as a table. A result of one row with one value is then written as that
+    value alone, so `hawk '{ n = count() }' orders.csv` prints `10`. Piped or
+    redirected output keeps the format of the input.
+  - On a terminal, a table taller or wider than the screen is shown whole in a
+    pager: `$HAWK_PAGER`, or `$PAGER`, or `less`. `LESS` is set to `SFRX` unless it
+    is already set, so long lines scroll sideways. `--no-pager`, or an empty
+    `$HAWK_PAGER`, turns this off.
   - A column of numbers is set to the right. A missing value is an empty cell.
   - Widths count what the terminal shows, so `日本語` takes six columns.
   - A cell is one line. A line break, a tab or any other control character in a value
     is written as an escape such as `\n`, so a value cannot break the table or send
     codes to the terminal.
-  - On a terminal, a table too wide for it has its widest columns cut short with
-    `...`, to no less than ten characters, and then columns dropped from the right,
+  - Without a pager, a table too wide for the terminal has its widest columns cut
+    short with `…` (`...` in the other styles), to no less than ten characters, and then columns dropped from the right,
     with a `...` column in their place. A table written to a file or a pipe is never
     cut.
   - JSON rows with different keys give a column for every key seen.
@@ -375,7 +384,7 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
 
     A later change to the file is not seen. `at` does not give row numbers for the
     held rows.
-  - `.format csv` (or `json`, `text`, `box`, `table`) changes how results are shown,
+  - `.format csv` (or `json`, `yaml`, `text`, `table`) changes how results are shown,
     as does `-o`. `.help` lists the commands, and `.quit` or Ctrl-D leaves.
   - `-f file.lua` runs a file first, to set up names.
   - Entries are remembered in `~/.hawk_history`.
@@ -483,8 +492,9 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
 - `write(path)` writes a stream to a file, and `write()` to standard output. A
   program that is a single expression has its result written to standard output; a
   table result is a `select` on `input`.
-- `write(path, { format = "json" })` chooses the format. Without it, the format is
-  that of the file's extension, and failing that the format of the stream's source.
+- `write(path, { format = "json" })` chooses the format, and `write { format = "json" }`
+  does so for standard output. Without it, the format is that of the file's
+  extension, and failing that the format of the stream's source.
 - `source(path, { format = "csv", header = false, columns = { "id", "customer" } })`
   opens another file. All options are optional. For text there is also
   `separator = ":"`.
@@ -514,7 +524,9 @@ where "r[0]:find('error')"
 - A row that is not changed is written back as it was read, with its own spacing. Any
   other row is written with one space between fields, and nothing is quoted.
 - There is no header row unless `--header` or `header = true` says so. The first line
-  then names the columns, as for CSV.
+  then names the columns, as for CSV, and the last column takes the rest of a line
+  that has more fields, so `ps aux | hawk --header '{ "PID", "COMMAND" }'` gives each
+  command with its arguments.
 - Text output has a line of column names only when its source was said to have a
   header row. Naming a column, as in `{ user = 1 }`, does not add one.
 - Numbers are recognised as for CSV.

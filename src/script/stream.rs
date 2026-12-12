@@ -8,6 +8,7 @@ use mlua::{Error, Function, Lua, MetaMethod, Table, UserData, UserDataMethods, V
 use super::plan::{Frame, MatchOutput, MatchRule, Node, SelectColumn, SelectExpr, Session};
 use super::row::{self, RowFunction, State};
 use crate::format::{Format, Source};
+use crate::grid::{self, Style};
 use crate::group::{Kind, Sets};
 use crate::io::{Input, Output};
 use crate::pair::{JoinKind, SetOp};
@@ -662,31 +663,51 @@ impl Stream {
         }))
     }
 
-    /// `write([path [, { format = name }]])`. Without a path the stream is written to
-    /// standard output.
-    pub fn write(&self, path: Option<String>, options: Option<Table>) -> mlua::Result<()> {
+    /// `write([path] [, { format = name, style = name }])`. Without a path the stream
+    /// is written to standard output. `style` is the style of a table.
+    pub fn write(&self, path: Value, options: Option<Table>) -> mlua::Result<()> {
+        let (path, options) = match (path, options) {
+            (Value::Table(options), None) => (None, Some(options)),
+            (Value::Nil, options) => (None, options),
+            (Value::String(path), options) => (Some(path.to_str()?.to_string()), options),
+            (other, _) => {
+                return Err(Error::runtime(format!(
+                    "write: expected a path or a table of options, got {}",
+                    other.type_name()
+                )))
+            }
+        };
         let output = path.map_or(Output::Stdout, |path| Output::File(PathBuf::from(path)));
-        let mut chosen = None;
+        let (mut chosen, mut style) = (None, None);
         for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
             let (key, value) = pair?;
             match (key.as_str(), value) {
                 ("format", Value::String(name)) => chosen = Some(format("write", &name.to_str()?)?),
-                ("format", value) => {
+                ("style", Value::String(name)) => {
+                    let name = name.to_str()?;
+                    style = Some(Style::named(&name).ok_or_else(|| {
+                        Error::runtime(format!(
+                            "write: unknown style \"{name}\"; the styles are {}",
+                            grid::STYLE_NAMES.join(", ")
+                        ))
+                    })?);
+                }
+                ("format" | "style", value) => {
                     return Err(Error::runtime(format!(
-                        "write: bad value for format: {}",
+                        "write: bad value for {key}: {}",
                         value.type_name()
                     )))
                 }
                 _ => return Err(Error::runtime(format!("write: unknown option \"{key}\""))),
             }
         }
-        self.session.write(self.node.clone(), output, chosen);
+        self.session.write(self.node.clone(), output, chosen, style);
         Ok(())
     }
 
     /// Registers the stream as written to standard output.
     pub fn print(&self) {
-        self.session.write(self.node.clone(), Output::Stdout, None);
+        self.session.write(self.node.clone(), Output::Stdout, None, None);
     }
 }
 
@@ -1121,7 +1142,7 @@ impl UserData for Stream {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("where", |lua, this, condition: Value| this.filter(lua, condition));
         methods.add_method("select", |lua, this, columns: Table| this.select(lua, columns));
-        methods.add_method("write", |_, this, (path, options): (Option<String>, Option<Table>)| {
+        methods.add_method("write", |_, this, (path, options): (Value, Option<Table>)| {
             this.write(path, options)
         });
         methods.add_method("match", |lua, this, condition: Value| {

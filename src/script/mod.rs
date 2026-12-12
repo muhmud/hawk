@@ -53,7 +53,6 @@ pub fn run(program: &Program, input: Source, header: Option<bool>, output: Optio
     let session = Rc::new(Session::new(env.clone(), header, output));
     let input = Stream::source(&session, input);
     define(&lua, &env, &session, &input)?;
-    lua.set_named_registry_value(FUNCTIONS, functions(&lua, &env)?)?;
     match compile(&lua, program, &env)?.call::<Value>(())? {
         Value::Nil => {}
         Value::Table(columns) => input.select(&lua, columns)?.print(),
@@ -413,11 +412,12 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     let stream = input.clone();
     env.set(
         "write",
-        lua.create_function(move |_, (path, options): (Option<String>, Option<Table>)| stream.write(path, options))?,
+        lua.create_function(move |_, (path, options): (Value, Option<Table>)| stream.write(path, options))?,
     )?;
     let meta = lua.create_table()?;
     meta.set("__index", lua.globals())?;
-    env.set_metatable(Some(meta))
+    env.set_metatable(Some(meta))?;
+    lua.set_named_registry_value(FUNCTIONS, functions(lua, env)?)
 }
 
 /// The Lua object `at`, which describes the row being processed. After the last row of

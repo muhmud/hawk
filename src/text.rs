@@ -38,6 +38,7 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
         };
         cursor.enter(input);
         let mut header = Vec::new();
+        line.width = None;
         if has_header {
             read(&mut line)?;
             header = (0..line.len())
@@ -50,6 +51,7 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
                 Some(_) => {}
                 None => first_header = Some(header.clone()),
             }
+            line.width = Some(header.len());
         }
         if index == 0 {
             stage.start(&match &source.columns {
@@ -71,6 +73,10 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
 struct Line {
     text: String,
     fields: Vec<Range<usize>>,
+    /// The number of columns in the header row, if the input has one. The last of them
+    /// takes the rest of a longer line, so that `COMMAND` in the output of `ps` holds
+    /// `sleep 5` whole.
+    width: Option<usize>,
 }
 
 impl Line {
@@ -85,6 +91,11 @@ impl Line {
         let end = self.text.trim_end_matches(['\n', '\r']).len();
         self.text.truncate(end);
         split(&self.text, separator, &mut self.fields);
+        if let Some(width) = self.width.filter(|width| (1..self.fields.len()).contains(width)) {
+            let end = self.fields[self.fields.len() - 1].end;
+            self.fields.truncate(width);
+            self.fields[width - 1].end = end;
+        }
         Ok(true)
     }
 }

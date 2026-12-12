@@ -1,11 +1,11 @@
-//! Writes rows as a table drawn for a person to read, for `Format::Table` and
-//! `Format::Box`:
+//! Writes rows as a table drawn for a person to read, for `Format::Table`, in the
+//! styles `box`, `ascii` and `markdown`:
 //!
-//!   +----+----------+       ╭────┬──────────╮
-//!   | id | customer |       │ id │ customer │
-//!   +----+----------+       ├────┼──────────┤
-//!   |  1 | ann      |       │  1 │ ann      │
-//!   +----+----------+       ╰────┴──────────╯
+//!   ╭────┬──────────╮       +----+----------+       | id | customer |
+//!   │ id │ customer │       | id | customer |       |---:|----------|
+//!   ├────┼──────────┤       +----+----------+       |  1 | ann      |
+//!   │  1 │ ann      │       |  1 | ann      |
+//!   ╰────┴──────────╯       +----+----------+
 //!
 //! cell    the text of one value, on one line: a line break, a tab or another control
 //!         character is written as an escape, e.g. `\n`.
@@ -16,9 +16,14 @@
 //! batch   the rows drawn as one table. It is every row, unless an input listens: then
 //!         a batch is drawn once it has `BATCH_ROWS` rows or is `BATCH_AGE` old, and
 //!         each batch has its own widths.
+//! pager   a program such as `less` that shows a table too tall or too wide for the
+//!         terminal. The table is then drawn whole, without the limit.
+//! lone    a table of one row and one column, which a `Grid` with `Look::lone_as_text`
+//!         writes as the text of its value and a line break.
 
 use std::io::{BufWriter, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -43,9 +48,68 @@ pub fn show_footer(show: bool) {
     FOOTER.store(show, Ordering::Relaxed);
 }
 
+/// The style of a table whose output does not choose one, as an index into `STYLES`.
+static STYLE: AtomicU8 = AtomicU8::new(0);
+
+/// Whether a table that does not fit the terminal may be shown in a pager.
+static PAGING: AtomicBool = AtomicBool::new(true);
+
+const STYLES: [(&str, Style); 3] = [
+    ("box", Style::BOX),
+    ("ascii", Style::ASCII),
+    ("markdown", Style::MARKDOWN),
+];
+
+/// The names of the table styles, for `--table-style`.
+pub const STYLE_NAMES: [&str; 3] = ["box", "ascii", "markdown"];
+
+/// Makes the style called `name` the one for tables whose output does not choose one.
+pub fn set_style(name: &str) {
+    if let Some(index) = STYLES.iter().position(|(known, _)| *known == name) {
+        STYLE.store(index as u8, Ordering::Relaxed);
+    }
+}
+
+pub fn allow_pager(allow: bool) {
+    PAGING.store(allow, Ordering::Relaxed);
+}
+
+/// The command that shows a table too large for the terminal: `$HAWK_PAGER`, or
+/// `$PAGER`, or `less`. There is none if paging is off or `$HAWK_PAGER` is empty.
+fn pager() -> Option<String> {
+    if !PAGING.load(Ordering::Relaxed) {
+        return None;
+    }
+    match std::env::var("HAWK_PAGER") {
+        Ok(command) => (!command.trim().is_empty()).then_some(command),
+        Err(_) => match std::env::var("PAGER") {
+            Ok(command) if !command.trim().is_empty() => Some(command),
+            _ => Some("less".to_string()),
+        },
+    }
+}
+
+/// How one output draws its table.
+#[derive(Clone, Copy, Default)]
+pub struct Look {
+    /// The style, where `None` is the one given to `set_style()`.
+    pub style: Option<Style>,
+    pub lone_as_text: bool,
+}
+
+/// The size in columns and lines of the terminal that a table is written to.
+#[derive(Clone, Copy)]
+pub struct Screen {
+    pub width: usize,
+    pub height: usize,
+}
+
 /// The characters a table is drawn with.
 #[derive(Clone, Copy)]
 pub struct Style {
+    /// Whether the table is Markdown: it has no top or bottom rule, always has a header,
+    /// and marks a column set to the right with a `:` in the rule under the header.
+    markdown: bool,
     horizontal: char,
     vertical: char,
     /// The corners and joints of the top, middle and bottom rules, left to right.
@@ -57,7 +121,17 @@ pub struct Style {
 }
 
 impl Style {
+    pub const MARKDOWN: Style = Style {
+        markdown: true,
+        horizontal: '-',
+        vertical: '|',
+        top: ['|', '|', '|'],
+        middle: ['|', '|', '|'],
+        bottom: ['|', '|', '|'],
+        more: "...",
+    };
     pub const ASCII: Style = Style {
+        markdown: false,
         horizontal: '-',
         vertical: '|',
         top: ['+', '+', '+'],
@@ -66,6 +140,7 @@ impl Style {
         more: "...",
     };
     pub const BOX: Style = Style {
+        markdown: false,
         horizontal: '─',
         vertical: '│',
         top: ['╭', '┬', '╮'],
@@ -73,6 +148,11 @@ impl Style {
         bottom: ['╰', '┴', '╯'],
         more: "…",
     };
+
+    /// The style called `name`, e.g. `ascii`.
+    pub fn named(name: &str) -> Option<Style> {
+        STYLES.iter().find(|(known, _)| *known == name).map(|(_, style)| *style)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -181,6 +261,12 @@ pub struct Grid {
     writer: BufWriter<Box<dyn Write>>,
     style: Style,
     limit: Option<usize>,
+    /// The terminal the table is written to, if a pager may show it.
+    screen: Option<Screen>,
+    /// The text of the first row's only value, if the row has one value and a lone
+    /// table is written as text.
+    lone: Option<String>,
+    lone_as_text: bool,
     columns: Columns,
     rows: Vec<Vec<Cell>>,
     /// When the batch before this one was drawn.
@@ -190,12 +276,16 @@ pub struct Grid {
 }
 
 impl Grid {
-    /// `limit` is the width the table must fit, if it has one.
-    pub fn new(writer: Box<dyn Write>, style: Style, limit: Option<usize>) -> Self {
+    /// `screen` is the terminal the table is written to, if it is written to one. The
+    /// table is cut to fit its width, or shown whole in a pager.
+    pub fn new(writer: Box<dyn Write>, look: Look, screen: Option<Screen>) -> Self {
         Grid {
             writer: BufWriter::new(writer),
-            style,
-            limit,
+            style: look.style.unwrap_or(STYLES[STYLE.load(Ordering::Relaxed) as usize].1),
+            limit: screen.map(|screen| screen.width),
+            screen,
+            lone: None,
+            lone_as_text: look.lone_as_text,
             columns: Columns::Positional,
             rows: Vec::new(),
             drawn: Instant::now(),
@@ -203,11 +293,15 @@ impl Grid {
         }
     }
 
-    fn rule(&mut self, widths: &[usize], [left, joint, right]: [char; 3]) -> Result<()> {
+    /// Writes a rule. `ends` says which columns are set to the right, for a style that
+    /// marks them in the rule.
+    fn rule(&mut self, widths: &[usize], [left, joint, right]: [char; 3], ends: &[bool]) -> Result<()> {
         let mut line = String::new();
         for (place, width) in widths.iter().enumerate() {
             line.push(if place == 0 { left } else { joint });
-            line.extend(std::iter::repeat_n(self.style.horizontal, width + 2));
+            let marked = self.style.markdown && ends.get(place) == Some(&true);
+            line.extend(std::iter::repeat_n(self.style.horizontal, width + 2 - marked as usize));
+            line.extend(marked.then_some(':'));
         }
         line.push(right);
         writeln!(self.writer, "{line}")?;
@@ -219,7 +313,11 @@ impl Grid {
     fn row(&mut self, cells: &[&str], widths: &[usize], right: &[bool]) -> Result<()> {
         let mut line = String::new();
         for ((cell, width), right) in cells.iter().zip(widths).zip(right) {
-            let text = fitted(cell, *width, self.style.more);
+            let cell = match self.style.markdown {
+                true => cell.replace('|', "\\|"),
+                false => cell.to_string(),
+            };
+            let text = fitted(&cell, *width, self.style.more);
             let padding = " ".repeat(width.saturating_sub(text.width()));
             line.push(self.style.vertical);
             line.push(' ');
@@ -268,6 +366,9 @@ impl Stage for Grid {
                 .map(|position| Cell::of(record.get(position)))
                 .collect(),
         };
+        if self.lone_as_text && self.rows.is_empty() && self.written == 0 && record.len() == 1 {
+            self.lone = Some(record.get(0).infer().text().into_owned());
+        }
         self.rows.push(row);
         if listen::live() && (self.rows.len() >= BATCH_ROWS || self.drawn.elapsed() >= BATCH_AGE) {
             self.draw()?;
@@ -276,26 +377,34 @@ impl Stage for Grid {
     }
 
     fn finish(&mut self) -> Result<()> {
-        if !self.rows.is_empty() || self.written == 0 {
+        let whole = self.written == 0;
+        let lone = whole && self.rows.len() == 1 && self.header().is_none_or(|header| header.len() == 1);
+        if let Some(text) = self.lone.take().filter(|_| lone) {
+            writeln!(self.writer, "{text}")?;
+            self.writer.flush()?;
+            return Ok(());
+        }
+        if whole && self.paged()? {
+            return Ok(());
+        }
+        if !self.rows.is_empty() || whole {
             self.draw()?;
         }
-        if FOOTER.load(Ordering::Relaxed) {
-            match self.written {
-                1 => writeln!(self.writer, "(1 row)")?,
-                rows => writeln!(self.writer, "({rows} rows)")?,
-            }
-        }
-        self.writer.flush()?;
-        Ok(())
+        self.footer()
     }
 }
 
+/// Whether `error` is a write to a pipe whose reader has gone.
+fn broken_pipe(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe)
+}
+
 impl Grid {
-    /// Draws the rows held as a table, and holds none.
-    fn draw(&mut self) -> Result<()> {
-        let rows = std::mem::take(&mut self.rows);
-        let count = rows.iter().map(Vec::len).max().unwrap_or(0);
-        let header: Option<Vec<String>> = match &self.columns {
+    /// The names of the columns, if any column has one.
+    fn header(&self) -> Option<Vec<String>> {
+        match &self.columns {
             Columns::Known(names) if names.iter().any(Option::is_some) => Some(
                 names
                     .iter()
@@ -305,8 +414,80 @@ impl Grid {
             ),
             Columns::InRecords(names) if !names.is_empty() => Some(names.clone()),
             _ => None,
+        }
+    }
+
+    /// Shows the rows held in the pager, if there is one and the table is taller or
+    /// wider than the screen. Returns whether it did.
+    ///
+    /// The pager is run by `sh`, with `LESS` set to `SFRX` unless the user has set it:
+    /// long lines are not wrapped, and a table that fits after all is left on screen.
+    fn paged(&mut self) -> Result<bool> {
+        let (Some(screen), Some(command)) = (self.screen, pager()) else {
+            return Ok(false);
+        };
+        let header = self.header();
+        let count = self.rows.iter().map(Vec::len).max().unwrap_or(0);
+        let width = |column: usize| {
+            let named = header
+                .as_ref()
+                .and_then(|header| header.get(column))
+                .map_or(0, |name| name.width());
+            self.rows
+                .iter()
+                .map(|row| cell(row, column).width())
+                .max()
+                .unwrap_or(0)
+                .max(named)
         };
         let count = count.max(header.as_ref().map_or(0, Vec::len));
+        let wide = (0..count).map(width).sum::<usize>() + 3 * count + 1 > screen.width;
+        let tall = self.rows.len() + 5 > screen.height;
+        if !wide && !tall {
+            return Ok(false);
+        }
+        let mut shell = Command::new("sh");
+        shell.args(["-c", &command]).stdin(Stdio::piped());
+        if std::env::var_os("LESS").is_none() {
+            shell.env("LESS", "SFRX");
+        }
+        let Ok(mut child) = shell.spawn() else {
+            return Ok(false);
+        };
+        let pipe: Box<dyn Write> = Box::new(child.stdin.take().expect("the pager's input is piped"));
+        let screen_writer = std::mem::replace(&mut self.writer, BufWriter::new(pipe));
+        self.limit = None;
+        // The pager closes its input when the user leaves it, which is not an error.
+        let drawn = self.draw().and_then(|()| self.footer());
+        drop(std::mem::replace(&mut self.writer, screen_writer));
+        child.wait()?;
+        match drawn {
+            Err(error) if !broken_pipe(&error) => Err(error),
+            _ => Ok(true),
+        }
+    }
+
+    fn footer(&mut self) -> Result<()> {
+        if FOOTER.load(Ordering::Relaxed) {
+            match self.written {
+                1 => writeln!(self.writer, "(1 row)")?,
+                rows => writeln!(self.writer, "({rows} rows)")?,
+            }
+        }
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    /// Draws the rows held as a table, and holds none.
+    fn draw(&mut self) -> Result<()> {
+        let rows = std::mem::take(&mut self.rows);
+        let count = rows.iter().map(Vec::len).max().unwrap_or(0);
+        let header = self.header();
+        let count = count.max(header.as_ref().map_or(0, Vec::len));
+        let header = match header {
+            None if self.style.markdown => Some((1..=count).map(|position| position.to_string()).collect()),
+            header => header,
+        };
         if count > 0 {
             let mut natural = vec![0; count];
             let mut right = vec![!rows.is_empty(); count];
@@ -326,18 +507,21 @@ impl Grid {
                 right.push(false);
             }
             let dropped = (shown < count).then_some(more);
-            self.rule(&widths, self.style.top)?;
+            let outer = !self.style.markdown;
+            if outer {
+                self.rule(&widths, self.style.top, &right)?;
+            }
             if let Some(header) = &header {
                 let cells: Vec<&str> = header.iter().map(String::as_str).take(shown).chain(dropped).collect();
                 self.row(&cells, &widths, &right)?;
-                self.rule(&widths, self.style.middle)?;
+                self.rule(&widths, self.style.middle, &right)?;
             }
             for row in &rows {
                 let cells: Vec<&str> = (0..shown).map(|column| cell(row, column)).chain(dropped).collect();
                 self.row(&cells, &widths, &right)?;
             }
-            if !rows.is_empty() || header.is_none() {
-                self.rule(&widths, self.style.bottom)?;
+            if outer && (!rows.is_empty() || header.is_none()) {
+                self.rule(&widths, self.style.bottom, &right)?;
             }
         }
         self.written += rows.len();
@@ -350,6 +534,59 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a `Grid` with `look` writes for `rows` under the header `names`.
+    fn drawn(look: Look, names: &[&str], rows: &[&[&str]]) -> String {
+        use std::sync::{Arc, Mutex};
+        struct Shared(Arc<Mutex<Vec<u8>>>);
+        impl Write for Shared {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut grid = Grid::new(Box::new(Shared(written.clone())), look, None);
+        grid.start(&Layout::named(names.iter().copied())).unwrap();
+        for row in rows {
+            let values: Vec<Value> = row.iter().map(|text| Value::Text((*text).into())).collect();
+            grid.push(&values).unwrap();
+        }
+        grid.finish().unwrap();
+        let bytes = written.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn one_value_alone_is_written_as_text_when_asked() {
+        let lone = Look {
+            style: Some(Style::ASCII),
+            lone_as_text: true,
+        };
+        assert_eq!(drawn(lone, &["n"], &[&["a\tb"]]), "a\tb\n");
+        assert!(drawn(lone, &["n"], &[&["1"], &["2"]]).starts_with("+---+"));
+        assert!(drawn(lone, &["n", "m"], &[&["1", "2"]]).starts_with("+---+---+"));
+        let table = Look {
+            style: Some(Style::ASCII),
+            lone_as_text: false,
+        };
+        assert!(drawn(table, &["n"], &[&["1"]]).starts_with("+---+"));
+    }
+
+    #[test]
+    fn markdown_marks_columns_set_to_the_right() {
+        let look = Look {
+            style: Some(Style::MARKDOWN),
+            lone_as_text: false,
+        };
+        assert_eq!(
+            drawn(look, &["id", "name"], &[&["1", "a|b"], &["20", "c"]]),
+            "| id | name |\n|---:|------|\n|  1 | a\\|b |\n| 20 | c    |\n"
+        );
+    }
 
     #[test]
     fn text_is_cut_by_its_width() {

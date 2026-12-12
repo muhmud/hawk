@@ -79,9 +79,18 @@ struct Args {
     #[arg(long)]
     repl: bool,
 
-    /// The format of standard output (default: the format of the input)
-    #[arg(short = 'o', long = "output-format", value_name = "FORMAT", value_parser = formats(&["csv", "json", "yaml", "text", "table", "box"]))]
+    /// The format of standard output (default: table on a terminal, where one value
+    /// alone is written as text; otherwise the format of the input)
+    #[arg(short = 'o', long = "output-format", value_name = "FORMAT", value_parser = formats(&["csv", "json", "yaml", "text", "table"]))]
     output_format: Option<Format>,
+
+    /// How a table is drawn
+    #[arg(long = "table-style", value_name = "STYLE", default_value = "box", value_parser = PossibleValuesParser::new(grid::STYLE_NAMES))]
+    table_style: String,
+
+    /// Do not show a table that is too large for the terminal in a pager
+    #[arg(long = "no-pager")]
+    no_pager: bool,
 
     /// The program, unless -f is given, then the input files (default: standard input)
     #[arg(value_name = "PROGRAM | FILE")]
@@ -111,6 +120,8 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<()> {
+    grid::set_style(&args.table_style);
+    grid::allow_pager(!args.no_pager);
     let mut files = args.args.into_iter();
     let program = match &args.file {
         Some(path) => {

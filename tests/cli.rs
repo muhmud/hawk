@@ -2013,7 +2013,10 @@ fn csv_arrives_over_a_unix_socket_with_a_header_from_each_connection() {
 #[test]
 fn a_table_is_drawn_for_a_person_to_read() {
     let wide = "id,customer,amount,note\n1,ann,12.5,\"one\ntwo\"\n2,日本語,,\u{1b}[31mred\n30,bob,7,\n";
-    let run = hawk(&["-i", "csv", "-o", "table", "where 'id'"], wide);
+    let run = hawk(
+        &["-i", "csv", "-o", "table", "--table-style", "ascii", "where 'id'"],
+        wide,
+    );
     assert_eq!(
         run.stdout,
         "+----+----------+--------+---------------+\n\
@@ -2027,7 +2030,7 @@ fn a_table_is_drawn_for_a_person_to_read() {
         run.stderr
     );
     let run = hawk(
-        &["-o", "box", "where 'a'"],
+        &["-o", "table", "where 'a'"],
         "{\"a\":1,\"b\":[1,2]}\n{\"c\":\"x\",\"a\":22}\n",
     );
     assert_eq!(
@@ -2040,13 +2043,19 @@ fn a_table_is_drawn_for_a_person_to_read() {
 
 #[test]
 fn a_table_copes_with_no_rows_and_no_names() {
-    let run = hawk(&["-i", "csv", "-o", "table", "where 'id > 9'"], "id,name\n1,a\n");
+    let run = hawk(
+        &["-i", "csv", "-o", "table", "--table-style", "ascii", "where 'id > 9'"],
+        "id,name\n1,a\n",
+    );
     assert_eq!(
         run.stdout, "+----+------+\n| id | name |\n+----+------+\n",
         "{}",
         run.stderr
     );
-    let run = hawk(&["-o", "table", "where 'true'"], "a b c\nd e\n");
+    let run = hawk(
+        &["-o", "table", "--table-style", "ascii", "where 'true'"],
+        "a b c\nd e\n",
+    );
     assert_eq!(
         run.stdout, "+---+---+---+\n| a | b | c |\n| d | e |   |\n+---+---+---+\n",
         "{}",
@@ -2089,7 +2098,7 @@ fn the_repl_shows_what_each_entry_gives() {
         "ann = where 'customer == \"ann\"'\nann {\n 'id' }\n1 + 2\n",
     );
     assert_eq!(
-        run.stdout, "+----+\n| id |\n+----+\n|  1 |\n|  4 |\n+----+\n(2 rows)\n3\n",
+        run.stdout, "╭────╮\n│ id │\n├────┤\n│  1 │\n│  4 │\n╰────╯\n(2 rows)\n3\n",
         "{}",
         run.stderr
     );
@@ -2574,4 +2583,42 @@ fn drop_leaves_columns_out() {
     assert_eq!(run.stdout, "a c\n", "{}", run.stderr);
     let error = failure(&["-i", "csv", "drop { 'nosuch' }"], csv);
     assert!(error.contains("no column named \"nosuch\""), "{error}");
+}
+
+#[test]
+fn a_table_is_drawn_in_the_style_asked_for() {
+    let input = "id,name\n1,ann\n";
+    let run = hawk(&["-i", "csv", "-o", "table", "where 'id'"], input);
+    assert_eq!(
+        run.stdout,
+        "╭────┬──────╮\n│ id │ name │\n├────┼──────┤\n│  1 │ ann  │\n╰────┴──────╯\n"
+    );
+    let run = hawk(
+        &["-i", "csv", "-o", "table", "--table-style", "markdown", "where 'id'"],
+        input,
+    );
+    assert_eq!(run.stdout, "| id | name |\n|---:|------|\n|  1 | ann  |\n");
+    let run = hawk(&["-i", "csv", "write { format = 'table', style = 'ascii' }"], input);
+    assert_eq!(
+        run.stdout, "+----+------+\n| id | name |\n+----+------+\n|  1 | ann  |\n+----+------+\n",
+        "{}",
+        run.stderr
+    );
+    let error = failure(&["-i", "csv", "write { style = 'round' }"], input);
+    assert!(error.contains("the styles are box, ascii, markdown"), "{error}");
+}
+
+#[test]
+fn the_last_column_of_text_with_a_header_takes_the_rest_of_the_line() {
+    let run = hawk(
+        &["--header", "-o", "json", "{ 'PID', 'COMMAND' }"],
+        "PID COMMAND\n1 /bin/sh -c sleep 5  \n2 init\n3\n",
+    );
+    assert_eq!(
+        run.stdout,
+        "{\"PID\":1,\"COMMAND\":\"/bin/sh -c sleep 5\"}\n{\"PID\":2,\"COMMAND\":\"init\"}\n{\"PID\":3,\"COMMAND\":null}\n",
+        "{}", run.stderr
+    );
+    let run = hawk(&["{ 2 }"], "1 /bin/sh -c\n");
+    assert_eq!(run.stdout, "/bin/sh\n");
 }

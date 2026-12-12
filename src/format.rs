@@ -4,10 +4,10 @@ use std::path::Path;
 
 use anyhow::{bail, Result};
 
-use terminal_size::{terminal_size, Width};
+use terminal_size::{terminal_size, Height, Width};
 
 use crate::csv;
-use crate::grid::{Grid, Style};
+use crate::grid::{Grid, Look, Screen};
 use crate::io::{Echo, Input, Output};
 use crate::json::{self, JsonSink};
 use crate::listen;
@@ -26,10 +26,8 @@ pub enum Format {
     Text,
     /// A SQLite database file, which is only read.
     Sqlite,
-    /// A table drawn with `+`, `-` and `|` for a person to read, which is only written.
+    /// A table drawn for a person to read, which is only written; see `grid`.
     Table,
-    /// A table drawn with box-drawing characters, which is only written.
-    Box,
 }
 
 impl Format {
@@ -42,7 +40,6 @@ impl Format {
             "text" => Some(Format::Text),
             "sqlite" => Some(Format::Sqlite),
             "table" => Some(Format::Table),
-            "box" => Some(Format::Box),
             _ => None,
         }
     }
@@ -61,18 +58,20 @@ impl Format {
 
     /// A stage that writes the rows pushed into it to `output` in this format. `header`
     /// says whether the source of the rows was said to have a header row, and text is
-    /// only written with one if so.
-    pub fn sink(self, output: &Output, header: bool) -> Result<Box<dyn Stage>> {
+    /// only written with one if so. `look` is how a table is drawn.
+    pub fn sink(self, output: &Output, header: bool, look: Look) -> Result<Box<dyn Stage>> {
         let writer = output.create()?;
         // A table is only fitted to a terminal, so that one written to a file or a pipe
         // keeps every column whole.
-        let limit = || match output {
-            Output::Stdout if io::stdout().is_terminal() => terminal_size().map(|(Width(width), _)| width as usize),
+        let screen = || match output {
+            Output::Stdout if on_terminal() => terminal_size().map(|(Width(width), Height(height))| Screen {
+                width: width as usize,
+                height: height as usize,
+            }),
             _ => None,
         };
         let sink: Box<dyn Stage> = match self {
-            Format::Table => Box::new(Grid::new(writer, Style::ASCII, limit())),
-            Format::Box => Box::new(Grid::new(writer, Style::BOX, limit())),
+            Format::Table => Box::new(Grid::new(writer, look, screen())),
             Format::Csv => Box::new(csv::sink(writer)),
             Format::Json => Box::new(JsonSink::new(writer)),
             Format::Yaml => Box::new(YamlSink::new(writer)),
@@ -84,6 +83,11 @@ impl Format {
             _ => sink,
         })
     }
+}
+
+/// Whether standard output is a terminal.
+pub fn on_terminal() -> bool {
+    io::stdout().is_terminal()
 }
 
 /// Where the source being read has got to. A reader keeps it up to date, and it is what
@@ -207,7 +211,7 @@ impl Source {
             bail!("source: \"connections\" applies to an input that listens, e.g. tcp://:9000");
         }
         match format {
-            Format::Table | Format::Box => bail!("a drawn table cannot be read; it is an output format"),
+            Format::Table => bail!("a drawn table cannot be read; it is an output format"),
             Format::Sqlite => sqlite::read(self, cursor, stage),
             Format::Csv => csv::read(self, cursor, stage),
             Format::Json => json::read(self, cursor, stage),

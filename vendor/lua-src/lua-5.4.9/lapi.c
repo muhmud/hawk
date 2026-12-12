@@ -376,10 +376,42 @@ LUA_API size_t lua_stringtonumber (lua_State *L, const char *s) {
 }
 
 
+/*
+** hawk: the number that a full userdata gives through the "__tonumber"
+** field of its metatable, which is called with the userdata. Returns
+** whether it gave one.
+*/
+static int usertonumber (lua_State *L, const TValue *o, TValue *res) {
+  const TValue *tm;
+  Table *mt;
+  StkId top;
+  if (!ttisfulluserdata(o) || (mt = uvalue(o)->metatable) == NULL)
+    return 0;
+  tm = luaH_getstr(mt, luaS_new(L, "__tonumber"));
+  if (!ttisfunction(tm))
+    return 0;
+  top = L->top.p;
+  setobj2s(L, top, tm);
+  setobj2s(L, top + 1, o);
+  L->top.p = top + 2;
+  luaD_callnoyield(L, top, 1);
+  L->top.p--;
+  setobj(L, res, s2v(L->top.p));
+  return ttisnumber(res);
+}
+
+
 LUA_API lua_Number lua_tonumberx (lua_State *L, int idx, int *pisnum) {
   lua_Number n = 0;
   const TValue *o = index2value(L, idx);
   int isnum = tonumber(o, &n);
+  if (!isnum) {  /* hawk */
+    TValue v;
+    if (usertonumber(L, o, &v)) {
+      isnum = 1;
+      n = ttisinteger(&v) ? cast_num(ivalue(&v)) : fltvalue(&v);
+    }
+  }
   if (pisnum)
     *pisnum = isnum;
   return n;
@@ -390,6 +422,11 @@ LUA_API lua_Integer lua_tointegerx (lua_State *L, int idx, int *pisnum) {
   lua_Integer res = 0;
   const TValue *o = index2value(L, idx);
   int isnum = tointeger(o, &res);
+  if (!isnum) {  /* hawk */
+    TValue v;
+    if (usertonumber(L, o, &v))
+      isnum = tointeger(&v, &res);
+  }
   if (pisnum)
     *pisnum = isnum;
   return res;

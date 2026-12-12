@@ -6,15 +6,18 @@ use mlua::{Error, Lua, MetaMethod, UserData, UserDataFields, UserDataMethods};
 use super::row::{from_lua, to_lua};
 use std::rc::Rc;
 
-use crate::scalar::{self, Kind, Op, Scalar};
+use bigdecimal::ToPrimitive;
+
+use crate::scalar::{self, Kind, Op, Scalar, Whole};
 use crate::temporal;
 use crate::value::Value;
 
 /// A scalar as a Lua value. It takes `+`, `-`, `*` and `/` as `scalar::arithmetic()`
-/// allows, the comparisons of `scalar::compare()`, `..` and `tostring()`.
+/// allows, `//`, `%` and `^` as `scalar::whole()` allows, the comparisons of
+/// `scalar::compare()`, `..` and `tostring()`.
 ///
-/// NOTE: Lua only asks a userdata whether it equals another userdata, so `==` between a
-/// scalar and a plain number is always false.
+/// NOTE: `==` with a plain number reaches `__eq` only in hawk's Lua; see
+/// `vendor/README.md`.
 pub struct Typed(pub Scalar);
 
 /// Any Lua value as an operand of a scalar.
@@ -67,6 +70,31 @@ impl UserData for Typed {
                 to_lua(lua, result)
             });
         }
+        for (meta, op) in [
+            (MetaMethod::IDiv, Whole::Quotient),
+            (MetaMethod::Mod, Whole::Remainder),
+            (MetaMethod::Pow, Whole::Power),
+        ] {
+            methods.add_meta_function(meta, move |lua, (a, b): (mlua::Value, mlua::Value)| {
+                let result = scalar::whole(op, &operand(a)?, &operand(b)?).map_err(failed)?;
+                to_lua(lua, result)
+            });
+        }
+        // What Lua's own functions take this for when they want a number; see
+        // `usertonumber()` in `lapi.c`. A whole number that fits is an integer.
+        methods.add_meta_method("__tonumber", |_, this, ()| {
+            Ok(match &this.0 {
+                Scalar::Int128(value) => match i64::try_from(*value) {
+                    Ok(value) => mlua::Value::Integer(value),
+                    Err(_) => mlua::Value::Number(*value as f64),
+                },
+                Scalar::Decimal(value) => match value.to_i64().filter(|_| value.is_integer()) {
+                    Some(value) => mlua::Value::Integer(value),
+                    None => value.to_f64().map_or(mlua::Value::Nil, mlua::Value::Number),
+                },
+                _ => mlua::Value::Nil,
+            })
+        });
         methods.add_meta_method(MetaMethod::Unm, |lua, this, ()| {
             let value = Value::Scalar(this.0.clone());
             to_lua(

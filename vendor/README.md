@@ -29,6 +29,14 @@ a later Lua. Each change is marked `hawk:` in the source.
   assigned a constant, a table or the result of an operator, as in `max = 5`, is no
   longer known. Without
   that table, as when running Lua's tests, only locals are known.
+- **A full userdata can stand for a number** (`lapi.c`, `lbaselib.c`).
+  `lua_tonumberx()` and `lua_tointegerx()` call the `__tonumber` field of a
+  userdata's metatable with the userdata, and use the number it returns. This is what
+  lets `math.sqrt()` and `string.format()` take a hawk decimal; see `Typed` in
+  `src/script/typed.rs`. `tonumber()` does the same. Arithmetic in the VM does not
+  use it, so the operators of a userdata are still its metamethods.
+  NOTE: `__tonumber` must not raise an error, as `lua_tonumberx()` is also called
+  from outside a protected call.
 
 NOTE: `mlua-sys` compiles Lua in its build script, which does not watch these files.
 After changing them, run `cargo clean -p mlua-sys`, and `cargo clean --release -p

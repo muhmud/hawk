@@ -14,8 +14,9 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::rc::Rc;
 
 use anyhow::{bail, Context, Result};
+use bigdecimal::ToPrimitive;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde::ser::{Serialize, SerializeMap, Serializer};
+use serde::ser::{Serialize, SerializeMap, SerializeStruct, Serializer};
 use serde::Deserialize;
 
 use crate::format::{self, Cursor, Source};
@@ -259,13 +260,18 @@ impl<'de> Visitor<'de> for Parsed {
         Ok(Value::Int(value))
     }
 
-    /// NOTE: an integer above `i64::MAX` becomes a float and loses precision.
     fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-        Ok(i64::try_from(value).map_or(Value::Float(value as f64), Value::Int))
+        Ok(i64::try_from(value).map_or(Value::Scalar(Scalar::Int128(i128::from(value))), Value::Int))
     }
 
+    /// A float from a format that does not give the number as written, such as YAML.
+    /// It is the decimal it prints as, unless it prints with an exponent.
     fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
-        Ok(Value::Float(value))
+        let plain = value == 0.0 || (1e-5..1e16).contains(&value.abs());
+        Ok(plain
+            .then(|| crate::value::number(&value.to_string()))
+            .flatten()
+            .unwrap_or(Value::Float(value)))
     }
 
     fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
@@ -289,12 +295,20 @@ impl<'de> Visitor<'de> for Parsed {
         while let Some(field) = map.next_entry()? {
             fields.push(field);
         }
+        // A JSON number; see `DIGITS`.
+        if let [(name, Value::Str(digits))] = fields.as_slice() {
+            if name == DIGITS {
+                let float = || digits.parse().map(Value::Float).map_err(de::Error::custom);
+                return crate::value::number(digits).map_or_else(float, Ok);
+            }
+        }
         Ok(Value::Object(Cow::Owned(fields)))
     }
 }
 
 /// `Value::Text` is written as the value `Value::infer()` gives, e.g. `007` as `7`. A
-/// scalar is written as a string, apart from an `Int128`, which is a number.
+/// scalar is written as a string, apart from an `Int128` and a `Decimal`, which are
+/// numbers.
 impl Serialize for Value<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -307,10 +321,25 @@ impl Serialize for Value<'_> {
             Value::Array(items) => serializer.collect_seq(items.iter()),
             Value::Object(fields) => serializer.collect_map(fields.iter().map(|(name, value)| (name, value))),
             Value::Scalar(Scalar::Int128(value)) => serializer.serialize_i128(*value),
+            // NOTE: only `serde_json` can be given the digits of a number, through a
+            // struct of this name, which its `arbitrary_precision` feature reads.
+            Value::Scalar(Scalar::Decimal(value)) if std::any::type_name::<S>().contains("serde_json") => {
+                let mut number = serializer.serialize_struct(DIGITS, 1)?;
+                number.serialize_field(DIGITS, &value.to_plain_string())?;
+                number.end()
+            }
+            Value::Scalar(Scalar::Decimal(value)) => match value.to_f64() {
+                Some(float) if float.is_finite() => serializer.serialize_f64(float),
+                _ => serializer.collect_str(value),
+            },
             Value::Scalar(scalar) => serializer.collect_str(scalar),
         }
     }
 }
+
+/// The name by which `serde_json` passes a number as its digits, which is the one key
+/// of the map it gives a visitor in place of a number.
+const DIGITS: &str = "$serde_json::private::Number";
 
 /// The JSON text of `value` on one line.
 pub fn text(value: &Value<'_>) -> String {
@@ -432,7 +461,9 @@ fn paint(value: &Value<'_>, depth: Option<usize>, text: &mut String) {
         Value::Text(_) => paint(&value.borrowed().infer(), depth, text),
         Value::Null => coloured(NULL, value, text),
         Value::Bool(_) => coloured(BOOL, value, text),
-        Value::Int(_) | Value::Float(_) | Value::Scalar(Scalar::Int128(_)) => coloured(NUMBER, value, text),
+        Value::Int(_) | Value::Float(_) | Value::Scalar(Scalar::Int128(_) | Scalar::Decimal(_)) => {
+            coloured(NUMBER, value, text)
+        }
         Value::Str(_) | Value::Scalar(_) => coloured(TEXT, value, text),
         Value::Array(items) if items.is_empty() => text.push_str("[]"),
         Value::Object(fields) if fields.is_empty() => text.push_str("{}"),

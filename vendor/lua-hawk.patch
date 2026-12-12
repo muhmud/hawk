@@ -1,6 +1,89 @@
+diff -ru a/lapi.c b/lapi.c
+--- a/lapi.c	2026-12-13 00:28:19.194926764 +0300
++++ b/lapi.c	2026-12-13 00:28:19.198183002 +0300
+@@ -376,10 +376,42 @@
+ }
+ 
+ 
++/*
++** hawk: the number that a full userdata gives through the "__tonumber"
++** field of its metatable, which is called with the userdata. Returns
++** whether it gave one.
++*/
++static int usertonumber (lua_State *L, const TValue *o, TValue *res) {
++  const TValue *tm;
++  Table *mt;
++  StkId top;
++  if (!ttisfulluserdata(o) || (mt = uvalue(o)->metatable) == NULL)
++    return 0;
++  tm = luaH_getstr(mt, luaS_new(L, "__tonumber"));
++  if (!ttisfunction(tm))
++    return 0;
++  top = L->top.p;
++  setobj2s(L, top, tm);
++  setobj2s(L, top + 1, o);
++  L->top.p = top + 2;
++  luaD_callnoyield(L, top, 1);
++  L->top.p--;
++  setobj(L, res, s2v(L->top.p));
++  return ttisnumber(res);
++}
++
++
+ LUA_API lua_Number lua_tonumberx (lua_State *L, int idx, int *pisnum) {
+   lua_Number n = 0;
+   const TValue *o = index2value(L, idx);
+   int isnum = tonumber(o, &n);
++  if (!isnum) {  /* hawk */
++    TValue v;
++    if (usertonumber(L, o, &v)) {
++      isnum = 1;
++      n = ttisinteger(&v) ? cast_num(ivalue(&v)) : fltvalue(&v);
++    }
++  }
+   if (pisnum)
+     *pisnum = isnum;
+   return n;
+@@ -390,6 +422,11 @@
+   lua_Integer res = 0;
+   const TValue *o = index2value(L, idx);
+   int isnum = tointeger(o, &res);
++  if (!isnum) {  /* hawk */
++    TValue v;
++    if (usertonumber(L, o, &v))
++      isnum = tointeger(&v, &res);
++  }
+   if (pisnum)
+     *pisnum = isnum;
+   return res;
+diff -ru a/lbaselib.c b/lbaselib.c
+--- a/lbaselib.c	2026-12-13 00:28:19.195105729 +0300
++++ b/lbaselib.c	2026-12-13 00:28:19.198360229 +0300
+@@ -91,6 +91,21 @@
+         return 1;  /* successful conversion to number */
+       /* else not a number */
+       luaL_checkany(L, 1);  /* (but there must be some parameter) */
++      if (lua_type(L, 1) == LUA_TUSERDATA) {  /* hawk: see usertonumber() */
++        int isnum;
++        lua_Integer i = lua_tointegerx(L, 1, &isnum);
++        if (isnum) {
++          lua_pushinteger(L, i);
++          return 1;
++        }
++        else {
++          lua_Number n = lua_tonumberx(L, 1, &isnum);
++          if (isnum) {
++            lua_pushnumber(L, n);
++            return 1;
++          }
++        }
++      }
+     }
+   }
+   else {
 diff -ru a/llex.c b/llex.c
---- a/llex.c	2026-12-12 22:19:16.845737907 +0300
-+++ b/llex.c	2026-12-12 22:19:16.849662632 +0300
+--- a/llex.c	2026-12-13 00:28:19.195742383 +0300
++++ b/llex.c	2026-12-13 00:28:19.199006497 +0300
 @@ -176,6 +176,8 @@
    ls->lastline = 1;
    ls->source = source;
@@ -11,8 +94,8 @@ diff -ru a/llex.c b/llex.c
  }
  
 diff -ru a/llex.h b/llex.h
---- a/llex.h	2026-12-12 22:19:16.845780296 +0300
-+++ b/llex.h	2026-12-12 22:19:16.849694352 +0300
+--- a/llex.h	2026-12-13 00:28:19.195781938 +0300
++++ b/llex.h	2026-12-13 00:28:19.199037310 +0300
 @@ -75,6 +75,8 @@
    struct Dyndata *dyd;  /* dynamic structures used by the parser */
    TString *source;  /* current source name */
@@ -23,8 +106,8 @@ diff -ru a/llex.h b/llex.h
  
  
 diff -ru a/lobject.h b/lobject.h
---- a/lobject.h	2026-12-12 22:19:16.846006101 +0300
-+++ b/lobject.h	2026-12-12 22:19:16.849936916 +0300
+--- a/lobject.h	2026-12-13 00:28:19.196007588 +0300
++++ b/lobject.h	2026-12-13 00:28:19.199270327 +0300
 @@ -702,6 +702,8 @@
      lu_byte key_tt;  /* key type */
      int next;  /* for chaining */
@@ -44,8 +127,8 @@ diff -ru a/lobject.h b/lobject.h
  
  
 diff -ru a/lparser.c b/lparser.c
---- a/lparser.c	2026-12-12 22:19:16.846172378 +0300
-+++ b/lparser.c	2026-12-12 22:19:16.850105983 +0300
+--- a/lparser.c	2026-12-13 00:28:19.196168633 +0300
++++ b/lparser.c	2026-12-13 00:28:19.199437140 +0300
 @@ -201,6 +201,7 @@
                    dyd->actvar.size, Vardesc, SHRT_MAX, "local variables");
    var = &dyd->actvar.arr[dyd->actvar.n++];
@@ -497,8 +580,8 @@ diff -ru a/lparser.c b/lparser.c
    check_readonly(ls, &v);
    luaK_storevar(ls->fs, &v, &b);
 diff -ru a/lparser.h b/lparser.h
---- a/lparser.h	2026-12-12 22:19:16.846232301 +0300
-+++ b/lparser.h	2026-12-12 22:19:16.850153630 +0300
+--- a/lparser.h	2026-12-13 00:28:19.196213812 +0300
++++ b/lparser.h	2026-12-13 00:28:19.199484679 +0300
 @@ -99,6 +99,7 @@
      lu_byte kind;
      lu_byte ridx;  /* register holding the variable */
@@ -508,8 +591,8 @@ diff -ru a/lparser.h b/lparser.h
    } vd;
    TValue k;  /* constant value (if any) */
 diff -ru a/ltable.c b/ltable.c
---- a/ltable.c	2026-12-12 22:19:16.846539368 +0300
-+++ b/ltable.c	2026-12-12 22:19:16.850465331 +0300
+--- a/ltable.c	2026-12-13 00:28:19.196455348 +0300
++++ b/ltable.c	2026-12-13 00:28:19.199725804 +0300
 @@ -92,7 +92,7 @@
  
  static const Node dummynode_ = {
@@ -660,8 +743,8 @@ diff -ru a/ltable.c b/ltable.c
    lua_assert(isempty(gval(mp)));
    setobj2t(L, gval(mp), value);
 diff -ru a/lvm.c b/lvm.c
---- a/lvm.c	2026-12-12 22:19:16.847028151 +0300
-+++ b/lvm.c	2026-12-12 22:19:16.850917027 +0300
+--- a/lvm.c	2026-12-13 00:28:19.196823986 +0300
++++ b/lvm.c	2026-12-13 00:28:19.200170306 +0300
 @@ -577,6 +577,18 @@
  int luaV_equalobj (lua_State *L, const TValue *t1, const TValue *t2) {
    const TValue *tm;

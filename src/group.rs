@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{anyhow, bail, Result};
 
 use crate::record::{Layout, Record, Row};
-use crate::scalar::{self, Op};
+use crate::scalar::{self, Op, Scalar};
 use crate::stage::{Expr, Reader, Stage};
 use crate::value::Value;
 
@@ -429,7 +429,12 @@ pub fn key(values: &[Value<'_>]) -> String {
             Value::Scalar(scalar) => scalar.canonical().into(),
             value => value.text(),
         };
-        key.push_str(&format!("{}:{}:{text}", value.kind(), text.len()));
+        // Numbers of every kind share a key, so that `7` and `7.0` are one group.
+        let kind = match &value {
+            Value::Scalar(Scalar::Int128(_) | Scalar::Decimal(_)) => "number",
+            value => value.kind(),
+        };
+        key.push_str(&format!("{kind}:{}:{text}", text.len()));
     }
     key
 }
@@ -656,6 +661,7 @@ fn number(aggregate: &str, value: &Value<'_>) -> Result<Number> {
     match value {
         Value::Int(value) => Ok(Number::Int(*value)),
         Value::Float(value) => Ok(Number::Float(*value)),
+        exact if scalar::float(exact).is_some() => Ok(Number::Float(scalar::float(exact).unwrap_or(f64::NAN))),
         other => bail!("{aggregate}: \"{}\" is not a number", other.text()),
     }
 }
@@ -678,6 +684,8 @@ pub fn compare(user: &str, a: &Value<'_>, b: &Value<'_>) -> Result<Ordering> {
         (Value::Str(a), Value::Str(b)) => a.cmp(b),
         (Value::Int(_) | Value::Float(_), Value::Str(_)) => Ordering::Less,
         (Value::Str(_), Value::Int(_) | Value::Float(_)) => Ordering::Greater,
+        (Value::Scalar(Scalar::Int128(_) | Scalar::Decimal(_)), Value::Str(_)) => Ordering::Less,
+        (Value::Str(_), Value::Scalar(Scalar::Int128(_) | Scalar::Decimal(_))) => Ordering::Greater,
         (Value::Scalar(_), _) | (_, Value::Scalar(_)) if scalar::compare(a, b)?.is_some() => {
             scalar::compare(a, b)?.unwrap_or(Ordering::Equal)
         }

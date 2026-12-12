@@ -104,7 +104,7 @@ fn select_renames_and_computes() {
     let program = r#"{ "id", who = "customer", first = 1, total = function(r) return (r.qty or 0) * r.price end }"#;
     assert_eq!(
         orders(program),
-        "id,who,first,total\n1,ann,1,10\n2,bob,2,20\n3,\"Smith, J\",3,10\n4,ann,4,0\n"
+        "id,who,first,total\n1,ann,1,10\n2,bob,2,20\n3,\"Smith, J\",3,10.0\n4,ann,4,0\n"
     );
 }
 
@@ -556,7 +556,7 @@ fn match_needs_a_function_or_a_string() {
 #[test]
 fn match_action_returns_the_row_to_pass_on() {
     let program = "match 'qty > 1' (function(r) return { id = r.id, total = r.qty * r.price } end)";
-    assert_eq!(orders(program), "id,total\n1,10\n3,10\n");
+    assert_eq!(orders(program), "id,total\n1,10\n3,10.0\n");
 }
 
 #[test]
@@ -625,7 +625,7 @@ fn expect_checks_each_match_rule_before_any_output() {
 fn expect_sets_the_columns_of_match_actions() {
     let program = "match 'qty > 1' (function(r) return { total = r.qty * r.price, id = r.id } end) \
                    { 'id', total = 'price' }:expect { 'total', 'id' }";
-    assert_eq!(orders(program), "total,id\n10,1\n20,2\n10,3\n7,4\n");
+    assert_eq!(orders(program), "total,id\n10,1\n20,2\n10.0,3\n7,4\n");
 }
 
 #[test]
@@ -963,7 +963,7 @@ fn other_columns_of_an_aggregating_select_are_the_groups() {
     assert_eq!(sales("{ 1, n = count(), total = sum(2) }"), "ann 2 5\nbob 1 5\n");
     assert_eq!(
         orders("{ 'customer', spend = sum(function(r) return (r.qty or 0) * r.price end), sold = count('qty') }"),
-        "customer,spend,sold\nann,10,1\nbob,20,1\n\"Smith, J\",10,1\n"
+        "customer,spend,sold\nann,10,1\nbob,20,1\n\"Smith, J\",10.0,1\n"
     );
     assert_eq!(
         hawk(
@@ -1428,7 +1428,7 @@ fn a_128_bit_integer_holds_what_a_lua_integer_cannot() {
 }
 
 #[test]
-fn json_writes_scalars_as_strings_and_big_integers_as_numbers() {
+fn json_writes_scalars_as_strings_and_exact_numbers_as_numbers() {
     let run = hawk(
         &["-i", "csv", "-o", "json", "head(1) { id = cast('id', uuid), amount = cast('amount', decimal), price = cast('price', money),
             n = function() return int128(2) * int128('9223372036854775807') end, b = function() return bytes('hi') end }"],
@@ -1436,7 +1436,7 @@ fn json_writes_scalars_as_strings_and_big_integers_as_numbers() {
     );
     assert_eq!(
         run.stdout,
-        "{\"id\":\"0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b\",\"amount\":\"0.1\",\"price\":\"1.50 EUR\",\"n\":18446744073709551614,\"b\":\"6869\"}\n",
+        "{\"id\":\"0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b\",\"amount\":0.1,\"price\":\"1.50 EUR\",\"n\":18446744073709551614,\"b\":\"6869\"}\n",
         "{}",
         run.stderr
     );
@@ -1897,7 +1897,7 @@ fn a_sqlite_table_is_read_with_its_types() {
     let run = hawk(&["-o", "json", "where 'id < 3' { 'id', 'tags', kind = function(r) return r.at.kind end, sum = function(r) return r.total + r.total end }", &path], "");
     assert_eq!(
         run.stdout,
-        "{\"id\":1,\"tags\":[\"a\",\"b\"],\"kind\":\"timestamp\",\"sum\":\"25.0\"}\n{\"id\":2,\"tags\":{\"k\":1},\"kind\":\"datetime\",\"sum\":\"0.2\"}\n",
+        "{\"id\":1,\"tags\":[\"a\",\"b\"],\"kind\":\"timestamp\",\"sum\":25.0}\n{\"id\":2,\"tags\":{\"k\":1},\"kind\":\"datetime\",\"sum\":0.2}\n",
         "{}",
         run.stderr
     );
@@ -2909,4 +2909,72 @@ fn exit_status_tells_whether_there_was_a_result() {
     assert_eq!(hawk(&["-e", "{ 'b' }"], input).code, Some(1));
     assert_eq!(hawk(&["-e", "{ x = |a == 2| }"], input).code, Some(1));
     assert_eq!(hawk(&["where |a == 2|"], input).code, Some(0));
+}
+
+#[test]
+fn numbers_with_a_point_are_decimals() {
+    let csv = "a,b,n\n0.1,0.2,3\n1.10,2.5,4\n";
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "-o",
+            "csv",
+            "{ 'a', s = |a + b|, p = |b * n|, t = |a * 0.1|, f = |n / 4| }",
+        ],
+        csv,
+    );
+    assert_eq!(
+        run.stdout, "a,s,p,t,f\n0.1,0.3,0.6,0.01,0.75\n1.10,3.60,10.0,0.110,1\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "-o",
+            "json",
+            "{ s = sum('a'), a = avg('b'), m = max('b') }",
+        ],
+        csv,
+    );
+    assert_eq!(run.stdout, "{\"s\":1.20,\"a\":1.35,\"m\":2.5}\n", "{}", run.stderr);
+    let json = "{\"a\":1.10,\"b\":0.1,\"c\":1e3,\"d\":12345678901234567890,\"e\":0.123456789012345678901234567890}\n";
+    let run = hawk(&["{ 'a', 'c', 'd', 'e', s = |a + b| }"], json);
+    assert_eq!(
+        run.stdout,
+        "{\"a\":1.10,\"c\":1000.0,\"d\":12345678901234567890,\"e\":0.123456789012345678901234567890,\"s\":1.20}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["-o", "yaml", "{ s = |a + b| }"], json);
+    assert_eq!(run.stdout, "- s: 1.2\n", "{}", run.stderr);
+}
+
+#[test]
+fn decimals_work_with_operators_and_lua_functions() {
+    let program = "{ q = |v // 2|, r = |v % 2|, nr = |-v % 2|, sq = |v ^ 2|, root = |decimal(4) ^ 0.5|, \
+        fl = |math.floor(v)|, f = |string.format('%.1f', v)|, n = |math.type(tonumber(v // 1))|, \
+        third = |1 / decimal(3)|, eq = |v == 7.25|, lt = |v < 8| }";
+    let run = hawk(&["-i", "csv", "-o", "json", program], "v\n7.25\n");
+    assert_eq!(
+        run.stdout,
+        "{\"q\":3,\"r\":1.25,\"nr\":0.75,\"sq\":52.5625,\"root\":2.0,\"fl\":7,\"f\":\"7.2\",\"n\":\"integer\",\
+         \"third\":0.3333333333333333333333333333333333,\"eq\":true,\"lt\":true}\n",
+        "{}",
+        run.stderr
+    );
+    assert!(failure(&["-i", "csv", "{ x = |v // 0| }"], "v\n7.25\n").contains("cannot work out 7.25 // 0"));
+}
+
+#[test]
+fn numbers_of_every_kind_group_and_sort_together() {
+    let run = hawk(
+        &["-i", "csv", "-o", "csv", "{ 'code', n = count() }"],
+        "code\n7\n7.0\n7.00\n7e0\nx\n",
+    );
+    assert_eq!(run.stdout, "code,n\n7,4\nx,1\n", "{}", run.stderr);
+    let run = hawk(&["-i", "csv", "-o", "csv", "sort { 'v' }"], "v\nx\n9\n1.5\n1e1\n");
+    assert_eq!(run.stdout, "v\n1.5\n9\n1e1\nx\n", "{}", run.stderr);
 }

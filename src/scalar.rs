@@ -478,13 +478,78 @@ impl Number {
     }
 }
 
+/// The significant digits a division is rounded to when it does not come out, as in
+/// `1 / 3`. A division of numbers with more digits than this keeps as many as they have.
+const DIVISION_DIGITS: u64 = 34;
+
+/// What the operators `//`, `%` and `^` give for two numbers of which at least one is
+/// an `Int128` or a `Decimal`.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Whole {
+    /// `a // b`: `a / b` rounded down to a whole number.
+    Quotient,
+    /// `a % b`: what is left of `a` after `a // b` times `b`, which has the sign of `b`.
+    Remainder,
+    /// `a ^ b`. It is exact for a whole `b` from 0 to `EXACT_POWER`, and otherwise a float.
+    Power,
+}
+
+/// The largest power that `Whole::Power` works out exactly.
+const EXACT_POWER: i64 = 1000;
+
+pub fn whole(op: Whole, a: &Value<'_>, b: &Value<'_>) -> Result<Value<'static>> {
+    let symbol = match op {
+        Whole::Quotient => "//",
+        Whole::Remainder => "%",
+        Whole::Power => "^",
+    };
+    let (Some(x), Some(y)) = (Number::of(a)?, Number::of(b)?) else {
+        bail!(
+            "cannot work out {} ({}) {symbol} {} ({})",
+            a.text(),
+            a.kind(),
+            b.text(),
+            b.kind()
+        );
+    };
+    let (x, y) = (x.decimal(), y.decimal());
+    if op == Whole::Power {
+        return Ok(
+            match y
+                .to_i64()
+                .filter(|power| y.is_integer() && (0..=EXACT_POWER).contains(power))
+            {
+                Some(power) => Value::Scalar(Scalar::Decimal(
+                    (0..power).fold(BigDecimal::from(1), |result, _| result * &x),
+                )),
+                None => Value::Float(x.to_f64().unwrap_or(f64::NAN).powf(y.to_f64().unwrap_or(f64::NAN))),
+            },
+        );
+    }
+    if y.is_zero() {
+        bail!("cannot work out {} {symbol} 0", x.to_plain_string());
+    }
+    let quotient = (&x / &y).with_scale_round(0, RoundingMode::Floor);
+    Ok(Value::Scalar(Scalar::Decimal(match op {
+        Whole::Quotient => quotient,
+        _ => x - quotient * y,
+    })))
+}
+
 fn decimals(op: Op, a: BigDecimal, b: BigDecimal) -> Result<BigDecimal> {
     Ok(match op {
         Op::Add => a + b,
         Op::Sub => a - b,
         Op::Mul => a * b,
         Op::Div if b.is_zero() => bail!("cannot divide {} by zero", a.to_plain_string()),
-        Op::Div => a / b,
+        Op::Div => {
+            let digits = DIVISION_DIGITS.max(a.digits()).max(b.digits());
+            let quotient = a / b;
+            match quotient.digits() > digits {
+                true => quotient.with_prec(digits),
+                false => quotient,
+            }
+        }
     })
 }
 

@@ -91,6 +91,21 @@ static int luaB_tonumber (lua_State *L) {
         return 1;  /* successful conversion to number */
       /* else not a number */
       luaL_checkany(L, 1);  /* (but there must be some parameter) */
+      if (lua_type(L, 1) == LUA_TUSERDATA) {  /* hawk: see usertonumber() */
+        int isnum;
+        lua_Integer i = lua_tointegerx(L, 1, &isnum);
+        if (isnum) {
+          lua_pushinteger(L, i);
+          return 1;
+        }
+        else {
+          lua_Number n = lua_tonumberx(L, 1, &isnum);
+          if (isnum) {
+            lua_pushnumber(L, n);
+            return 1;
+          }
+        }
+      }
     }
   }
   else {

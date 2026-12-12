@@ -25,7 +25,7 @@ use jiff::fmt::strtime;
 use jiff::tz::{Offset, TimeZone};
 use jiff::{SignedDuration, Timestamp};
 
-use crate::scalar::{Kind, Op, Scalar};
+use crate::scalar::{self, Kind, Op, Scalar};
 use crate::value::Value;
 
 fn utc(timestamp: Timestamp) -> DateTime {
@@ -72,6 +72,10 @@ pub fn convert(kind: Kind, value: &Value<'_>) -> Result<Option<Scalar>> {
         (Kind::Timestamp, Value::Float(seconds)) => {
             Some(Scalar::Timestamp(Timestamp::from_duration(duration_of(*seconds)?)?))
         }
+        (Kind::Timestamp, exact) if scalar::float(exact).is_some() => {
+            let seconds = scalar::float(exact).unwrap_or(f64::NAN);
+            Some(Scalar::Timestamp(Timestamp::from_duration(duration_of(seconds)?)?))
+        }
         (Kind::Timestamp, Value::Scalar(Scalar::DateTime(_) | Scalar::Date(_))) => {
             Some(Scalar::Timestamp(instant(whole.expect("a temporal has a datetime"))?))
         }
@@ -95,6 +99,9 @@ pub fn convert(kind: Kind, value: &Value<'_>) -> Result<Option<Scalar>> {
         (Kind::Time, _) => text.and_then(|text| text.parse().ok()).map(Scalar::Time),
         (Kind::Duration, Value::Int(seconds)) => Some(Scalar::Duration(SignedDuration::from_secs(*seconds))),
         (Kind::Duration, Value::Float(seconds)) => Some(Scalar::Duration(duration_of(*seconds)?)),
+        (Kind::Duration, exact) if scalar::float(exact).is_some() => {
+            Some(Scalar::Duration(duration_of(scalar::float(exact).unwrap_or(f64::NAN))?))
+        }
         (Kind::Duration, _) => text.and_then(|text| text.parse().ok()).map(Scalar::Duration),
         _ => None,
     })
@@ -126,10 +133,12 @@ pub fn convert_in(kind: Kind, value: &Value<'_>, zone: &str) -> Result<Option<Sc
     let timestamp = match value {
         Value::Scalar(Scalar::Timestamp(timestamp)) => Some(*timestamp),
         Value::Str(text) | Value::Text(text) => text.trim().parse::<Timestamp>().ok(),
-        Value::Int(_) | Value::Float(_) => match convert(Kind::Timestamp, value)? {
-            Some(Scalar::Timestamp(timestamp)) => Some(timestamp),
-            _ => None,
-        },
+        Value::Int(_) | Value::Float(_) | Value::Scalar(Scalar::Int128(_) | Scalar::Decimal(_)) => {
+            match convert(Kind::Timestamp, value)? {
+                Some(Scalar::Timestamp(timestamp)) => Some(timestamp),
+                _ => None,
+            }
+        }
         _ => None,
     };
     match timestamp {

@@ -668,6 +668,36 @@ select { id = "id", size = |{ w = width, h = height }| }
   with a key that is not among them is an error. A nested value is written as JSON
   text.
 
+## Numbers
+
+A number in the data is one of three kinds, by how it is written:
+
+| Written | Kind | Arithmetic |
+| --- | --- | --- |
+| `42` | integer | exact |
+| `2.50` | `decimal` | exact, at any size |
+| `1e3`, `2.5E-7` | float | binary floating point |
+
+- A decimal keeps its digits, so `2.50` is written back as `2.50`, and `0.1 + 0.2` on
+  two columns is `0.3`. A result has the decimal places its working gives:
+  `4 * 2.5` is `10.0`, and a sum of prices with two places has two.
+- A decimal that meets a plain number gives a decimal: `price * 0.1` is exact. Two
+  plain numbers in a program are Lua's own, so `0.1 + 0.2` written out in full is the
+  float `0.30000000000000004`, and `qty / 3` on an integer column is a float.
+  `decimal(qty) / 3` is a decimal.
+- A division that does not come out is rounded to 34 significant digits, so an
+  average may be `2.666666666666666666666666666666667`. `format(value, nil, 2)`
+  rounds for display.
+- `//`, `%` and `^` with a whole power are exact. Lua's own functions, such as
+  `math.sqrt()`, `math.floor()` and `string.format("%.2f", price)`, take a decimal as
+  the nearest float, and `tonumber(price)` gives that float.
+- Decimals, integers and floats compare and group by value: `7`, `7.0` and `7.00` are
+  one group.
+- A decimal is not a key of a Lua table that a plain number finds: use
+  `tonumber(price)` or `tostring(price)` as the key.
+- YAML input gives a number as a float before hawk sees it, so `1.10` there is read
+  as `1.1`. JSON, CSV and text keep it as written. SQLite `REAL` columns are floats.
+
 ## Missing values
 
 A field that a row lacks is `nil`, and so is an empty CSV field. In hawk, indexing

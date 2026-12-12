@@ -1,4 +1,7 @@
 use std::borrow::Cow;
+use std::str::FromStr;
+
+use bigdecimal::BigDecimal;
 
 use crate::scalar::Scalar;
 
@@ -20,9 +23,11 @@ pub enum Value<'a> {
 }
 
 impl<'a> Value<'a> {
-    /// Resolves `Text` to `Int`, `Float` or `Str`. Other values are returned unchanged.
-    /// Digits padded with zeros, such as `007`, are a `Str`, as they are an identifier
-    /// more often than a quantity.
+    /// Resolves `Text` to a number or `Str`. Other values are returned unchanged. A
+    /// number is an `Int` if it is whole, a `Float` if it has an exponent, as `1e3` does,
+    /// and otherwise a `Decimal`, which keeps `2.50` as it is written. Digits padded
+    /// with zeros, such as `007`, are a `Str`, as they are an identifier more often
+    /// than a quantity.
     pub fn infer(self) -> Value<'a> {
         let Value::Text(text) = self else {
             return self;
@@ -34,6 +39,9 @@ impl<'a> Value<'a> {
             return Value::Int(int);
         }
         if looks_numeric(&text) {
+            if let Some(number) = number(&text) {
+                return number;
+            }
             if let Ok(float) = text.parse::<f64>() {
                 return Value::Float(float);
             }
@@ -129,6 +137,24 @@ impl<'a> Value<'a> {
     }
 }
 
+/// The number that `text` writes without an exponent: an `Int` if it fits, a larger
+/// whole number as an `Int128`, and anything else as a `Decimal`. `None` if `text` has
+/// an exponent or is not a number.
+pub fn number(text: &str) -> Option<Value<'static>> {
+    if let Ok(int) = text.parse::<i64>() {
+        return Some(Value::Int(int));
+    }
+    if text.bytes().any(|byte| matches!(byte, b'e' | b'E')) {
+        return None;
+    }
+    if let Ok(int) = text.parse::<i128>() {
+        return Some(Value::Scalar(Scalar::Int128(int)));
+    }
+    BigDecimal::from_str(text)
+        .ok()
+        .map(|decimal| Value::Scalar(Scalar::Decimal(decimal)))
+}
+
 /// Whether `text` starts with a zero that is followed by another digit, after any
 /// sign: `007` and `-01.5` do, and `0`, `0.5` and `10` do not.
 fn zero_padded(text: &str) -> bool {
@@ -158,7 +184,8 @@ mod tests {
         assert_eq!(infer("42"), Value::Int(42));
         assert_eq!(infer("-7"), Value::Int(-7));
         assert_eq!(infer("0"), Value::Int(0));
-        assert_eq!(infer("0.5"), Value::Float(0.5));
+        assert_eq!(infer("0.5").text(), "0.5");
+        assert_eq!(infer("0.5").kind(), "decimal");
         for padded in ["007", "-01", "00.5", "00"] {
             assert_eq!(infer(padded), Value::Str(Cow::Borrowed(padded)));
         }
@@ -166,9 +193,18 @@ mod tests {
 
     #[test]
     fn infers_floats() {
-        assert_eq!(infer("1.5"), Value::Float(1.5));
         assert_eq!(infer("1e3"), Value::Float(1000.0));
-        assert_eq!(infer("-.5"), Value::Float(-0.5));
+        assert_eq!(infer("2.5E-3"), Value::Float(0.0025));
+    }
+
+    #[test]
+    fn infers_decimals_as_written() {
+        for text in ["1.5", "2.50", "-0.10", "123456789012345678901234567890.5"] {
+            assert_eq!(infer(text).kind(), "decimal", "{text}");
+            assert_eq!(infer(text).text(), text);
+        }
+        assert_eq!(infer("-.5").kind(), "decimal");
+        assert_eq!(infer("99999999999999999999").kind(), "int128");
     }
 
     #[test]

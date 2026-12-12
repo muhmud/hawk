@@ -175,14 +175,14 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     }
     env.set(
         "lag",
-        lua.create_function(|lua, (column, rows): (Value, Option<usize>)| {
-            Aggregate::neighbour(lua, WindowFunction::Lag, column, rows)
+        lua.create_function(|lua, (column, rows, default): (Value, Option<usize>, Value)| {
+            Aggregate::neighbour(lua, WindowFunction::Lag, column, rows, default)
         })?,
     )?;
     env.set(
         "lead",
-        lua.create_function(|lua, (column, rows): (Value, Option<usize>)| {
-            Aggregate::neighbour(lua, WindowFunction::Lead, column, rows)
+        lua.create_function(|lua, (column, rows, default): (Value, Option<usize>, Value)| {
+            Aggregate::neighbour(lua, WindowFunction::Lead, column, rows, default)
         })?,
     )?;
     lua.set_named_registry_value(ENVIRONMENT, env)?;
@@ -194,7 +194,7 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     }
     env.set(
         "nth_value",
-        lua.create_function(|lua, (column, nth): (Value, usize)| Aggregate::nth(lua, column, nth))?,
+        lua.create_function(|lua, (column, nth): (Value, i64)| Aggregate::nth(lua, column, nth))?,
     )?;
     env.set(
         "ntile",

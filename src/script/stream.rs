@@ -11,7 +11,7 @@ use crate::format::{Format, Source};
 use crate::group::Kind;
 use crate::io::{Input, Output};
 use crate::scalar::Scalar;
-use crate::window::{Exclude, Function as WindowFunction, Unit};
+use crate::window::{Exclude, Function as WindowFunction, Unit, RANGE_SCALE};
 
 /// The Lua object for a stream. Its methods read no data: each returns a new stream
 /// that adds a step, and `write()` registers the stream as an output of the session.
@@ -472,23 +472,28 @@ impl Aggregate {
         function: fn(usize) -> WindowFunction,
         column: Value,
         rows: Option<usize>,
+        default: Value,
     ) -> mlua::Result<Self> {
         let function = function(rows.unwrap_or(1));
         let of = Some(Box::new(column_of(lua, function.name(), column)?));
-        Ok(Aggregate(SelectExpr::Aggregate(
-            function,
-            of,
-            Some(Box::new(whole_frame())),
-        )))
+        let mut frame = whole_frame();
+        frame.default = super::row::from_lua(default, 0).map_err(|error| Error::runtime(error.to_string()))?;
+        Ok(Aggregate(SelectExpr::Aggregate(function, of, Some(Box::new(frame)))))
     }
 
-    /// `nth_value(column, nth)`, where `nth` counts the rows of the frame from 1.
-    pub fn nth(lua: &Lua, column: Value, nth: usize) -> mlua::Result<Self> {
-        if nth == 0 {
-            return Err(Error::runtime("nth_value: rows are counted from 1"));
-        }
+    /// `nth_value(column, nth)`, where `nth` counts the rows of the frame from 1, or
+    /// from -1 at its last row.
+    pub fn nth(lua: &Lua, column: Value, nth: i64) -> mlua::Result<Self> {
+        let function = match nth {
+            0 => {
+                return Err(Error::runtime(
+                    "nth_value: rows are counted from 1, or from -1 at the end",
+                ))
+            }
+            nth if nth > 0 => WindowFunction::Nth(nth as usize),
+            nth => WindowFunction::NthLast(nth.unsigned_abs() as usize),
+        };
         let of = Some(Box::new(column_of(lua, "nth_value", column)?));
-        let function = WindowFunction::Nth(nth);
         Ok(Aggregate(SelectExpr::Aggregate(
             function,
             of,
@@ -584,7 +589,10 @@ impl Aggregate {
                 ))
             }
             (Some(Value::Table(pair)), None) => {
-                let (far, near) = (bound("preceding", pair.get(1)?)?, bound("preceding", pair.get(2)?)?);
+                let (far, near) = (
+                    bound("preceding", pair.get(1)?, frame.unit)?,
+                    bound("preceding", pair.get(2)?, frame.unit)?,
+                );
                 match (far, near) {
                     (far, Some(near)) if pair.raw_len() == 2 && far.is_none_or(|far| far >= near) => {
                         (far.map(|far| -far), Some(-near))
@@ -597,7 +605,10 @@ impl Aggregate {
                 }
             }
             (None, Some(Value::Table(pair))) => {
-                let (near, far) = (bound("following", pair.get(1)?)?, bound("following", pair.get(2)?)?);
+                let (near, far) = (
+                    bound("following", pair.get(1)?, frame.unit)?,
+                    bound("following", pair.get(2)?, frame.unit)?,
+                );
                 match (near, far) {
                     (Some(near), far) if pair.raw_len() == 2 && far.is_none_or(|far| far >= near) => (Some(near), far),
                     _ => {
@@ -609,11 +620,11 @@ impl Aggregate {
             }
             (preceding, following) => (
                 match preceding {
-                    Some(rows) => bound("preceding", rows)?.map(|rows| -rows),
+                    Some(rows) => bound("preceding", rows, frame.unit)?.map(|rows| -rows),
                     None => None,
                 },
                 match following {
-                    Some(rows) => bound("following", rows)?,
+                    Some(rows) => bound("following", rows, frame.unit)?,
                     None => Some(0),
                 },
             ),
@@ -670,6 +681,7 @@ fn whole_frame() -> Frame {
         end: Some(0),
         exclude: Exclude::Nothing,
         ignore_nulls: false,
+        default: crate::value::Value::Null,
     }
 }
 
@@ -686,27 +698,33 @@ fn column_of(lua: &Lua, aggregate: &str, column: Value) -> mlua::Result<SelectEx
     }
 }
 
-/// A distance from the current row that the window option called `option` gives: a
-/// number of rows, or `None` for `unbounded`, which is `math.huge`. A duration of whole
-/// seconds gives that many, for a range frame over dates or times.
-fn bound(option: &str, value: Value) -> mlua::Result<Option<i64>> {
-    if let Value::UserData(data) = &value {
-        if let Ok(typed) = data.borrow::<super::typed::Typed>() {
-            match &typed.0 {
-                Scalar::Duration(duration) if duration.subsec_nanos() == 0 && duration.as_secs() >= 0 => {
-                    return Ok(Some(duration.as_secs()))
-                }
-                _ => {
-                    return Err(Error::runtime(format!(
-                        "window: {option} takes a duration of whole seconds"
-                    )))
-                }
-            }
-        }
-    }
-    match value {
-        Value::Integer(rows) if rows >= 0 => Ok(Some(rows)),
-        Value::Number(rows) if rows == f64::INFINITY => Ok(None),
+/// A distance from the current row that the window option called `option` gives, or
+/// `None` for `unbounded`, which is `math.huge`. It is a number of rows or groups, or
+/// for `Unit::Range` a number or a duration, in units of `1 / RANGE_SCALE`.
+fn bound(option: &str, value: Value, unit: Unit) -> mlua::Result<Option<i64>> {
+    let scaled = |distance: f64| match distance * RANGE_SCALE {
+        distance if (0.0..9e18).contains(&distance) => Ok(Some(distance.round() as i64)),
+        _ => Err(Error::runtime(format!("window: {option} is out of range"))),
+    };
+    let duration = match &value {
+        Value::UserData(data) => match data.borrow::<super::typed::Typed>() {
+            Ok(typed) => match &typed.0 {
+                Scalar::Duration(duration) => Some(duration.as_secs_f64()),
+                _ => None,
+            },
+            Err(_) => None,
+        },
+        _ => None,
+    };
+    match (unit, value, duration) {
+        (_, Value::Number(rows), _) if rows == f64::INFINITY => Ok(None),
+        (Unit::Range, _, Some(seconds)) => scaled(seconds),
+        (Unit::Range, Value::Integer(distance), _) => scaled(distance as f64),
+        (Unit::Range, Value::Number(distance), _) => scaled(distance),
+        (Unit::Range, ..) => Err(Error::runtime(format!(
+            "window: {option} must be a number or a duration, 0 or more, or unbounded"
+        ))),
+        (_, Value::Integer(rows), _) if rows >= 0 => Ok(Some(rows)),
         _ => Err(Error::runtime(format!(
             "window: {option} must be a number of rows, 0 or more, or unbounded"
         ))),

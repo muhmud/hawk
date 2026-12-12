@@ -424,6 +424,15 @@ pub fn format(value: &Value<'_>, places: Option<u8>, style: Option<&str>, zone: 
     })
 }
 
+/// An `Int128` or a `Decimal` as the nearest float. `None` for any other value.
+pub fn float(value: &Value<'_>) -> Option<f64> {
+    match value {
+        Value::Scalar(Scalar::Int128(value)) => Some(*value as f64),
+        Value::Scalar(Scalar::Decimal(value)) => value.to_f64(),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Op {
     Add,

@@ -18,6 +18,7 @@ use anyhow::{bail, Result};
 
 use crate::group::{key, Accumulator, Kind};
 use crate::record::{Layout, Record, Row};
+use crate::scalar;
 use crate::sort::{order, SortKey};
 use crate::stage::{Expr, Reader, Stage};
 use crate::temporal;
@@ -48,6 +49,8 @@ pub enum Function {
     Ntile(usize),
     /// The value of this row of the frame, counted from 1.
     Nth(usize),
+    /// The value of this row of the frame, counted from 1 at its last row.
+    NthLast(usize),
     /// The value of the last row of the frame.
     LastValue,
 }
@@ -65,7 +68,7 @@ impl Function {
             Function::CumeDist => "cume_dist",
             Function::Ntile(_) => "ntile",
             Function::Nth(1) => "first_value",
-            Function::Nth(_) => "nth_value",
+            Function::Nth(_) | Function::NthLast(_) => "nth_value",
             Function::LastValue => "last_value",
         }
     }
@@ -73,7 +76,10 @@ impl Function {
     /// Whether the function works over a frame. The others ignore the frame of their
     /// `Over`.
     pub fn framed(self) -> bool {
-        matches!(self, Function::Aggregate(_) | Function::Nth(_) | Function::LastValue)
+        matches!(
+            self,
+            Function::Aggregate(_) | Function::Nth(_) | Function::NthLast(_) | Function::LastValue
+        )
     }
 
     /// Whether the function means nothing without an order.
@@ -89,7 +95,7 @@ impl Function {
     pub fn reads_a_row(self) -> bool {
         matches!(
             self,
-            Function::Lag(_) | Function::Lead(_) | Function::Nth(_) | Function::LastValue
+            Function::Lag(_) | Function::Lead(_) | Function::Nth(_) | Function::NthLast(_) | Function::LastValue
         )
     }
 }
@@ -104,10 +110,14 @@ pub enum Unit {
     Groups,
     /// Distance in the value of the order column, of which there must be one, e.g.
     /// `start = -2` is the first row whose value is within 2 before the current row's.
-    /// For a column of dates or times the distance is in seconds.
+    /// The distance is in units of `1 / RANGE_SCALE`, and for a column of dates or times
+    /// those are of a second.
     /// An end of 0 is the first or last of the row's peers.
     Range,
 }
+
+/// How many of the units of a `Unit::Range` distance make 1.
+pub const RANGE_SCALE: f64 = 1e6;
 
 /// The rows near the current one that are left out of its frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -144,6 +154,8 @@ pub struct Over {
     /// Whether a function that reads the value of one row passes over rows where it is
     /// null.
     pub ignore_nulls: bool,
+    /// What a lag or a lead gives where there is no row to read.
+    pub default: Value<'static>,
 }
 
 pub struct WindowColumn {
@@ -186,6 +198,7 @@ struct Resolved {
     end: Option<i64>,
     exclude: Exclude,
     ignore_nulls: bool,
+    default: Value<'static>,
     /// The state of each partition, by its key, when rows are passed on as they arrive.
     partitions: HashMap<String, Running>,
 }
@@ -310,7 +323,7 @@ impl Resolved {
             (Function::Lag(back), _) => {
                 let found = match running.recent.len() == back {
                     true => running.recent.front().cloned().flatten().unwrap_or(Value::Null),
-                    false => Value::Null,
+                    false => self.default.clone(),
                 };
                 if !(self.ignore_nulls && read.is_null()) {
                     running.recent.push_back(read.value);
@@ -376,6 +389,9 @@ impl Resolved {
                     Some(Value::Scalar(scalar)) if temporal::seconds(scalar).is_some() => {
                         numbers.extend(temporal::seconds(scalar))
                     }
+                    Some(number @ Value::Scalar(_)) if scalar::float(number).is_some() => {
+                        numbers.extend(scalar::float(number))
+                    }
                     other => bail!(
                         "{}: a range frame needs numbers or times to order by, got \"{}\"",
                         self.function.name(),
@@ -426,7 +442,7 @@ impl Resolved {
                     (None, _) => 0,
                     (Some(0), _) | (Some(_), None) => peers.0,
                     (Some(start), Some((value, way))) => {
-                        let bound = value + way * start as f64;
+                        let bound = value + way * start as f64 / RANGE_SCALE;
                         numbers.partition_point(|other| (bound - other) * way > 0.0)
                     }
                 };
@@ -434,7 +450,7 @@ impl Resolved {
                     (None, _) => last,
                     (Some(0), _) | (Some(_), None) => peers.1 as i64,
                     (Some(end), Some((value, way))) => {
-                        let bound = value + way * end as f64;
+                        let bound = value + way * end as f64 / RANGE_SCALE;
                         numbers.partition_point(|other| (bound - other) * way >= 0.0) as i64 - 1
                     }
                 };
@@ -481,11 +497,11 @@ impl Resolved {
                     .rev()
                     .filter(readable)
                     .nth(back - 1)
-                    .map_or(Value::Null, value),
+                    .map_or_else(|| self.default.clone(), value),
                 Function::Lead(ahead) => (place + 1..=last)
                     .filter(readable)
                     .nth(ahead - 1)
-                    .map_or(Value::Null, value),
+                    .map_or_else(|| self.default.clone(), value),
                 Function::Rank => Value::Int(peers.0 as i64 + 1),
                 Function::DenseRank => Value::Int(ordered.group[place] as i64 + 1),
                 Function::PercentRank => Value::Float(match last {
@@ -502,6 +518,11 @@ impl Resolved {
                     Value::Int(bucket as i64 + 1)
                 }
                 Function::Nth(nth) => framed(place).filter(readable).nth(nth - 1).map_or(Value::Null, value),
+                Function::NthLast(nth) => framed(place)
+                    .rev()
+                    .filter(readable)
+                    .nth(nth - 1)
+                    .map_or(Value::Null, value),
                 Function::LastValue => framed(place).rev().find(readable).map_or(Value::Null, value),
                 Function::Aggregate(kind) if self.start.is_none() && self.exclude == Exclude::Nothing => {
                     let all = all.get_or_insert_with(|| Accumulator::new(kind));
@@ -563,6 +584,7 @@ impl Stage for Window {
                         end: over.end,
                         exclude: over.exclude,
                         ignore_nulls: over.ignore_nulls,
+                        default: over.default,
                         partitions: HashMap::new(),
                     };
                     self.streaming &= resolved.streams();

@@ -14,6 +14,7 @@ use crate::sort::{Head, Sort, SortKey};
 use crate::stage::{
     self, Act, Begin, Column, Expect, Expr, Fanout, Filter, Finish, Match, Rule, Select, Stage, Stop, Test,
 };
+use crate::value::Value;
 use crate::window::{Exclude, Function as WindowFunction, Over, Unit, Window, WindowColumn, WindowExpr};
 
 /// One step of a stream, as a program describes it. A stream is the chain of nodes from
@@ -169,6 +170,7 @@ pub struct Frame {
     pub end: Option<i64>,
     pub exclude: Exclude,
     pub ignore_nulls: bool,
+    pub default: Value<'static>,
 }
 
 /// What a running program shares between its streams.
@@ -421,6 +423,7 @@ fn window_column(column: &SelectColumn) -> WindowColumn {
             end: frame.end,
             exclude: frame.exclude,
             ignore_nulls: frame.ignore_nulls,
+            default: frame.default.clone(),
         }),
         plain => WindowExpr::Plain(expr(plain)),
     };

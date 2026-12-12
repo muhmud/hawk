@@ -101,6 +101,12 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
     gives the number of its quarter. `nth_value(column, n)` gives the value of the
     `n`th row of the frame, and `first_value(column)` and `last_value(column)` its
     first and last.
+  - `lag` and `lead` take a third argument to give where there is no such row:
+    `lag("amount", 1, 0)`. `nth_value(column, -1)` counts from the end of the frame.
+  - A `"range"` distance can be a fraction, and the `order` column can be a
+    `decimal`, an `int128`, or a date or time with a duration as the distance.
+  - The options are a table, so a window held in a variable is shared by columns:
+    `w = { by = "customer", order = "ts" }`, then `sum("amount"):window(w)`.
   - `ignore_nulls = true` makes `lag`, `lead`, `first_value`, `last_value` and
     `nth_value` pass over rows where the column is missing. Aggregates always do.
   - Aggregates with and without `:window()` cannot be mixed in one `select`.

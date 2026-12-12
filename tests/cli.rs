@@ -1453,11 +1453,11 @@ fn a_range_frame_over_times_takes_a_duration() {
         &[
             "-i",
             "csv",
-            "{ sum('ms'):window { order = 'ms', unit = 'range', preceding = seconds(0.5) } }",
+            "{ sum('ms'):window { order = 'ms', preceding = seconds(5) } }",
         ],
         EVENTS,
     );
-    assert!(error.contains("takes a duration of whole seconds"), "{error}");
+    assert!(error.contains("must be a number of rows"), "{error}");
 }
 
 #[test]
@@ -1547,4 +1547,33 @@ fn money_rounds_by_the_mode_it_is_given() {
         MOMENTS,
     );
     assert!(error.contains(r#""nearest" is not a rounding mode"#), "{error}");
+}
+
+#[test]
+fn lag_and_lead_take_a_default_and_nth_value_counts_from_the_end() {
+    assert_eq!(
+        amounts("{ 'id', before = lag('amount', 1, 0), after = lead('id', 2, 'none'), last2 = nth_value('id', -2):window { following = unbounded } }"),
+        "id,after,before,last2\n1,3,0,5\n2,4,10,5\n3,5,5,5\n4,6,20,5\n5,none,5,5\n6,none,,5\n"
+    );
+}
+
+#[test]
+fn a_range_frame_takes_fractions_and_exact_numbers() {
+    assert_eq!(
+        payments("{ near = count():window { order = 'amount', unit = 'range', preceding = 0.15 },
+            exact = count():window { order = cast('amount', decimal), unit = 'range', preceding = 0.5, following = 0.5 } }"),
+        "exact,near\n2,1\n3,2\n2,1\n"
+    );
+    assert_eq!(
+        events("{ 'ms', recent = count():window { order = cast('ts', timestamp), unit = 'range', preceding = seconds(30.5) } }"),
+        "ms,recent\n10,1\n30,1\n20,2\n50,1\n5,1\n"
+    );
+}
+
+#[test]
+fn a_window_held_in_a_variable_is_shared_by_columns() {
+    assert_eq!(
+        amounts("w = { by = 'customer', order = 'id' } return select { 'id', n = row_number():window(w), total = sum('amount'):window(w) }"),
+        "id,n,total\n1,1,10\n2,1,5\n3,2,30\n4,2,10\n5,3,30\n6,1,7\n"
+    );
 }

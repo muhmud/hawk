@@ -92,6 +92,11 @@ struct Args {
     #[arg(long = "no-pager")]
     no_pager: bool,
 
+    /// Set a name the program can read, e.g. -v min=5; a value that looks like a
+    /// number is one
+    #[arg(short = 'v', long = "var", value_name = "NAME=VALUE", value_parser = variable)]
+    vars: Vec<(String, String)>,
+
     /// The program, unless -f is given, then the input files (default: standard input)
     #[arg(value_name = "PROGRAM | FILE")]
     args: Vec<String>,
@@ -101,6 +106,21 @@ struct Args {
 /// be read, or those that can be written.
 fn formats(names: &'static [&'static str]) -> impl TypedValueParser<Value = Format> {
     PossibleValuesParser::new(names).map(|name| Format::named(&name).expect("the names are those of formats"))
+}
+
+/// Reads `name=value`, where the name is one a Lua program can use.
+fn variable(text: &str) -> Result<(String, String), String> {
+    let named = text.split_once('=').filter(|(name, _)| {
+        let mut letters = name.chars();
+        letters
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+            && letters.all(|letter| letter.is_ascii_alphanumeric() || letter == '_')
+    });
+    match named {
+        Some((name, value)) => Ok((name.to_string(), value.to_string())),
+        None => Err("expected NAME=VALUE, where NAME is letters, digits and _".to_string()),
+    }
 }
 
 fn main() -> ExitCode {
@@ -161,8 +181,8 @@ fn run(args: Args) -> Result<()> {
         connections: args.connections,
     };
     match (args.repl, &program) {
-        (true, first) => script::repl::run(first.as_ref(), source, header, args.output_format),
-        (false, Some(program)) => script::run(program, source, header, args.output_format),
+        (true, first) => script::repl::run(first.as_ref(), source, header, args.output_format, &args.vars),
+        (false, Some(program)) => script::run(program, source, header, args.output_format, &args.vars),
         (false, None) => unreachable!("a run that is not interactive has a program"),
     }
 }

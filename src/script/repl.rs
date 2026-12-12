@@ -15,7 +15,7 @@ use rustyline::DefaultEditor;
 
 use super::plan::Session;
 use super::stream::Stream;
-use super::{compile, define, forgive_nil, Program};
+use super::{assign, compile, define, forgive_nil, Program};
 use crate::format::{Format, Source};
 use crate::grid;
 
@@ -81,13 +81,20 @@ fn command(session: &Session, command: &str) -> bool {
 /// Reads and runs entries until the user leaves. `input` is the predefined stream, and
 /// `first` a program to run before the first entry. Results are drawn as a table unless
 /// `output` gives another format.
-pub fn run(first: Option<&Program>, input: Source, header: Option<bool>, output: Option<Format>) -> Result<()> {
+pub fn run(
+    first: Option<&Program>,
+    input: Source,
+    header: Option<bool>,
+    output: Option<Format>,
+    vars: &[(String, String)],
+) -> Result<()> {
     let lua = Lua::new();
     forgive_nil(&lua)?;
     let env = lua.create_table()?;
     let session = Rc::new(Session::new(env.clone(), header, Some(output.unwrap_or(Format::Table))));
     let input = Stream::source(&session, input);
     define(&lua, &env, &session, &input)?;
+    assign(&lua, &env, vars)?;
     grid::show_footer(true);
     if let Some(first) = first {
         compile(&lua, first, &env)?.call::<()>(())?;

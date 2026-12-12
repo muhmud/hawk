@@ -46,13 +46,20 @@ pub struct Program {
 /// Runs `program` with `input` as its predefined stream. `header` says whether a
 /// source opened by the program has a header row when the program does not say, and
 /// may leave that to the source's format. `output` is the format of standard output, if one was chosen.
-pub fn run(program: &Program, input: Source, header: Option<bool>, output: Option<Format>) -> Result<()> {
+pub fn run(
+    program: &Program,
+    input: Source,
+    header: Option<bool>,
+    output: Option<Format>,
+    vars: &[(String, String)],
+) -> Result<()> {
     let lua = Lua::new();
     forgive_nil(&lua)?;
     let env = lua.create_table()?;
     let session = Rc::new(Session::new(env.clone(), header, output));
     let input = Stream::source(&session, input);
     define(&lua, &env, &session, &input)?;
+    assign(&lua, &env, vars)?;
     match compile(&lua, program, &env)?.call::<Value>(())? {
         Value::Nil => {}
         Value::Table(columns) => input.select(&lua, columns)?.print(),
@@ -66,6 +73,31 @@ pub fn run(program: &Program, input: Source, header: Option<bool>, output: Optio
         eprintln!("hawk: warning: the program built a stream but did not return it or call write()");
     }
     session.execute()
+}
+
+/// Gives the program each of `vars`, the names set with `-v`, as a global. The value
+/// is read as a field of text input is, so `5` is a number and `007` is text.
+fn assign(lua: &Lua, env: &Table, vars: &[(String, String)]) -> mlua::Result<()> {
+    for (name, value) in vars {
+        env.set(
+            name.as_str(),
+            row::to_lua(lua, crate::value::Value::Text(value.as_str().into()))?,
+        )?;
+    }
+    Ok(())
+}
+
+/// The Lua object `env`, which reads environment variables: `env.HOME`. A variable
+/// that is not set is nil, and a value is read as `-v` reads one.
+struct Environment;
+
+impl UserData for Environment {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Index, |lua, _, name: String| match std::env::var(&name) {
+            Ok(value) => row::to_lua(lua, crate::value::Value::Text(value.into())),
+            Err(_) => Ok(Value::Nil),
+        });
+    }
 }
 
 /// The registry key of the names that hawk's Lua reads as functions before a `|`; see
@@ -404,6 +436,7 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
         })?,
     )?;
     env.set("at", At(session.cursor.clone()))?;
+    env.set("env", Environment)?;
     let stream = input.clone();
     env.set(
         "select",

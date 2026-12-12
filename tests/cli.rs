@@ -2651,3 +2651,36 @@ fn format_turns_each_row_into_text() {
     let error = failure(&["-i", "csv", "input:format('%d', 'customer')"], csv);
     assert!(error.contains("number expected"), "{error}");
 }
+
+#[test]
+fn v_gives_the_program_a_name_and_env_reads_the_environment() {
+    let csv = "id,qty\n1,20\n2,3\n";
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "-o",
+            "csv",
+            "-v",
+            "min=10",
+            "-v",
+            "label=007",
+            "where |qty >= min| { 'id', tag = |=> label|, kind = |=> type(min)| }",
+        ],
+        csv,
+    );
+    assert_eq!(run.stdout, "id,tag,kind\n1,007,number\n", "{}", run.stderr);
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "-o",
+            "csv",
+            "head(1) { path = |=> env.PATH ~= nil|, none = |=> env.HAWK_NO_SUCH_NAME| }",
+        ],
+        csv,
+    );
+    assert_eq!(run.stdout, "path,none\ntrue,\n", "{}", run.stderr);
+    let error = failure(&["-v", "1x=2", "{ 1 }"], "a\n");
+    assert!(error.contains("expected NAME=VALUE"), "{error}");
+}

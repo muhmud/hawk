@@ -499,6 +499,11 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
   as for `select` tables and `match` rules, the check is made before any row is read.
   Rows without names, such as those of a CSV file with no header, must have that many
   fields and are given the names.
+- `-v name=value` on the command line gives the program a name to read, and may be
+  repeated: `hawk -v min=5 'where |qty > min|' orders.csv`. The value is read as a
+  field of text is, so `5` is a number and `007` is text.
+- `env.HOME` reads an environment variable, in the same way. One that is not set is
+  nil.
 - `write(path)` writes a stream to a file, and `write()` to standard output. A
   program that is a single expression has its result written to standard output; a
   table result is a `select` on `input`.

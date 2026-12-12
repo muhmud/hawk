@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
@@ -7,6 +8,8 @@ use anyhow::{bail, Context, Result};
 use serde::de::IgnoredAny;
 
 use crate::listen::Address;
+use crate::record::{Layout, Record};
+use crate::stage::Stage;
 
 #[derive(Clone, Debug)]
 pub enum Input {
@@ -29,11 +32,12 @@ impl Input {
 
     /// NOTE: a listening input is opened by `Source::open()`, which knows its options.
     pub fn open(&self) -> Result<Box<dyn Read>> {
-        Ok(match self {
+        let reader: Box<dyn Read> = match self {
             Input::Listen(address) => bail!("{address} is not read here"),
             Input::Stdin => Box::new(io::stdin().lock()),
             Input::File(path) => Box::new(File::open(path).with_context(|| format!("cannot open {self}"))?),
-        })
+        };
+        Ok(Box::new(Lossy::new(reader, self.to_string())))
     }
 
     /// The name a program sees for the input: the path, or `-` for standard input.
@@ -148,5 +152,183 @@ impl Output {
                 Box::new(file)
             }
         })
+    }
+}
+
+/// Passes on what `reader` gives, with each run of bytes that is not UTF-8 replaced by
+/// U+FFFD, so that every reader of rows is given valid text. The first replacement is
+/// reported on standard error.
+pub struct Lossy<R> {
+    reader: R,
+    name: String,
+    /// Valid text not yet passed on, from `start`.
+    ready: Vec<u8>,
+    start: usize,
+    /// The bytes of a character that the last read ended in the middle of.
+    partial: Vec<u8>,
+    warned: bool,
+}
+
+impl<R: Read> Lossy<R> {
+    pub fn new(reader: R, name: String) -> Self {
+        Lossy {
+            reader,
+            name,
+            ready: Vec::new(),
+            start: 0,
+            partial: Vec::new(),
+            warned: false,
+        }
+    }
+
+    fn replace(&mut self) {
+        self.ready.extend_from_slice("\u{FFFD}".as_bytes());
+        if !self.warned {
+            eprintln!(
+                "hawk: warning: {} is not all UTF-8; what is not is read as \u{FFFD}",
+                self.name
+            );
+            self.warned = true;
+        }
+    }
+
+    /// Reads more from `reader` into `ready`. Returns false at the end of the input.
+    fn fill(&mut self) -> io::Result<bool> {
+        let mut bytes = std::mem::take(&mut self.partial);
+        let held = bytes.len();
+        bytes.resize(held + 64 * 1024, 0);
+        let count = self.reader.read(&mut bytes[held..])?;
+        bytes.truncate(held + count);
+        self.ready.clear();
+        self.start = 0;
+        if count == 0 {
+            if held > 0 {
+                self.replace();
+            }
+            return Ok(held > 0);
+        }
+        let mut rest = &bytes[..];
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(text) => {
+                    self.ready.extend_from_slice(text.as_bytes());
+                    break;
+                }
+                Err(error) => {
+                    let (valid, after) = rest.split_at(error.valid_up_to());
+                    self.ready.extend_from_slice(valid);
+                    match error.error_len() {
+                        Some(length) => {
+                            self.replace();
+                            rest = &after[length..];
+                        }
+                        None => {
+                            self.partial = after.to_vec();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl<R: Read> Read for Lossy<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        while self.start == self.ready.len() {
+            if !self.fill()? {
+                return Ok(0);
+            }
+        }
+        let count = buffer.len().min(self.ready.len() - self.start);
+        buffer[..count].copy_from_slice(&self.ready[self.start..self.start + count]);
+        self.start += count;
+        Ok(count)
+    }
+}
+
+thread_local! {
+    /// What `print()` was given and no `Echo` has written yet.
+    static PRINTED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// How many `Echo` stages exist.
+    static ECHOES: Cell<usize> = const { Cell::new(0) };
+    /// The status that the program asked to end with; see `exit()`.
+    static EXIT: Cell<Option<i32>> = const { Cell::new(None) };
+}
+
+/// Writes `text` to standard output in order with the rows written there: after the
+/// rows pushed so far, and before those pushed later. With no `Echo` to place it, it is
+/// written at once.
+pub fn print(text: &[u8]) -> io::Result<()> {
+    if ECHOES.get() == 0 {
+        let mut stdout = io::stdout();
+        stdout.write_all(text)?;
+        return stdout.flush();
+    }
+    PRINTED.with_borrow_mut(|printed| printed.extend_from_slice(text));
+    Ok(())
+}
+
+/// Records that the program asked to end with `status`. The run then stops reading,
+/// finishes its streams, and `exit_status()` gives the status to end with.
+pub fn exit(status: i32) {
+    EXIT.set(Some(status));
+}
+
+pub fn exit_status() -> Option<i32> {
+    EXIT.get()
+}
+
+/// The sink of standard output, with what `print()` was given written between its
+/// rows, in the order the program produced them.
+pub struct Echo {
+    sink: Box<dyn Stage>,
+}
+
+impl Echo {
+    pub fn new(sink: Box<dyn Stage>) -> Self {
+        ECHOES.set(ECHOES.get() + 1);
+        Echo { sink }
+    }
+
+    /// Writes what has been printed since the last row, after the rows before it.
+    fn printed(&mut self) -> Result<()> {
+        let text = PRINTED.take();
+        if !text.is_empty() {
+            self.sink.flush()?;
+            let mut stdout = io::stdout();
+            stdout.write_all(&text)?;
+            stdout.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Echo {
+    fn drop(&mut self) {
+        ECHOES.set(ECHOES.get() - 1);
+        // What was printed after the last row, e.g. by a failed run, is still written.
+        let _ = self.printed();
+    }
+}
+
+impl Stage for Echo {
+    fn start(&mut self, layout: &Layout) -> Result<()> {
+        self.sink.start(layout)
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        self.printed()?;
+        self.sink.push(record)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.printed()?;
+        self.sink.finish()
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.sink.flush()
     }
 }

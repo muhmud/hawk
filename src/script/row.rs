@@ -28,6 +28,9 @@ pub struct RowFunction {
     state: Option<Rc<State>>,
     /// Set for a function that may add rows, which is passed `emit` after the state.
     emitter: Option<Emitter>,
+    /// The metatables of `copy_meta()`, for a row that is an object and one that is an
+    /// array, made when first needed.
+    copy_metas: Rc<RefCell<[Option<Table>; 2]>>,
 }
 
 /// What `begin` returned for a stream. It is nil until the stream starts.
@@ -64,6 +67,7 @@ impl RowFunction {
             takes_row: true,
             state: None,
             emitter: None,
+            copy_metas: Default::default(),
         })
     }
 
@@ -193,6 +197,7 @@ impl RowFunction {
         let mlua::Value::Table(copy) = row_to_lua(&self.lua, fields.clone())? else {
             bail!("update: the row is not an object or an array");
         };
+        copy.set_metatable(Some(self.copy_meta(matches!(fields, Value::Array(_)))?))?;
         let (state, emit) = self.extras();
         UPDATING.set(Some((copy.to_pointer() as usize, nulls)));
         let result = self
@@ -217,6 +222,29 @@ impl RowFunction {
         }
         arrange(&mut updated, &fields);
         Ok(Acted::Row(updated))
+    }
+
+    /// The metatable of the table an `update` is given, which makes `r[0]` the whole
+    /// row as it arrived; see `Row::whole()`. For a row that is an array it also carries
+    /// the mark of `array_meta()`.
+    fn copy_meta(&self, array: bool) -> mlua::Result<Table> {
+        if let Some(meta) = &self.copy_metas.borrow()[array as usize] {
+            return Ok(meta.clone());
+        }
+        let meta = self.lua.create_table()?;
+        if array {
+            meta.raw_set(ARRAY, true)?;
+        }
+        let slot = self.slot.clone();
+        let index = self
+            .lua
+            .create_function(move |lua, (_, key): (Table, mlua::Value)| match key {
+                mlua::Value::Integer(0) => slot.read(|row| to_lua(lua, row.whole()))?,
+                _ => Ok(mlua::Value::Nil),
+            })?;
+        meta.raw_set("__index", index)?;
+        self.copy_metas.borrow_mut()[array as usize] = Some(meta.clone());
+        Ok(meta)
     }
 
     /// Calls the function as a `finish`, with the state and `emit`. The rows it gave to
@@ -296,6 +324,11 @@ impl UserData for RowHandle {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::Index, |lua, this, key: mlua::Value| this.0.field(lua, &key));
         methods.add_meta_method(MetaMethod::Len, |_, this, ()| this.0.read(|row| row.record.len()));
+        // `pairs(r)` goes over a copy of the row, in which a null field has no entry.
+        methods.add_meta_method(MetaMethod::Pairs, |lua, this, ()| {
+            let copy = this.0.read(|row| row_to_lua(lua, row.fields()))??;
+            Ok((lua.globals().get::<Function>("next")?, copy))
+        });
     }
 }
 

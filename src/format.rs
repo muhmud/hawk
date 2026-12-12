@@ -8,7 +8,7 @@ use terminal_size::{terminal_size, Width};
 
 use crate::csv;
 use crate::grid::{Grid, Style};
-use crate::io::{Input, Output};
+use crate::io::{Echo, Input, Output};
 use crate::json::{self, JsonSink};
 use crate::listen;
 use crate::sqlite;
@@ -70,7 +70,7 @@ impl Format {
             Output::Stdout if io::stdout().is_terminal() => terminal_size().map(|(Width(width), _)| width as usize),
             _ => None,
         };
-        Ok(match self {
+        let sink: Box<dyn Stage> = match self {
             Format::Table => Box::new(Grid::new(writer, Style::ASCII, limit())),
             Format::Box => Box::new(Grid::new(writer, Style::BOX, limit())),
             Format::Csv => Box::new(csv::sink(writer)),
@@ -78,6 +78,10 @@ impl Format {
             Format::Yaml => Box::new(YamlSink::new(writer)),
             Format::Text => Box::new(text::sink(writer, header)),
             Format::Sqlite => bail!("a SQLite database cannot be written; give another format with -o or write()"),
+        };
+        Ok(match output {
+            Output::Stdout => Box::new(Echo::new(sink)),
+            _ => sink,
         })
     }
 }

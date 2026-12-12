@@ -20,6 +20,11 @@ pub trait Stage {
     fn push(&mut self, record: &dyn Record) -> Result<()>;
 
     fn finish(&mut self) -> Result<()>;
+
+    /// Writes out what an output is holding back. Only a sink has anything to do.
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub type Test = Box<dyn FnMut(Row<'_>) -> Result<bool>>;

@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::Parser;
 
 use crate::format::{Format, Source};
@@ -59,7 +60,7 @@ struct Args {
 
     /// The format of the input (default: by file extension; standard input is json
     /// if it starts with a JSON object or array; otherwise text)
-    #[arg(short = 'i', long = "input-format", value_name = "FORMAT")]
+    #[arg(short = 'i', long = "input-format", value_name = "FORMAT", value_parser = formats(&["csv", "json", "yaml", "text", "sqlite"]))]
     input_format: Option<Format>,
 
     /// A database: the query whose rows are read
@@ -79,7 +80,7 @@ struct Args {
     repl: bool,
 
     /// The format of standard output (default: the format of the input)
-    #[arg(short = 'o', long = "output-format", value_name = "FORMAT")]
+    #[arg(short = 'o', long = "output-format", value_name = "FORMAT", value_parser = formats(&["csv", "json", "yaml", "text", "table", "box"]))]
     output_format: Option<Format>,
 
     /// The program, unless -f is given, then the input files (default: standard input)
@@ -87,8 +88,19 @@ struct Args {
     args: Vec<String>,
 }
 
+/// Reads the name of a format that is one of `names`, which are the formats that can
+/// be read, or those that can be written.
+fn formats(names: &'static [&'static str]) -> impl TypedValueParser<Value = Format> {
+    PossibleValuesParser::new(names).map(|name| Format::named(&name).expect("the names are those of formats"))
+}
+
 fn main() -> ExitCode {
-    match run(Args::parse()) {
+    let result = run(Args::parse());
+    // The program called `exit()`. An error it raised to stop the run is not reported.
+    if let Some(status) = io::exit_status() {
+        return ExitCode::from(status as u8);
+    }
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if is_broken_pipe(&error) => ExitCode::SUCCESS,
         Err(error) => {

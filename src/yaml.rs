@@ -56,6 +56,7 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
             .with_context(|| format!("cannot read {input}"))?;
         let documents: Vec<Value<'static>> = serde_saphyr::from_multiple_with_options(&text, options())
             .map_err(|error| anyhow::anyhow!("cannot read {input}: {error}"))?;
+        let (count, mut any) = (documents.len(), false);
         for document in documents {
             let Some(found) = path.iter().try_fold(document, |value, key| match value {
                 Value::Object(fields) => fields
@@ -67,6 +68,7 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
             }) else {
                 continue;
             };
+            any = true;
             let rows = match found {
                 Value::Array(items) => items.into_owned(),
                 Value::Null => Vec::new(),
@@ -79,6 +81,13 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
                     other => bail!("a row must be a mapping or a sequence, got a {}", other.kind()),
                 }
             }
+        }
+        // As for JSON: a path that no document has is taken for a mistake.
+        if !path.is_empty() && count > 0 && !any {
+            bail!(
+                "cannot read {input}: no document has anything at the \"rows\" path \"{}\"",
+                path.join(".")
+            );
         }
     }
     stage.finish()
@@ -124,6 +133,11 @@ impl Stage for YamlSink {
 
     /// A stream with no rows is written as the empty sequence, so that the output is
     /// still a sequence when read back.
+    fn flush(&mut self) -> Result<()> {
+        self.writer.flush()?;
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<()> {
         if !self.written {
             self.writer.write_all(b"[]\n")?;

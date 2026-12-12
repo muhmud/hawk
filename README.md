@@ -244,7 +244,8 @@ big:select { "id", who = "customer", total = |r| r.qty * r.price }:write()
   the values of `on` in the order first seen, or the ones `columns = { "q1", "q2" }`
   lists. A cell with no rows is empty, or 0 for a count.
 - `unnest "tags"` gives a row for each item of an array column. A row whose array is
-  empty or missing is dropped, unless `unnest("tags", { keep_empty = true })`.
+  empty or missing is dropped, unless `unnest("tags", { keep_empty = true })`. The
+  column may be a path of keys into a field: `unnest "order.items"`.
 - `skip(n)` drops the first rows and `tail(n)` keeps the last. `sample(100)` keeps that
   many rows chosen at random, and `sample(0.1)` each row with that probability. A
   second argument is a seed, which gives the same rows each run.
@@ -504,7 +505,8 @@ passed through to CSV is written back unchanged.
 **JSON.** An input holds any number of documents, each on one line or spanning many.
 A document is a row. A document that is an array of objects or arrays is read one
 element at a time, each a row. Rows nested deeper are named with
-`source("data.json", { rows = "data.orders" })`. Output is one row per line.
+`source("data.json", { rows = "data.orders" })`. If no document of a file has anything
+at that path, it is an error. Output is one row per line.
 
 Nested values are Lua tables, with arrays starting at 1:
 
@@ -520,6 +522,16 @@ select { id = "id", size = |r| { w = r.width, h = r.height } }
 - A row that is an array is read by position: `r[1]`.
 - A computed column may return a table. One with the keys `1..n` is written as an
   array, and any other as an object with its keys in the order they were added.
+- `print(...)` and `io.write(...)` write to standard output in order with the rows
+  written there, so a line printed while row 5 is processed comes after row 4. What
+  `begin` prints comes first and what `finish` prints comes last.
+- `exit(status)`, or `os.exit(status)`, ends the run. While rows are being read, the
+  rows read so far are passed through the rest of the program, `finish` functions
+  run, and the outputs are written. Once the input has ended, it stops the run where
+  it is. hawk then ends with that status.
+- `pairs(r)` goes over the fields of a row. A null field is left out.
+- Bytes of an input that are not UTF-8 are read as U+FFFD, the replacement
+  character, with a warning on standard error.
 - A typed value equals a number, or text, that it can be compared with:
   `decimal("1.50") == 1.5` is true. Where the two cannot be compared, `==` is an
   error, so a date is compared with a date: `r.day == date("2024-03-01")`.

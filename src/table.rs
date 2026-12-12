@@ -138,6 +138,10 @@ impl<C: Cells> Stage for TableSink<C> {
         Ok(())
     }
 
+    fn flush(&mut self) -> Result<()> {
+        self.cells.flush()
+    }
+
     fn finish(&mut self) -> Result<()> {
         self.cells.flush()
     }

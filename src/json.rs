@@ -40,6 +40,7 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
         stage,
         cursor,
         failure: None,
+        found: false,
     };
     for input in &source.inputs {
         cursor.enter(input);
@@ -49,6 +50,8 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
             unread: unread.clone(),
         };
         let mut documents = serde_json::Deserializer::from_reader(reader);
+        let mut count = 0;
+        emit.found = false;
         loop {
             unread.set(true);
             let rows = Rows {
@@ -56,13 +59,21 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
                 emit: &mut emit,
             };
             match rows.deserialize(&mut documents) {
-                Ok(()) => {}
+                Ok(()) => count += 1,
                 Err(error) => match emit.failure.take() {
                     Some(failure) => return Err(failure),
                     None if error.is_eof() && unread.get() => break,
                     None => return Err(error).with_context(|| format!("cannot read {input}")),
                 },
             }
+        }
+        // A path that no document has is taken for a mistake. One that only some
+        // have is not, as the documents of an input need not be alike.
+        if !path.is_empty() && count > 0 && !emit.found {
+            bail!(
+                "cannot read {input}: no document has anything at the \"rows\" path \"{}\"",
+                path.join(".")
+            );
         }
     }
     emit.stage.finish()
@@ -91,6 +102,8 @@ struct Emit<'a> {
     cursor: &'a Cursor,
     /// The error from `stage`, kept here as a `serde` error cannot carry it.
     failure: Option<anyhow::Error>,
+    /// Whether any document of the input being read had a value at the `rows` path.
+    found: bool,
 }
 
 impl Emit<'_> {
@@ -143,10 +156,13 @@ impl<'de> Visitor<'de> for Rows<'_, '_> {
         };
         while let Some(name) = map.next_key::<Cow<str>>()? {
             match name == *key {
-                true => map.next_value_seed(Rows {
-                    path: rest,
-                    emit: &mut *self.emit,
-                })?,
+                true => {
+                    self.emit.found |= rest.is_empty();
+                    map.next_value_seed(Rows {
+                        path: rest,
+                        emit: &mut *self.emit,
+                    })?
+                }
                 false => drop(map.next_value::<IgnoredAny>()?),
             }
         }
@@ -300,6 +316,11 @@ impl Stage for JsonSink {
         if listen::live() {
             self.writer.flush()?;
         }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.writer.flush()?;
         Ok(())
     }
 

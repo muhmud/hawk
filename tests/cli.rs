@@ -19,6 +19,8 @@ struct Run {
     stdout: String,
     stderr: String,
     success: bool,
+    /// The exit status, if the run ended with one.
+    code: Option<i32>,
 }
 
 /// A directory for one test's files, so that tests can run in parallel.
@@ -36,6 +38,10 @@ fn file(dir: &Path, name: &str, content: &str) -> String {
 }
 
 fn hawk(args: &[&str], stdin: &str) -> Run {
+    hawk_bytes(args, stdin.as_bytes())
+}
+
+fn hawk_bytes(args: &[&str], stdin: &[u8]) -> Run {
     let mut child = Command::new(env!("CARGO_BIN_EXE_hawk"))
         .args(args)
         .stdin(Stdio::piped())
@@ -44,12 +50,13 @@ fn hawk(args: &[&str], stdin: &str) -> Run {
         .spawn()
         .unwrap();
     // A run that fails before it reads its input closes the pipe, which is not an error.
-    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+    let _ = child.stdin.take().unwrap().write_all(stdin);
     let output = child.wait_with_output().unwrap();
     Run {
         stdout: String::from_utf8(output.stdout).unwrap(),
         stderr: String::from_utf8(output.stderr).unwrap(),
         success: output.status.success(),
+        code: output.status.code(),
     }
 }
 
@@ -1955,6 +1962,7 @@ fn listening(args: &[&str], send: impl FnOnce(&str)) -> Run {
         stdout: String::from_utf8(output.stdout).unwrap(),
         stderr: line + &rest,
         success: output.status.success(),
+        code: output.status.code(),
     }
 }
 
@@ -2047,6 +2055,8 @@ fn a_table_copes_with_no_rows_and_no_names() {
     let run = hawk(&["-i", "json", "-o", "table", "where 'a'"], "");
     assert_eq!(run.stdout, "", "{}", run.stderr);
     let error = failure(&["-i", "table", "{ 1 }"], "a\n");
+    assert!(error.contains("invalid value 'table' for '--input-format"), "{error}");
+    let error = failure(&["source('x.csv', { format = 'table' }):write()"], "");
     assert!(error.contains("a drawn table cannot be read"), "{error}");
 }
 
@@ -2068,6 +2078,7 @@ fn repl(test: &str, entries: &str) -> Run {
         stdout: String::from_utf8(output.stdout).unwrap(),
         stderr: String::from_utf8(output.stderr).unwrap(),
         success: output.status.success(),
+        code: output.status.code(),
     }
 }
 
@@ -2362,4 +2373,90 @@ fn sort_puts_numbers_before_text() {
     assert_eq!(run.stdout, "code\nx\n007\n10\n9\n1.5\n\"\"\n", "{}", run.stderr);
     let run = hawk(&["-i", "csv", "{ low = min('code'), high = max('code') }"], input);
     assert_eq!(run.stdout, "low,high\n1.5,x\n", "{}", run.stderr);
+}
+
+#[test]
+fn unnest_follows_a_path() {
+    let input = "{\"id\":1,\"a\":{\"x\":[1,2]}}\n{\"id\":2,\"a\":{}}\n";
+    let run = hawk(&["-o", "json", "unnest 'a.x'"], input);
+    assert_eq!(
+        run.stdout, "{\"id\":1,\"a\":{\"x\":1}}\n{\"id\":1,\"a\":{\"x\":2}}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(
+        &["-o", "json", "unnest('a.x', { keep_empty = true }):where 'id == 2'"],
+        input,
+    );
+    assert_eq!(run.stdout, "{\"id\":2,\"a\":{\"x\":null}}\n", "{}", run.stderr);
+}
+
+#[test]
+fn a_rows_path_that_no_document_has_is_an_error() {
+    let dir = dir("rows_missing");
+    let path = file(&dir, "g.json", "{\"a\":1}\n{\"b\":2}\n");
+    let error = failure(&[&format!("source('{path}', {{ rows = 'data' }}):write()")], "");
+    assert!(
+        error.contains("no document has anything at the \"rows\" path \"data\""),
+        "{error}"
+    );
+    let path = file(&dir, "h.json", "{\"a\":1}\n{\"data\":[{\"n\":1}]}\n");
+    let run = hawk(&[&format!("source('{path}', {{ rows = 'data' }}):write()")], "");
+    assert_eq!(run.stdout, "{\"n\":1}\n", "{}", run.stderr);
+}
+
+#[test]
+fn a_row_can_be_iterated_and_read_whole_in_update() {
+    let program = "select { n = function(r) local k = {} for name in pairs(r) do k[#k + 1] = name end return k end }";
+    let run = hawk(&["-o", "json", program], "{\"a\":1,\"b\":null,\"c\":3}\n");
+    assert_eq!(run.stdout, "{\"n\":[\"a\",\"c\"]}\n", "{}", run.stderr);
+    let run = hawk(&["update(function(r) r[3] = #r[0] end)"], "a  b\n");
+    assert_eq!(run.stdout, "a b 4\n", "{}", run.stderr);
+    let run = hawk(&["-o", "json", "update(function(r) r.w = r[0].a end)"], "{\"a\":1}\n");
+    assert_eq!(run.stdout, "{\"a\":1,\"w\":1}\n", "{}", run.stderr);
+}
+
+#[test]
+fn print_is_written_in_order_with_the_rows() {
+    let program = "begin(|| print('BEGIN')):update(function(r) if r[1] == 'b' then print('saw', 'b') io.write('x', 'y\\n') end end)\
+                   :finish(|| print('END'))";
+    let run = hawk(&[program], "a 1\nb 2\nc 3\n");
+    assert_eq!(run.stdout, "BEGIN\na 1\nsaw\tb\nxy\nb 2\nc 3\nEND\n", "{}", run.stderr);
+}
+
+#[test]
+fn exit_finishes_the_streams_and_sets_the_status() {
+    let program = "update(function(r) if r[1] == 'b' then exit(4) end end):finish(|| print('END'))";
+    let run = hawk(&[program], "a 1\nb 2\nc 3\n");
+    assert_eq!(
+        (run.stdout.as_str(), run.code),
+        ("a 1\nEND\n", Some(4)),
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["{ n = count(|r| r[1] == 'b' and os.exit(false)) }"], "a 1\nb 2\n");
+    assert_eq!(
+        (run.stdout.as_str(), run.code, run.stderr.as_str()),
+        ("1\n", Some(1), "")
+    );
+    let run = hawk(
+        &["finish(|| print('F')):sort { 2 }:update(function(r) exit(2) end)"],
+        "a 1\n",
+    );
+    assert_eq!((run.stdout.as_str(), run.code), ("F\n", Some(2)), "{}", run.stderr);
+    let run = hawk(&["exit(3)"], "a\n");
+    assert_eq!((run.stdout.as_str(), run.code), ("", Some(3)), "{}", run.stderr);
+}
+
+#[test]
+fn bytes_that_are_not_utf8_are_replaced() {
+    let run = hawk_bytes(
+        &["-i", "csv", "-o", "json", "where 'id'"],
+        b"id,n\n1,caf\xc3\xa9\n2,\xe9x\n",
+    );
+    assert_eq!(
+        run.stdout,
+        "{\"id\":1,\"n\":\"caf\u{e9}\"}\n{\"id\":2,\"n\":\"\u{fffd}x\"}\n"
+    );
+    assert!(run.stderr.contains("standard input is not all UTF-8"), "{}", run.stderr);
 }

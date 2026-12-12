@@ -26,7 +26,7 @@ mod typed;
 use std::rc::Rc;
 
 use anyhow::{bail, Result};
-use mlua::{ffi, Function, Lua, MetaMethod, MultiValue, Table, UserData, UserDataMethods, Value};
+use mlua::{ffi, Error, Function, Lua, MetaMethod, MultiValue, Table, UserData, UserDataMethods, Value, Variadic};
 
 use self::plan::Session;
 use self::stream::{Aggregate, Descending, Stream};
@@ -270,6 +270,44 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     }
     env.set("unbounded", f64::INFINITY)?;
     env.set("null", Value::NULL)?;
+    let tostring: Function = lua.globals().get("tostring")?;
+    let print = lua.create_function(move |_, values: MultiValue| {
+        let mut line = Vec::new();
+        for (position, value) in values.into_iter().enumerate() {
+            if position > 0 {
+                line.push(b'\t');
+            }
+            line.extend_from_slice(&tostring.call::<mlua::LuaString>(value)?.as_bytes());
+        }
+        line.push(b'\n');
+        Ok(crate::io::print(&line)?)
+    })?;
+    env.set("print", print)?;
+    let exit = lua.create_function(|_, status: Value| -> mlua::Result<()> {
+        crate::io::exit(match status {
+            Value::Nil | Value::Boolean(true) => 0,
+            Value::Boolean(false) => 1,
+            Value::Integer(status) => status as i32,
+            other => {
+                return Err(Error::runtime(format!(
+                    "exit: expected a status, got {}",
+                    other.type_name()
+                )))
+            }
+        });
+        Err(Error::runtime("exit"))
+    })?;
+    env.set("exit", &exit)?;
+    // NOTE: these replace the functions of Lua's own `io` and `os` tables, which would
+    // write around hawk's output and end the process without finishing the streams.
+    let write = lua.create_function(|_, values: Variadic<mlua::LuaString>| {
+        for value in values {
+            crate::io::print(&value.as_bytes())?;
+        }
+        Ok(())
+    })?;
+    lua.globals().get::<Table>("io")?.set("write", write)?;
+    lua.globals().get::<Table>("os")?.set("exit", exit)?;
     env.set(
         "has",
         lua.create_function(|_, (row, key): (Value, Value)| row::has(row, key))?,

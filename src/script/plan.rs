@@ -430,7 +430,21 @@ impl Session {
         for source in sources {
             let mut stage = stage_after(&source, &self.cursor, &mut consumers, &mut pairs)?;
             match &*source {
-                Node::Source(source) => source.run(&self.cursor, &mut *stage)?,
+                // When the program calls `exit()` while rows are being read, the
+                // streams are finished with the rows read so far. No other source is
+                // read. Once the streams are finishing, it ends the run where it is.
+                Node::Source(source) => {
+                    let mut root = Root {
+                        stage: &mut *stage,
+                        finishing: false,
+                    };
+                    match source.run(&self.cursor, &mut root) {
+                        Err(_) if crate::io::exit_status().is_some() => {
+                            return if root.finishing { Ok(()) } else { root.finish() };
+                        }
+                        ran => ran?,
+                    }
+                }
                 Node::Snapshot { held, .. } => {
                     let held = held.borrow();
                     let held = held.as_ref().expect("a snapshot without rows has a parent");
@@ -444,6 +458,27 @@ impl Session {
             }
         }
         Ok(())
+    }
+}
+
+/// The first stage after a source, which notes whether `finish()` has been called.
+struct Root<'a> {
+    stage: &'a mut dyn Stage,
+    finishing: bool,
+}
+
+impl Stage for Root<'_> {
+    fn start(&mut self, layout: &Layout) -> Result<()> {
+        self.stage.start(layout)
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        self.stage.push(record)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.finishing = true;
+        self.stage.finish()
     }
 }
 
@@ -788,25 +823,51 @@ fn unpivot(
     Ok(Acted::Drop)
 }
 
+/// `unnest`: a row for each item of the array at `column`, which is a field or a path
+/// of keys into one, e.g. `order.items`. A field called exactly `column` wins. A row
+/// with no array there is dropped, or with `keep_empty` passed on with a null there.
+/// A value that is not an array is one item.
 fn unnest(column: &str, keep_empty: bool, row: Row<'_>, emitted: &mut Vec<Value<'static>>) -> Result<Acted> {
-    let mut fields = named_fields("unnest", row)?;
-    let place = fields.iter().position(|(field, _)| field == column);
-    let items = match place.map(|place| &fields[place].1) {
+    let fields = Value::Object(named_fields("unnest", row)?.into());
+    let whole = [column];
+    let keys: Vec<&str> = column.split('.').collect();
+    let path: &[&str] = match &fields {
+        Value::Object(fields) if fields.iter().any(|(name, _)| name == column) => &whole,
+        _ => &keys,
+    };
+    let items = match found(&fields, path) {
         Some(Value::Array(items)) => items.to_vec(),
         Some(Value::Null) | None => Vec::new(),
         Some(_) => return Ok(Acted::Same),
     };
     if items.is_empty() && keep_empty {
-        match place {
-            Some(place) => fields[place].1 = Value::Null,
-            None => fields.push((column.to_string(), Value::Null)),
-        }
-        return Ok(Acted::Row(Value::Object(fields.into())));
+        return Ok(Acted::Row(placed(&fields, path, Value::Null)));
     }
-    for item in items {
-        let mut fields = fields.clone();
-        fields[place.expect("a row with items has the column")].1 = item;
-        emitted.push(Value::Object(fields.into()));
-    }
+    emitted.extend(items.into_iter().map(|item| placed(&fields, path, item)));
     Ok(Acted::Drop)
+}
+
+/// The value at the end of `path`, a list of keys followed from `value`.
+fn found<'a>(value: &'a Value<'static>, path: &[&str]) -> Option<&'a Value<'static>> {
+    path.iter().try_fold(value, |value, key| match value {
+        Value::Object(fields) => fields.iter().find(|(name, _)| name == key).map(|field| &field.1),
+        _ => None,
+    })
+}
+
+/// A copy of `value` with `item` at the end of `path`. Keys that are missing on the way
+/// are added, and a value on the way that is not an object is replaced by one.
+fn placed(value: &Value<'static>, path: &[&str], item: Value<'static>) -> Value<'static> {
+    let Some((key, rest)) = path.split_first() else {
+        return item;
+    };
+    let mut fields = match value {
+        Value::Object(fields) => fields.to_vec(),
+        _ => Vec::new(),
+    };
+    match fields.iter().position(|(name, _)| name == key) {
+        Some(place) => fields[place].1 = placed(&fields[place].1, rest, item),
+        None => fields.push((key.to_string(), placed(&Value::Null, rest, item))),
+    }
+    Value::Object(fields.into())
 }

@@ -53,6 +53,9 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
     after a call written without brackets. After anything else, such as a function
     held in a table field, `|` is Lua's bitwise or, and the call needs brackets:
     `t.check(|qty > 1|)`.
+  - A name stops being read as a function once the program assigns it a number,
+    text, a table or the result of an operator: after `max = 5`, `max | 1` is a
+    bitwise or.
   - A `|` inside the bars ends the function, so a bitwise or there goes in
     brackets: `|(flags | 4) > 0|`.
   - A misspelt column is nil, which makes a comparison false.

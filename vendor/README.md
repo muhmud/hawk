@@ -25,7 +25,9 @@ a later Lua. Each change is marked `hawk:` in the source.
   after a method name, and after a call written without parentheses. A local is
   known if it was declared with a function. A global is known if it is in the table
   at `hawk.functions` in the registry, which hawk fills in `functions()` of
-  `src/script/mod.rs` and Lua adds to at `function f` and `f = function`. Without
+  `src/script/mod.rs` and Lua adds to at `function f` and `f = function`. A global
+  assigned a constant, a table or the result of an operator, as in `max = 5`, is no
+  longer known. Without
   that table, as when running Lua's tests, only locals are known.
 
 NOTE: `mlua-sys` compiles Lua in its build script, which does not watch these files.

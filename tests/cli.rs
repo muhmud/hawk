@@ -2504,6 +2504,8 @@ fn a_bar_after_a_value_is_a_bitwise_or() {
                    return { x = |=> x|, y = |=> y|, z = |=> z|, w = |=> w|, v = |(flags | 1) + 0| }";
     let run = hawk(&["-i", "csv", "-o", "csv", program], "flags\n6\n");
     assert_eq!(run.stdout, "x,y,z,w,v\n5,5,3,9,7\n", "{}", run.stderr);
+    let run = hawk(&["max = 5; min = { n = 1 }; print(max | 2, (max | 1), min.n | 2)"], "");
+    assert_eq!(run.stdout, "7\t5\t3\n", "{}", run.stderr);
 }
 
 #[test]

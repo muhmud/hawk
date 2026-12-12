@@ -471,6 +471,8 @@ static void singlevaraux (FuncState *fs, TString *n, expdesc *var, int base) {
 ** 'local f = |x => x|'). A global name is known if it is in the table at
 ** HAWK_FUNCTIONS in the registry, which the host fills with its own
 ** functions, and to which 'function f' and 'f = function' add 'f'.
+** Assigning a global a value that cannot be a function, as in 'max = 5',
+** makes its name unknown from there on.
 ** Without that table no global name is known.
 */
 #define HAWK_FUNCTIONS	"hawk.functions"
@@ -490,15 +492,32 @@ static int endsinclosure (FuncState *fs) {
 }
 
 
-/* records that the global variable 'v', if it is one, holds a function */
-static void globalfunc (LexState *ls, expdesc *v) {
+/* can the value of 'e' be a function that the parser cannot see? It can
+   if 'e' is a variable, a field, a call or a vararg; a constant, a table
+   constructor and the result of an operator cannot. */
+static int mayholdfunc (expdesc *e) {
+  switch (e->k) {
+    case VLOCAL: case VUPVAL: case VINDEXED: case VINDEXUP:
+    case VINDEXI: case VINDEXSTR: case VCALL: case VVARARG:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+
+/* records whether the global variable 'v', if it is one, holds a function */
+static void globalfunc (LexState *ls, expdesc *v, int isfunc) {
   FuncState *fs = ls->fs;
   Table *known = knownfuncs(ls);
   if (known != NULL && v->k == VINDEXUP &&
       fs->f->upvalues[v->u.ind.t].name == ls->envn) {
     TValue key, value;
     setsvalue(ls->L, &key, tsvalue(&fs->f->k[v->u.ind.idx]));
-    setbtvalue(&value);
+    if (isfunc)
+      setbtvalue(&value);
+    else
+      setbfvalue(&value);
     luaH_set(ls->L, known, &key, &value);
     luaC_barrierback(ls->L, obj2gco(known), &key);
   }
@@ -518,7 +537,7 @@ static int holdsfunc (LexState *ls, TString *name) {
   }
   {
     Table *known = knownfuncs(ls);
-    return known != NULL && !isempty(luaH_getstr(known, name));
+    return known != NULL && ttistrue(luaH_getstr(known, name));
   }
 }
 
@@ -1601,8 +1620,12 @@ static void restassign (LexState *ls, struct LHS_assign *lh, int nvars) {
     if (nexps != nvars)
       adjust_assign(ls, nvars, nexps, &e);
     else {
-      if (nvars == 1 && endsinclosure(ls->fs))  /* hawk */
-        globalfunc(ls, &lh->v);
+      if (nvars == 1) {  /* hawk */
+        if (endsinclosure(ls->fs))
+          globalfunc(ls, &lh->v, 1);
+        else if (!mayholdfunc(&e))
+          globalfunc(ls, &lh->v, 0);
+      }
       luaK_setoneret(ls->fs, &e);  /* close last expression */
       luaK_storevar(ls->fs, &lh->v, &e);
       return;  /* avoid default */
@@ -1999,7 +2022,7 @@ static void funcstat (LexState *ls, int line) {
   luaX_next(ls);  /* skip FUNCTION */
   ismethod = funcname(ls, &v);
   if (!ismethod)  /* hawk */
-    globalfunc(ls, &v);
+    globalfunc(ls, &v, 1);
   body(ls, &b, ismethod, line);
   check_readonly(ls, &v);
   luaK_storevar(ls->fs, &v, &b);

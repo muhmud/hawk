@@ -1,6 +1,6 @@
 diff -ru a/llex.c b/llex.c
---- a/llex.c	2026-12-12 22:11:26.102060188 +0300
-+++ b/llex.c	2026-12-12 22:11:26.105422555 +0300
+--- a/llex.c	2026-12-12 22:19:16.845737907 +0300
++++ b/llex.c	2026-12-12 22:19:16.849662632 +0300
 @@ -176,6 +176,8 @@
    ls->lastline = 1;
    ls->source = source;
@@ -11,8 +11,8 @@ diff -ru a/llex.c b/llex.c
  }
  
 diff -ru a/llex.h b/llex.h
---- a/llex.h	2026-12-12 22:11:26.102091240 +0300
-+++ b/llex.h	2026-12-12 22:11:26.105453731 +0300
+--- a/llex.h	2026-12-12 22:19:16.845780296 +0300
++++ b/llex.h	2026-12-12 22:19:16.849694352 +0300
 @@ -75,6 +75,8 @@
    struct Dyndata *dyd;  /* dynamic structures used by the parser */
    TString *source;  /* current source name */
@@ -23,8 +23,8 @@ diff -ru a/llex.h b/llex.h
  
  
 diff -ru a/lobject.h b/lobject.h
---- a/lobject.h	2026-12-12 22:11:26.102322650 +0300
-+++ b/lobject.h	2026-12-12 22:11:26.105692375 +0300
+--- a/lobject.h	2026-12-12 22:19:16.846006101 +0300
++++ b/lobject.h	2026-12-12 22:19:16.849936916 +0300
 @@ -702,6 +702,8 @@
      lu_byte key_tt;  /* key type */
      int next;  /* for chaining */
@@ -44,8 +44,8 @@ diff -ru a/lobject.h b/lobject.h
  
  
 diff -ru a/lparser.c b/lparser.c
---- a/lparser.c	2026-12-12 22:11:26.102488338 +0300
-+++ b/lparser.c	2026-12-12 22:11:26.105868584 +0300
+--- a/lparser.c	2026-12-12 22:19:16.846172378 +0300
++++ b/lparser.c	2026-12-12 22:19:16.850105983 +0300
 @@ -201,6 +201,7 @@
                    dyd->actvar.size, Vardesc, SHRT_MAX, "local variables");
    var = &dyd->actvar.arr[dyd->actvar.n++];
@@ -54,7 +54,7 @@ diff -ru a/lparser.c b/lparser.c
    var->vd.name = name;
    return dyd->actvar.n - 1 - fs->firstlocal;
  }
-@@ -460,6 +461,68 @@
+@@ -460,6 +461,87 @@
  ** Find a variable with the given name 'n', handling global variables
  ** too.
  */
@@ -68,6 +68,8 @@ diff -ru a/lparser.c b/lparser.c
 +** 'local f = |x => x|'). A global name is known if it is in the table at
 +** HAWK_FUNCTIONS in the registry, which the host fills with its own
 +** functions, and to which 'function f' and 'f = function' add 'f'.
++** Assigning a global a value that cannot be a function, as in 'max = 5',
++** makes its name unknown from there on.
 +** Without that table no global name is known.
 +*/
 +#define HAWK_FUNCTIONS	"hawk.functions"
@@ -87,15 +89,32 @@ diff -ru a/lparser.c b/lparser.c
 +}
 +
 +
-+/* records that the global variable 'v', if it is one, holds a function */
-+static void globalfunc (LexState *ls, expdesc *v) {
++/* can the value of 'e' be a function that the parser cannot see? It can
++   if 'e' is a variable, a field, a call or a vararg; a constant, a table
++   constructor and the result of an operator cannot. */
++static int mayholdfunc (expdesc *e) {
++  switch (e->k) {
++    case VLOCAL: case VUPVAL: case VINDEXED: case VINDEXUP:
++    case VINDEXI: case VINDEXSTR: case VCALL: case VVARARG:
++      return 1;
++    default:
++      return 0;
++  }
++}
++
++
++/* records whether the global variable 'v', if it is one, holds a function */
++static void globalfunc (LexState *ls, expdesc *v, int isfunc) {
 +  FuncState *fs = ls->fs;
 +  Table *known = knownfuncs(ls);
 +  if (known != NULL && v->k == VINDEXUP &&
 +      fs->f->upvalues[v->u.ind.t].name == ls->envn) {
 +    TValue key, value;
 +    setsvalue(ls->L, &key, tsvalue(&fs->f->k[v->u.ind.idx]));
-+    setbtvalue(&value);
++    if (isfunc)
++      setbtvalue(&value);
++    else
++      setbfvalue(&value);
 +    luaH_set(ls->L, known, &key, &value);
 +    luaC_barrierback(ls->L, obj2gco(known), &key);
 +  }
@@ -115,7 +134,7 @@ diff -ru a/lparser.c b/lparser.c
 +  }
 +  {
 +    Table *known = knownfuncs(ls);
-+    return known != NULL && !isempty(luaH_getstr(known, name));
++    return known != NULL && ttistrue(luaH_getstr(known, name));
 +  }
 +}
 +
@@ -123,7 +142,7 @@ diff -ru a/lparser.c b/lparser.c
  static void singlevar (LexState *ls, expdesc *var) {
    TString *varname = str_checkname(ls);
    FuncState *fs = ls->fs;
-@@ -821,9 +884,12 @@
+@@ -821,9 +903,12 @@
  
  static void yindex (LexState *ls, expdesc *v) {
    /* index -> '[' expr ']' */
@@ -136,7 +155,7 @@ diff -ru a/lparser.c b/lparser.c
    checknext(ls, ']');
  }
  
-@@ -841,14 +907,25 @@
+@@ -841,14 +926,25 @@
    int nh;  /* total number of 'record' elements */
    int na;  /* number of array elements already stored */
    int tostore;  /* number of array elements pending to be stored */
@@ -163,7 +182,7 @@ diff -ru a/lparser.c b/lparser.c
    if (ls->t.token == TK_NAME)
      codename(ls, &key);
    else  /* ls->t.token == '[' */
-@@ -864,8 +941,32 @@
+@@ -864,8 +960,32 @@
  }
  
  
@@ -196,7 +215,7 @@ diff -ru a/lparser.c b/lparser.c
    luaK_exp2nextreg(fs, &cc->v);
    cc->v.k = VVOID;
    if (cc->tostore == LFIELDS_PER_FLUSH) {
-@@ -877,6 +978,16 @@
+@@ -877,6 +997,16 @@
  
  
  static void lastlistfield (FuncState *fs, ConsControl *cc) {
@@ -213,7 +232,7 @@ diff -ru a/lparser.c b/lparser.c
    if (cc->tostore == 0) return;
    if (hasmultret(cc->v.k)) {
      luaK_setmultret(fs, &cc->v);
-@@ -895,7 +1006,8 @@
+@@ -895,7 +1025,8 @@
  static void listfield (LexState *ls, ConsControl *cc) {
    /* listfield -> exp */
    expr(ls, &cc->v);
@@ -223,7 +242,7 @@ diff -ru a/lparser.c b/lparser.c
  }
  
  
-@@ -928,8 +1040,11 @@
+@@ -928,8 +1059,11 @@
    int line = ls->linenumber;
    int pc = luaK_codeABC(fs, OP_NEWTABLE, 0, 0, 0);
    ConsControl cc;
@@ -235,7 +254,7 @@ diff -ru a/lparser.c b/lparser.c
    cc.t = t;
    init_exp(t, VNONRELOC, fs->freereg);  /* table will be at stack top */
    luaK_reserveregs(fs, 1);
-@@ -940,12 +1055,13 @@
+@@ -940,12 +1074,13 @@
      if (ls->t.token == '}') break;
      closelistfield(fs, &cc);
      field(ls, &cc);
@@ -251,7 +270,7 @@ diff -ru a/lparser.c b/lparser.c
  }
  
  /* }====================================================================== */
-@@ -992,6 +1108,8 @@
+@@ -992,6 +1127,8 @@
    /* body ->  '(' parlist ')' block END */
    FuncState new_fs;
    BlockCnt bl;
@@ -260,7 +279,7 @@ diff -ru a/lparser.c b/lparser.c
    new_fs.f = addprototype(ls);
    new_fs.f->linedefined = line;
    open_func(ls, &new_fs, &bl);
-@@ -1004,12 +1122,68 @@
+@@ -1004,12 +1141,68 @@
    checknext(ls, ')');
    statlist(ls);
    new_fs.f->lastlinedefined = ls->linenumber;
@@ -329,7 +348,7 @@ diff -ru a/lparser.c b/lparser.c
  static int explist (LexState *ls, expdesc *v) {
    /* explist -> expr { ',' expr } */
    int n = 1;  /* at least one expression */
-@@ -1030,6 +1204,8 @@
+@@ -1030,6 +1223,8 @@
    int line = ls->linenumber;
    switch (ls->t.token) {
      case '(': {  /* funcargs -> '(' [ explist ] ')' */
@@ -338,7 +357,7 @@ diff -ru a/lparser.c b/lparser.c
        luaX_next(ls);
        if (ls->t.token == ')')  /* arg list is empty? */
          args.k = VVOID;
-@@ -1038,6 +1214,7 @@
+@@ -1038,6 +1233,7 @@
          if (hasmultret(args.k))
            luaK_setmultret(fs, &args);
        }
@@ -346,7 +365,7 @@ diff -ru a/lparser.c b/lparser.c
        check_match(ls, ')', '(', line);
        break;
      }
-@@ -1050,6 +1227,10 @@
+@@ -1050,6 +1246,10 @@
        luaX_next(ls);  /* must use 'seminfo' before 'next' */
        break;
      }
@@ -357,7 +376,7 @@ diff -ru a/lparser.c b/lparser.c
      default: {
        luaX_syntaxerror(ls, "function arguments expected");
      }
-@@ -1084,8 +1265,11 @@
+@@ -1084,8 +1284,11 @@
    switch (ls->t.token) {
      case '(': {
        int line = ls->linenumber;
@@ -369,7 +388,7 @@ diff -ru a/lparser.c b/lparser.c
        check_match(ls, ')', '(', line);
        luaK_dischargevars(ls->fs, v);
        return;
-@@ -1105,15 +1289,22 @@
+@@ -1105,15 +1308,22 @@
    /* suffixedexp ->
         primaryexp { '.' NAME | '[' exp ']' | ':' NAME funcargs | funcargs } */
    FuncState *fs = ls->fs;
@@ -392,7 +411,7 @@ diff -ru a/lparser.c b/lparser.c
          luaK_exp2anyregup(fs, v);
          yindex(ls, &key);
          luaK_indexed(fs, v, &key);
-@@ -1124,10 +1315,20 @@
+@@ -1124,10 +1334,20 @@
          luaX_next(ls);
          codename(ls, &key);
          luaK_self(fs, v, &key);
@@ -413,7 +432,7 @@ diff -ru a/lparser.c b/lparser.c
          luaK_exp2nextreg(fs, v);
          funcargs(ls, v);
          break;
-@@ -1184,6 +1385,10 @@
+@@ -1184,6 +1404,10 @@
        body(ls, v, 0, ls->linenumber);
        return;
      }
@@ -424,7 +443,7 @@ diff -ru a/lparser.c b/lparser.c
      default: {
        suffixedexp(ls, v);
        return;
-@@ -1272,6 +1477,8 @@
+@@ -1272,6 +1496,8 @@
    else simpleexp(ls, v);
    /* expand while operators have priorities higher than 'limit' */
    op = getbinopr(ls->t.token);
@@ -433,16 +452,20 @@ diff -ru a/lparser.c b/lparser.c
    while (op != OPR_NOBINOPR && priority[op].left > limit) {
      expdesc v2;
      BinOpr nextop;
-@@ -1394,6 +1601,8 @@
+@@ -1394,6 +1620,12 @@
      if (nexps != nvars)
        adjust_assign(ls, nvars, nexps, &e);
      else {
-+      if (nvars == 1 && endsinclosure(ls->fs))  /* hawk */
-+        globalfunc(ls, &lh->v);
++      if (nvars == 1) {  /* hawk */
++        if (endsinclosure(ls->fs))
++          globalfunc(ls, &lh->v, 1);
++        else if (!mayholdfunc(&e))
++          globalfunc(ls, &lh->v, 0);
++      }
        luaK_setoneret(ls->fs, &e);  /* close last expression */
        luaK_storevar(ls->fs, &lh->v, &e);
        return;  /* avoid default */
-@@ -1691,7 +1900,7 @@
+@@ -1691,7 +1923,7 @@
    expdesc b;
    FuncState *fs = ls->fs;
    int fvar = fs->nactvar;  /* function's variable index */
@@ -451,7 +474,7 @@ diff -ru a/lparser.c b/lparser.c
    adjustlocalvars(ls, 1);  /* enter its scope */
    body(ls, &b, 0, ls->linenumber);  /* function created in next register */
    /* debug information will only see the variable after this point! */
-@@ -1744,8 +1953,11 @@
+@@ -1744,8 +1976,11 @@
      }
      nvars++;
    } while (testnext(ls, ','));
@@ -464,18 +487,18 @@ diff -ru a/lparser.c b/lparser.c
    else {
      e.k = VVOID;
      nexps = 0;
-@@ -1786,6 +1998,8 @@
+@@ -1786,6 +2021,8 @@
    expdesc v, b;
    luaX_next(ls);  /* skip FUNCTION */
    ismethod = funcname(ls, &v);
 +  if (!ismethod)  /* hawk */
-+    globalfunc(ls, &v);
++    globalfunc(ls, &v, 1);
    body(ls, &b, ismethod, line);
    check_readonly(ls, &v);
    luaK_storevar(ls->fs, &v, &b);
 diff -ru a/lparser.h b/lparser.h
---- a/lparser.h	2026-12-12 22:11:26.102533336 +0300
-+++ b/lparser.h	2026-12-12 22:11:26.105915682 +0300
+--- a/lparser.h	2026-12-12 22:19:16.846232301 +0300
++++ b/lparser.h	2026-12-12 22:19:16.850153630 +0300
 @@ -99,6 +99,7 @@
      lu_byte kind;
      lu_byte ridx;  /* register holding the variable */
@@ -485,8 +508,8 @@ diff -ru a/lparser.h b/lparser.h
    } vd;
    TValue k;  /* constant value (if any) */
 diff -ru a/ltable.c b/ltable.c
---- a/ltable.c	2026-12-12 22:11:26.102792990 +0300
-+++ b/ltable.c	2026-12-12 22:11:26.106158009 +0300
+--- a/ltable.c	2026-12-12 22:19:16.846539368 +0300
++++ b/ltable.c	2026-12-12 22:19:16.850465331 +0300
 @@ -92,7 +92,7 @@
  
  static const Node dummynode_ = {
@@ -637,8 +660,8 @@ diff -ru a/ltable.c b/ltable.c
    lua_assert(isempty(gval(mp)));
    setobj2t(L, gval(mp), value);
 diff -ru a/lvm.c b/lvm.c
---- a/lvm.c	2026-12-12 22:11:26.103183443 +0300
-+++ b/lvm.c	2026-12-12 22:11:26.106597394 +0300
+--- a/lvm.c	2026-12-12 22:19:16.847028151 +0300
++++ b/lvm.c	2026-12-12 22:19:16.850917027 +0300
 @@ -577,6 +577,18 @@
  int luaV_equalobj (lua_State *L, const TValue *t1, const TValue *t2) {
    const TValue *tm;

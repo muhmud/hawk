@@ -2103,3 +2103,37 @@ fn the_repl_carries_on_after_an_error_and_takes_commands() {
         run.stderr
     );
 }
+
+#[test]
+fn a_snapshot_reads_its_source_once() {
+    let dir = dir("repl_snapshot");
+    let orders = file(&dir, "orders.csv", "id,qty\n1,5\n2,7\n");
+    let other = dir.join("other.csv");
+    fs::write(&other, "id\n9\n").unwrap();
+    let entries = format!(
+        "held = where 'qty > 5':snapshot()\nlive = where 'qty > 5'\n.format csv\nheld\n\
+         os.remove('{orders}')\nos.rename('{}', '{orders}')\nheld {{ n = count() }}\nlive {{ n = count() }}\n",
+        other.display()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hawk"))
+        .args(["--repl", &orders])
+        .env("HOME", &dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(entries.as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "id,qty\n2,7\ntrue\ntrue\nn\n1\nn\n0\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_snapshot_in_a_program_passes_rows_on() {
+    assert_eq!(orders("snapshot():head(1) { 'id' }"), "id\n1\n");
+}

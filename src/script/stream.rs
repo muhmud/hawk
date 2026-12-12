@@ -388,6 +388,14 @@ impl Stream {
         }))
     }
 
+    /// `snapshot()`; see `Node::Snapshot`.
+    pub fn snapshot(&self) -> Self {
+        self.derive(Node::Snapshot {
+            parent: self.node.clone(),
+            held: Default::default(),
+        })
+    }
+
     /// `skip(count)`, which drops the first rows.
     pub fn skip(&self, count: u64) -> Self {
         self.derive(Node::Skip {
@@ -1101,6 +1109,7 @@ impl UserData for Stream {
             this.unnest(column, options)
         });
         methods.add_method("skip", |_, this, count: u64| Ok(this.skip(count)));
+        methods.add_method("snapshot", |_, this, ()| Ok(this.snapshot()));
         methods.add_method("tail", |_, this, count: usize| Ok(this.tail(count)));
         methods.add_method("sample", |_, this, (amount, seed): (Value, Option<u64>)| {
             this.sample(amount, seed)

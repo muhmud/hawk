@@ -271,6 +271,8 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     )?;
     text::define(lua, env)?;
     let stream = input.clone();
+    env.set("snapshot", lua.create_function(move |_, ()| Ok(stream.snapshot()))?)?;
+    let stream = input.clone();
     env.set(
         "pivot",
         lua.create_function(move |lua, options: Table| stream.pivot(lua, options))?,

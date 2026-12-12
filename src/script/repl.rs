@@ -27,6 +27,9 @@ shows its rows. Any other value is printed.
   orders = source('orders.csv')           a name is kept for later entries
   orders { 'customer', n = count() }      (a local is not; leave out `local`)
 
+Every entry reads its files again. `orders = source('orders.csv'):snapshot()` reads
+them once, at the first entry that shows it, and holds the rows for later entries.
+
 An entry that is not yet whole Lua carries on to the next line; Ctrl-C drops it.
 
   .format NAME     show results as table, box, csv, json or text

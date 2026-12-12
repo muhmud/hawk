@@ -336,6 +336,16 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   - An entry that is not whole Lua yet, such as an open `{`, carries on to the next
     line. Ctrl-C drops it.
   - Every entry reads its files again, so it sees a file as it is then.
+    `:snapshot()` reads a stream once, at the first entry that shows it, and holds
+    its rows in memory for the entries after:
+
+    ```
+    hawk> orders = source("big.csv"):snapshot()
+    hawk> errors = source("tcp://:9000", { connections = 1 }):where "level == 'error'":snapshot()
+    ```
+
+    A later change to the file is not seen. `at` does not give row numbers for the
+    held rows.
   - `.format csv` (or `json`, `text`, `box`, `table`) changes how results are shown,
     as does `-o`. `.help` lists the commands, and `.quit` or Ctrl-D leaves.
   - `-f file.lua` runs a file first, to set up names.

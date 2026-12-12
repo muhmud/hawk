@@ -10,7 +10,7 @@ use crate::format::{Cursor, Format, Source};
 use crate::group::{Distinct, Group, GroupColumn, GroupExpr, Kind as GroupKind, Pivot, Sets};
 use crate::io::Output;
 use crate::pair::{Combine, Join, JoinKind, Pair, Port, SetOp};
-use crate::record::{Layout, Row};
+use crate::record::{Kept, Layout, Record, Row};
 use crate::sort::{Direction, Head, Keep, KeptRows, Sample, Skip, Sort, SortKey};
 use crate::stage::{
     self, Act, Acted, Begin, Column, Expect, Expr, Fanout, Filter, Finish, Match, Rule, Select, Stage, Stop, Test,
@@ -107,6 +107,13 @@ pub enum Node {
         parent: Rc<Node>,
         count: u64,
     },
+    /// Holds the rows of `parent` the first time it is run, and gives the held rows
+    /// every time after, without running `parent` again. NOTE: once `held` is filled,
+    /// this node is a source: `parent()` gives `None` and `execute()` replays it.
+    Snapshot {
+        parent: Rc<Node>,
+        held: Rc<RefCell<Option<Held>>>,
+    },
     /// See `group::Pivot`.
     Pivot {
         parent: Rc<Node>,
@@ -157,6 +164,7 @@ impl Node {
     fn parent(&self) -> Option<&Rc<Node>> {
         match self {
             Node::Source(_) => None,
+            Node::Snapshot { parent, held } => held.borrow().is_none().then_some(parent),
             Node::Where { parent, .. }
             | Node::Join { parent, .. }
             | Node::Combine { parent, .. }
@@ -190,6 +198,44 @@ impl Node {
             Node::Join { other, .. } | Node::Combine { other, .. } => Some(other),
             _ => None,
         }
+    }
+}
+
+/// The rows of a `Node::Snapshot`, and the layout they arrived with.
+pub struct Held {
+    layout: Layout,
+    rows: Vec<Kept>,
+}
+
+/// Passes rows on, and puts a copy of them all in `held` when the input ends.
+struct Snapshot {
+    held: Rc<RefCell<Option<Held>>>,
+    taken: Held,
+    next: Box<dyn Stage>,
+}
+
+impl Stage for Snapshot {
+    fn start(&mut self, layout: &Layout) -> Result<()> {
+        self.taken.layout = layout.clone();
+        self.next.start(layout)
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        let row = Row {
+            layout: &self.taken.layout,
+            record,
+        };
+        self.taken.rows.push(row.kept());
+        self.next.push(record)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        let taken = Held {
+            layout: self.taken.layout.clone(),
+            rows: std::mem::take(&mut self.taken.rows),
+        };
+        *self.held.borrow_mut() = Some(taken);
+        self.next.finish()
     }
 }
 
@@ -357,8 +403,18 @@ impl Session {
         let mut pairs = HashMap::new();
         for source in sources {
             let mut stage = stage_after(&source, &self.cursor, &mut consumers, &mut pairs)?;
-            if let Node::Source(source) = &*source {
-                source.run(&self.cursor, &mut *stage)?;
+            match &*source {
+                Node::Source(source) => source.run(&self.cursor, &mut *stage)?,
+                Node::Snapshot { held, .. } => {
+                    let held = held.borrow();
+                    let held = held.as_ref().expect("a snapshot without rows has a parent");
+                    stage.start(&held.layout)?;
+                    for row in &held.rows {
+                        stage.push(row)?;
+                    }
+                    stage.finish()?;
+                }
+                _ => unreachable!("only a source or a filled snapshot has no parent"),
             }
         }
         Ok(())
@@ -369,6 +425,7 @@ impl Session {
 fn source(node: &Rc<Node>) -> &Source {
     match (&**node, node.parent()) {
         (Node::Source(source), _) => source,
+        (Node::Snapshot { parent, .. }, _) => self::source(parent),
         (_, Some(parent)) => self::source(parent),
         (_, None) => unreachable!("only a source has no parent"),
     }
@@ -451,6 +508,14 @@ fn stage_after(
                     Node::Source(_) | Node::Join { .. } | Node::Combine { .. } => {
                         unreachable!("a source or a node that takes two streams is handled before this")
                     }
+                    Node::Snapshot { held, .. } => Box::new(Snapshot {
+                        held: held.clone(),
+                        taken: Held {
+                            layout: Layout::unknown(),
+                            rows: Vec::new(),
+                        },
+                        next,
+                    }),
                     Node::Where { test, .. } => {
                         let test = test.clone();
                         Box::new(Filter::new(Box::new(move |row| test.test(row)), next))

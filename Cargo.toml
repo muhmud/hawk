@@ -12,5 +12,6 @@ clap = { version = "4", features = ["derive"] }
 csv = "1"
 jiff = { version = "1.1.1", features = ["tzdb-bundle-always"] }
 mlua = { version = "0.12", features = ["lua54", "vendored", "anyhow"] }
+regex = "1.13.2"
 serde = "1"
 serde_json = "1"

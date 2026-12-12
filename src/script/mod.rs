@@ -19,6 +19,7 @@
 mod plan;
 mod row;
 mod stream;
+mod text;
 mod typed;
 
 use std::rc::Rc;
@@ -167,12 +168,41 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
         Kind::Max,
         Kind::First,
         Kind::Last,
+        Kind::CountDistinct,
+        Kind::Stddev,
+        Kind::Variance,
+        Kind::Collect,
+        Kind::All,
+        Kind::Any,
     ] {
         env.set(
             kind.name(),
             lua.create_function(move |lua, column: Value| Aggregate::new(lua, kind, column))?,
         )?;
     }
+    env.set(
+        "median",
+        lua.create_function(|lua, column: Value| Aggregate::new(lua, Kind::Percentile(0.5), column))?,
+    )?;
+    env.set(
+        "percentile",
+        lua.create_function(
+            |lua, (column, fraction): (Value, f64)| match (0.0..=1.0).contains(&fraction) {
+                true => Aggregate::new(lua, Kind::Percentile(fraction), column),
+                false => Err(mlua::Error::runtime(
+                    "percentile: the fraction is from 0 to 1, e.g. 0.95",
+                )),
+            },
+        )?,
+    )?;
+    env.set(
+        "string_agg",
+        lua.create_function(|lua, (column, between): (Value, Option<String>)| {
+            // Leaked so that `Kind` stays `Copy`. A program makes a handful of these.
+            let between: &'static str = Box::leak(between.unwrap_or_else(|| ",".to_string()).into_boxed_str());
+            Aggregate::new(lua, Kind::StringAgg(between), column)
+        })?,
+    )?;
     env.set(
         "lag",
         lua.create_function(|lua, (column, rows, default): (Value, Option<usize>, Value)| {
@@ -217,6 +247,43 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     }
     env.set("unbounded", f64::INFINITY)?;
     env.set("null", Value::NULL)?;
+    env.set(
+        "nulls_first",
+        lua.create_function(|lua, column: Value| {
+            Descending::new(lua, "nulls_first", column, |direction| direction.nulls_first = true)
+        })?,
+    )?;
+    let stream = input.clone();
+    env.set(
+        "skip",
+        lua.create_function(move |_, count: u64| Ok(stream.skip(count)))?,
+    )?;
+    let stream = input.clone();
+    env.set(
+        "tail",
+        lua.create_function(move |_, count: usize| Ok(stream.tail(count)))?,
+    )?;
+    let stream = input.clone();
+    env.set(
+        "sample",
+        lua.create_function(move |_, (amount, seed): (Value, Option<u64>)| stream.sample(amount, seed))?,
+    )?;
+    text::define(lua, env)?;
+    let stream = input.clone();
+    env.set(
+        "pivot",
+        lua.create_function(move |lua, options: Table| stream.pivot(lua, options))?,
+    )?;
+    let stream = input.clone();
+    env.set(
+        "unpivot",
+        lua.create_function(move |_, options: Table| stream.unpivot(options))?,
+    )?;
+    let stream = input.clone();
+    env.set(
+        "unnest",
+        lua.create_function(move |_, (column, options): (String, Option<Table>)| stream.unnest(column, options))?,
+    )?;
     let stream = input.clone();
     env.set(
         "join",
@@ -227,7 +294,9 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     typed::define(lua, env)?;
     env.set(
         "desc",
-        lua.create_function(|lua, column: Value| Descending::new(lua, column))?,
+        lua.create_function(|lua, column: Value| {
+            Descending::new(lua, "desc", column, |direction| direction.descending = true)
+        })?,
     )?;
     env.set("at", At(session.cursor.clone()))?;
     let stream = input.clone();

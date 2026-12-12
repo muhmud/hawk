@@ -2,18 +2,18 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use mlua::{Function, Table};
 
 use super::row::{self, RowFunction, State};
 use crate::format::{Cursor, Format, Source};
-use crate::group::{Distinct, Group, GroupColumn, GroupExpr};
+use crate::group::{Distinct, Group, GroupColumn, GroupExpr, Kind as GroupKind, Pivot, Sets};
 use crate::io::Output;
 use crate::pair::{Combine, Join, JoinKind, Pair, Port, SetOp};
 use crate::record::{Layout, Row};
-use crate::sort::{Head, Sort, SortKey};
+use crate::sort::{Direction, Head, Keep, KeptRows, Sample, Skip, Sort, SortKey};
 use crate::stage::{
-    self, Act, Begin, Column, Expect, Expr, Fanout, Filter, Finish, Match, Rule, Select, Stage, Stop, Test,
+    self, Act, Acted, Begin, Column, Expect, Expr, Fanout, Filter, Finish, Match, Rule, Select, Stage, Stop, Test,
 };
 use crate::value::Value;
 use crate::window::{Exclude, Function as WindowFunction, Over, Unit, Window, WindowColumn, WindowExpr};
@@ -82,6 +82,7 @@ pub enum Node {
     Group {
         parent: Rc<Node>,
         columns: Vec<SelectColumn>,
+        sets: Sets,
     },
     /// A `select` with a windowed column among its columns; see `window::Window`.
     Window {
@@ -96,11 +97,51 @@ pub enum Node {
     /// The columns to order by, each with whether it is descending; see `sort::Sort`.
     Sort {
         parent: Rc<Node>,
-        keys: Vec<(SelectExpr, bool)>,
+        keys: Vec<(SelectExpr, Direction)>,
     },
     Head {
         parent: Rc<Node>,
         count: u64,
+    },
+    Skip {
+        parent: Rc<Node>,
+        count: u64,
+    },
+    /// See `group::Pivot`.
+    Pivot {
+        parent: Rc<Node>,
+        keys: Vec<SelectColumn>,
+        on: SelectExpr,
+        kind: GroupKind,
+        of: Option<SelectExpr>,
+        columns: Option<Vec<String>>,
+    },
+    /// Gives a row for each of `columns`, with the column's name in `name` and its value
+    /// in `value`, in place of those columns.
+    Unpivot {
+        parent: Rc<Node>,
+        columns: Vec<String>,
+        name: String,
+        value: String,
+    },
+    /// Gives a row for each item of the array in `column`, with the item in its place.
+    /// A row whose array is empty or missing is dropped unless `keep_empty`.
+    Unnest {
+        parent: Rc<Node>,
+        column: String,
+        keep_empty: bool,
+    },
+    /// Keeps a number of rows until the input ends; see `sort::Keep`.
+    Keep {
+        parent: Rc<Node>,
+        rows: KeptRows,
+        seed: Option<u64>,
+    },
+    /// Passes on each row with a probability; see `sort::Sample`.
+    Sample {
+        parent: Rc<Node>,
+        fraction: f64,
+        seed: Option<u64>,
     },
     /// Calls `function` with `value` and each row, and keeps what it returns in `value`.
     /// Its only output is one row, made from the last `value`.
@@ -131,6 +172,12 @@ impl Node {
             | Node::Distinct { parent, .. }
             | Node::Sort { parent, .. }
             | Node::Head { parent, .. }
+            | Node::Skip { parent, .. }
+            | Node::Pivot { parent, .. }
+            | Node::Unpivot { parent, .. }
+            | Node::Unnest { parent, .. }
+            | Node::Keep { parent, .. }
+            | Node::Sample { parent, .. }
             | Node::Reduce { parent, .. } => Some(parent),
         }
     }
@@ -193,7 +240,7 @@ pub enum SelectExpr {
 pub struct Frame {
     pub by: Vec<SelectExpr>,
     /// The columns to order by, each with whether it is descending.
-    pub order: Vec<(SelectExpr, bool)>,
+    pub order: Vec<(SelectExpr, Direction)>,
     pub unit: Unit,
     pub start: Option<i64>,
     pub end: Option<i64>,
@@ -417,15 +464,49 @@ fn stage_after(
                         let function = function.clone();
                         Box::new(Finish::new(Box::new(move |emitted| function.end(emitted)), next))
                     }
-                    Node::Group { columns, .. } => {
-                        Box::new(Group::new(columns.iter().map(group_column).collect(), next))
-                    }
+                    Node::Group { columns, sets, .. } => Box::new(Group::new(
+                        columns.iter().map(group_column).collect(),
+                        sets.clone(),
+                        next,
+                    )),
                     Node::Window { columns, .. } => {
                         Box::new(Window::new(columns.iter().map(window_column).collect(), next))
                     }
                     Node::Distinct { columns, .. } => Box::new(Distinct::new(columns.iter().map(expr).collect(), next)),
                     Node::Sort { keys, .. } => Box::new(Sort::new(keys.iter().map(sort_key).collect(), next)),
                     Node::Head { count, .. } => Box::new(Head::new(*count, next)),
+                    Node::Skip { count, .. } => Box::new(Skip::new(*count, next)),
+                    Node::Pivot {
+                        keys,
+                        on,
+                        kind,
+                        of,
+                        columns,
+                        ..
+                    } => Box::new(Pivot::new(
+                        keys.iter().map(group_column).collect(),
+                        expr(on),
+                        *kind,
+                        of.as_ref().map(expr),
+                        columns.clone(),
+                        next,
+                    )),
+                    Node::Unpivot {
+                        columns, name, value, ..
+                    } => {
+                        let (columns, name, value) = (columns.clone(), name.clone(), value.clone());
+                        let action =
+                            move |row: Row<'_>, emitted: &mut Vec<_>| unpivot(&columns, &name, &value, row, emitted);
+                        Box::new(Act::new(Box::new(action), next))
+                    }
+                    Node::Unnest { column, keep_empty, .. } => {
+                        let (column, keep_empty) = (column.clone(), *keep_empty);
+                        let action =
+                            move |row: Row<'_>, emitted: &mut Vec<_>| unnest(&column, keep_empty, row, emitted);
+                        Box::new(Act::new(Box::new(action), next))
+                    }
+                    Node::Keep { rows, seed, .. } => Box::new(Keep::new(*rows, *seed, next)),
+                    Node::Sample { fraction, seed, .. } => Box::new(Sample::new(*fraction, *seed, next)),
                     Node::Reduce { function, value, .. } => {
                         let (function, held) = (function.clone(), value.clone());
                         let step = move |row: Row<'_>, _: &mut Vec<_>| {
@@ -520,10 +601,10 @@ fn window_column(column: &SelectColumn) -> WindowColumn {
     }
 }
 
-fn sort_key((key, descending): &(SelectExpr, bool)) -> SortKey {
+fn sort_key((key, direction): &(SelectExpr, Direction)) -> SortKey {
     SortKey {
         expr: expr(key),
-        descending: *descending,
+        direction: *direction,
     }
 }
 
@@ -548,4 +629,60 @@ fn expr(expr: &SelectExpr) -> Expr {
         }
         SelectExpr::Aggregate(..) => unreachable!("an aggregate is only allowed as a column of a select"),
     }
+}
+
+/// The fields of a row that has names, for the stage called `user`.
+fn named_fields(user: &str, row: Row<'_>) -> Result<Vec<(String, Value<'static>)>> {
+    match row.fields() {
+        Value::Object(fields) => Ok(fields.into_owned()),
+        _ => bail!("{user}: the rows have no column names"),
+    }
+}
+
+fn unpivot(
+    columns: &[String],
+    name: &str,
+    value: &str,
+    row: Row<'_>,
+    emitted: &mut Vec<Value<'static>>,
+) -> Result<Acted> {
+    let fields = named_fields("unpivot", row)?;
+    let kept: Vec<_> = fields
+        .iter()
+        .filter(|(field, _)| !columns.contains(field))
+        .cloned()
+        .collect();
+    for column in columns {
+        let Some((_, found)) = fields.iter().find(|(field, _)| field == column) else {
+            bail!("unpivot: a row has no column \"{column}\"");
+        };
+        let mut fields = kept.clone();
+        fields.push((name.to_string(), Value::Str(column.clone().into())));
+        fields.push((value.to_string(), found.clone()));
+        emitted.push(Value::Object(fields.into()));
+    }
+    Ok(Acted::Drop)
+}
+
+fn unnest(column: &str, keep_empty: bool, row: Row<'_>, emitted: &mut Vec<Value<'static>>) -> Result<Acted> {
+    let mut fields = named_fields("unnest", row)?;
+    let place = fields.iter().position(|(field, _)| field == column);
+    let items = match place.map(|place| &fields[place].1) {
+        Some(Value::Array(items)) => items.to_vec(),
+        Some(Value::Null) | None => Vec::new(),
+        Some(_) => return Ok(Acted::Same),
+    };
+    if items.is_empty() && keep_empty {
+        match place {
+            Some(place) => fields[place].1 = Value::Null,
+            None => fields.push((column.to_string(), Value::Null)),
+        }
+        return Ok(Acted::Row(Value::Object(fields.into())));
+    }
+    for item in items {
+        let mut fields = fields.clone();
+        fields[place.expect("a row with items has the column")].1 = item;
+        emitted.push(Value::Object(fields.into()));
+    }
+    Ok(Acted::Drop)
 }

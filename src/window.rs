@@ -19,7 +19,7 @@ use anyhow::{bail, Result};
 use crate::group::{key, Accumulator, Kind};
 use crate::record::{Layout, Record, Row};
 use crate::scalar;
-use crate::sort::{order, SortKey};
+use crate::sort::{order, Direction, SortKey};
 use crate::stage::{Expr, Reader, Stage};
 use crate::temporal;
 use crate::value::Value;
@@ -191,8 +191,8 @@ struct Resolved {
     of: Option<Reader>,
     by: Vec<Reader>,
     order: Vec<Reader>,
-    /// Whether each order column is descending.
-    descending: Vec<bool>,
+    /// The direction of each order column.
+    descending: Vec<Direction>,
     unit: Unit,
     start: Option<i64>,
     end: Option<i64>,
@@ -435,7 +435,7 @@ impl Resolved {
                 let numbers = &ordered.numbers;
                 // The value of the row, and the direction values run in along the rows.
                 let measure = numbers.get(place).map(|value| match self.descending.first() {
-                    Some(true) => (*value, -1.0),
+                    Some(direction) if direction.descending => (*value, -1.0),
                     _ => (*value, 1.0),
                 });
                 let first = match (self.start, measure) {
@@ -571,7 +571,7 @@ impl Stage for Window {
                     let mut descending = Vec::new();
                     for key in over.order {
                         order.push(reader(key.expr)?);
-                        descending.push(key.descending);
+                        descending.push(key.direction);
                     }
                     let resolved = Resolved {
                         function: over.function,

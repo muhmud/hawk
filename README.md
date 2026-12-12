@@ -218,10 +218,40 @@ big:select { "id", who = "customer", total = function(r) return r.qty * r.price 
   once each, `a:intersect(b)` the rows both have, and `a:except(b)` the rows of `a` that
   `b` does not have. Rows are equal when all their values are.
 - A join and the set steps hold both streams in memory until they end.
+- More aggregates: `count_distinct`, `median`, `percentile(column, 0.95)`, `stddev` and
+  `variance` (of a sample), `collect`, which gives an array, `string_agg(column, ", ")`,
+  and `all` and `any`, which say whether every value or any value is true.
+- `:rollup()`, `:cube()` and `:grouping_sets { ... }` after a `select` with aggregates
+  add subtotals. The key columns a subtotal leaves out are empty in its rows:
+
+  ```lua
+  select { "region", "city", total = sum("amount") }:rollup()   -- each city, each region, everything
+  select { "region", "city", total = sum("amount") }:grouping_sets { "region", "city", {} }
+  ```
+- `pivot` turns the values of one column into columns, and `unpivot` turns columns
+  back into rows:
+
+  ```lua
+  pivot { "region", on = "quarter", value = sum("amount") }     -- region, q1, q2, ...
+  unpivot { "q1", "q2", name = "quarter", value = "amount" }    -- region, quarter, amount
+  ```
+
+  The positional entries of `pivot` are the columns that stay. The new columns are
+  the values of `on` in the order first seen, or the ones `columns = { "q1", "q2" }`
+  lists. A cell with no rows is empty, or 0 for a count.
+- `unnest "tags"` gives a row for each item of an array column. A row whose array is
+  empty or missing is dropped, unless `unnest("tags", { keep_empty = true })`.
+- `skip(n)` drops the first rows and `tail(n)` keeps the last. `sample(100)` keeps that
+  many rows chosen at random, and `sample(0.1)` each row with that probability. A
+  second argument is a seed, which gives the same rows each run.
+- Text is matched with regular expressions: `matches(text, pattern)`,
+  `capture(text, pattern)`, which gives the groups of the first find,
+  `replace(text, pattern, with)`, where `$1` is the first group, and
+  `split(text, pattern)`. `like(text, "a%_")` takes a SQL `LIKE` pattern.
 - `sort { "customer", desc "total" }` orders rows by the listed columns, where `desc`
   means from high to low. A column may also be a position or a function of the row.
   Numbers are ordered by value and text by its bytes, a missing value comes last in
-  either direction, and a column that holds both numbers and text is an error.
+  either direction unless the column is given as `nulls_first "total"`, and a column that holds both numbers and text is an error.
 - `reduce(0, function(total, r) return total + r[2] end)` works out one value from
   all the rows. The function is given the value so far and a row, and returns the new
   value, starting from the first argument. The stream is one row holding the last

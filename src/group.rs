@@ -28,6 +28,23 @@ pub enum Kind {
     First,
     /// The last value that is not null.
     Last,
+    /// How many different values there are.
+    CountDistinct,
+    /// The value below which this fraction of the numbers lie, between the two nearest
+    /// if it falls between them, e.g. 0.5 is the median.
+    Percentile(f64),
+    /// The sample standard deviation, which needs two numbers.
+    Stddev,
+    /// The sample variance, which needs two numbers.
+    Variance,
+    /// An array of the values.
+    Collect,
+    /// The text of the values with this between them.
+    StringAgg(&'static str),
+    /// Whether every value is true. Anything but false is true.
+    All,
+    /// Whether any value is true.
+    Any,
 }
 
 impl Kind {
@@ -40,6 +57,14 @@ impl Kind {
             Kind::Max => "max",
             Kind::First => "first",
             Kind::Last => "last",
+            Kind::CountDistinct => "count_distinct",
+            Kind::Percentile(_) => "percentile",
+            Kind::Stddev => "stddev",
+            Kind::Variance => "variance",
+            Kind::Collect => "collect",
+            Kind::StringAgg(_) => "string_agg",
+            Kind::All => "all",
+            Kind::Any => "any",
         }
     }
 }
@@ -59,8 +84,24 @@ pub struct GroupColumn {
     pub expr: GroupExpr,
 }
 
+/// Which sets of the key columns rows are grouped by. Each set gives its own groups, in
+/// which the key columns it leaves out are null.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Sets {
+    /// All of the key columns.
+    All,
+    /// All of them, then all but the last, and so on down to none, e.g. for `region`
+    /// and `city`: each city, each region, and everything.
+    Rollup,
+    /// Every combination of them.
+    Cube,
+    /// The sets given, each as the output names of its key columns.
+    Named(Vec<Vec<String>>),
+}
+
 /// Gathers rows into groups by their key columns, and once the input is over passes on
-/// one row for each group, in the order the groups were first seen. Without key columns
+/// one row for each group, in the order the groups were first seen, and with more than
+/// one of `Sets` set by set. Without key columns
 /// there is one group, which gives a row even when there are no input rows.
 ///
 /// NOTE: this holds every group in memory until the input ends.
@@ -71,6 +112,9 @@ pub struct Group {
     /// The place in `groups` of the group with each key; see `key()`.
     places: HashMap<String, usize>,
     groups: Vec<Members>,
+    sets: Sets,
+    /// For each set, whether it has each key column, in column order.
+    masks: Vec<Vec<bool>>,
     next: Box<dyn Stage>,
 }
 
@@ -83,13 +127,17 @@ enum Column {
 /// One group: its values for the key columns as its first row had them, and an
 /// accumulator for each aggregate column.
 struct Members {
+    /// The place in `Group::masks` of the set the group belongs to.
+    set: usize,
     keys: Vec<Value<'static>>,
     accumulators: Vec<Accumulator>,
 }
 
 impl Group {
-    pub fn new(columns: Vec<GroupColumn>, next: Box<dyn Stage>) -> Self {
+    pub fn new(columns: Vec<GroupColumn>, sets: Sets, next: Box<dyn Stage>) -> Self {
         Group {
+            sets,
+            masks: Vec::new(),
             columns,
             readers: Vec::new(),
             layout: Layout::unknown(),
@@ -99,12 +147,13 @@ impl Group {
         }
     }
 
-    fn members(&self, keys: Vec<Value<'static>>) -> Members {
+    fn members(&self, set: usize, keys: Vec<Value<'static>>) -> Members {
         let accumulator = |column: &Column| match column {
             Column::Key(_) => None,
             Column::Aggregate(kind, _) => Some(Accumulator::new(*kind)),
         };
         Members {
+            set,
             keys,
             accumulators: self.readers.iter().filter_map(accumulator).collect(),
         }
@@ -128,6 +177,42 @@ impl Stage for Group {
             names.push(column.name.or(inherited));
             self.readers.push(reader);
         }
+        let keys: Vec<Option<&String>> = self
+            .readers
+            .iter()
+            .zip(&names)
+            .filter(|(column, _)| matches!(column, Column::Key(_)))
+            .map(|(_, name)| name.as_ref())
+            .collect();
+        self.masks = match &self.sets {
+            Sets::All => vec![vec![true; keys.len()]],
+            Sets::Rollup => (0..=keys.len())
+                .rev()
+                .map(|kept| (0..keys.len()).map(|key| key < kept).collect())
+                .collect(),
+            Sets::Cube => (0..1usize << keys.len())
+                .rev()
+                .map(|bits| {
+                    (0..keys.len())
+                        .map(|key| bits >> (keys.len() - 1 - key) & 1 == 1)
+                        .collect()
+                })
+                .collect(),
+            Sets::Named(sets) => {
+                let mut masks = Vec::new();
+                for set in sets {
+                    if let Some(unknown) = set.iter().find(|name| !keys.contains(&Some(name))) {
+                        bail!("grouping_sets: \"{unknown}\" is not a key column of the select");
+                    }
+                    masks.push(
+                        keys.iter()
+                            .map(|key| key.is_some_and(|key| set.contains(key)))
+                            .collect(),
+                    );
+                }
+                masks
+            }
+        };
         self.layout = layout.clone();
         self.next.start(&Layout::new(names))
     }
@@ -146,18 +231,25 @@ impl Stage for Group {
                 Column::Aggregate(_, Some(reader)) => values.push(Some(reader.read(row)?)),
             }
         }
-        let key = key(&keys);
-        let place = match self.places.get(&key) {
-            Some(place) => *place,
-            None => {
-                let members = self.members(keys.iter().map(Value::owned).collect());
-                self.groups.push(members);
-                self.places.insert(key, self.groups.len() - 1);
-                self.groups.len() - 1
+        for set in 0..self.masks.len() {
+            let masked: Vec<Value<'_>> = keys
+                .iter()
+                .zip(&self.masks[set])
+                .map(|(key, kept)| if *kept { key.borrowed() } else { Value::Null })
+                .collect();
+            let key = format!("{set}:{}", key(&masked));
+            let place = match self.places.get(&key) {
+                Some(place) => *place,
+                None => {
+                    let members = self.members(set, masked.iter().map(Value::owned).collect());
+                    self.groups.push(members);
+                    self.places.insert(key, self.groups.len() - 1);
+                    self.groups.len() - 1
+                }
+            };
+            for (accumulator, value) in self.groups[place].accumulators.iter_mut().zip(&values) {
+                accumulator.step(value.as_ref().map(Value::borrowed))?;
             }
-        };
-        for (accumulator, value) in self.groups[place].accumulators.iter_mut().zip(values) {
-            accumulator.step(value)?;
         }
         Ok(())
     }
@@ -165,10 +257,12 @@ impl Stage for Group {
     fn finish(&mut self) -> Result<()> {
         let keyed = self.readers.iter().any(|column| matches!(column, Column::Key(_)));
         if self.groups.is_empty() && !keyed {
-            let members = self.members(Vec::new());
+            let members = self.members(0, Vec::new());
             self.groups.push(members);
         }
-        for members in std::mem::take(&mut self.groups) {
+        let mut groups = std::mem::take(&mut self.groups);
+        groups.sort_by_key(|members| members.set);
+        for members in groups {
             let mut keys = members.keys.into_iter();
             let mut accumulators = members.accumulators.into_iter();
             let value = |column: &Column| match column {
@@ -176,6 +270,148 @@ impl Stage for Group {
                 Column::Aggregate(..) => accumulators.next().map(|accumulator| accumulator.value()),
             };
             let values: Vec<Value> = self.readers.iter().filter_map(value).collect();
+            self.next.push(&values)?;
+        }
+        self.next.finish()
+    }
+}
+
+/// Gathers rows into groups by key columns, as `Group` does, and gives each group a
+/// column for each value of the `on` column, holding an aggregate of the rows with that
+/// value, e.g. a column per quarter with the sum of the amounts in it.
+///
+/// The new columns are those in `columns`, or without it every value of `on` in the
+/// order first seen. A group with no rows for a column has null there, or 0 for a
+/// count.
+///
+/// NOTE: the output columns are only known once the input has ended, so the next stage
+/// is started then.
+pub struct Pivot {
+    keys: Vec<GroupColumn>,
+    on: Option<Expr>,
+    kind: Kind,
+    of: Option<Expr>,
+    columns: Option<Vec<String>>,
+    readers: Vec<Reader>,
+    names: Vec<Option<String>>,
+    on_reader: Option<Reader>,
+    of_reader: Option<Reader>,
+    layout: Layout,
+    places: HashMap<String, usize>,
+    /// Each group: its key values, and the accumulator of each value of `on` it has.
+    groups: Vec<(Vec<Value<'static>>, HashMap<String, Accumulator>)>,
+    seen: Vec<String>,
+    next: Box<dyn Stage>,
+}
+
+impl Pivot {
+    pub fn new(
+        keys: Vec<GroupColumn>,
+        on: Expr,
+        kind: Kind,
+        of: Option<Expr>,
+        columns: Option<Vec<String>>,
+        next: Box<dyn Stage>,
+    ) -> Self {
+        Pivot {
+            keys,
+            on: Some(on),
+            kind,
+            of,
+            columns,
+            readers: Vec::new(),
+            names: Vec::new(),
+            on_reader: None,
+            of_reader: None,
+            layout: Layout::unknown(),
+            places: HashMap::new(),
+            groups: Vec::new(),
+            seen: Vec::new(),
+            next,
+        }
+    }
+}
+
+impl Stage for Pivot {
+    fn start(&mut self, layout: &Layout) -> Result<()> {
+        for column in std::mem::take(&mut self.keys) {
+            let GroupExpr::Key(expr) = column.expr else {
+                unreachable!("the keys of a pivot are key columns");
+            };
+            let (reader, inherited) = Reader::new(expr, layout)?;
+            self.names.push(column.name.or(inherited));
+            self.readers.push(reader);
+        }
+        self.on_reader = self
+            .on
+            .take()
+            .map(|on| Reader::new(on, layout))
+            .transpose()?
+            .map(|on| on.0);
+        self.of_reader = self
+            .of
+            .take()
+            .map(|of| Reader::new(of, layout))
+            .transpose()?
+            .map(|of| of.0);
+        self.layout = layout.clone();
+        Ok(())
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        let row = Row {
+            layout: &self.layout,
+            record,
+        };
+        let mut keys = Vec::with_capacity(self.readers.len());
+        for reader in &mut self.readers {
+            keys.push(reader.read(row)?);
+        }
+        let on = match &mut self.on_reader {
+            Some(reader) => reader.read(row)?.infer(),
+            None => unreachable!("start() sets the reader"),
+        };
+        if on == Value::Null {
+            return Ok(());
+        }
+        let on = on.text().into_owned();
+        let value = match &mut self.of_reader {
+            Some(reader) => Some(reader.read(row)?),
+            None => None,
+        };
+        let key = key(&keys);
+        let place = match self.places.get(&key) {
+            Some(place) => *place,
+            None => {
+                self.groups
+                    .push((keys.iter().map(Value::owned).collect(), HashMap::new()));
+                self.places.insert(key, self.groups.len() - 1);
+                self.groups.len() - 1
+            }
+        };
+        if !self.seen.contains(&on) {
+            self.seen.push(on.clone());
+        }
+        let kind = self.kind;
+        let accumulator = self.groups[place].1.entry(on).or_insert_with(|| Accumulator::new(kind));
+        accumulator.step(value)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        let columns = self.columns.take().unwrap_or_else(|| std::mem::take(&mut self.seen));
+        let names = self.names.iter().cloned().chain(columns.iter().cloned().map(Some));
+        self.next.start(&Layout::new(names.collect()))?;
+        if self.groups.is_empty() && self.readers.is_empty() {
+            self.groups.push((Vec::new(), HashMap::new()));
+        }
+        for (mut values, accumulators) in std::mem::take(&mut self.groups) {
+            for column in &columns {
+                values.push(match accumulators.get(column) {
+                    Some(accumulator) => accumulator.value(),
+                    None if matches!(self.kind, Kind::Count | Kind::CountDistinct) => Value::Int(0),
+                    None => Value::Null,
+                });
+            }
             self.next.push(&values)?;
         }
         self.next.finish()
@@ -211,6 +447,20 @@ pub enum Accumulator {
         exact: Option<Value<'static>>,
         count: u64,
     },
+    Distinct(HashSet<String>),
+    /// The values, for the aggregates that need them all: `Kind::Percentile`,
+    /// `Kind::Collect` and `Kind::StringAgg`.
+    Values(Kind, Vec<Value<'static>>),
+    /// The count, mean and sum of squared distances from the mean of the numbers so far,
+    /// and whether the aggregate is the standard deviation.
+    Spread {
+        count: u64,
+        mean: f64,
+        squares: f64,
+        root: bool,
+    },
+    /// Whether every value so far was true, and whether any was. `None` before the first.
+    Truth(Kind, Option<(bool, bool)>),
     Min(Option<Value<'static>>),
     Max(Option<Value<'static>>),
     First(Option<Value<'static>>),
@@ -246,6 +496,15 @@ impl Accumulator {
             Kind::Max => Accumulator::Max(None),
             Kind::First => Accumulator::First(None),
             Kind::Last => Accumulator::Last(None),
+            Kind::CountDistinct => Accumulator::Distinct(HashSet::new()),
+            Kind::Percentile(_) | Kind::Collect | Kind::StringAgg(_) => Accumulator::Values(kind, Vec::new()),
+            Kind::Stddev | Kind::Variance => Accumulator::Spread {
+                count: 0,
+                mean: 0.0,
+                squares: 0.0,
+                root: kind == Kind::Stddev,
+            },
+            Kind::All | Kind::Any => Accumulator::Truth(kind, None),
         }
     }
 
@@ -308,6 +567,29 @@ impl Accumulator {
                 }
             }
             Accumulator::Last(last) => *last = Some(value.owned()),
+            Accumulator::Distinct(seen) => {
+                seen.insert(key(std::slice::from_ref(&value)));
+            }
+            Accumulator::Values(kind, values) => {
+                if matches!(kind, Kind::Percentile(_)) {
+                    number("percentile", &value)?;
+                }
+                values.push(value.owned());
+            }
+            Accumulator::Spread {
+                count, mean, squares, ..
+            } => {
+                let value = number("stddev", &value)?.float();
+                *count += 1;
+                let distance = value - *mean;
+                *mean += distance / *count as f64;
+                *squares += distance * (value - *mean);
+            }
+            Accumulator::Truth(_, truth) => {
+                let (every, some) = truth.unwrap_or((true, false));
+                let holds = value != Value::Bool(false);
+                *truth = Some((every && holds, some || holds));
+            }
         }
         Ok(())
     }
@@ -320,6 +602,40 @@ impl Accumulator {
             Accumulator::Sum(Number::Int(sum)) => Value::Int(*sum),
             Accumulator::Sum(Number::Float(sum)) => Value::Float(*sum),
             Accumulator::Total(total) => total.clone(),
+            Accumulator::Distinct(seen) => Value::Int(seen.len() as i64),
+            Accumulator::Values(Kind::Collect, values) => Value::Array(values.clone().into()),
+            Accumulator::Values(Kind::StringAgg(between), values) => {
+                let texts: Vec<_> = values.iter().map(Value::text).collect();
+                Value::Str(texts.join(between).into())
+            }
+            Accumulator::Values(Kind::Percentile(fraction), values) => {
+                let mut numbers: Vec<f64> = values
+                    .iter()
+                    .filter_map(|value| number("", value).ok())
+                    .map(Number::float)
+                    .collect();
+                numbers.sort_by(f64::total_cmp);
+                match numbers.len() {
+                    0 => Value::Null,
+                    count => {
+                        let place = fraction * (count - 1) as f64;
+                        let (below, above) = (numbers[place.floor() as usize], numbers[place.ceil() as usize]);
+                        Value::Float(below + (above - below) * place.fract())
+                    }
+                }
+            }
+            Accumulator::Values(..) => unreachable!("only three kinds keep their values"),
+            Accumulator::Spread { count, .. } if *count < 2 => Value::Null,
+            Accumulator::Spread {
+                count, squares, root, ..
+            } => {
+                let variance = squares / (*count - 1) as f64;
+                Value::Float(if *root { variance.sqrt() } else { variance })
+            }
+            Accumulator::Truth(_, None) => Value::Null,
+            Accumulator::Truth(kind, Some((every, some))) => {
+                Value::Bool(if *kind == Kind::All { *every } else { *some })
+            }
             Accumulator::Avg { count: 0, .. } => Value::Null,
             Accumulator::Avg {
                 exact: Some(exact),

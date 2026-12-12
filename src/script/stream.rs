@@ -8,10 +8,11 @@ use mlua::{Error, Function, Lua, MetaMethod, Table, UserData, UserDataMethods, V
 use super::plan::{Frame, MatchOutput, MatchRule, Node, SelectColumn, SelectExpr, Session};
 use super::row::{RowFunction, State};
 use crate::format::{Format, Source};
-use crate::group::Kind;
+use crate::group::{Kind, Sets};
 use crate::io::{Input, Output};
 use crate::pair::{JoinKind, SetOp};
 use crate::scalar::Scalar;
+use crate::sort::{Direction, KeptRows};
 use crate::window::{Exclude, Function as WindowFunction, Unit, RANGE_SCALE};
 
 /// The Lua object for a stream. Its methods read no data: each returns a new stream
@@ -226,10 +227,33 @@ impl Stream {
                     "select: aggregates with and without window() cannot be mixed in one select",
                 ))
             }
-            (true, false) => Node::Group { parent, columns },
+            (true, false) => Node::Group {
+                parent,
+                columns,
+                sets: Sets::All,
+            },
             (false, true) => Node::Window { parent, columns },
             (false, false) => Node::Select { parent, columns },
         }))
+    }
+
+    /// `rollup()`, `cube()` and `grouping_sets { ... }` after a `select` with aggregates,
+    /// which give that select's groups subtotals; see `group::Sets`.
+    pub fn subtotals(&self, function: &str, sets: Sets) -> mlua::Result<Self> {
+        match &*self.node {
+            Node::Group {
+                parent,
+                columns,
+                sets: Sets::All,
+            } => Ok(self.derive(Node::Group {
+                parent: parent.clone(),
+                columns: columns.clone(),
+                sets,
+            })),
+            _ => Err(Error::runtime(format!(
+                "{function}: follows a select with aggregates, e.g. select {{ \"region\", total = sum(\"amount\") }}:{function}()"
+            ))),
+        }
     }
 
     /// `distinct()` or `distinct { columns }`; see `group::Distinct`.
@@ -278,6 +302,123 @@ impl Stream {
             parent: self.node.clone(),
             count,
         })
+    }
+
+    /// `pivot { keys..., on = column, value = aggregate [, columns = names] }`; see
+    /// `group::Pivot`.
+    pub fn pivot(&self, lua: &Lua, options: Table) -> mlua::Result<Self> {
+        let (mut on, mut value, mut names) = (None, None, None);
+        let mut keys = Vec::new();
+        for pair in options.pairs::<Value, Value>() {
+            match pair? {
+                (Value::Integer(_), column) => keys.push(SelectColumn {
+                    name: None,
+                    expr: self.key(lua, "pivot", column)?,
+                }),
+                (Value::String(option), given) => match &*option.to_str()? {
+                    "on" => on = Some(self.key(lua, "pivot", given)?),
+                    "columns" => names = Some(lua.unpack::<Vec<String>>(given)?),
+                    "value" => {
+                        value = match &given {
+                            Value::UserData(data) => {
+                                match data.borrow::<Aggregate>().map(|aggregate| aggregate.0.clone()) {
+                                    Ok(SelectExpr::Aggregate(WindowFunction::Aggregate(kind), of, None)) => {
+                                        Some((kind, of.map(|of| *of)))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        if value.is_none() {
+                            return Err(Error::runtime("pivot: value is an aggregate, e.g. sum(\"amount\")"));
+                        }
+                    }
+                    other => return Err(Error::runtime(format!("pivot: unknown option \"{other}\""))),
+                },
+                _ => return Err(Error::runtime("pivot: expected key columns and options")),
+            }
+        }
+        let (Some(on), Some((kind, of))) = (on, value) else {
+            return Err(Error::runtime(
+                "pivot: needs on and value, e.g. pivot { \"region\", on = \"quarter\", value = sum(\"amount\") }",
+            ));
+        };
+        Ok(self.derive(Node::Pivot {
+            parent: self.node.clone(),
+            keys,
+            on,
+            kind,
+            of,
+            columns: names,
+        }))
+    }
+
+    /// `unpivot { columns..., [name = "name"], [value = "value"] }`; see `Node::Unpivot`.
+    pub fn unpivot(&self, options: Table) -> mlua::Result<Self> {
+        let columns: Vec<String> = options.sequence_values().collect::<mlua::Result<_>>()?;
+        if columns.is_empty() {
+            return Err(Error::runtime("unpivot: no columns given"));
+        }
+        Ok(self.derive(Node::Unpivot {
+            parent: self.node.clone(),
+            columns,
+            name: options
+                .get::<Option<String>>("name")?
+                .unwrap_or_else(|| "name".to_string()),
+            value: options
+                .get::<Option<String>>("value")?
+                .unwrap_or_else(|| "value".to_string()),
+        }))
+    }
+
+    /// `unnest(column [, { keep_empty = true }])`; see `Node::Unnest`.
+    pub fn unnest(&self, column: String, options: Option<Table>) -> mlua::Result<Self> {
+        let keep_empty = match options {
+            Some(options) => options.get::<Option<bool>>("keep_empty")?.unwrap_or(false),
+            None => false,
+        };
+        Ok(self.derive(Node::Unnest {
+            parent: self.node.clone(),
+            column,
+            keep_empty,
+        }))
+    }
+
+    /// `skip(count)`, which drops the first rows.
+    pub fn skip(&self, count: u64) -> Self {
+        self.derive(Node::Skip {
+            parent: self.node.clone(),
+            count,
+        })
+    }
+
+    /// `tail(count)`, which keeps the last rows.
+    pub fn tail(&self, count: usize) -> Self {
+        self.derive(Node::Keep {
+            parent: self.node.clone(),
+            rows: KeptRows::Tail(count),
+            seed: None,
+        })
+    }
+
+    /// `sample(amount [, seed])`: a whole number of rows, or a fraction of them from 0
+    /// to 1 as a number with a decimal point, e.g. `sample(0.1)`.
+    pub fn sample(&self, amount: Value, seed: Option<u64>) -> mlua::Result<Self> {
+        let parent = self.node.clone();
+        match amount {
+            Value::Integer(count) if count >= 0 => Ok(self.derive(Node::Keep {
+                parent,
+                rows: KeptRows::Sample(count as usize),
+                seed,
+            })),
+            Value::Number(fraction) if (0.0..=1.0).contains(&fraction) => {
+                Ok(self.derive(Node::Sample { parent, fraction, seed }))
+            }
+            _ => Err(Error::runtime(
+                "sample: expected a number of rows, or a fraction from 0.0 to 1.0",
+            )),
+        }
     }
 
     /// A column that the function called `function` tells rows apart by: a column
@@ -626,7 +767,7 @@ impl Aggregate {
             match key.as_str() {
                 "by" => {
                     frame.by = match order_keys(lua, "window", listed(lua, value)?) {
-                        Ok(keys) if keys.iter().all(|(_, descending)| !descending) => {
+                        Ok(keys) if keys.iter().all(|(_, direction)| *direction == Direction::default()) => {
                             keys.into_iter().map(|(key, _)| key).collect()
                         }
                         Ok(_) => return Err(Error::runtime("window: desc() is for order, not by")),
@@ -834,34 +975,47 @@ fn listed(lua: &Lua, value: Value) -> mlua::Result<Table> {
 
 /// The columns to order by that a list given to the function called `function`
 /// describes, each with whether it is descending, which `desc(column)` says.
-fn order_keys(lua: &Lua, function: &str, columns: Table) -> mlua::Result<Vec<(SelectExpr, bool)>> {
+fn order_keys(lua: &Lua, function: &str, columns: Table) -> mlua::Result<Vec<(SelectExpr, Direction)>> {
     let mut keys = Vec::new();
     for column in columns.sequence_values::<Value>() {
         keys.push(match column? {
-            Value::UserData(data) if data.is::<Descending>() => (data.borrow::<Descending>()?.0.clone(), true),
+            Value::UserData(data) if data.is::<Descending>() => {
+                let ordered = data.borrow::<Descending>()?;
+                (ordered.0.clone(), ordered.1)
+            }
             column => match computed(lua, column)? {
                 SelectExpr::Aggregate(..) => {
                     return Err(Error::runtime(format!("{function}: an aggregate is not a column")))
                 }
-                key => (key, false),
+                key => (key, Direction::default()),
             },
         });
     }
     Ok(keys)
 }
 
-/// The Lua object that `desc(column)` returns, for `sort`.
+/// The Lua object that `desc(column)` and `nulls_first(column)` return, for `sort` and
+/// the order of a window.
 #[derive(Clone)]
-pub struct Descending(SelectExpr);
+pub struct Descending(SelectExpr, Direction);
 
 impl UserData for Descending {}
 
 impl Descending {
-    pub fn new(lua: &Lua, column: Value) -> mlua::Result<Self> {
-        match computed(lua, column)? {
-            SelectExpr::Aggregate(..) => Err(Error::runtime("desc: an aggregate is not a column")),
-            column => Ok(Descending(column)),
-        }
+    /// `desc(column)` or `nulls_first(column)`, where the column may be what the other
+    /// returned, e.g. `nulls_first(desc "total")`.
+    pub fn new(lua: &Lua, function: &str, column: Value, change: fn(&mut Direction)) -> mlua::Result<Self> {
+        let mut ordered = match column {
+            Value::UserData(data) if data.is::<Descending>() => data.borrow::<Descending>()?.clone(),
+            column => match computed(lua, column)? {
+                SelectExpr::Aggregate(..) => {
+                    return Err(Error::runtime(format!("{function}: an aggregate is not a column")))
+                }
+                column => Descending(column, Direction::default()),
+            },
+        };
+        change(&mut ordered.1);
+        Ok(ordered)
     }
 }
 
@@ -938,6 +1092,29 @@ impl UserData for Stream {
                 Ok(this.combine(&other, op))
             });
         }
+        methods.add_method("pivot", |lua, this, options: Table| this.pivot(lua, options));
+        methods.add_method("unpivot", |_, this, options: Table| this.unpivot(options));
+        methods.add_method("unnest", |_, this, (column, options): (String, Option<Table>)| {
+            this.unnest(column, options)
+        });
+        methods.add_method("skip", |_, this, count: u64| Ok(this.skip(count)));
+        methods.add_method("tail", |_, this, count: usize| Ok(this.tail(count)));
+        methods.add_method("sample", |_, this, (amount, seed): (Value, Option<u64>)| {
+            this.sample(amount, seed)
+        });
+        methods.add_method("rollup", |_, this, ()| this.subtotals("rollup", Sets::Rollup));
+        methods.add_method("cube", |_, this, ()| this.subtotals("cube", Sets::Cube));
+        methods.add_method("grouping_sets", |lua, this, sets: Vec<Value>| {
+            let mut named = Vec::new();
+            for set in sets {
+                named.push(
+                    listed(lua, set)?
+                        .sequence_values::<String>()
+                        .collect::<mlua::Result<_>>()?,
+                );
+            }
+            this.subtotals("grouping_sets", Sets::Named(named))
+        });
         methods.add_method("head", |_, this, count: u64| Ok(this.head(count)));
         methods.add_method("reduce", |lua, this, (start, function): (Value, Function)| {
             this.reduce(lua, start, function)

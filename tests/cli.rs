@@ -1682,3 +1682,166 @@ fn streams_combine_as_sets_of_rows() {
     assert_eq!(run("set_intersect", "intersect"), "customer\nann\nbob\n");
     assert_eq!(run("set_except", "except"), "customer\nzed\n");
 }
+
+#[test]
+fn more_aggregates_describe_a_group() {
+    assert_eq!(
+        amounts("{ 'customer', kinds = count_distinct('amount'), mid = median('amount'), p90 = percentile('amount', 0.9),
+            all = collect('id'), ids = string_agg('id', '+'), big = any(function(r) return r.amount and r.amount > 9 end),
+            every = all(function(r) return r.id > 1 end) }"),
+        "customer,all,big,every,ids,kinds,mid,p90\nann,\"[1,3,5]\",true,false,1+3+5,2,15,19\nbob,\"[2,4]\",false,true,2+4,1,5,5\n\
+         cat,[6],false,true,6,1,7,7\n"
+    );
+    assert_eq!(
+        amounts("{ sd = stddev('amount'), var = variance('amount'), one = stddev(function(r) return r.id == 1 and 1 or nil end) }"),
+        "one,sd,var\n,6.268971207462991,39.3\n"
+    );
+    let error = failure(&["-i", "csv", "{ percentile('amount', 90) }"], AMOUNTS);
+    assert!(error.contains("the fraction is from 0 to 1"), "{error}");
+    let error = failure(&["-i", "csv", "{ median('customer') }"], AMOUNTS);
+    assert!(error.contains(r#"percentile: "ann" is not a number"#), "{error}");
+}
+
+#[test]
+fn rollup_cube_and_grouping_sets_add_subtotals() {
+    let select = "select { 'customer', big = function(r) return (r.amount or 0) > 6 end, total = sum('amount') }";
+    assert_eq!(
+        amounts(&format!("{select}:rollup()")),
+        "customer,big,total\nann,true,30\nbob,false,10\nann,false,0\ncat,true,7\nann,,30\nbob,,10\ncat,,7\n,,47\n"
+    );
+    assert_eq!(
+        amounts(&format!("{select}:cube():where 'not customer'")),
+        "customer,big,total\n,true,37\n,false,10\n,,47\n"
+    );
+    assert_eq!(
+        amounts(&format!("{select}:grouping_sets {{ 'customer', {{}} }}")),
+        "customer,big,total\nann,,30\nbob,,10\ncat,,7\n,,47\n"
+    );
+    let error = failure(&["-i", "csv", &format!("{select}:grouping_sets {{ 'city' }}")], AMOUNTS);
+    assert!(error.contains(r#""city" is not a key column"#), "{error}");
+    let error = failure(&["-i", "csv", "select { 'id' }:rollup()"], AMOUNTS);
+    assert!(error.contains("rollup: follows a select with aggregates"), "{error}");
+}
+
+#[test]
+fn skip_tail_and_sample_limit_rows() {
+    assert_eq!(amounts("skip(4) { 'id' }"), "id\n5\n6\n");
+    assert_eq!(amounts("tail(2) { 'id' }"), "id\n5\n6\n");
+    assert_eq!(amounts("sort { desc 'id' }:skip(1):head(2) { 'id' }"), "id\n5\n4\n");
+    let sampled = amounts("sample(3, 7) { 'id' }");
+    assert_eq!(sampled.lines().count(), 4, "{sampled}");
+    assert_eq!(sampled, amounts("sample(3, 7) { 'id' }"));
+    let ids: Vec<u32> = sampled.lines().skip(1).map(|id| id.parse().unwrap()).collect();
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{sampled}");
+    assert_eq!(amounts("sample(1.0) { n = count() }"), "n\n6\n");
+    assert_eq!(amounts("sample(0.0) { n = count() }"), "n\n0\n");
+    assert_eq!(amounts("sample(9) { n = count() }"), "n\n6\n");
+    let error = failure(&["-i", "csv", "sample(1.5)"], AMOUNTS);
+    assert!(
+        error.contains("sample: expected a number of rows, or a fraction"),
+        "{error}"
+    );
+}
+
+#[test]
+fn nulls_first_puts_missing_values_before_the_rest() {
+    assert_eq!(amounts("sort { nulls_first 'amount' }:head(2) { 'id' }"), "id\n5\n2\n");
+    assert_eq!(
+        amounts("sort { nulls_first(desc 'amount') }:head(2) { 'id' }"),
+        "id\n5\n3\n"
+    );
+    assert_eq!(
+        amounts("select { 'id', place = row_number():window { order = { nulls_first 'amount' } } }:head(1)"),
+        "id,place\n1,5\n"
+    );
+}
+
+#[test]
+fn text_is_matched_with_regular_expressions() {
+    assert_eq!(
+        amounts("where 'matches(customer, \"^[ab]\") and id > 2' { 'id' }"),
+        "id\n3\n4\n5\n"
+    );
+    assert_eq!(amounts("where 'like(customer, \"_o%\")' { 'id' }"), "id\n2\n4\n");
+    assert_eq!(
+        amounts("head(1) { first = function(r) return capture('2024-03-01', '(\\\\d+)-(\\\\d+)') end,
+            both = function(r) local y, m = capture('2024-03-01', '(\\\\d+)-(\\\\d+)') return y .. '/' .. m end,
+            whole = function(r) return capture(r.customer, 'n+') end, none = function(r) return capture(r.customer, 'z') end,
+            swap = function(r) return replace('ann lee', '(\\\\w+) (\\\\w+)', '$2 $1') end,
+            parts = function(r) return #split('a, b,c', ',\\\\s*') end, missing = function(r) return matches(r.nothing, 'a') end }"),
+        "both,first,missing,none,parts,swap,whole\n2024/03,2024,false,,3,lee ann,nn\n"
+    );
+    let error = failure(&["-i", "csv", "where 'matches(customer, \"(\")'"], AMOUNTS);
+    assert!(error.contains(r#""(" is not a pattern"#), "{error}");
+}
+
+/// Sales by region and quarter, with tags as a JSON array.
+const QUARTERS: &str = r#"{"region":"north","quarter":"q1","amount":10,"tags":["a","b"]}
+{"region":"north","quarter":"q2","amount":20,"tags":[]}
+{"region":"south","quarter":"q1","amount":5,"tags":["c"]}
+{"region":"north","quarter":"q1","amount":1}
+"#;
+
+/// Runs a program over `QUARTERS` on standard input, writing CSV, and returns its output.
+fn quarters(program: &str) -> String {
+    let run = hawk(&["-o", "csv", program], QUARTERS);
+    assert!(run.success, "{}", run.stderr);
+    run.stdout
+}
+
+#[test]
+fn pivot_turns_values_of_a_column_into_columns() {
+    assert_eq!(
+        quarters("pivot { 'region', on = 'quarter', value = sum('amount') }"),
+        "region,q1,q2\nnorth,11,20\nsouth,5,\n"
+    );
+    assert_eq!(
+        quarters("pivot { 'region', on = 'quarter', value = count(), columns = { 'q2', 'q3' } }"),
+        "region,q2,q3\nnorth,1,0\nsouth,0,0\n"
+    );
+    assert_eq!(
+        quarters("pivot { on = 'region', value = max('amount') }"),
+        "north,south\n20,5\n"
+    );
+    let error = failure(&["pivot { 'region', on = 'quarter' }"], QUARTERS);
+    assert!(error.contains("pivot: needs on and value"), "{error}");
+}
+
+#[test]
+fn unpivot_turns_columns_into_rows() {
+    let wide = "region,q1,q2\nnorth,11,20\nsouth,5,\n";
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "unpivot { 'q1', 'q2', name = 'quarter', value = 'amount' }",
+        ],
+        wide,
+    );
+    assert_eq!(
+        run.stdout, "region,quarter,amount\nnorth,q1,11\nnorth,q2,20\nsouth,q1,5\nsouth,q2,\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["-i", "csv", "unpivot { 'q1', 'q2' }:where 'value'"], wide);
+    assert_eq!(
+        run.stdout, "region,name,value\nnorth,q1,11\nnorth,q2,20\nsouth,q1,5\n",
+        "{}",
+        run.stderr
+    );
+    let error = failure(&["-i", "csv", "unpivot { 'q9' }"], wide);
+    assert!(error.contains(r#"unpivot: a row has no column "q9""#), "{error}");
+}
+
+#[test]
+fn unnest_gives_a_row_for_each_item_of_an_array() {
+    assert_eq!(
+        quarters("unnest 'tags' { 'region', 'tags' }"),
+        "region,tags\nnorth,a\nnorth,b\nsouth,c\n"
+    );
+    assert_eq!(
+        quarters("unnest('tags', { keep_empty = true }) { 'region', 'tags' }"),
+        "region,tags\nnorth,a\nnorth,b\nnorth,\nsouth,c\nnorth,\n"
+    );
+    assert_eq!(quarters("unnest 'region':head(1) { 'region' }"), "region\nnorth\n");
+}

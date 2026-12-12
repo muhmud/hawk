@@ -8,7 +8,8 @@ ps aux | hawk '{ 1, 2, 11 }'                            # text: fields by positi
 hawk -F: 'where "r[3] >= 1000" { 1, 6 }' /etc/passwd    # text with a separator
 hawk '{ "customer", "qty" }' orders.csv                 # select columns
 hawk 'where "qty > 1" { "customer" }' orders.csv        # filter, then select
-hawk -H '{ 2 }' data.csv                                # no header row: by position
+hawk --no-header '{ 2 }' data.csv                       # no header row: by position
+ps aux | hawk -H '{ "PID", "COMMAND" }'                 # text with a header row
 hawk 'where "customer.country == [[UK]]"' orders.json   # nested JSON
 hawk -o csv '{ "id", "customer.name" }' orders.json     # JSON in, CSV out
 hawk -f report.lua                                      # a full program
@@ -532,15 +533,15 @@ where "r[0]:find('error')"
   have names.
 - A row that is not changed is written back as it was read, with its own spacing. Any
   other row is written with one space between fields, and nothing is quoted.
-- There is no header row unless `--header` or `header = true` says so. The first line
+- There is no header row unless `-H` (`--header`) or `header = true` says so. The first line
   then names the columns, as for CSV, and the last column takes the rest of a line
-  that has more fields, so `ps aux | hawk --header '{ "PID", "COMMAND" }'` gives each
+  that has more fields, so `ps aux | hawk -H '{ "PID", "COMMAND" }'` gives each
   command with its arguments.
 - Text output has a line of column names only when its source was said to have a
   header row. Naming a column, as in `{ user = 1 }`, does not add one.
 - Numbers are recognised as for CSV.
 
-**CSV.** The first row is a header unless `-H` or `header = false` says otherwise. An
+**CSV.** The first row is a header unless `--no-header` or `header = false` says otherwise. An
 empty field reads as `nil`. Numbers are recognised when a program reads a
 field, and when a field is written as JSON, so `7.0` becomes `7`. Digits padded with zeros, such as `007` or `-01`, are text
 everywhere, as they are an identifier more often than a quantity; `cast` makes a

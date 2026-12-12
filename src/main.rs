@@ -46,11 +46,11 @@ struct Args {
     file: Option<PathBuf>,
 
     /// The input has no header row (default for text)
-    #[arg(short = 'H', long = "no-header")]
+    #[arg(long = "no-header")]
     no_header: bool,
 
     /// The input has a header row (default for csv)
-    #[arg(long = "header", conflicts_with = "no_header")]
+    #[arg(short = 'H', long = "header", conflicts_with = "no_header")]
     header: bool,
 
     /// The string that divides the fields of text input (default: runs of spaces

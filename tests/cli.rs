@@ -68,7 +68,7 @@ fn orders(program: &str) -> String {
 }
 
 fn headerless(program: &str) -> String {
-    let run = hawk(&["-i", "csv", "-H", program], HEADERLESS);
+    let run = hawk(&["-i", "csv", "--no-header", program], HEADERLESS);
     assert!(run.success, "{}", run.stderr);
     run.stdout
 }
@@ -204,7 +204,7 @@ fn headerless_columns_can_be_named_in_select() {
 
 #[test]
 fn headerless_short_rows_give_empty_fields() {
-    let run = hawk(&["-i", "csv", "-H", "{ 1, 3 }"], "a,b,c\nd\n");
+    let run = hawk(&["-i", "csv", "--no-header", "{ 1, 3 }"], "a,b,c\nd\n");
     assert_eq!(run.stdout, "a,c\nd,\n");
 }
 
@@ -224,7 +224,7 @@ fn position_past_the_header_fails() {
 
 #[test]
 fn names_fail_without_a_header() {
-    assert!(failure(&["-i", "csv", "-H", r#"{ "customer" }"#], HEADERLESS).contains("the input has no header"));
+    assert!(failure(&["-i", "csv", "--no-header", r#"{ "customer" }"#], HEADERLESS).contains("the input has no header"));
 }
 
 #[test]
@@ -415,7 +415,7 @@ fn csv_to_json() {
         )
     );
     assert_eq!(
-        hawk(&["-i", "csv", "-H", "-o", "json", "{ 2 }"], HEADERLESS).stdout,
+        hawk(&["-i", "csv", "--no-header", "-o", "json", "{ 2 }"], HEADERLESS).stdout,
         "[\"ann\"]\n[\"bob\"]\n"
     );
 }
@@ -465,7 +465,7 @@ fn rows_option_finds_nested_rows() {
 
 #[test]
 fn input_format_can_be_forced() {
-    let run = hawk(&["-i", "csv", "-H", "{ 1 }"], "[x\n");
+    let run = hawk(&["-i", "csv", "--no-header", "{ 1 }"], "[x\n");
     assert_eq!(run.stdout, "[x\n");
     let run = hawk(&["-i", "json", "{ 'a' }"], "");
     assert!(run.success, "{}", run.stderr);
@@ -638,7 +638,10 @@ fn expect_checks_json_rows() {
 
 #[test]
 fn expect_names_rows_that_have_no_names() {
-    let run = hawk(&["-i", "csv", "-H", "-o", "json", "expect { 'x', 'y' }"], "1,2\n3\n");
+    let run = hawk(
+        &["-i", "csv", "--no-header", "-o", "json", "expect { 'x', 'y' }"],
+        "1,2\n3\n",
+    );
     assert_eq!(run.stdout, "{\"x\":1,\"y\":2}\n");
     assert!(run.stderr.contains("row 2: 1 fields, expected 2"), "{}", run.stderr);
 }
@@ -778,7 +781,7 @@ fn text_lines_may_end_with_a_carriage_return_or_nothing() {
 
 #[test]
 fn header_flags_cannot_be_combined() {
-    assert!(failure(&["--header", "-H", "{ 1 }"], "").contains("cannot be used with"));
+    assert!(failure(&["-H", "--no-header", "{ 1 }"], "").contains("cannot be used with"));
 }
 
 #[test]
@@ -2611,7 +2614,7 @@ fn a_table_is_drawn_in_the_style_asked_for() {
 #[test]
 fn the_last_column_of_text_with_a_header_takes_the_rest_of_the_line() {
     let run = hawk(
-        &["--header", "-o", "json", "{ 'PID', 'COMMAND' }"],
+        &["-H", "-o", "json", "{ 'PID', 'COMMAND' }"],
         "PID COMMAND\n1 /bin/sh -c sleep 5  \n2 init\n3\n",
     );
     assert_eq!(

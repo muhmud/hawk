@@ -281,7 +281,10 @@ fn fused(partial: &Partial, batch: &dyn Batch, layout: &Layout) -> Option<Tally>
 /// The column at `position` as an aggregate of `kind` takes it.
 fn column(view: &dyn Batch, position: usize, kind: Kind) -> Option<Input<'_>> {
     let rows = view.rows();
-    let nulls = || Bits::of(rows, |row| view.is_null(position, row));
+    let nulls = || {
+        view.nulls(position)
+            .unwrap_or_else(|| Bits::of(rows, |row| view.is_null(position, row)))
+    };
     // The values of a column with nulls, each put in its row.
     let spread = |values: &[i64], nulls: &Bits| -> Vec<i64> {
         let mut next = values.iter();

@@ -510,7 +510,9 @@ fn small(mantissa: i128) -> Option<i64> {
 /// row, with `T::default()` in a null row, and gives which rows are null.
 fn spread<T: Copy + Default>(values: &[T], batch: &dyn Batch, position: usize) -> (Vec<T>, Bits) {
     let rows = batch.rows();
-    let nulls = Bits::of(rows, |row| batch.is_null(position, row));
+    let nulls = batch
+        .nulls(position)
+        .unwrap_or_else(|| Bits::of(rows, |row| batch.is_null(position, row)));
     let mut next = values.iter();
     let spread = (0..rows)
         .map(|row| match nulls.get(row) {

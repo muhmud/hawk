@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use anyhow::{bail, Context, Result};
 
+use crate::bits::Bits;
 use crate::format::Cursor;
 use crate::native;
 use crate::partial::{Partial, Tally};
@@ -141,6 +142,12 @@ pub trait Batch {
     /// Whether one row is null in the column at `position`.
     fn is_null(&self, position: usize, row: usize) -> bool {
         self.value(position, row) == Value::Null
+    }
+
+    /// The rows that are null in the column at `position`, if the batch has them at
+    /// hand. `None` leaves the caller to ask `is_null()` of each row.
+    fn nulls(&self, _position: usize) -> Option<Bits> {
+        None
     }
 
     /// Pushes one row into `stage`, as the reader would have.

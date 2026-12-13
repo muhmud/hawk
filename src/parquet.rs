@@ -37,6 +37,7 @@ use parquet::file::writer::SerializedFileWriter;
 use parquet::record::Field;
 use parquet::schema::types::{ColumnDescriptor, Type};
 
+use crate::bits::Bits;
 use crate::decimal::Decimal;
 use crate::format::{Cursor, Source};
 use crate::io::Input;
@@ -286,6 +287,12 @@ impl Column {
         })
     }
 
+    /// The rows that are null, if the column has any.
+    fn nulls(&self) -> Option<Bits> {
+        let places = self.places.as_ref()?;
+        Some(Bits::of(places.len(), |row| places[row] == NONE))
+    }
+
     fn is_null(&self, row: usize) -> bool {
         match &self.places {
             Some(places) => places.get(row).is_none_or(|place| *place == NONE),
@@ -399,8 +406,11 @@ fn leaf(group: &dyn RowGroupReader, leaf: usize, rows: Option<&[u32]>) -> parque
     let metadata = group.metadata();
     let column = metadata.column(leaf).column_descr_ptr();
     let (total, nullable, held) = (metadata.num_rows() as usize, column.max_def_level(), Held::of(&column));
+    let unsigned = column.converted_type() == ConvertedType::UINT_32;
     let paged = match (column.physical_type(), held) {
         (Physical::BYTE_ARRAY, Held::Text) => Some(paged::Kind::Text),
+        (Physical::INT64, held) => Some(paged::Kind::Whole(8, held, false)),
+        (Physical::INT32, held) => Some(paged::Kind::Whole(4, held, unsigned)),
         (Physical::FIXED_LEN_BYTE_ARRAY, Held::Decimal(scale)) if (1..=16).contains(&column.type_length()) => {
             Some(paged::Kind::Decimal(column.type_length() as usize, scale))
         }
@@ -411,7 +421,6 @@ fn leaf(group: &dyn RowGroupReader, leaf: usize, rows: Option<&[u32]>) -> parque
             return Ok(column);
         }
     }
-    let unsigned = column.converted_type() == ConvertedType::UINT_32;
     macro_rules! read {
         ($reader:expr, $make:expr) => {{
             let (values, places) = values(&mut $reader, rows, total, nullable)?;
@@ -442,8 +451,9 @@ fn leaf(group: &dyn RowGroupReader, leaf: usize, rows: Option<&[u32]>) -> parque
 }
 
 /// Reading a column page by page, for the columns that the column reader makes slowly:
-/// text coded by a dictionary, which it gives as a value for every row, and decimals of
-/// up to 16 bytes, which it gives as an allocation for every row.
+/// text coded by a dictionary, which it gives as a value for every row, decimals of up
+/// to 16 bytes, which it gives as an allocation for every row, and whole numbers in
+/// plain or dictionary pages.
 ///
 /// Glossary:
 ///   levels   whether each row of a column that may be null has a value: its definition
@@ -451,32 +461,46 @@ fn leaf(group: &dyn RowGroupReader, leaf: usize, rows: Option<&[u32]>) -> parque
 ///   hybrid   Parquet's run-length and bit-packed encoding of levels and codes
 ///
 /// NOTE: a page in any other form, such as a column of text whose dictionary grew too
-/// large and that goes on in plain pages, gives `None`, and the column is read by the
-/// column reader.
+/// large and that goes on in plain pages, or whole numbers in `DELTA_BINARY_PACKED`,
+/// gives `None`, and the column is read by the column reader.
 mod paged {
     use parquet::basic::Encoding;
     use parquet::column::page::Page;
     use parquet::file::reader::RowGroupReader;
 
-    use super::{mantissa, Column, Values, NONE};
+    use super::{mantissa, Column, Held, Values, NONE};
+    use crate::bits::Bits;
 
     #[derive(Clone, Copy)]
     pub enum Kind {
         Text,
         /// Decimals of this many bytes and this scale.
         Decimal(usize, i64),
+        /// Whole numbers of 4 or 8 bytes, held as `Held` says, and whether 4 bytes are
+        /// unsigned.
+        Whole(usize, Held, bool),
     }
 
     /// The values a column's pages have given.
     enum Read {
         Codes(Vec<u32>),
         Mantissas(Vec<i128>),
+        Wholes(Vec<i64>),
     }
 
     /// What the dictionary page of a column holds.
     enum Dictionary {
         Words(Vec<String>),
         Mantissas(Vec<i128>),
+        Wholes(Vec<i64>),
+    }
+
+    /// The whole numbers of `bytes` bytes each, little-endian, that `data` holds.
+    fn wholes(data: &[u8], bytes: usize) -> impl Iterator<Item = i64> + '_ {
+        data.chunks_exact(bytes).map(move |chunk| match bytes {
+            4 => i64::from(i32::from_le_bytes(chunk.try_into().unwrap_or_default())),
+            _ => i64::from_le_bytes(chunk.try_into().unwrap_or_default()),
+        })
     }
 
     /// The column `leaf` of `group`, of `total` rows, whose values are of `kind`, if
@@ -487,10 +511,21 @@ mod paged {
         let mut read = match kind {
             Kind::Text => Read::Codes(Vec::with_capacity(total)),
             Kind::Decimal(..) => Read::Mantissas(Vec::with_capacity(total)),
+            Kind::Whole(..) => Read::Wholes(Vec::with_capacity(total)),
         };
-        let mut levels: Vec<u32> = Vec::new();
-        for page in pages {
-            let (data, count, encoding) = match page.ok()? {
+        let mut levels = Bits::zeros(0);
+        // The values of a page are those of its rows that are not null.
+        let mut present;
+        let mut clock = std::time::Instant::now();
+        let mut lap = |at: usize| {
+            T[at].fetch_add(clock.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            clock = std::time::Instant::now();
+        };
+        let mut pages = pages.into_iter();
+        loop {
+            let Some(page) = pages.next() else { break };
+            lap(0);
+            let (data, _, encoding) = match page.ok()? {
                 Page::DictionaryPage {
                     buf,
                     num_values,
@@ -511,13 +546,14 @@ mod paged {
                     ..
                 } => {
                     let count = num_values as usize;
+                    present = count;
                     let mut start = 0;
                     if nullable == 1 {
                         if def_level_encoding != Encoding::RLE {
                             return None;
                         }
                         let length = u32::from_le_bytes(buf.get(..4)?.try_into().ok()?) as usize;
-                        levels.extend(hybrid(buf.get(4..4 + length)?, 1, count)?);
+                        present = flags(buf.get(4..4 + length)?, count, &mut levels)?;
                         start = 4 + length;
                     }
                     (buf.slice(start..), count, encoding)
@@ -535,20 +571,14 @@ mod paged {
                     }
                     let count = num_values as usize;
                     let length = def_levels_byte_len as usize;
+                    present = count;
                     if nullable == 1 {
-                        levels.extend(hybrid(buf.get(..length)?, 1, count)?);
+                        present = flags(buf.get(..length)?, count, &mut levels)?;
                     }
                     (buf.slice(length..), count, encoding)
                 }
             };
-            // The values of a page are those of its rows that are not null.
-            let present = match nullable {
-                1 => levels[levels.len() - count..]
-                    .iter()
-                    .filter(|level| **level == 1)
-                    .count(),
-                _ => count,
-            };
+            lap(1);
             match (encoding, &mut read, &dictionary) {
                 (Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY, read, Some(dictionary)) => {
                     let width = *data.first()?;
@@ -565,6 +595,12 @@ mod paged {
                                 found.push(*mantissas.get(code as usize)?);
                             }
                         }
+                        (Read::Wholes(found), Dictionary::Wholes(wholes)) => {
+                            if codes.iter().any(|code| *code as usize >= wholes.len()) {
+                                return None;
+                            }
+                            found.extend(codes.iter().map(|code| wholes[*code as usize]));
+                        }
                         _ => return None,
                     }
                 }
@@ -575,29 +611,35 @@ mod paged {
                     let bytes = data.get(..present * length)?;
                     found.extend(bytes.chunks_exact(length).map(mantissa));
                 }
+                (Encoding::PLAIN, Read::Wholes(found), _) => {
+                    let Kind::Whole(bytes, ..) = kind else {
+                        return None;
+                    };
+                    found.extend(wholes(data.get(..present * bytes)?, bytes));
+                }
                 _ => return None,
             }
+            lap(2);
         }
         if nullable == 1 && levels.len() != total {
             return None;
         }
-        let places = match nullable == 1 && levels.contains(&0) {
-            false => None,
-            true => {
-                let mut next = 0;
-                let places = levels.iter().map(|level| match level {
-                    1 => {
+        let present = match nullable {
+            1 => levels.count(),
+            _ => total,
+        };
+        let places = (present < total).then(|| {
+            let mut next = 0;
+            (0..total)
+                .map(|row| match levels.get(row) {
+                    true => {
                         next += 1;
                         next - 1
                     }
-                    _ => NONE,
-                });
-                Some(places.collect::<Vec<u32>>())
-            }
-        };
-        let present = places
-            .as_ref()
-            .map_or(total, |places| places.iter().filter(|place| **place != NONE).count());
+                    false => NONE,
+                })
+                .collect::<Vec<u32>>()
+        });
         let values = match (read, dictionary, kind) {
             (Read::Codes(codes), Some(Dictionary::Words(words)), _) if codes.len() == present => {
                 Values::Coded(codes, words)
@@ -605,14 +647,23 @@ mod paged {
             (Read::Mantissas(mantissas), _, Kind::Decimal(_, scale)) if mantissas.len() == present => {
                 Values::Decimal(mantissas, scale)
             }
+            (Read::Wholes(wholes), _, Kind::Whole(8, held, _)) if wholes.len() == present => {
+                Values::Int64(wholes, held)
+            }
+            // Each came from 4 bytes, so each fits.
+            (Read::Wholes(wholes), _, Kind::Whole(_, held, unsigned)) if wholes.len() == present => {
+                Values::Int32(wholes.into_iter().map(|whole| whole as i32).collect(), held, unsigned)
+            }
             _ => return None,
         };
+        lap(3);
         Some(Column {
             values,
             places,
             coded: Default::default(),
         })
     }
+    pub static T: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
     /// The values of a dictionary page of `count` values in the plain encoding.
     fn plain_dictionary(mut data: &[u8], count: usize, kind: Kind) -> Option<Dictionary> {
@@ -629,7 +680,66 @@ mod paged {
             Kind::Decimal(length, _) => {
                 Dictionary::Mantissas(data.get(..count * length)?.chunks_exact(length).map(mantissa).collect())
             }
+            Kind::Whole(bytes, ..) => Dictionary::Wholes(wholes(data.get(..count * bytes)?, bytes).collect()),
         })
+    }
+
+    /// Adds to `levels` the `count` levels of 1 bit that `data` holds in the hybrid
+    /// encoding, and gives how many are 1. The bytes of a packed group of them are the
+    /// words of `Bits`.
+    pub fn flags(mut data: &[u8], count: usize, levels: &mut Bits) -> Option<usize> {
+        let mut done = 0;
+        let mut ones = 0;
+        while done < count {
+            let header = header(&mut data)?;
+            let left = count - done;
+            if header & 1 == 0 {
+                let (value, rest) = data.split_first()?;
+                data = rest;
+                let run = ((header >> 1) as usize).min(left);
+                levels.push_run(*value == 1, run);
+                ones += if *value == 1 { run } else { 0 };
+                done += run;
+            } else {
+                let groups = (header >> 1) as usize;
+                let packed = data.get(..groups)?;
+                data = &data[groups..];
+                let mut take = (groups * 8).min(left);
+                done += take;
+                for bytes in packed.chunks(8) {
+                    let mut word = [0u8; 8];
+                    word[..bytes.len()].copy_from_slice(bytes);
+                    let some = take.min(64);
+                    let word = u64::from_le_bytes(word);
+                    levels.push(word, some);
+                    ones += (word & if some == 64 { u64::MAX } else { (1 << some) - 1 }).count_ones() as usize;
+                    take -= some;
+                    if take == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        Some(ones)
+    }
+
+    /// The header of a run of the hybrid encoding, a varint, taken from the front of
+    /// `data`.
+    fn header(data: &mut &[u8]) -> Option<u64> {
+        let mut header = 0u64;
+        let mut shift = 0;
+        loop {
+            let (byte, rest) = data.split_first()?;
+            *data = rest;
+            header |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(header);
+            }
+            shift += 7;
+            if shift > 63 {
+                return None;
+            }
+        }
     }
 
     /// `count` values of `width` bits that `data` holds in the hybrid encoding: runs of one
@@ -641,20 +751,7 @@ mod paged {
         let width = usize::from(width);
         let mut found = Vec::with_capacity(count);
         while found.len() < count {
-            let mut header = 0u64;
-            let mut shift = 0;
-            loop {
-                let (byte, rest) = data.split_first()?;
-                data = rest;
-                header |= u64::from(byte & 0x7f) << shift;
-                if byte & 0x80 == 0 {
-                    break;
-                }
-                shift += 7;
-                if shift > 63 {
-                    return None;
-                }
-            }
+            let header = header(&mut data)?;
             let left = count - found.len();
             if header & 1 == 0 {
                 let run = (header >> 1) as usize;
@@ -672,14 +769,38 @@ mod paged {
                 } else {
                     (1u64 << width) - 1
                 };
-                for place in 0..(groups * 8).min(left) {
-                    let bit = place * width;
-                    let mut window = [0u8; 8];
-                    let start = bit / 8;
-                    let end = (start + 8).min(packed.len());
-                    window[..end - start].copy_from_slice(&packed[start..end]);
-                    found.push(((u64::from_le_bytes(window) >> (bit % 8)) & mask) as u32);
+                let take = (groups * 8).min(left);
+                if width == 0 {
+                    found.extend(std::iter::repeat_n(0, take));
+                    continue;
                 }
+                // A group of 8 values of at most 8 bits is one word of `width` bytes.
+                if width <= 8 {
+                    for group in packed.chunks_exact(width).take(take.div_ceil(8)) {
+                        let mut word = [0u8; 8];
+                        word[..width].copy_from_slice(group);
+                        let word = u64::from_le_bytes(word);
+                        let some = (count - found.len()).min(8);
+                        found.extend((0..some).map(|place| ((word >> (place * width)) & mask) as u32));
+                    }
+                    continue;
+                }
+                // A value is read from the 8 bytes at its first byte, which hold all
+                // of its bits as it has at most 32, copied only near the end.
+                let window = |start: usize| -> u64 {
+                    match packed.get(start..start + 8) {
+                        Some(bytes) => u64::from_le_bytes(bytes.try_into().unwrap_or_default()),
+                        None => {
+                            let mut window = [0u8; 8];
+                            window[..packed.len() - start].copy_from_slice(&packed[start..]);
+                            u64::from_le_bytes(window)
+                        }
+                    }
+                };
+                found.extend((0..(groups * 8).min(left)).map(|place| {
+                    let bit = place * width;
+                    ((window(bit / 8) >> (bit % 8)) & mask) as u32
+                }));
             }
         }
         Some(found)
@@ -831,6 +952,10 @@ impl Batch for Whole<'_> {
         }
     }
 
+    fn nulls(&self, position: usize) -> Option<Bits> {
+        self.columns.get(position)?.get()?.nulls()
+    }
+
     fn push(&self, row: usize, stage: &mut dyn Stage) -> Result<()> {
         self.cursor.skip(row as i64 - self.current.replace(row as i64));
         stage.push(&self.record(row))
@@ -912,6 +1037,10 @@ impl Batch for Picked<'_> {
             Some(column) => column.is_null(row),
             None => self.chosen.is_null(position, row),
         }
+    }
+
+    fn nulls(&self, position: usize) -> Option<Bits> {
+        self.own(position)?.nulls()
     }
 
     fn codes(&self, position: usize) -> Option<Coded<'_>> {
@@ -1794,5 +1923,54 @@ mod tests {
         // A width of 0 is all zeros, and data that ends too soon is refused.
         assert_eq!(hybrid(&[8], 0, 4), Some(vec![0; 4]));
         assert_eq!(hybrid(&[3, 1], 3, 8), None);
+    }
+
+    /// Values packed and in runs, at every width either side of a byte, come back as
+    /// they went in, and levels of 1 bit come back as `Bits` too.
+    #[test]
+    fn reads_every_width() {
+        // A run of `run` copies of `value`, then the values of `packed` in groups.
+        fn encoded(value: u32, run: usize, packed: &[u32], width: usize) -> Vec<u8> {
+            let mut data = vec![(run << 1) as u8];
+            data.extend(&value.to_le_bytes()[..width.div_ceil(8)]);
+            let groups = packed.len().div_ceil(8);
+            data.push(((groups << 1) | 1) as u8);
+            let mut bytes = vec![0u8; groups * width];
+            for (place, value) in packed.iter().enumerate() {
+                for bit in 0..width {
+                    if value >> bit & 1 == 1 {
+                        let at = place * width + bit;
+                        bytes[at / 8] |= 1 << (at % 8);
+                    }
+                }
+            }
+            data.extend(bytes);
+            data
+        }
+        for width in 1..=20usize {
+            let mask = (1u64 << width) - 1;
+            let packed: Vec<u32> = (0..61u64).map(|n| ((n * 2_654_435_761) & mask) as u32).collect();
+            let data = encoded(mask as u32, 5, &packed, width);
+            let expected: Vec<u32> = std::iter::repeat_n(mask as u32, 5)
+                .chain(packed.iter().copied())
+                .collect();
+            assert_eq!(hybrid(&data, width as u8, 66), Some(expected.clone()), "width {width}");
+            assert_eq!(
+                hybrid(&data, width as u8, 60),
+                Some(expected[..60].to_vec()),
+                "width {width}"
+            );
+            if width == 1 {
+                for count in [3, 5, 6, 66] {
+                    let mut levels = crate::bits::Bits::zeros(2);
+                    let ones = super::paged::flags(&data, count, &mut levels);
+                    let flags = &expected[..count];
+                    let mut wanted = crate::bits::Bits::zeros(2);
+                    wanted.extend(&crate::bits::Bits::of(count, |row| flags[row] == 1));
+                    assert_eq!(levels, wanted, "{count}");
+                    assert_eq!(ones, Some(flags.iter().filter(|flag| **flag == 1).count()));
+                }
+            }
+        }
     }
 }

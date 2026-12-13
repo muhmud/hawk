@@ -180,6 +180,39 @@ impl Bits {
         bits
     }
 
+    /// Adds `count` rows after these, of which the first is the lowest bit of `word`.
+    /// `count` is at most 64.
+    pub fn push(&mut self, word: u64, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let word = word & tail(count);
+        match self.len % 64 {
+            0 => self.words.push(word),
+            shift => {
+                *self
+                    .words
+                    .last_mut()
+                    .expect("a length that is not a multiple of 64 has a word") |= word << shift;
+                if shift + count > 64 {
+                    self.words.push(word >> (64 - shift));
+                }
+            }
+        }
+        self.len += count;
+    }
+
+    /// Adds `count` rows after these, each set as `bit` says.
+    pub fn push_run(&mut self, bit: bool, count: usize) {
+        let word = if bit { u64::MAX } else { 0 };
+        let mut left = count;
+        while left > 0 {
+            let some = left.min(64);
+            self.push(word, some);
+            left -= some;
+        }
+    }
+
     /// Adds the rows of `more` after these.
     pub fn extend(&mut self, more: &Bits) {
         let shift = self.len % 64;
@@ -258,6 +291,22 @@ mod tests {
                 joined.extend(&of(&a[split..]));
                 assert_eq!(joined, x, "{len} split at {split}");
             }
+            // Pieces of every size up to a word, at every offset in a word.
+            let mut pushed = Bits::zeros(0);
+            let mut at = 0;
+            for size in (1..=64).cycle() {
+                if at == len {
+                    break;
+                }
+                let end = (at + size).min(len);
+                pushed.push(x.part(at..end).words()[0], end - at);
+                at = end;
+            }
+            assert_eq!(pushed, x, "{len} pushed");
+            let mut runs = Bits::zeros(0);
+            runs.push_run(true, len / 3);
+            runs.push_run(false, len - len / 3);
+            assert_eq!(runs, Bits::of(len, |row| row < len / 3));
             let flags: Vec<u8> = a.iter().take(8).map(|a| u8::from(*a)).collect();
             let expected = flags
                 .iter()

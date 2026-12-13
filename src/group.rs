@@ -16,6 +16,7 @@ use anyhow::{anyhow, bail, Result};
 
 use crate::decimal::Decimal;
 use crate::native;
+use crate::partial::{Of, Partial, Tallied, Tally};
 use crate::record::{Layout, Record, Row};
 use crate::scalar::{self, Op, Scalar};
 use crate::simd;
@@ -174,11 +175,8 @@ impl Group {
         let place = self.place(0, key);
         let parts = key.iter().map(Part::of).collect();
         let hasher = &self.hasher;
-        self.parts.insert_unique(hash, (parts, place), |(parts, _)| {
-            let mut hasher = hasher.build_hasher();
-            parts.iter().for_each(|part| part.hash(&mut hasher));
-            hasher.finish()
-        });
+        self.parts
+            .insert_unique(hash, (parts, place), |(parts, _)| Part::hashed(parts, hasher));
         place
     }
 
@@ -282,6 +280,85 @@ impl Stage for Group {
 
     fn batch(&mut self, batch: &dyn Batch) -> Result<bool> {
         self.take_batch(batch)
+    }
+
+    /// Asks for the tally of a batch when every key is a column as it is, and every
+    /// aggregate is a count, sum, min or max of a column as it is, of a native
+    /// expression, or of none.
+    fn partial(&self) -> Option<Partial> {
+        if self.masks.len() != 1 {
+            return None;
+        }
+        let names: Option<Vec<String>> = self.layout.columns()?.iter().cloned().collect();
+        let (mut keys, mut aggregates) = (Vec::new(), Vec::new());
+        for column in &self.readers {
+            match column {
+                Column::Key(reader) => keys.push(reader.position()?),
+                Column::Aggregate(kind, reader) => {
+                    if !matches!(kind, Kind::Count | Kind::Sum | Kind::Min | Kind::Max) {
+                        return None;
+                    }
+                    let of = match reader {
+                        None => Of::Rows,
+                        Some(reader) => match (reader.position(), reader.native()) {
+                            (Some(position), _) => Of::Column(position),
+                            (None, Some(native)) => Of::Native(native.clone()),
+                            (None, None) => return None,
+                        },
+                    };
+                    aggregates.push((*kind, of));
+                }
+            }
+        }
+        Some(Partial {
+            tests: Vec::new(),
+            names: names?,
+            keys,
+            aggregates,
+        })
+    }
+
+    /// Takes in a tally as `take_batch()` would have taken its batch, unless a sum of
+    /// whole numbers meets a group whose sum is no longer one, which `take_batch()`
+    /// works out row by row.
+    fn merge(&mut self, tally: &Tally) -> Result<bool> {
+        // Every run of whole numbers must fit the sum of its group, or of a new group.
+        for (parts, tallied) in &tally.groups {
+            let values: Vec<Value<'_>> = parts.iter().map(Part::value).collect();
+            let members = self
+                .places
+                .get(&format!("0:{}", key(&values)))
+                .map(|place| &self.groups[*place]);
+            for (aggregate, tallied) in tallied.iter().enumerate() {
+                let Tallied::Whole(run) = tallied else {
+                    continue;
+                };
+                let fits = match members {
+                    Some(members) => members.accumulators[aggregate].fits(run),
+                    None => Accumulator::new(Kind::Sum).fits(run),
+                };
+                if !fits {
+                    return Ok(false);
+                }
+            }
+        }
+        for (parts, tallied) in &tally.groups {
+            let key: Vec<Value<'_>> = parts.iter().map(Part::value).collect();
+            let place = self.find(&key);
+            for (accumulator, tallied) in self.groups[place].accumulators.iter_mut().zip(tallied) {
+                match tallied {
+                    Tallied::Count(count) => accumulator.take(*count as usize, None)?,
+                    Tallied::Whole(run) => drop(accumulator.add(run)),
+                    Tallied::Decimal(total, scale) => {
+                        let total = Decimal::fit(*total, i64::from(*scale));
+                        accumulator.step(Some(Value::Scalar(Scalar::Decimal(total))))?
+                    }
+                    Tallied::Bound(bound, scale) => accumulator.step(Some(Tallied::bound(*bound, *scale)))?,
+                    Tallied::Nothing => {}
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn finish(&mut self) -> Result<()> {
@@ -450,12 +527,22 @@ impl Group {
                 self.groups[places[0]].accumulators[aggregate],
                 Accumulator::Min(_) | Accumulator::Max(_)
             );
-            // A sum that is no longer a whole number takes its values one by one, in
-            // the order of the rows.
-            let wholes = self
-                .groups
-                .iter()
-                .all(|members| matches!(members.accumulators[aggregate], Accumulator::Sum(Number::Int(_))));
+            // A sum of whole numbers takes the run of each group at once, unless one
+            // could pass 64 bits on the way, and then takes its values row by row.
+            let runs = match &slice {
+                Some(Slice::Int64(values)) if sums && held == rows => {
+                    let mut runs: Vec<Option<Run>> = vec![None; self.groups.len()];
+                    for (place, value) in places.iter().zip(values.iter()) {
+                        runs[*place].get_or_insert_default().push(*value);
+                    }
+                    let fit =
+                        self.groups.iter().zip(&runs).all(|(members, run)| {
+                            run.as_ref().is_none_or(|run| members.accumulators[aggregate].fits(run))
+                        });
+                    fit.then_some(runs)
+                }
+                _ => None,
+            };
             if let (Some(unsure), Some(Some(evaluated))) = (unsure[aggregate], vectors.get(aggregate)) {
                 let mut found = std::mem::take(&mut worked[aggregate]);
                 for (row, place) in places.iter().enumerate() {
@@ -483,14 +570,11 @@ impl Group {
                         members.accumulators[aggregate].take(count as usize, None)?;
                     }
                 }
-                Some(Slice::Int64(values)) if wholes && held == rows => {
-                    let mut tally = vec![(0i128, false); self.groups.len()];
-                    for (place, value) in places.iter().zip(values.iter()) {
-                        tally[*place] = (tally[*place].0 + i128::from(*value), true);
-                    }
-                    for (members, (total, any)) in self.groups.iter_mut().zip(tally) {
-                        if any {
-                            members.accumulators[aggregate].add(total)?;
+                Some(Slice::Int64(_)) if runs.is_some() => {
+                    let runs = runs.expect("checked by the guard");
+                    for (members, run) in self.groups.iter_mut().zip(runs) {
+                        if let Some(run) = run {
+                            members.accumulators[aggregate].add(&run);
                         }
                     }
                 }
@@ -736,8 +820,8 @@ pub fn key(values: &[Value<'_>]) -> String {
 
 /// A value of a key exactly as it is, for the kinds of value `Group::batch()`
 /// remembers. Two values with equal parts have the same `key()`.
-#[derive(Debug, PartialEq)]
-enum Part {
+#[derive(Clone, Debug, PartialEq)]
+pub enum Part {
     Null,
     Bool(bool),
     Int(i64),
@@ -749,7 +833,7 @@ enum Part {
 
 impl Part {
     /// The part of `value`, which `feed()` has taken.
-    fn of(value: &Value<'_>) -> Part {
+    pub fn of(value: &Value<'_>) -> Part {
         match value {
             Value::Null => Part::Null,
             Value::Bool(value) => Part::Bool(*value),
@@ -763,7 +847,7 @@ impl Part {
     }
 
     /// Hashes `value` as `hash()` hashes its part, and gives whether it has one.
-    fn feed(value: &Value<'_>, hasher: &mut impl Hasher) -> bool {
+    pub fn feed(value: &Value<'_>, hasher: &mut impl Hasher) -> bool {
         match value {
             Value::Null => hasher.write_u8(0),
             Value::Bool(value) => hasher.write_u16(0x100 | u16::from(*value)),
@@ -790,8 +874,9 @@ impl Part {
         true
     }
 
-    fn hash(&self, hasher: &mut impl Hasher) {
-        let value = match self {
+    /// The value the part was taken from.
+    pub fn value(&self) -> Value<'_> {
+        match self {
             Part::Null => Value::Null,
             Part::Bool(value) => Value::Bool(*value),
             Part::Int(value) => Value::Int(*value),
@@ -799,11 +884,19 @@ impl Part {
             Part::Str(text) => Value::Str(Cow::Borrowed(text)),
             Part::Text(text) => Value::Text(Cow::Borrowed(text)),
             Part::Decimal(mantissa, scale) => Value::Scalar(Scalar::Decimal(Decimal::Small(*mantissa, *scale))),
-        };
-        Part::feed(&value, hasher);
+        }
     }
 
-    fn is(&self, value: &Value<'_>) -> bool {
+    /// The hash of a key's parts, as `feed()` gives it for their values.
+    pub fn hashed(parts: &[Part], hasher: &impl BuildHasher) -> u64 {
+        let mut hashing = hasher.build_hasher();
+        parts.iter().for_each(|part| {
+            Part::feed(&part.value(), &mut hashing);
+        });
+        hashing.finish()
+    }
+
+    pub fn is(&self, value: &Value<'_>) -> bool {
         match (self, value) {
             (Part::Null, Value::Null) => true,
             (Part::Bool(a), Value::Bool(b)) => a == b,
@@ -812,6 +905,34 @@ impl Part {
             (Part::Str(a), Value::Str(b)) | (Part::Text(a), Value::Text(b)) => **a == **b,
             (Part::Decimal(a, s), Value::Scalar(Scalar::Decimal(Decimal::Small(b, t)))) => a == b && s == t,
             _ => false,
+        }
+    }
+}
+
+/// The sums of a run of whole numbers from 0: the total, and the least and greatest
+/// on the way, or bounds of them. They say whether a sum that takes in the run from
+/// elsewhere passes 64 bits, as on the row path it turns into a float where it does.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Run {
+    pub total: i128,
+    pub low: i128,
+    pub high: i128,
+}
+
+impl Run {
+    pub fn push(&mut self, value: i64) {
+        self.total += i128::from(value);
+        self.low = self.low.min(self.total);
+        self.high = self.high.max(self.total);
+    }
+
+    /// The run of `values`, with bounds that are no sum can be beyond.
+    pub fn of(values: &[i64]) -> Run {
+        let reach = i128::from(simd::reach(values)) * values.len() as i128;
+        Run {
+            total: simd::total(values),
+            low: -reach,
+            high: reach,
         }
     }
 }
@@ -1025,7 +1146,13 @@ impl Accumulator {
         };
         match (&mut *self, &column) {
             (Accumulator::Count(count), Slice::Int64(_) | Slice::Int32(_) | Slice::Double(_)) => *count += held as i64,
-            (Accumulator::Sum(Number::Int(_)), Slice::Int64(values)) => self.add(simd::total(values))?,
+            (Accumulator::Sum(Number::Int(_)), Slice::Int64(values)) => {
+                if !self.add(&Run::of(values)) {
+                    values
+                        .iter()
+                        .try_for_each(|value| self.step(Some(Value::Int(*value))))?;
+                }
+            }
             (Accumulator::Min(_), Slice::Int64(values)) if held > 0 => {
                 let least = simd::range(values).map_or(0, |(least, _)| least);
                 self.step(Some(Value::Int(least)))?;
@@ -1034,10 +1161,14 @@ impl Accumulator {
                 let most = simd::range(values).map_or(0, |(_, most)| most);
                 self.step(Some(Value::Int(most)))?;
             }
-            (Accumulator::Sum(Number::Int(_)), Slice::Int32(_)) => {
-                let mut total = 0i128;
-                whole(&column, |value| total += i128::from(value));
-                self.add(total)?;
+            (Accumulator::Sum(Number::Int(_)), Slice::Int32(values)) => {
+                let mut run = Run::default();
+                values.iter().for_each(|value| run.push(i64::from(*value)));
+                if !self.add(&run) {
+                    values
+                        .iter()
+                        .try_for_each(|value| self.step(Some(Value::Int(i64::from(*value)))))?;
+                }
             }
             (Accumulator::Sum(Number::Float(sum)), Slice::Double(values)) => {
                 values.iter().for_each(|value| *sum += value)
@@ -1087,19 +1218,26 @@ impl Accumulator {
         Ok(())
     }
 
-    /// Takes in the total of some whole numbers, for a sum.
-    fn add(&mut self, total: i128) -> Result<()> {
-        if let Accumulator::Sum(Number::Int(sum)) = self {
-            *self = Accumulator::Sum(match i64::try_from(i128::from(*sum) + total) {
-                Ok(total) => Number::Int(total),
-                Err(_) => Number::Float((i128::from(*sum) + total) as f64),
-            });
-            return Ok(());
+    /// Whether this is a sum of whole numbers that can take in `run` without passing
+    /// 64 bits on the way, as `step()` would take its values one by one.
+    pub fn fits(&self, run: &Run) -> bool {
+        let Accumulator::Sum(Number::Int(sum)) = self else {
+            return false;
+        };
+        let sum = i128::from(*sum);
+        sum + run.low >= i128::from(i64::MIN) && sum + run.high <= i128::from(i64::MAX)
+    }
+
+    /// Takes in a run of whole numbers, for a sum, and gives whether it did; see
+    /// `fits()`. A caller that is refused steps through the values.
+    pub fn add(&mut self, run: &Run) -> bool {
+        if !self.fits(run) {
+            return false;
         }
-        self.step(Some(match i64::try_from(total) {
-            Ok(total) => Value::Int(total),
-            Err(_) => Value::Float(total as f64),
-        }))
+        if let Accumulator::Sum(Number::Int(sum)) = self {
+            *sum = (i128::from(*sum) + run.total) as i64;
+        }
+        true
     }
 
     /// Takes in decimals of one scale, given as their mantissas. A sum takes their total

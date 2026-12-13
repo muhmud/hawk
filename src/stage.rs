@@ -6,6 +6,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::format::Cursor;
 use crate::native;
+use crate::partial::{Partial, Tally};
 use crate::path::{self, Step};
 use crate::record::{Layout, Record, Row};
 use crate::value::Value;
@@ -55,6 +56,21 @@ pub trait Stage {
     /// says so when its test is false for every row the bounds allow.
     fn skips(&self, _summary: &dyn Summary) -> bool {
         false
+    }
+
+    /// What of a batch another thread may work out for this stage and the stages after
+    /// it, to be given to `merge()`. A `where` and a grouping say what they can.
+    fn partial(&self) -> Option<Partial> {
+        None
+    }
+
+    /// Takes in what another thread worked out of a batch for `partial()`, as if the
+    /// batch had been offered to `batch()`, and gives whether it did.
+    ///
+    /// NOTE: as for `batch()`, a stage that gives `false` must not have changed
+    /// anything, as the reader then offers it the batch.
+    fn merge(&mut self, _tally: &Tally) -> Result<bool> {
+        Ok(false)
     }
 }
 
@@ -252,6 +268,16 @@ impl Stage for Filter {
             .as_ref()
             .is_some_and(|native| native::excludes(native, summary, &self.layout));
         excluded || self.next.skips(summary)
+    }
+
+    fn partial(&self) -> Option<Partial> {
+        let mut partial = self.next.partial()?;
+        partial.tests.insert(0, self.native.clone()?);
+        Some(partial)
+    }
+
+    fn merge(&mut self, tally: &Tally) -> Result<bool> {
+        self.next.merge(tally)
     }
 
     /// Takes a batch when the test is native, and has Lua test the rows it is unsure

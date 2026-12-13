@@ -496,8 +496,8 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
     `*`, `/`, the comparisons, `and`, `or`, `not` and brackets, written as a lambda
     or as text, and key columns given by name. Anything else, such as a call of a
     function or a local of the program, is worked out row by row as for any other
-    format, and so is a run of rows in which a column that is read has a null. The
-    results are the same either way.
+    format. A row with a null in a column that is read, or a decimal too long
+    for a number, is left to Lua on its own. The results are the same either way.
   - For a format read a row at a time, such as CSV, such an expression is worked
     out for each row without calling Lua, which Lua does instead for a row it
     cannot be sure of, such as one with a null.
@@ -513,7 +513,10 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
     threads(2):select { "customer", total = sum(|price * qty|) }
     ```
 
-    The program itself runs on one thread, and the rows keep their order.
+    Where a select of counts, sums, mins and maxes, after any number of `where`s,
+    can be worked out without Lua, those threads also work it out for their row
+    groups, and the results are merged in the order of the file. Anything else
+    runs on one thread, and the rows keep their order.
   - A file is read from a path, not from standard input. With no `-o`, the result
     of a program that reads Parquet is written as CSV when it is not shown as a table.
 - Spreadsheets are read: Excel (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`) and OpenDocument

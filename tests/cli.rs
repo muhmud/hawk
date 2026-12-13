@@ -3533,10 +3533,12 @@ fn aggregates_over_parquet_columns_match_those_over_rows() {
     let columns = hawk(&["-o", "json", program, &out], "");
     let rows = hawk(&["-i", "csv", "-o", "json", program], csv);
     assert_eq!(columns.stdout, rows.stdout, "{}{}", columns.stderr, rows.stderr);
-    // A sum that passes the largest integer and comes back is that integer here, and
-    // a float from rows.
+    // A sum that passes the largest integer is a float from there on, even if it
+    // comes back, as it is from rows.
     let sum = hawk(&["-o", "csv", "{ sb = sum('big') }", &out], "");
-    assert_eq!(sum.stdout, "sb\n9223372036854775807\n", "{}", sum.stderr);
+    let rows = hawk(&["-i", "csv", "-o", "csv", "{ sb = sum('big') }"], csv);
+    assert_eq!(sum.stdout, "sb\n9223372036854776000\n", "{}", sum.stderr);
+    assert_eq!(sum.stdout, rows.stdout);
     // A key column, or an aggregate of an expression, is worked out from rows.
     let keyed = hawk(
         &["-o", "csv", "{ 's', t = sum('i'), e = sum(|(i or 0) * 2|) }", &out],
@@ -3929,5 +3931,41 @@ fn nulls_are_left_to_lua_row_by_row() {
         let lua = hawk(&["-i", "csv", "-o", "json", &functions], &csv);
         assert_eq!(rows.stdout, lua.stdout, "{functions}\n{}", lua.stderr);
         assert_eq!(rows.stderr.is_empty(), lua.stderr.is_empty(), "{functions}");
+    }
+}
+
+/// Row groups tallied on other threads merge to what one thread and the CSV row path
+/// give, with groups in the order first seen and sums that pass 64 bits.
+#[test]
+fn tallies_merge_as_one_thread_works() {
+    let dir = dir("tallies");
+    let out = dir.join("t.parquet").to_str().unwrap().to_string();
+    let mut csv = String::from("id,k,big,price,name,maybe\n");
+    for id in 0..270_000i64 {
+        // Later row groups bring new keys, and `big` passes 64 bits within a group.
+        let k = if id < 65_536 { id % 3 } else { id % 7 + id / 65_536 * 10 };
+        let big = 4_000_000_000_000_000_000i64 - id;
+        let maybe = if id % 977 == 0 { String::new() } else { format!("{}.5", id % 41) };
+        csv.push_str(&format!("{id},{k},{big},{}.{:02},n{},{maybe}\n", id % 500, id % 100, id % 13));
+    }
+    let run = hawk(&["-i", "csv", &format!("write('{out}')")], &csv);
+    assert_eq!(run.stderr, "");
+    let programs = [
+        "select { 'k', n = count(), t = sum('id'), p = sum('price'), a = min('price'), b = max(|price * k|) }",
+        "select { 'k', s = sum('big') }",
+        "select { s = sum('big'), n = count('name'), m = min('id') }",
+        "where(|id % 5 == 0 or k > 30|):select { 'name', 'k', n = count(), t = sum(|id - k|) }",
+        "where(|price > 250|):where(|k ~= 1|):select { 'k', n = count(), t = max('big') }",
+        "select { 'name', c = count(|price > 100|) }",
+        "where(|id < 0|):select { n = count(), t = sum('id') }",
+        "select { 'k', c = count('maybe'), t = sum('maybe'), a = min('maybe'), b = max('maybe') }",
+    ];
+    for program in programs {
+        let one = hawk(&["-j", "1", "-o", "json", program, &out], "");
+        let many = hawk(&["-j", "4", "-o", "json", program, &out], "");
+        let rows = hawk(&["-i", "csv", "-o", "json", program], &csv);
+        assert_eq!(one.stderr, "", "{program}");
+        assert_eq!(many.stdout, one.stdout, "{program}\n{}", many.stderr);
+        assert_eq!(rows.stdout, one.stdout, "{program}\n{}", rows.stderr);
     }
 }

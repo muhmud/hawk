@@ -10,6 +10,7 @@ mod listen;
 mod native;
 mod pair;
 mod parquet;
+mod partial;
 mod patch;
 mod path;
 mod record;

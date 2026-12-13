@@ -612,6 +612,14 @@ impl Stage for Root<'_> {
         self.stage.skips(summary)
     }
 
+    fn partial(&self) -> Option<crate::partial::Partial> {
+        self.stage.partial()
+    }
+
+    fn merge(&mut self, tally: &crate::partial::Tally) -> Result<bool> {
+        self.stage.merge(tally)
+    }
+
     fn batch(&mut self, batch: &dyn crate::stage::Batch) -> Result<bool> {
         self.stage.batch(batch)
     }

@@ -1,904 +1,104 @@
 # hawk
 
-An awk-like tool for processing data with a short Lua program. It reads and
-writes text, CSV and JSON; XML is planned.
+**A sharp eye for your data, scripted in Lua.**
+
+hawk is an awk for structured data. Point it at a CSV, JSON, YAML, Parquet or plain
+text file, write a line of Lua, and get back exactly the rows and columns you want.
 
 ```sh
-ps aux | hawk '{ 1, 2, 11 }'                            # text: fields by position
-hawk -F: 'where "r[3] >= 1000" { 1, 6 }' /etc/passwd    # text with a separator
-hawk '{ "customer", "qty" }' orders.csv                 # select columns
-hawk 'where "qty > 1" { "customer" }' orders.csv        # filter, then select
-hawk --no-header '{ 2 }' data.csv                       # no header row: by position
-ps aux | hawk -H '{ "PID", "COMMAND" }'                 # text with a header row
-hawk 'where "customer.country == [[UK]]"' orders.json   # nested JSON
-hawk -o csv '{ "id", "customer.name" }' orders.json     # JSON in, CSV out
-hawk -f report.lua                                      # a full program
+hawk -o table 'where |qty > 1| { "customer", total = |qty * price| }' orders.csv
 ```
 
-## Programs
-
-A program is Lua. `input` is the stream of rows from the files on the command line,
-or from standard input. `where`, `select`, `match`, `match_all`, `expect`, `begin`,
-`update`, `drop`, `finish`, `stop`, `distinct`, `sort`, `head`, `reduce` and `write` act on `input` when
-called on their own.
-
-```lua
-local orders = source("orders.csv")
-
-local big = orders:where |qty * price > 100|
-
-big:write("big.csv")
-big:select { "id", who = "customer", total = |qty * price| }:write()
+```
+╭──────────┬───────╮
+│ customer │ total │
+├──────────┼───────┤
+│ ann      │ 19.00 │
+│ ann      │ 21.25 │
+│ cyd      │ 45.00 │
+│ bob      │ 88.40 │
+╰──────────┴───────╯
 ```
 
-- `where` takes a function of the row, or a string holding a Lua expression in which
-  column names are variables: `where "qty > 1"`. The row is `r`, so a column can also
-  be read by position: `where "r[3] > 1"`. `r[-1]` is the last field, `#r` is the
-  number of fields, and `r[0]` is the whole row.
-- `select` takes a table. A string is a column name and a number is a 1-based
-  position, where `-1` is the last column and `0` is the whole row. `name = "column"` renames, and `name = function(r) ... end` computes.
-  Columns come out in the order written, listed and named alike:
-  `{ "id", total = |qty * 2|, "customer" }` gives `id`, `total`, `customer`.
-- `|qty * 2|` is a function of the row, written as one expression between bars. A
-  name in it is a column of the row if the row has one that is not nil, and
-  otherwise the name as the rest of the program sees it, so it reads local
-  variables and calls functions: `local min = 5; where |qty > min|`.
-  - `|r => r.qty * 2|` names the row, for reading a field by position or passing
-    the row on: `|r => r[3] > 1|`, `|r => #r|`. It is short for
-    `function(r) return r.qty * 2 end`, and a name in it is not a column.
-  - `|a, b => a + b|` takes several parameters and `|=> 0|` takes none.
-  - A call takes one without brackets, as it takes a string or a table:
-    `where |qty > 1| { "id" }`, `sum |qty * price|`, `orders:where |qty > 1|`. This
-    holds after the name of a function of hawk's or Lua's, after one the program
-    defines with `function` or assigns a function to, after a method name, and
-    after a call written without brackets. After anything else, such as a function
-    held in a table field, `|` is Lua's bitwise or, and the call needs brackets:
-    `t.check(|qty > 1|)`.
-  - A name stops being read as a function once the program assigns it a number,
-    text, a table or the result of an operator: after `max = 5`, `max | 1` is a
-    bitwise or.
-  - A `|` inside the bars ends the function, so a bitwise or there goes in
-    brackets: `|(flags | 4) > 0|`.
-  - A misspelt column is nil, which makes a comparison false.
-- `update { total = |qty * price| }` keeps every column of the row and adds the
-  ones in the table, which are written as the named columns of a `select`. A column
-  whose name the row already has replaces it in place. An aggregate needs
-  `window()`: `update { rank = row_number():window { order = { desc "qty" } } }`.
-  `update` with a function is described under state below.
-- `drop { "secret", 3 }` keeps every column but the ones listed, by name or 1-based
-  position.
-- `orders:format("%-8s bought %3d", "customer", "qty")` turns each row into one value
-  of text. The template is one for Lua's `string.format()`, and each argument after
-  it is a column name, a position or a function of the row. A missing value is empty
-  text. `orders:format()` with no template gives the row as text output writes it:
-  its values with a space between them. A stream that ends with `format` is written
-  as text unless a format is chosen, so
-  `hawk 'select { "contact.email" } :format()' customers.json` prints bare addresses.
-  `orders:format("{customer} bought {qty}")` names the columns in the text itself,
-  each written as `%s` would write it.
-  It is a step of a stream only: `format(value, style)` on its own formats a typed
-  value, so a program writes `input:format(...)`.
-- Calling a stream with a table is a `select`: `where "qty > 1" { "customer" }`.
-- A `select` with an aggregate among its columns gives one row for each group of
-  rows, and its other columns are what the rows are grouped by. With no other columns
-  it gives one row for the whole input:
-
-  ```lua
-  select { "customer", spend = sum("total"), orders = count() }   -- per customer
-  select { sum("qty"), count() }                                  -- one row
-  select { 1, total = sum |r => r[2] * r[3]| }   -- text, by position
-  ```
-
-  The aggregates are `sum`, `count`, `avg`, `min`, `max`, `first` and `last`. Each
-  takes a column name, a position, or a function of the row; `count()` with nothing
-  counts rows. A null value is skipped. With no values, `sum` and `count` give 0 and
-  the others give nothing. `sum` and `avg` fail on a value that is not a number.
-  Groups come out in the order they were first seen.
-- An aggregate followed by `:where(condition)` takes in only the rows that pass the
-  condition, which is written as for `where`. It works with and without `:window()`:
-
-  ```lua
-  select { "customer", orders = count(), large = count():where "amount > 100" }
-  ```
-- An aggregate followed by `:window()` is worked out for each row, from the rows
-  around it, and the `select` then gives one row for each input row:
-
-  ```lua
-  select {
-    "id", "customer",
-    total  = sum("amount"):window(),                          -- all rows so far
-    per    = sum("amount"):window { by = "customer" },        -- so far, per customer
-    moving = avg("amount"):window { preceding = 9 },          -- this row and the 9 before
-    all    = sum("amount"):window { preceding = unbounded, following = unbounded },
-    before = lag("amount"),                                   -- the row before
-    place  = rank():window { by = "customer", order = { desc "amount" } },
-  }
-  ```
-
-  - `preceding` and `following` are how many rows before and after the row an
-    aggregate takes in, or `unbounded`. Left out, they are `unbounded` and `0`, which
-    is a running value. Near the ends of the input a frame has fewer rows.
-  - A pair puts both ends of the frame on one side of the row: `preceding = { 3, 1 }`
-    is from 3 rows before the row to 1 row before it, and `following = { 1, unbounded }`
-    is every row after it.
-  - `unit` says what `preceding` and `following` count. `"rows"` is the default.
-    `"groups"` counts groups of rows that are equal in the `order`. `"range"` is a
-    distance in the value of the one `order` column, so
-    `{ order = "price", unit = "range", preceding = 10 }` takes in the rows priced up to
-    10 below the row. With `"groups"` and `"range"` a frame that ends at the row takes in
-    the rows equal to it too.
-  - `exclude` leaves rows out of the frame: `"current"` the row itself, `"group"` the
-    row and those equal to it in the `order`, `"ties"` those equal to it and not the
-    row.
-  - `by` gives each key its own window. It takes a column or a list of them.
-  - `order` orders the rows of a window, as `sort` does, without changing the order
-    of the output. Left out, it is the order the rows arrive in.
-  - `lag(column, n)` and `lead(column, n)` give the value `n` rows before and after,
-    1 if `n` is left out. `row_number()` is the row's place in its window. `rank()`
-    and `dense_rank()` need an `order`; rows that are equal in it share a place, and
-    `rank()` then skips places where `dense_rank()` does not. `percent_rank()` and
-    `cume_dist()` give a row's place as a fraction of its window, and `ntile(4)`
-    gives the number of its quarter. `nth_value(column, n)` gives the value of the
-    `n`th row of the frame, and `first_value(column)` and `last_value(column)` its
-    first and last.
-  - `lag` and `lead` take a third argument to give where there is no such row:
-    `lag("amount", 1, 0)`. `nth_value(column, -1)` counts from the end of the frame.
-  - A `"range"` distance can be a fraction, and the `order` column can be a
-    `decimal`, an `int128`, or a date or time with a duration as the distance.
-  - The options are a table, so a window held in a variable is shared by columns:
-    `w = { by = "customer", order = "ts" }`, then `sum("amount"):window(w)`.
-  - `ignore_nulls = true` makes `lag`, `lead`, `first_value`, `last_value` and
-    `nth_value` pass over rows where the column is missing. Aggregates always do.
-  - Aggregates with and without `:window()` cannot be mixed in one `select`.
-  - Rows are written as they arrive when every windowed column is an aggregate, a
-    `lag` or a `row_number` with no `order`, `unit` or `exclude`, and no rows
-    following. Anything else holds the input in memory until it ends.
-- Types that CSV, text and JSON have no way to write down are made by converting.
-  Each type is a function of a value, and `cast(column, type)` converts a column
-  wherever a column is named:
-
-  ```lua
-  select { "customer", id = cast("id", uuid), price = cast("price", money) }
-  { "customer", total = sum(cast("net", money, "EUR", 2)) }
-  where |ip(addr):within("10.0.0.0/8") and decimal(amount) > 0.5|
-  ```
-
-  | Type | Holds | Read from and written as |
-  |---|---|---|
-  | `int128` | a whole number of up to 128 bits | `18446744073709551614` |
-  | `decimal` | an exact number of any size | `12.50` |
-  | `money` | a decimal in a currency | `12.50 EUR` |
-  | `uuid` | a UUID | `0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b` |
-  | `ip` | an IPv4 or IPv6 address, or a network | `10.1.2.3`, `10.0.0.0/8` |
-  | `bytes` | bytes | the bytes of the text; written as hex, `6869` |
-  | `timestamp` | a moment, the same everywhere | `2024-03-01T12:00:00Z`; a number is seconds since 1970 |
-  | `datetime` | a date and time with no zone | `2024-03-01T12:00:00` |
-  | `date` | a date | `2024-03-01` |
-  | `time` | a time of day | `12:00:00` |
-  | `duration` | a length of time | `1h 30m`, `PT90S`; a number is seconds |
-  | `enum { ... }` | one of a list of labels | the label |
-
-  - `cast` passes anything after the type on to it, such as the currency above.
-  - `+`, `-`, `*` and `/` on an `int128` or a `decimal` are exact, and dividing gives
-    a `decimal`. A plain number that meets one is taken as written, so
-    `decimal("10") * 1.1` is `11.0`.
-  - Money adds to and compares with money of its own currency, and is multiplied and
-    divided by numbers. Mixing currencies is an error. `m.amount` and `m.currency`
-    give its parts.
-  - `money(amount, currency, places)` keeps the money to that many decimal places.
-    It is rounded when made and after each sum, half away from zero, so
-    `money(10, "EUR", 2) / 3` is `3.33 EUR`. Without `places` nothing is rounded.
-    A fourth argument is how to round: `"half_up"` (the default), `"half_even"`,
-    which is banker's rounding, `"half_down"`, `"up"`, `"down"`, `"ceiling"` or
-    `"floor"`.
-  - `format(value, style, places)` gives the text of a value in a chosen form. Either
-    of `style` and `places` can be left out. `places` rounds a number or money, and
-    money without it keeps the places it has. `style` is a pattern for money, in
-    which `%a` is the amount and `%c` the currency; `"hex"`, `"base64"` or `"text"`
-    for bytes; `"plain"` or `"upper"` for a uuid; and a `strftime` pattern for a date
-    or time. `format(m, "%c %a", 2)` is `EUR 1234.50`.
-  - Dates and times are read as ISO 8601. Any other form needs its `strptime`
-    format: `timestamp(r.at, "%d/%b/%Y:%H:%M:%S %z")`, or
-    `cast("at", timestamp, "%d/%b/%Y:%H:%M:%S %z")`. A timestamp read without an
-    offset is in UTC, and a timestamp gives its date, time and parts in UTC.
-  - A time zone is named after the value, or after its format, e.g.
-    `"Europe/London"`. For a `timestamp` it says where a date and time without an
-    offset is: `timestamp("2024-07-01 13:00", "Europe/London")`. For the other three
-    it says where to read the clock at a timestamp:
-    `datetime(ts, "America/New_York")`, `date(ts, "Europe/London")`.
-    `format(ts, "%H:%M %Z", "Asia/Tokyo")` writes a timestamp as the clock there
-    reads. To group by local days, bucket the local datetime:
-    `bucket(datetime(ts, "Europe/London"), days(1))`.
-  - Two dates or times of one type subtract to a `duration`, and take `+` and `-`
-    with one. `seconds(n)`, `minutes(n)`, `hours(n)` and `days(n)` make durations,
-    where a day is 24 hours. `t.year`, `t.month`, `t.day`, `t.weekday` (1 is Monday),
-    `t.hour`, `t.minute` and `t.second` give the parts, `t.unix` a timestamp's
-    seconds since 1970, and `d.seconds` the length of a duration.
-  - `bucket(column, size)` gives the start of the span of time a row falls in, which
-    groups rows by time. Text in the column is read as a timestamp:
-
-    ```lua
-    select { minute = bucket("ts", minutes(1)), requests = count(), slow = max("ms") }
-    ```
-  - A window can reach back by time, with a `range` frame ordered by a date or time:
-
-    ```lua
-    select { "ts", recent = sum("ms"):window { order = cast("ts", timestamp), unit = "range", preceding = minutes(5) } }
-    ```
-  - An enum is a type a program makes from a list. Its values order by their place in
-    the list, against each other and against a label, and a value outside the list is
-    an error:
-
-    ```lua
-    level = enum { "low", "medium", "high" }
-    return select { "ts", level = cast("level", level) }:where 'level >= "medium"'
-    ```
-- `a:join(b, "customer")` pairs the rows of two streams that are equal in a column,
-  or in a list of them:
-
-  ```lua
-  orders, people = source("orders.csv"), source("people.csv")
-  orders:join(people, "customer"):write()
-  orders:join(people, { left = "customer_id", right = "id", kind = "left" }):write()
-  ```
-
-  - `on` names key columns that both streams have, and each is written once. `left`
-    and `right` name them when they differ. A key is a name, a position or a function
-    of the row. A missing key matches nothing.
-  - `kind` is `"inner"` (the default), `"left"`, `"right"` or `"full"`, which keep
-    the rows without a pair of one side or both; `"semi"` and `"anti"`, which give the
-    left rows that have a pair or have none; or `"cross"`, every row with every row,
-    which takes no keys.
-  - A column of `b` with the name of one in `a` has `suffix` added, `_right` unless
-    given. Streams without column names give the values of the left row and then the
-    right.
-  - Rows come in the order of `a`, each with its pairs in the order of `b`, and rows of
-    `b` without a pair last.
-- `a:concat(b)` is the rows of `a` and then of `b`. `a:union(b)` is the rows of either,
-  once each, `a:intersect(b)` the rows both have, and `a:except(b)` the rows of `a` that
-  `b` does not have. Rows are equal when all their values are.
-- A join and the set steps hold both streams in memory until they end.
-- More aggregates: `count_distinct`, `median`, `percentile(column, 0.95)`, `stddev` and
-  `variance` (of a sample), `collect`, which gives an array, `string_agg(column, ", ")`,
-  and `all` and `any`, which say whether every value or any value is true.
-- `:rollup()`, `:cube()` and `:grouping_sets { ... }` after a `select` with aggregates
-  add subtotals. The key columns a subtotal leaves out are empty in its rows:
-
-  ```lua
-  select { "region", "city", total = sum("amount") }:rollup()   -- each city, each region, everything
-  select { "region", "city", total = sum("amount") }:grouping_sets { "region", "city", {} }
-  ```
-- `pivot` turns the values of one column into columns, and `unpivot` turns columns
-  back into rows:
-
-  ```lua
-  pivot { "region", on = "quarter", value = sum("amount") }     -- region, q1, q2, ...
-  unpivot { "q1", "q2", name = "quarter", value = "amount" }    -- region, quarter, amount
-  ```
-
-  The positional entries of `pivot` are the columns that stay. The new columns are
-  the values of `on` in the order first seen, or the ones `columns = { "q1", "q2" }`
-  lists. A cell with no rows is empty, or 0 for a count.
-- `unnest "tags"` gives a row for each item of an array column. A row whose array is
-  empty or missing is dropped, unless `unnest("tags", { keep_empty = true })`. The
-  column may be a path of keys into a field: `unnest "order.items"`.
-- `skip(n)` drops the first rows and `tail(n)` keeps the last. `sample(100)` keeps that
-  many rows chosen at random, and `sample(0.1)` each row with that probability. A
-  second argument is a seed, which gives the same rows each run.
-- Text is matched with regular expressions: `matches(text, pattern)`,
-  `scan(text, pattern)`, which gives every find as an array (of its group, or an
-  array of its groups, if the pattern has any),
-  `capture(text, pattern)`, which gives the groups of the first find,
-  `replace(text, pattern, with)`, where `$1` is the first group, and
-  `split(text, pattern)`. `like(text, "a%_")` takes a SQL `LIKE` pattern.
-- A SQLite database is a source. Files ending `.db`, `.sqlite` or `.sqlite3` are read
-  as one, or any file with `-i sqlite`:
-
-  ```sh
-  hawk --table orders 'where "total > 10" { "id", "total" }' shop.db
-  hawk --query 'select * from orders where paid' '{ "customer", spent = sum("total") }' shop.db
-  ```
-
-  ```lua
-  orders = source("shop.db", { table = "orders" })
-  people = source("shop.db", { query = "select name as customer, city from people" })
-  orders:join(people, "customer"):write()
-  ```
-
-  - A database with one table needs neither `table` nor `query`.
-  - Columns keep their types. Text in a column declared `DECIMAL` or `NUMERIC` is a
-    `decimal`, `DATE` a `date`, `TIME` a `time`, `UUID` a `uuid`, and `JSON` an array or
-    object. `DATETIME` and `TIMESTAMP` give a `timestamp` if the text has an offset
-    and a `datetime` if not. `BOOLEAN` gives true and false, and a blob gives `bytes`.
-    Text that does not fit its declared type stays text. SQLite itself keeps a
-    number in a `DECIMAL` column as a float, so `12.50` is read as the decimal `12.5`.
-  - The database is opened read-only. Output is CSV unless another format is given.
-- An input named `tcp://host:port` or `unix://path` listens on a socket and reads the
-  rows that connections send to it, which is a way to feed hawk from another system:
-
-  ```sh
-  hawk 'where "level == \"error\"" { "at", "message" }' tcp://:9000
-  kafka-console-consumer --topic logs ... | nc localhost 9000
-  ```
-
-  ```lua
-  source("unix:///run/hawk.sock", { format = "csv", connections = 1 })
-  ```
-
-  - `tcp://:9000` listens on every interface, and `tcp://127.0.0.1:9000` on one.
-  - The rows are JSON, one to a line, unless a format is given. Any number of
-    connections may send at once, and their lines are merged as they arrive. With CSV,
-    each connection starts with the header row.
-  - Rows are written as they arrive. The input ends at Ctrl-C, or once
-    `--connections N` (`connections = N`) connections have closed. Steps that need
-    every row, such as `sort` and aggregates, give their result then.
-- `-o table` draws the result as a table to read. It is also a format for `write()`.
-  `--table-style` chooses how it is drawn: `box`, which is the default, `ascii` or
-  `markdown`. `write { format = "table", style = "ascii" }` does so for one output.
-
-  ```
-  ╭────┬──────────┬────────╮    +----+----------+--------+    | id | customer | amount |
-  │ id │ customer │ amount │    | id | customer | amount |    |---:|----------|-------:|
-  ├────┼──────────┼────────┤    +----+----------+--------+    |  1 | ann      |   12.5 |
-  │  1 │ ann      │   12.5 │    |  1 | ann      |   12.5 |    |  2 | bob      |        |
-  │  2 │ bob      │        │    |  2 | bob      |        |
-  ╰────┴──────────┴────────╯    +----+----------+--------+
-  ```
-
-  - When standard output is a terminal and nothing chooses a format, the result is
-    drawn as a table. A result of one row with one value is then written as that
-    value alone, so `hawk '{ n = count() }' orders.csv` prints `10`. Piped or
-    redirected output keeps the format of the input.
-  - On a terminal, a table taller or wider than the screen is shown whole in a
-    pager: `$HAWK_PAGER`, or `$PAGER`, or `less`. `LESS` is set to `SFRX` unless it
-    is already set, so long lines scroll sideways. `--no-pager`, or an empty
-    `$HAWK_PAGER`, turns this off.
-  - A column of numbers is set to the right. A missing value is an empty cell.
-  - Widths count what the terminal shows, so `日本語` takes six columns.
-  - A cell is one line. A line break, a tab or any other control character in a value
-    is written as an escape such as `\n`, so a value cannot break the table or send
-    codes to the terminal.
-  - Without a pager, a table too wide for the terminal has its widest columns cut
-    short with `…` (`...` in the other styles), to no less than ten characters, and then columns dropped from the right,
-    with a `...` column in their place. A table written to a file or a pipe is never
-    cut.
-  - JSON rows with different keys give a column for every key seen.
-  - Every row is held until the input ends, as the widths depend on all of them. With
-    an input that listens, a table is drawn for each second's rows, or each thousand.
-- `hawk --repl [files]` is an interactive mode. Each entry is Lua, as in a program, and
-  an entry that gives a stream shows its rows as a table:
-
-  ```
-  $ hawk --repl orders.csv
-  hawk> big = where "total > 100"
-  hawk> big { "customer", n = count() }
-  +----------+---+
-  | customer | n |
-  +----------+---+
-  | ann      | 2 |
-  +----------+---+
-  (1 row)
-  hawk> people = source("people.csv")
-  hawk> big:join(people, "customer"):head(5)
-  ```
-
-  - The files are the stream that `where`, `select` and the rest read, as in a
-    program. With no files, open one with `source()`.
-  - A name set in one entry is there in the next. A `local` is not.
-  - An entry that is not whole Lua yet, such as an open `{`, carries on to the next
-    line. Ctrl-C drops it.
-  - Every entry reads its files again, so it sees a file as it is then.
-    `:snapshot()` reads a stream once, at the first entry that shows it, and holds
-    its rows in memory for the entries after:
-
-    ```
-    hawk> orders = source("big.csv"):snapshot()
-    hawk> errors = source("tcp://:9000", { connections = 1 }):where "level == 'error'":snapshot()
-    ```
-
-    A later change to the file is not seen. `at` does not give row numbers for the
-    held rows.
-  - `.format csv` (or `json`, `yaml`, `text`, `table`) changes how results are shown,
-    as does `-o`. `.help` lists the commands, and `.quit` or Ctrl-D leaves.
-  - `-f file.lua` runs a file first, to set up names.
-  - Entries are remembered in `~/.hawk_history`.
-- YAML is read and written. Files ending `.yaml` or `.yml` are read as YAML, as is any
-  input with `-i yaml`, and `-o yaml` writes it:
-
-  ```sh
-  hawk -o csv '{ "kind", name = |metadata.name| }' manifests.yaml
-  hawk -i csv -o yaml 'where "total > 100"' orders.csv
-  ```
-
-  - A document that is a sequence gives a row for each item, and a document that is a
-    mapping is one row. A file may hold several documents divided by `---`.
-  - `source("values.yaml", { rows = "spec.containers" })` takes its rows from a value
-    inside each document, as for JSON.
-  - Anchors, aliases and merge keys (`<<`) are resolved.
-  - Types follow YAML 1.2: only `true` and `false` are booleans, so `yes` and `on`
-    are strings. A date such as `2024-03-01` is a string until `cast` or `date()`
-    makes it a date.
-  - Output is one sequence with an item for each row, which reads back as the same
-    rows. A stream with no rows is written as `[]`. Rows read from a file whose
-    documents are all mappings are written as documents, with `---` between them, so
-    `hawk . config.yaml` gives a mapping back and not a sequence of one item.
-  - A YAML file written back to itself is edited in place: only the lines that hold a
-    change are touched, and comments, blank lines, quoting, anchors and the digits of
-    numbers stay as they were written.
-
-    ```sh
-    hawk 'update(function(r) r.spec.replicas = 5 end):write("deploy.yaml")' deploy.yaml
-    hawk 'where(|kind ~= "Secret"|):write("all.yaml")' all.yaml
-    ```
-
-    - A change to a value that has an anchor shows through each alias of it. A key
-      that a merge brings in is set beside the merge when it is changed.
-    - A part that cannot be edited is written again, without the comments inside it:
-      a list put in another order, keys put in another order, a mapping that becomes
-      a list. The rest of the file is kept.
-    - The whole file is written again, with a warning if it had comments, when its
-      rows are sorted, when documents are added to it, and when it is over 16 MB. An
-      edit takes about 60 times the size of the file in memory.
-    - A file read with a `rows` path is not edited. Written back, it holds only the
-      rows.
-- XML is read and written. Files ending `.xml` are read as XML, as is any input with
-  `-i xml`, and `-o xml` writes it:
-
-  ```sh
-  hawk -o csv 'source("orders.xml", { rows = "orders.order" }):select({ id = "@id", "customer" })'
-  hawk -i csv -o xml . orders.csv
-  ```
-
-  - An element that holds only text is that text, and an empty one is null. An
-    element with attributes or elements inside is an object: an attribute `id` is
-    the key `@id`, and text beside them is the key `#text`.
-  - Elements of one name inside the same parent are a list. An element that may
-    repeat is a list only when it does, so one `<item>` is an object and two are a
-    list. A `rows` path gives a row for each either way.
-  - A document is one row, with the root element as its only key. `rows` takes the
-    rows from inside it, as for JSON.
-  - Text is a number where it looks like one, as for CSV, and the space around it is
-    dropped. Comments, processing instructions and the `<?xml ?>` line are not kept,
-    so a file written back to itself loses them.
-  - Written, one row with one key is that element, which is how a document is read.
-    Anything else is a `<rows>` element with a `<row>` for each row.
-- Parquet is read and written. Files ending `.parquet` or `.pq` are read as Parquet,
-  and `-o parquet` or `write("out.parquet")` writes it:
-
-  ```sh
-  hawk '{ "customer", total = sum(|price * qty|) }' orders.parquet
-  hawk 'write("orders.parquet")' orders.csv
-  ```
-
-  - A column is read with its type: a decimal is a decimal, a date a date, a timestamp
-    a timestamp. A struct is an object, and a list or a map is a list or an object.
-    A timestamp is taken to be in UTC.
-  - Written, a column is whole numbers, floats, decimals, booleans, dates,
-    timestamps or text, by what its values are. A list or an object is written as
-    its JSON text. A decimal column has one number of digits after the point, so
-    `1.50` beside `0.125` is written as `1.500`. Files are compressed with zstd.
-  - The first 65,536 rows decide the columns and their types. A later row with a new
-    column, or with a value its column cannot hold, is an error; `cast` the column
-    before writing.
-  - Only the columns a program uses are read from the file, so a query over two
-    columns of a wide file costs two columns.
-  - A decimal column is summed, counted and searched for its least and greatest as
-    whole numbers.
-  - A `where` and a select of aggregates are worked out from the columns, without
-    rows being built or Lua being called, when what they read is simple enough:
-
-    ```lua
-    where(|qty > 5 and price * qty < 100.5|)
-      :select { "customer", n = count(), total = sum(|price * qty|), last = max("day") }
-    ```
-
-    That is a test or an aggregate of columns, numbers and text joined by `+`, `-`,
-    `*`, `/`, the comparisons, `and`, `or`, `not` and brackets, written as a lambda
-    or as text, and key columns given by name. Anything else, such as a call of a
-    function or a local of the program, is worked out row by row as for any other
-    format. A row with a null in a column that is read, or a decimal too long
-    for a number, is left to Lua on its own. The results are the same either way.
-  - For a format read a row at a time, such as CSV, such an expression is worked
-    out for each row without calling Lua, which Lua does instead for a row it
-    cannot be sure of, such as one with a null.
-  - A `where` whose test is worked out from the columns passes over a row group
-    whose statistics show that no row of it can pass, e.g. `where(|id > 990000|)`
-    on a file sorted by `id`. A row group with a null in a column the test reads
-    is always read.
-  - The row groups of a Parquet file after the first are decoded on other threads,
-    one for each processor unless `-j`/`--threads` says otherwise, or `threads(n)`
-    for one stream:
-
-    ```lua
-    threads(2):select { "customer", total = sum(|price * qty|) }
-    ```
-
-    Where a select of counts, sums, mins and maxes, after any number of `where`s,
-    can be worked out without Lua, those threads also work it out for their row
-    groups, and the results are merged in the order of the file. Anything else
-    runs on one thread, and the rows keep their order.
-  - A file is read from a path, not from standard input. With no `-o`, the result
-    of a program that reads Parquet is written as CSV when it is not shown as a table.
-- Spreadsheets are read: Excel (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`) and OpenDocument
-  (`.ods`). They are not written.
-
-  ```sh
-  hawk '{ "customer", total = sum(|price * qty|) }' orders.xlsx
-  hawk --table People -o csv . book.xlsx
-  ```
-
-  - The rows are those of the first sheet, or of the one named with `--table` or
-    `source("book.xlsx", { table = "People" })`. The first row names the columns, unless
-    `--no-header` is given. Empty rows are skipped.
-  - A number is an integer if it is whole and otherwise a decimal. A date cell is a
-    date, or a datetime if it has a time of day.
-  - A formula gives the value saved in the file for it. hawk calculates nothing, so
-    a file written by a program that saved no values gives null there.
-- logfmt is read and written (`-i logfmt`, `-o logfmt`, files ending `.logfmt`). A
-  line is a row: `level=info msg="it works" took=3`. A key with no `=` is `true`, a key
-  with nothing after its `=` is null, and a value is a number where it looks like
-  one unless it is quoted.
-
-  ```sh
-  hawk -i logfmt '{ "level", total = sum("took") }' app.log
-  ```
-- `.env` files and Java properties files are read and written (`-i env`,
-  `-i properties`; files named `.env` or `.env.*`, or ending `.env` or
-  `.properties`). A file is one row.
-
-  ```sh
-  hawk -o json . .env
-  hawk 'update(function(r) r.db.port = 6543 end):write("app.properties")' app.properties
-  ```
-
-  - env: `export` before a name, single and double quotes, a quoted value over
-    several lines, and a comment after an unquoted value are read.
-  - properties: a key with dots is a path, so `db.port=5432` is read as
-    `{ db = { port = 5432 } }`, and written back as `db.port`. An item of a list is
-    written under its position from 0, `hosts.0=a`.
-  - Written back to itself, a file is edited: comments, empty lines and the lines of
-    unchanged keys stay as written, a changed value has its line written again, and
-    a new key goes at the end.
-- TOML is read and written. Files ending `.toml` are read as TOML, as is any input with
-  `-i toml`, and `-o toml` writes it:
-
-  ```sh
-  hawk '{ name = |package.name|, version = |package.version| }' Cargo.toml
-  hawk -o csv 'source("Cargo.toml", { rows = "bin" })'
-  hawk 'update(function(r) r.package.version = "0.2.0" end):write("Cargo.toml")' Cargo.toml
-  ```
-
-  - A file is one table, and so one row. `rows` takes the rows from a value inside
-    it, as for JSON.
-  - A date or time is a string until `cast` or `date()` makes it a date.
-  - Output is one document, so a stream of more than one row is an error. A table
-    is written under a `[header]`, and a list of tables under `[[header]]`s. TOML has
-    no null, so a field that is null is left out.
-  - A TOML file written back to itself is edited in place, as YAML is: comments,
-    spacing and the order of keys stay as written. A change of key order alone is
-    not written, as the order carries no meaning in TOML.
-  - An input is read whole before its first row is used.
-- `sort { "customer", desc "total" }` orders rows by the listed columns, where `desc`
-  means from high to low. A column may also be a position or a function of the row.
-  Numbers are ordered by value and text by its bytes, a missing value comes last in
-  either direction unless the column is given as `nulls_first "total"`, and in a column that holds both numbers and text, the numbers come first: `007, 10, 9` sorts as `9, 10, 007`.
-- `reduce(0, |total, r => total + r[2]|)` works out one value from
-  all the rows. The function is given the value so far and a row, and returns the new
-  value, starting from the first argument. The stream is one row holding the last
-  value, or the value itself as the row if it is a table.
-- The program `.` writes the input as it is, and is short for `input`:
-  `hawk . orders.json`. With no program and no files, hawk does the same to standard
-  input: `cat orders.json | hawk`. The output has the format of the input, on a
-  terminal too, where any other program draws a table: `hawk . orders.csv` prints
-  CSV, and `hawk -o table . orders.csv` draws it.
-- `head(5)` passes on the first 5 rows. Once every output of a program has the rows
-  it can use, the input is read no further, so `head(1)` on a large file is
-  immediate. A program that also aggregates the same input, or runs a `match`
-  action, still reads all of it. `sort { ... } :head(5)` holds only the rows it will
-  pass on, whatever the size of the input.
-- `distinct()` drops a row that repeats an earlier one. `distinct { "customer" }`
-  passes on the first row for each customer.
-- `match` gives each row to the first rule it passes. A rule is a condition, as for
-  `where`, followed by a `select` table:
-
-  ```lua
-  match "qty > 10" { "id", "qty" }
-        "country == 'UK'" { "id", "customer" }
-        { "id" }
-  ```
-
-  A last table with no condition takes the rows that no rule took; without one they
-  are dropped. If the rules select different columns, the output has all of them.
-  `match` is also a method, and its result is a stream.
-
-  In place of the table, a rule may have a function, which can do anything with the
-  row. It returns a table to pass on as the row, `r` to pass the row on unchanged, or
-  nothing to drop it:
-
-  ```lua
-  local big = 0
-  match "qty > 10" (function(r)
-    big = big + 1
-    return { id = r.id, total = r.qty * r.price }
-  end)
-  ```
-
-  A string condition with nothing after it passes the row on unchanged. A function
-  after a condition is always its action, so write `match(f) |r => r|`
-  to pass rows on under a function condition.
-- `match_all` is `match`, except that a row goes to every rule it passes, so it may be
-  written more than once. Its last table still takes only the rows no rule took.
-- `between(|status == "open"|, |status == "closed"|)` passes the rows from one that
-  meets the first condition to the next that meets the second, both included, and
-  does so again from each later row that meets the first. A row that meets both is
-  passed alone. It is awk's `/start/,/stop/`.
-- `stop "id == 'END'"` drops the rest of an input from the first row that passes the
-  condition, including that row. Rows are passed on again from the next input. Other
-  streams on the same source are not affected.
-- `begin`, `update` and `finish` hold a stream's own state:
-
-  ```lua
-  orders
-    :begin |columns => { spend = {} }|
-    :update(function(r, s)
-      s.spend[r.customer] = (s.spend[r.customer] or 0) + r.qty * r.price
-      return false
-    end)
-    :finish(function(s, emit)
-      for customer, total in pairs(s.spend) do emit { customer = customer, spend = total } end
-    end)
-  ```
-
-  - `begin` runs before the first row and is given the column names, if they are
-    known. What it returns is the state. Every function of a later step of that
-    stream is passed it after the row.
-  - `update` is given a table that is a copy of the row, and changes it. The table is
-    then passed on as the row. Returning another table passes that on instead, and
-    returning `false` drops the row. Columns keep their order, and new ones follow.
-    A column that is missing in the row is `nil` in the table, and is still passed on.
-    `null` writes a missing value where `nil` cannot, such as into a new table:
-    `return { id = r.id, note = null }`.
-  - `finish` runs after the last row. The stream is the rows that reached it, then
-    the rows it gives to `emit`.
-  - `update` and `match` actions are passed `emit` after the state, to add rows
-    before the row itself: `function(r, s, emit)`.
-- `at` describes the row being processed: `at.row` is its number in its source,
-  `at.input_row` its number in its input, and `at.input` the name of the input, which
-  is the path of a file or `-` for standard input. In `finish`, `at.row` is the number
-  of rows read. In a string condition `at` and `r` are never columns; a column with
-  one of those names is `r.at` or `r.r`.
-- `expect { "id", "total" }` states the columns of a stream. A row with a column
-  missing, or with one that is not listed, is an error; a null value is fine. The
-  columns come out in the order listed. Where the columns are known from the program,
-  as for `select` tables and `match` rules, the check is made before any row is read.
-  Rows without names, such as those of a CSV file with no header, must have that many
-  fields and are given the names.
-- `-v name=value` on the command line gives the program a name to read, and may be
-  repeated: `hawk -v min=5 'where |qty > min|' orders.csv`. The value is read as a
-  field of text is, so `5` is a number and `007` is text.
-- `env.HOME` reads an environment variable, in the same way. One that is not set is
-  nil.
-- `write(path)` writes a stream to a file, and `write()` to standard output. A
-  program that is a single expression has its result written to standard output; a
-  table result is a `select` on `input`.
-- `write "out/{customer}.csv"` sends each row to the file it names: a column name
-  in braces stands for the row's value, and a number is a position, as in `"{1}.txt"`. `write |"out/" .. customer:lower() .. ".csv"|`
-  works the name out with a function of the row. The columns used stay in the
-  output. Each file has the format of its extension and its own header row, and is
-  emptied the first time a run writes to it.
-- `write` takes more options with or without a path: `style` for a table,
-  `separator = "\t"` for what goes between the fields of text, and `pretty = true`
-  for JSON indented over several lines.
-- `write(path, { format = "json" })` chooses the format, and `write { format = "json" }`
-  does so for standard output. Without it, the format is that of the file's
-  extension, and failing that the format of the stream's source.
-- `source(path, { format = "csv", header = false, columns = { "id", "customer" } })`
-  opens another file. All options are optional. For text there is also
-  `separator = ":"`.
-
-## Formats
-
-The format of a file comes from its extension: `.csv`, or `.json`, `.jsonl` and
-`.ndjson`, or `.txt` and `.log`. Anything else is text. Standard input is JSON if it
-starts with a JSON object or array, and otherwise text, so CSV on standard input needs
-`-i csv`. `-i` sets the input format and `-o` the format of standard output, which is
-otherwise the format of the input.
-
-**Text.** Each line is a row, and its fields are divided by runs of spaces and tabs,
-as in awk. `-F` or the `separator` option gives what divides them instead: one
-character is itself, `\t` is a tab, and anything longer is a regular expression, so
-`-F '[,;] *'` divides at a comma or a semicolon and the spaces after it. Two
-separators in a row then hold an empty field, which reads as `nil`.
-
-- `--widths 8,10,4` or `widths = { 8, 10, 4 }` reads fields at fixed places: the first
-  eight characters, the next ten, the next four. Each is read without the spaces
-  around it, and the rest of the line is ignored.
-- `-R` or the `record` option gives what ends a row in place of a line break, written
-  as `-F` is. Empty, as in `-R ''`, makes a row of each block of lines between empty
-  lines, and the line breaks inside it divide fields as spaces do. The input is then
-  read whole before its first row.
-
-Fields are read by position:
-
-```lua
-where "r[3] > 1" { 1, 4 }
-select { user = 1, line = 0 }
-where "r[0]:find('error')"
-```
-
-- Position `0` is the whole line, for a row that is still the line it was read as.
-  For any other row it is the row as one value: an array, or an object if its columns
-  have names.
-- A row that is not changed is written back as it was read, with its own spacing. Any
-  other row is written with a separator between fields, and nothing is quoted. The
-  separator is the one given with `-O` or `write { separator = }`, or else the one
-  the text was read with (`-F`), or else a space. `-O '\t'` is a tab.
-- There is no header row unless `-H` (`--header`) or `header = true` says so. The first line
-  then names the columns, as for CSV, and the last column takes the rest of a line
-  that has more fields, so `ps aux | hawk -H '{ "PID", "COMMAND" }'` gives each
-  command with its arguments.
-- Text output has a line of column names only when its source was said to have a
-  header row. Naming a column, as in `{ user = 1 }`, does not add one.
-- Numbers are recognised as for CSV.
-
-**TSV.** `-i tsv`, `-o tsv` and files named `.tsv` are CSV with a tab between
-fields.
-
-**CSV.** The first row is a header unless `--no-header` or `header = false` says otherwise. An
-empty field reads as `nil`. Numbers are recognised when a program reads a
-field, and when a field is written as JSON, so `7.0` becomes `7`. Digits padded with zeros, such as `007` or `-01`, are text
-everywhere, as they are an identifier more often than a quantity; `cast` makes a
-number of one. A field that is only
-passed through to CSV is written back unchanged.
-
-**Exit status.** `-e` makes the exit status 1 when no row is written to standard
-output, or the last one is a single value that is null or false, for use in a shell
-test: `if hawk -e 'where |status == "failed"|' jobs.json >/dev/null; then ...`.
-
-**JSON.** `-S` writes the keys of every object in order, in YAML too, so that two
-outputs can be compared. `--color` is `auto`, `always` or `never`; `auto` colours JSON
-and YAML on a terminal unless `NO_COLOR` is set. Output is one row to a line. `--pretty` indents each row over several
-lines, which is the default when `-o json` writes to a terminal, and `--compact`
-keeps one line there. An input holds any number of documents, each on one line or spanning many.
-A document is a row, and one that is a plain value such as `3` or `"x"` is a row of
-one field. A document that is an array of objects or arrays is read one
-element at a time, each a row. Rows nested deeper are named with
-`source("data.json", { rows = "data.orders" })`. A path can cross arrays and
-objects, and the rows are read one at a time however large the document is:
-
-| Path | Rows |
-| --- | --- |
-| `data.orders` | the items of the array at `data.orders`, or the one value there |
-| `data[].items[]` | each item of `items`, in each item of `data` |
-| `users.*` | each value of the object `users`, with its key in a column called `key` |
-
-`source(file, { rows = "users.*", key = "id" })` names that column `id`. A value that
-is not an object gives a row of `key` and `value`. YAML takes the same paths. If no document of a file has anything
-at that path, it is an error. Output is one row per line.
-
-Nested values are Lua tables, with arrays starting at 1:
-
-```lua
-where "customer.country == 'UK' and items[2].qty > 1"
-where |#items > 3|
-select { "id", "customer.country", last = "items[-1].sku" }
-select { id = "id", size = |{ w = width, h = height }| }
-```
-
-- A string in `select` may be a path. Its column is named after the last key, so
-  `"customer.country"` gives `country`. A key that matches the whole string wins.
-- A row that is an array is read by position: `r[1]`.
-- A computed column may return a table. One with the keys `1..n` is written as an
-  array, and any other as an object with its keys in the order they were added.
-- Functions for nested values:
-
-  | Function | Gives |
-  | --- | --- |
-  | `json.encode(v)`, `json.encode(v, true)` | the JSON text of a value, on one line or indented |
-  | `json.decode(text)` | the value that JSON text holds |
-  | `get(v, "a.b[2]")` | the value at a path, or nil. `[-1]` is the last item |
-  | `set(v, "a.b", x)` | `v`, with the value at the path set. Missing objects on the way are made |
-  | `del(v, "a.b")` | `v`, with the value at the path removed |
-  | `walk(v, f)` | a copy with `f` applied to every value inside, innermost first, then to the whole |
-  | `paths(v)` | the path of every value inside: `{ "a", "a.b", "a.b[1]" }` |
-  | `keys(v)`, `values(v)` | the keys, or the values, as an array |
-  | `entries(v)`, `object(list)` | an array of `{ key =, value = }`, and the object made from one |
-  | `merge(a, b, ...)` | a new object in which later arguments win. Objects under the same key are merged |
-  | `list.map(a, f)`, `list.filter(a, f)` | an array of `f(item)`, and of the items `f` accepts |
-  | `list.flatten(a)`, `list.flatten(a, 1)` | the items of the arrays inside, at every depth or to a depth |
-  | `list.unique(a)`, `list.reverse(a)`, `list.sort(a)` | a copy without repeats, reversed, or sorted |
-  | `list.slice(a, 2, -1)` | the items from one position to another |
-  | `list.sum(a)`, `list.concat(a, b)` | the total, and one array of several |
-  | `list.index(a, x)`, `list.contains(a, x)` | where an item is, and whether it is there |
-
-  `set` and `del` change the value they are given, so they belong in an `update`
-  function: `update(function(r) del(r, "meta.internal") end)`. A function held in a
-  table, such as `list.map`, takes a lambda in brackets: `list.map(tags, |t => t:upper()|)`.
-- `print(...)` and `io.write(...)` write to standard output in order with the rows
-  written there, so a line printed while row 5 is processed comes after row 4. What
-  `begin` prints comes first and what `finish` prints comes last.
-- `exit(status)`, or `os.exit(status)`, ends the run. While rows are being read, the
-  rows read so far are passed through the rest of the program, `finish` functions
-  run, and the outputs are written. Once the input has ended, it stops the run where
-  it is. hawk then ends with that status.
-- `pairs(r)` goes over the fields of a row. A null field is left out.
-- Bytes of an input that are not UTF-8 are read as U+FFFD, the replacement
-  character, with a warning on standard error.
-- A typed value equals a number, or text, that it can be compared with:
-  `decimal("1.50") == 1.5` is true. Where the two cannot be compared, `==` is an
-  error, so a date is compared with a date: `r.day == date("2024-03-01")`. A decimal
-  of up to 16 digits is a number to Lua, so like any number it is simply not equal to
-  text: `price == "2.50"` is false.
-- A null field of a row reads as `nil`. A null inside an array or object reads as
-  `null`, which is not `nil` and counts as true in a condition, so test it with
-  `r.tags[2] == null`. Arrays, empty arrays and nulls inside them are written back as
-  they were read. `array()` makes a new empty array, and `array { 1, 2 }` marks a table
-  as one; a plain `{}` is written as an object.
-- Inside `update`, setting a field to `nil` removes it, and setting it to `null`
-  writes a null. A row read from CSV or text keeps all its columns, so there `nil`
-  leaves the field empty. `has(r, "note")` says whether a row or a table has a field,
-  even one that holds a null.
-- `write("orders.json")` on a stream that reads `orders.json` changes the file in
-  place. The rows go to a temporary file beside it, which takes its place when the
-  run ends. If the run fails, the file is left as it was.
-- Written as CSV, the columns are the keys of the first row, unless `expect` or
-  `select` sets them. A later row that lacks one of them has an empty field, and one
-  with a key that is not among them is an error. A nested value is written as JSON
-  text.
-
-## Numbers
-
-A number in the data is one of three kinds, by how it is written:
-
-| Written | Kind | Arithmetic |
-| --- | --- | --- |
-| `42` | integer | exact |
-| `2.50` | `decimal` | exact, at any size |
-| `1e3`, `2.5E-7` | float | binary floating point |
-
-- A decimal keeps its digits, so `2.50` is written back as `2.50`, and `0.1 + 0.2` on
-  two columns is `0.3`. A result has the decimal places its working gives:
-  `4 * 2.5` is `10.0`, and a sum of prices with two places has two.
-- A decimal that meets a plain number gives a decimal: `price * 0.1` is exact. Two
-  plain numbers in a program are Lua's own, so `0.1 + 0.2` written out in full is the
-  float `0.30000000000000004`, and `qty / 3` on an integer column is a float.
-  `decimal(qty) / 3` is a decimal.
-- A division that does not come out is rounded to 34 significant digits, so an
-  average may be `2.666666666666666666666666666666667`. `format(value, nil, 2)`
-  rounds for display.
-- `//`, `%` and `^` with a whole power are exact. Lua's own functions, such as
-  `math.sqrt()`, `math.floor()` and `string.format("%.2f", price)`, take a decimal as
-  the nearest float, and `tonumber(price)` gives that float, or an integer for a
-  decimal with nothing after the point. `math.abs()`, `math.max()` and `math.min()`
-  keep a decimal.
-- `type(price)` is `number` for a decimal of up to 16 digits and `userdata` for a
-  longer one. `math.type(price)` is `decimal` for the first, and `price.kind` is
-  `decimal` for both.
-- Decimals, integers and floats compare and group by value: `7`, `7.0` and `7.00` are
-  one group.
-- As a key of a Lua table, a decimal of up to 16 digits is found by any decimal equal
-  to it and by an equal integer: `t[2.50]` is `t[2.5]`, and `t[3.00]` is `t[3]`. A
-  float does not find it, and a longer decimal is a key only as itself: use
-  `tostring(price)` as the key for those.
-- YAML input gives a number as a float before hawk sees it, so `1.10` there is read
-  as `1.1`. JSON, CSV and text keep it as written. SQLite `REAL` columns are floats.
-
-## Missing values
-
-A field that a row lacks is `nil`, and so is an empty CSV field. In hawk, indexing
-`nil` gives `nil`, and `<`, `<=`, `>` and `>=` with `nil` are false. So
-Ordering text against a number with `<`, `<=`, `>` or `>=` is false, so
-`where "qty > 1"` skips a row whose `qty` is `n/a`.
-
-`where "customer.country == 'UK'"` and `where "qty > 1"` skip rows without those
-fields. A misspelt name behaves the same way and is not reported. Arithmetic on `nil`
-is still an error.
-
-## Building
+## Why hawk
+
+- **One tool, many formats.** Text, CSV, TSV, JSON, YAML, TOML, XML, logfmt, `.env`,
+  properties, SQLite, Excel and Parquet in; most of them out, plus drawn tables.
+- **Real programs when you need them.** The language is Lua, with short lambdas
+  such as `|qty * price|` for the everyday cases.
+- **Query, don't just filter.** Group and aggregate, sort, join, pivot, and window
+  functions like `rank()` and `lag()`.
+- **Exact numbers.** `2.50` stays `2.50`, money adds up to the cent, and integer
+  sums never overflow.
+- **Fast on columns.** Over Parquet, simple filters and aggregates run without Lua,
+  on every core, skipping the row groups that cannot match.
+- **Edits that respect your files.** YAML and TOML written back to themselves keep
+  their comments, quoting and layout.
+
+## Examples
+
+Text, awk style, with fields by position:
 
 ```sh
-cargo build --release      # needs a C compiler, for the bundled Lua
-cargo test
-nix build                  # result/bin/hawk
-nix develop                # a shell with the Rust toolchain
+ps aux | hawk '{ 1, 2, 11 }'
+hawk -F: 'where |r => r[3] >= 1000| { 1, 6 }' /etc/passwd
 ```
+
+Group, aggregate and sort:
+
+```sh
+hawk 'select { "customer", orders = count(), spent = sum(|qty * price|) }:sort { desc "spent" }' orders.csv
+```
+
+Reach into nested JSON, and write CSV:
+
+```sh
+hawk -o csv 'where "customer.country == [[UK]]" { "id", "customer.name" }' orders.json
+```
+
+Join two files:
+
+```sh
+hawk 'input:join(source("people.csv"), "customer"):select { "id", "name", "country" }' orders.csv
+```
+
+Rank rows within each group:
+
+```sh
+hawk 'update { place = rank():window { by = "customer", order = { desc "qty" } } }' orders.csv
+```
+
+Edit a Kubernetes manifest in place, comments and all:
+
+```sh
+hawk 'update(function(r) r.spec.replicas = 5 end):write("deploy.yaml")' deploy.yaml
+```
+
+Crunch a large Parquet file on every core:
+
+```sh
+hawk -o table 'where |price > 10| { "day", revenue = sum(|price * qty|) }' sales.parquet
+```
+
+Read logs as they arrive over a socket:
+
+```sh
+hawk -i logfmt 'where |level == "error"| { "ts", "msg" }' tcp://:9000
+```
+
+Explore interactively with `hawk --repl orders.csv`, or keep a longer program in a
+file and run it with `hawk -f report.lua`.
+
+## Install
+
+hawk is written in Rust and bundles its own Lua.
+
+```sh
+cargo install --path .     # needs a C compiler, for the bundled Lua
+nix build                  # or with Nix: result/bin/hawk
+```
+
+## Learn more
+
+The [guide](docs/guide.md) covers the language, every format and option, how
+numbers and missing values behave, and what runs over columns.

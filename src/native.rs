@@ -279,6 +279,24 @@ fn folded(op: Op, left: &Expr, right: &Expr) -> Option<Expr> {
     })
 }
 
+/// The names of the columns that `expr` reads, each once.
+pub fn columns(expr: &Expr) -> Vec<String> {
+    fn gather(expr: &Expr, names: &mut Vec<String>) {
+        match expr {
+            Expr::Column(name) if !names.contains(name) => names.push(name.clone()),
+            Expr::Not(inner) | Expr::Negate(inner) => gather(inner, names),
+            Expr::Binary(_, left, right) => {
+                gather(left, names);
+                gather(right, names);
+            }
+            _ => {}
+        }
+    }
+    let mut names = Vec::new();
+    gather(expr, &mut names);
+    names
+}
+
 /// The expression that `body` writes, if it is native. `row` is the name of the
 /// lambda's parameter where a column is written as a field of it, and `reserved` are
 /// names that are never columns.

@@ -9,7 +9,7 @@ use serde::de::IgnoredAny;
 
 use crate::listen::Address;
 use crate::record::{Layout, Record};
-use crate::stage::Stage;
+use crate::stage::{Compiled, Stage, Written};
 use crate::value::Value;
 
 #[derive(Clone, Debug)]
@@ -364,5 +364,17 @@ impl Stage for Echo {
 
     fn flush(&mut self) -> Result<()> {
         self.sink.flush()
+    }
+
+    fn compiled(&self) -> Option<Compiled> {
+        self.sink.compiled()
+    }
+
+    fn write(&mut self, written: &Written) -> Result<()> {
+        self.printed()?;
+        if let Some(empty) = written.empty.last() {
+            RESULT.set(Some(!empty));
+        }
+        self.sink.write(written)
     }
 }

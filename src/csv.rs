@@ -4,10 +4,11 @@ use std::io::{Read, Write};
 use anyhow::{bail, Context, Result};
 use csv::StringRecord;
 
+use crate::chunks;
 use crate::format::{Cursor, Source};
 use crate::io::Input;
 use crate::record::{Layout, Record};
-use crate::stage::Stage;
+use crate::stage::{Stage, Writing};
 use crate::table::{Cells, TableSink};
 use crate::value::Value;
 
@@ -62,7 +63,17 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage, delimiter: 
                 cursor,
                 stage,
             )?,
-            threads => parallel::read(held, reader, delimiter, threads, &layout, input, cursor, stage)?,
+            threads => {
+                let format = parallel::Csv {
+                    delimiter,
+                    layout: layout.clone(),
+                    partial: stage.partial(),
+                    tests: stage.tests(),
+                    compiled: stage.compiled(),
+                };
+                let again = |rest, _, stage: &mut dyn Stage| rows(rest, delimiter, input, cursor, stage);
+                chunks::read(&format, held, reader, threads, cursor, stage, again)?
+            }
         };
         if done {
             break;
@@ -93,40 +104,27 @@ fn rows(reader: impl Read, delimiter: u8, input: &Input, cursor: &Cursor, stage:
     Ok(false)
 }
 
-/// Reading an input on several threads.
+/// CSV as `chunks` reads it on several threads.
 ///
 /// Glossary:
-///   chunk    about `CHUNK` bytes of an input that end where a row ends, which one thread
-///            parses
 ///   anomaly  a quote inside a field that does not start with one, as in `ab"c`, which
 ///            the `csv` crate reads as text and the counting of quotes does not
 ///
-/// The reading thread cuts the input into chunks by counting quotes, which tells
-/// whether a line break ends a row. Each thread parses a chunk into records and works
-/// out what the stages ask of it: the tally of a grouping that `Stage::partial()`
-/// describes, or else the rows that pass the tests of `Stage::tests()`. The reading
-/// thread takes the chunks in order, and merges a tally or pushes the rows.
+/// A chunk is cut where a line break ends a row, which counting quotes tells.
 ///
-/// NOTE: a chunk with an anomaly may have been cut inside a row, so from that chunk on
-/// the input is read a row at a time, as with one thread.
+/// NOTE: a chunk with an anomaly may have been cut inside a row, so it is
+/// `Outcome::Again`, and the input is read a row at a time from there.
 mod parallel {
-    use std::collections::HashMap;
     use std::io::Read;
-    use std::sync::mpsc;
-    use std::sync::{Arc, Mutex};
 
-    use anyhow::{Context, Result};
+    use anyhow::Result;
 
-    use crate::format::Cursor;
-    use crate::io::Input;
+    use crate::chunks::{self, Outcome};
     use crate::native;
-    use crate::partial::{self, Partial, Tally};
+    use crate::partial::{self, Partial};
     use crate::record::{Layout, Record};
-    use crate::stage::{picked, Batch, Slice, Stage};
+    use crate::stage::{Batch, Compiled, Slice, Stage};
     use crate::value::Value;
-
-    /// The size of a chunk, before it is cut where a row ends.
-    pub const CHUNK: usize = 2 << 20;
 
     /// Where the row after `bytes[..]`'s first row starts, if `bytes` holds a line
     /// break that ends a row; see `ends()`.
@@ -212,7 +210,7 @@ mod parallel {
     /// NOTE: a chunk's rows are held in a few buffers, as threads that allocate for
     /// every row contend for the allocator.
     #[derive(Default)]
-    struct Fields {
+    pub struct Fields {
         text: String,
         /// The end of each field in `text`.
         ends: Vec<u32>,
@@ -319,47 +317,8 @@ mod parallel {
             self.fields.len()
         }
 
-        /// A column whose every value that is not null is a whole number, a small
-        /// decimal of one scale or a float is that, and any other is its values.
         fn column(&self, position: usize) -> Result<Slice<'_>> {
-            #[derive(PartialEq)]
-            enum Kind {
-                Nothing,
-                Whole,
-                Decimal(u8),
-                Float,
-                Other,
-            }
-            let (mut kind, mut wholes, mut floats) = (Kind::Nothing, Vec::new(), Vec::new());
-            for row in 0..self.fields.len() {
-                match self.fields.row(row).get(position).infer() {
-                    Value::Null => {}
-                    Value::Int(value) if matches!(kind, Kind::Nothing | Kind::Whole) => {
-                        kind = Kind::Whole;
-                        wholes.push(value);
-                    }
-                    Value::Scalar(crate::scalar::Scalar::Decimal(crate::decimal::Decimal::Small(mantissa, scale)))
-                        if kind == Kind::Nothing || kind == Kind::Decimal(scale) =>
-                    {
-                        kind = Kind::Decimal(scale);
-                        wholes.push(mantissa);
-                    }
-                    Value::Float(value) if matches!(kind, Kind::Nothing | Kind::Float) => {
-                        kind = Kind::Float;
-                        floats.push(value);
-                    }
-                    _ => {
-                        kind = Kind::Other;
-                        break;
-                    }
-                }
-            }
-            Ok(match kind {
-                Kind::Nothing | Kind::Whole => Slice::Int64(wholes.into()),
-                Kind::Decimal(scale) => Slice::Decimal64(wholes.into(), i64::from(scale)),
-                Kind::Float => Slice::Double(floats.into()),
-                Kind::Other => Slice::Other(Box::new(move |row| self.value(position, row).infer())),
-            })
+            Ok(chunks::column(self.fields.len(), move |row| self.value(position, row)))
         }
 
         fn value(&self, position: usize, row: usize) -> Value<'_> {
@@ -390,35 +349,40 @@ mod parallel {
         }
     }
 
-    /// What a thread worked out of a chunk.
-    enum Outcome {
-        Tally(Tally),
-        /// The places of the rows that may pass the tests, in order.
-        Chosen(Vec<u32>),
-        All,
-        /// The chunk may have been cut inside a row, or could not be parsed, so it is
-        /// read again a row at a time.
-        Again,
+    /// What the threads work out of each chunk.
+    pub struct Csv {
+        pub delimiter: u8,
+        pub layout: Layout,
+        pub partial: Option<Partial>,
+        pub tests: Vec<native::Expr>,
+        pub compiled: Option<Compiled>,
     }
 
-    struct Parsed {
-        number: usize,
-        bytes: Vec<u8>,
-        fields: Fields,
-        outcome: Outcome,
+    impl chunks::Rows for Fields {
+        fn len(&self) -> usize {
+            Fields::len(self)
+        }
+
+        fn push(&self, row: usize, passed: usize, stage: &mut dyn Stage) -> Result<()> {
+            stage.push_passed(&self.row(row), passed)
+        }
     }
 
-    /// What every thread is given to work out of its chunks.
-    struct Plan {
-        delimiter: u8,
-        layout: Layout,
-        partial: Option<Partial>,
-        tests: Vec<native::Expr>,
+    impl chunks::Format for Csv {
+        type Rows = Fields;
+
+        fn ends(&self, bytes: &[u8]) -> Option<usize> {
+            ends(bytes)
+        }
+
+        fn parse(&self, bytes: &[u8]) -> (Fields, Outcome) {
+            parse(bytes, self)
+        }
     }
 
     /// The rows of `bytes`, a chunk, and what `plan` asks of them. A chunk with an
     /// anomaly, or that cannot be parsed, is to be read again a row at a time.
-    fn parse(bytes: &[u8], plan: &Plan) -> (Fields, Outcome) {
+    fn parse(bytes: &[u8], plan: &Csv) -> (Fields, Outcome) {
         if anomalous(bytes, plan.delimiter) {
             return (Fields::default(), Outcome::Again);
         }
@@ -432,181 +396,12 @@ mod parallel {
             .and_then(|partial| partial::tally(partial, &chunk))
         {
             Some(tally) => Outcome::Tally(tally),
-            None => chosen(&chunk, plan),
+            None => match &plan.compiled {
+                Some(compiled) => chunks::written(&chunk, compiled, &plan.layout, &plan.layout),
+                None => chunks::chosen(&chunk, &plan.tests, &plan.layout),
+            },
         };
         (fields, outcome)
-    }
-
-    /// The rows of `chunk` that may pass every test of `plan`. A row a test is unsure of
-    /// is kept, and the tests after it are not applied, as Lua may fail on it.
-    fn chosen(chunk: &Chunk<'_>, plan: &Plan) -> Outcome {
-        let mut rows: Option<Vec<u32>> = None;
-        for test in &plan.tests {
-            let choice = match &rows {
-                None => native::choose(test, chunk, &plan.layout),
-                Some(rows) => native::choose(test, &*picked(chunk, rows), &plan.layout),
-            };
-            let Ok(Some(choice)) = choice else {
-                break;
-            };
-            let mut kept: Vec<u32> = choice.chosen.iter().chain(&choice.unsure).copied().collect();
-            kept.sort_unstable();
-            let unsure = !choice.unsure.is_empty();
-            rows = Some(match &rows {
-                None => kept,
-                Some(rows) => kept.into_iter().map(|row| rows[row as usize]).collect(),
-            });
-            if unsure {
-                break;
-            }
-        }
-        rows.map_or(Outcome::All, Outcome::Chosen)
-    }
-
-    /// Pushes the rows of `held`, the start of an input after any header row, and of
-    /// the rest of `reader`, into `stage`, and gives whether `stage` is done.
-    #[allow(clippy::too_many_arguments)]
-    pub fn read(
-        mut held: Vec<u8>,
-        mut reader: Box<dyn Read>,
-        delimiter: u8,
-        threads: usize,
-        layout: &Layout,
-        input: &Input,
-        cursor: &Cursor,
-        stage: &mut dyn Stage,
-    ) -> Result<bool> {
-        // An input of no more than one chunk is read a row at a time.
-        reader.by_ref().take(CHUNK as u64).read_to_end(&mut held)?;
-        let mut probe = [0u8; 1];
-        match reader.read(&mut probe)? {
-            0 => return super::rows(std::io::Cursor::new(held), delimiter, input, cursor, stage),
-            _ => held.push(probe[0]),
-        }
-        let plan = Arc::new(Plan {
-            delimiter,
-            layout: layout.clone(),
-            partial: stage.partial(),
-            tests: stage.tests(),
-        });
-        let mut ended = false;
-        std::thread::scope(|scope| -> Result<bool> {
-            let (jobs, taken) = mpsc::sync_channel::<(usize, Vec<u8>)>(threads);
-            let taken = Arc::new(Mutex::new(taken));
-            let (results, finished) = mpsc::channel::<Parsed>();
-            for _ in 0..threads {
-                let (taken, results, plan) = (taken.clone(), results.clone(), plan.clone());
-                scope.spawn(move || loop {
-                    let job = taken.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).recv();
-                    let Ok((number, bytes)) = job else {
-                        return;
-                    };
-                    // NOTE: a thread that panicked would leave the reading thread
-                    // waiting for its chunk, so a panic reads the chunk again.
-                    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parse(&bytes, &plan)));
-                    let (fields, outcome) = parsed.unwrap_or_else(|_| (Fields::default(), Outcome::Again));
-                    let parsed = Parsed {
-                        number,
-                        bytes,
-                        fields,
-                        outcome,
-                    };
-                    if results.send(parsed).is_err() {
-                        return;
-                    }
-                });
-            }
-            drop(results);
-            let (mut sent, mut next) = (0, 0);
-            let mut early: HashMap<usize, Parsed> = HashMap::new();
-            loop {
-                // One chunk more than there are threads is kept out, so that a thread has
-                // the next as soon as it is done.
-                while !ended && sent - next < threads + 1 {
-                    let read = reader.by_ref().take(CHUNK as u64).read_to_end(&mut held)?;
-                    ended = read == 0;
-                    let end = match ended {
-                        true => held.len(),
-                        false => match ends(&held) {
-                            Some(end) => end,
-                            None => continue,
-                        },
-                    };
-                    if end == 0 {
-                        continue;
-                    }
-                    let rest = held.split_off(end);
-                    let chunk = std::mem::replace(&mut held, rest);
-                    jobs.send((sent, chunk)).context("a thread that parses CSV stopped")?;
-                    sent += 1;
-                }
-                if next == sent {
-                    return Ok(false);
-                }
-                let parsed = match early.remove(&next) {
-                    Some(parsed) => parsed,
-                    None => {
-                        let parsed = finished.recv().context("a thread that parses CSV stopped")?;
-                        early.insert(parsed.number, parsed);
-                        continue;
-                    }
-                };
-                next += 1;
-                let rows = parsed.fields.len();
-                let chosen: Vec<u32> = match parsed.outcome {
-                    Outcome::Tally(tally) if stage.merge(&tally)? => {
-                        cursor.skip(rows as i64);
-                        if stage.done() {
-                            return Ok(true);
-                        }
-                        continue;
-                    }
-                    Outcome::Tally(_) | Outcome::All => (0..rows as u32).collect(),
-                    Outcome::Chosen(chosen) => chosen,
-                    Outcome::Again => {
-                        // The rest of the input is read a row at a time, from this
-                        // chunk on, with the chunks sent after it in order. The threads
-                        // are given no more.
-                        drop(jobs);
-                        let mut rest = parsed.bytes;
-                        for number in next..sent {
-                            let later = match early.remove(&number) {
-                                Some(later) => later,
-                                None => loop {
-                                    let later = finished.recv().context("a thread that parses CSV stopped")?;
-                                    if later.number == number {
-                                        break later;
-                                    }
-                                    early.insert(later.number, later);
-                                },
-                            };
-                            rest.extend_from_slice(&later.bytes);
-                        }
-                        rest.extend_from_slice(&held);
-                        let reader = std::mem::replace(&mut reader, Box::new(std::io::empty()));
-                        return super::rows(
-                            std::io::Cursor::new(rest).chain(reader),
-                            delimiter,
-                            input,
-                            cursor,
-                            stage,
-                        );
-                    }
-                };
-                let mut at = 0;
-                for row in chosen {
-                    cursor.skip(i64::from(row) - at);
-                    cursor.advance();
-                    stage.push(&parsed.fields.row(row as usize))?;
-                    if stage.done() {
-                        return Ok(true);
-                    }
-                    at = i64::from(row) + 1;
-                }
-                // The cursor ends on the chunk's last row, pushed or not.
-                cursor.skip(rows as i64 - at);
-            }
-        })
     }
 }
 
@@ -628,31 +423,52 @@ impl Record for StringRecord {
 /// after a header row if `header` is set.
 pub fn sink(writer: Box<dyn Write>, delimiter: u8, header: bool) -> TableSink<CsvCells> {
     TableSink::new(
-        CsvCells(
-            csv::WriterBuilder::new()
-                .delimiter(delimiter)
-                .flexible(true)
-                .from_writer(writer),
-        ),
+        CsvCells {
+            writer: cells(writer, delimiter),
+            delimiter,
+        },
         header,
     )
 }
 
-pub struct CsvCells(csv::Writer<Box<dyn Write>>);
+fn cells(writer: Box<dyn Write>, delimiter: u8) -> csv::Writer<Box<dyn Write>> {
+    csv::WriterBuilder::new()
+        .delimiter(delimiter)
+        .flexible(true)
+        .from_writer(writer)
+}
+
+pub struct CsvCells {
+    writer: csv::Writer<Box<dyn Write>>,
+    delimiter: u8,
+}
 
 impl Cells for CsvCells {
     fn cell(&mut self, text: &str) -> Result<()> {
-        self.0.write_field(text)?;
+        self.writer.write_field(text)?;
         Ok(())
     }
 
     fn end_row(&mut self) -> Result<()> {
-        self.0.write_record(None::<&[u8]>)?;
+        self.writer.write_record(None::<&[u8]>)?;
         Ok(())
     }
 
     fn flush(&mut self) -> Result<()> {
-        self.0.flush()?;
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    fn writing(&self) -> Option<Writing> {
+        Some(Writing::Csv(self.delimiter))
+    }
+
+    /// The bytes go to the writer under the `csv::Writer`, which is made again after.
+    fn written(&mut self, bytes: &[u8]) -> Result<()> {
+        let writer = std::mem::replace(&mut self.writer, cells(Box::new(std::io::sink()), self.delimiter));
+        let mut inner = writer.into_inner().map_err(|error| error.into_error())?;
+        inner.write_all(bytes)?;
+        self.writer = cells(inner, self.delimiter);
         Ok(())
     }
 }

@@ -5,7 +5,7 @@ use anyhow::{bail, Result};
 
 use crate::listen;
 use crate::record::{Layout, Record};
-use crate::stage::Stage;
+use crate::stage::{Compiled, Stage, Writing, Written};
 
 /// Writes fields and row ends in one format.
 pub trait Cells {
@@ -20,6 +20,16 @@ pub trait Cells {
     }
 
     fn flush(&mut self) -> Result<()>;
+
+    /// How a thread writes a row as this does, if it can.
+    fn writing(&self) -> Option<Writing> {
+        None
+    }
+
+    /// Writes rows that a thread wrote as `writing()` gave.
+    fn written(&mut self, _bytes: &[u8]) -> Result<()> {
+        bail!("rows written by a thread were given to a sink that cannot take them")
+    }
 }
 
 /// Writes the rows pushed into it through `cells`.
@@ -156,5 +166,26 @@ impl<C: Cells> Stage for TableSink<C> {
 
     fn finish(&mut self) -> Result<()> {
         self.cells.flush()
+    }
+
+    /// NOTE: when records name their own fields, the header is that of the first row,
+    /// which a thread does not know, so such rows are not written on threads.
+    fn compiled(&self) -> Option<Compiled> {
+        if !matches!(self.fields, Fields::Positional) {
+            return None;
+        }
+        Some(Compiled {
+            tests: Vec::new(),
+            columns: None,
+            writing: self.cells.writing()?,
+        })
+    }
+
+    fn write(&mut self, written: &Written) -> Result<()> {
+        self.cells.written(&written.bytes)?;
+        if listen::live() {
+            self.cells.flush()?;
+        }
+        Ok(())
     }
 }

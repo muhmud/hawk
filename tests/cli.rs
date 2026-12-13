@@ -4425,3 +4425,141 @@ fn csv_read_by_threads_matches_one_thread() {
     );
     assert_eq!(rows.stdout, "n\n120001\n", "{}", rows.stderr);
 }
+
+#[test]
+fn ndjson_read_by_threads_matches_one_thread() {
+    let dir = dir("ndjson_threads");
+    let mut lines = String::new();
+    for id in 0..150_000u64 {
+        let note = match id % 7 {
+            0 => r#""say \"hi\"""#.to_string(),
+            1 => "\"caf\u{e9}\"".to_string(),
+            2 => "null".to_string(),
+            3 => r#"{"deep":[1,2,{"x":"y"}]}"#.to_string(),
+            _ => format!("\"n{}\"", id % 97),
+        };
+        let end = if id % 5 == 0 { "\r\n" } else { "\n" };
+        let blank = if id % 1001 == 0 { "\n  \n" } else { "" };
+        lines.push_str(&format!(
+            "{{\"id\":{id}, \"name\":\"c{}\",\"qty\":{},\"amount\":{}.{:02},\"note\":{note}}}{end}{blank}",
+            id % 31,
+            id % 100,
+            id % 997,
+            id % 100
+        ));
+    }
+    let whole = file(&dir, "t.json", &lines);
+    let last = file(
+        &dir,
+        "l.json",
+        &format!("{lines}{{\"id\":150000,\"name\":\"z\",\"qty\":1,\"amount\":1.00,\"note\":\"x\"}}"),
+    );
+    // Part of the way in, documents over several lines, a line of two documents, a
+    // document that is not an object and a name with an escape.
+    let at = lines.len() * 2 / 3;
+    let at = at + lines[at..].find('\n').unwrap() + 1;
+    let odd = format!(
+        "{}{{\n  \"id\": -1,\n  \"name\": \"p\", \"qty\": 99, \"amount\": 2.50, \"note\": \"pretty\"\n}}\n{{\"id\":-2,\"name\":\"q\",\"qty\":98,\"amount\":1,\"note\":\"a\"}} {{\"id\":-3,\"name\":\"q\",\"qty\":97,\"amount\":1,\"note\":\"b\"}}\n[1,2]\n{{\"id\":-4,\"name\":\"q\",\"q\\u0074y\":96,\"amount\":1,\"note\":\"c\"}}\n{}",
+        &lines[..at],
+        &lines[at..]
+    );
+    let odd = file(&dir, "o.json", &odd);
+    // A field missing from some rows, which Lua may then find as a global.
+    let gaps = file(
+        &dir,
+        "g.json",
+        &lines
+            .lines()
+            .enumerate()
+            .map(|(row, line)| match row % 4999 {
+                0 => line.replace("\"qty\":", "\"other\":"),
+                _ => line.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let programs = [
+        "select { n = count() }",
+        "where |qty > 50| { 'id', 'note', r = |at.row| }",
+        "where |qty > 50| { s = sum('amount'), n = count() }",
+        "select { 'name', n = count(), s = sum('amount'), m = max('qty') }:sort { 'name' }",
+        "where |note == 'n5'|:head(3)",
+        "where(function(r) return r.id % 7 == 0 end) { 'id', r = |at.row| }",
+        "where |qty > 98 and amount < 10| { 'id', 'qty', 'amount' }",
+    ];
+    for program in programs {
+        for file in [&whole, &last, &odd, &gaps] {
+            let run = |threads: &str| hawk(&["-j", threads, "-o", "csv", "-v", "qty=1000", program, file], "");
+            let (one, many) = (run("1"), run("8"));
+            assert_eq!(many.stderr, one.stderr, "{program} {file}");
+            assert_eq!(many.stdout, one.stdout, "{program} {file}\n{}", many.stderr);
+        }
+        let both = |threads: &str| hawk(&["-j", threads, "-o", "csv", program, &whole, &whole], "").stdout;
+        assert_eq!(both("8"), both("1"), "{program} twice");
+    }
+    // An error after the threads stop gives its line from the start of the input.
+    let broken = file(&dir, "b.json", &format!("{}{{\"id\":\n", &lines[..at]));
+    let error = hawk(&["-j", "8", ".", &broken], "");
+    let line = lines[..at].matches('\n').count() + 2;
+    assert!(
+        error.stderr.contains(&format!("at line {line} column 0")),
+        "{}",
+        error.stderr
+    );
+}
+
+#[test]
+fn rows_written_by_threads_match_one_thread() {
+    let dir = dir("written_threads");
+    let (mut csv, mut json) = (String::from("id,name,qty,amount,note\n"), String::new());
+    for id in 0..120_000u64 {
+        let note = match id % 6 {
+            0 => "a, quoted \"note\"".to_string(),
+            1 => "caf\u{e9}".to_string(),
+            2 => String::new(),
+            _ => format!("n{}", id % 97),
+        };
+        // A decimal too large for 18 digits, which a native column is unsure of.
+        let amount = match id {
+            90_001 => "123456789012345678901.5".to_string(),
+            id => format!("{}.{:02}", id % 997, id % 100),
+        };
+        csv.push_str(&format!(
+            "{id},c{},{},{amount},\"{}\"\n",
+            id % 31,
+            id % 100,
+            note.replace('"', "\"\"")
+        ));
+        json.push_str(&format!(
+            "{{\"id\":{id},\"name\":\"c{}\",\"qty\":{},\"amount\":{amount},\"note\":{}}}\n",
+            id % 31,
+            id % 100,
+            serde_json::to_string(&note).unwrap()
+        ));
+    }
+    let csv = file(&dir, "t.csv", &csv);
+    let json = file(&dir, "t.json", &json);
+    let programs = [
+        "where |qty > 50| { 'id', 'note' }",
+        "where |qty > 50| { 'id', t = |qty * amount| }",
+        "where |qty > 50|:where |amount < 100| { 'id', 'name', 'amount' }",
+        ".",
+        "where |qty > 98|",
+        "where |qty > 50|:head(70000)",
+        "where |qty > 50|:skip(30000):head(5)",
+        "select { 'id', 'note' }:skip(119998)",
+        "where |qty > 50| { 'id' }:where |id % 2 == 0|",
+        "{ empty = |qty > 1000| }",
+    ];
+    for program in programs {
+        for input in [&csv, &json] {
+            for output in ["csv", "tsv", "json"] {
+                let run = |threads: &str| hawk(&["-j", threads, "-o", output, program, input], "");
+                let (one, many) = (run("1"), run("8"));
+                assert_eq!(one.stderr, "", "{program} {input} {output}");
+                assert_eq!(many.stdout, one.stdout, "{program} {input} {output}\n{}", many.stderr);
+                assert_eq!(many.code, one.code, "{program} {input} {output}");
+            }
+        }
+    }
+}

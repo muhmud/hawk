@@ -18,99 +18,336 @@ use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqA
 use serde::ser::{Serialize, SerializeMap, SerializeStruct, Serializer};
 use serde::Deserialize;
 
+use crate::chunks;
 use crate::format::{self, Cursor, Hop, Source};
 use crate::listen;
 use crate::record::{Layout, Record};
 use crate::scalar::Scalar;
-use crate::stage::Stage;
+use crate::stage::{Compiled, Stage, Writing, Written};
 use crate::value::Value;
 
 /// Pushes every row of every input of `source` into `stage`. Only one document is held
 /// in memory at a time.
 pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<()> {
     let path = source.hops()?;
+    let threads = source.threads();
     stage.start(&Layout::in_records())?;
-    let mut emit = Emit {
-        stage,
-        cursor,
-        key: source.key(),
-        failure: None,
-        found: false,
-        done: false,
-    };
     for input in &source.inputs {
         cursor.enter(input);
-        emit.found = false;
-        let mut documents = Documents::new(source.open(input, false)?);
-        let mut fields = Vec::new();
-        let mut count = 0;
-        loop {
-            // A document that is an object is a row, which is read from its text as its
-            // fields are used, when it is valid JSON. It is found and checked in one
-            // scan from where it starts.
-            let Some(start) = documents.blank().with_context(|| format!("cannot read {input}"))? else {
-                break;
+        let reader = source.open(input, false)?;
+        let one = |reader: Box<dyn Read>, lines: usize, stage: &mut dyn Stage| {
+            let mut emit = Emit {
+                stage,
+                cursor,
+                key: source.key(),
+                failure: None,
+                found: false,
+                done: false,
             };
-            if path.is_empty() && documents.buffer[start] == b'{' {
-                match Indexed::scan(&documents.buffer[start..], &mut fields) {
-                    Scanned::Row(end) => {
-                        let row = Indexed::of(&documents.buffer[start..start + end], &fields);
-                        if let Some(row) = row {
-                            count += 1;
-                            emit.cursor.advance();
-                            emit.stage.push(&row)?;
-                            if emit.stage.done() {
-                                return emit.stage.finish();
-                            }
-                            documents.consumed(start + end);
-                            continue;
-                        }
-                    }
-                    Scanned::Short if !documents.ended && documents.buffer.len() - start <= WHOLE => {
-                        documents.fill().with_context(|| format!("cannot read {input}"))?;
-                        continue;
-                    }
-                    Scanned::Short | Scanned::Other => {}
-                }
+            documents(reader, lines, &path, &mut emit, source, input)
+        };
+        let done = match threads {
+            threads if threads > 1 && path.is_empty() => {
+                let format = lines::Ndjson::new(stage);
+                chunks::read(&format, Vec::new(), reader, threads, cursor, stage, one)?
             }
-            let Some(next) = documents.next().with_context(|| format!("cannot read {input}"))? else {
-                break;
-            };
-            let (start, end) = match next {
-                Next::Document(start, end) => (start, end),
-                Next::Rest(rest) => {
-                    count += stream(rest, &path, &mut emit, input)?;
-                    break;
-                }
-            };
-            let mut parsed = serde_json::Deserializer::from_slice(&documents.buffer[start..end]);
-            let rows = Rows {
-                path: &path,
-                emit: &mut emit,
-            };
-            match rows.deserialize(&mut parsed).and_then(|()| parsed.end()) {
-                Ok(()) => count += 1,
-                Err(error) => match emit.failure.take() {
-                    Some(failure) => return Err(failure),
-                    None if emit.done => return emit.stage.finish(),
-                    None => bail!("cannot read {input}: {}", documents.located(&error)),
-                },
-            }
-            if emit.done {
-                return emit.stage.finish();
-            }
-            documents.consumed(end);
-        }
-        // A path that no document has is taken for a mistake. One that only some
-        // have is not, as the documents of an input need not be alike.
-        if !path.is_empty() && count > 0 && !emit.found {
-            bail!(
-                "cannot read {input}: no document has anything at the \"rows\" path \"{}\"",
-                source.rows.as_deref().unwrap_or_default()
-            );
+            _ => one(reader, 0, stage)?,
+        };
+        if done {
+            break;
         }
     }
-    emit.stage.finish()
+    stage.finish()
+}
+
+/// Pushes the rows of the documents of `reader`, the input `input` after its first
+/// `lines` lines, and gives whether the stages are done.
+fn documents(
+    reader: Box<dyn Read>,
+    lines: usize,
+    path: &[Hop],
+    emit: &mut Emit<'_>,
+    source: &Source,
+    input: &crate::io::Input,
+) -> Result<bool> {
+    let mut documents = Documents::new(reader);
+    documents.line += lines;
+    let mut fields = Vec::new();
+    let mut count = 0;
+    loop {
+        // A document that is an object is a row, which is read from its text as its
+        // fields are used, when it is valid JSON. It is found and checked in one scan
+        // from where it starts.
+        let Some(start) = documents.blank().with_context(|| format!("cannot read {input}"))? else {
+            break;
+        };
+        if path.is_empty() && documents.buffer[start] == b'{' {
+            match Indexed::scan(&documents.buffer[start..], &mut fields) {
+                Scanned::Row(end) => {
+                    let row = Indexed::of(&documents.buffer[start..start + end], &fields);
+                    if let Some(row) = row {
+                        count += 1;
+                        emit.cursor.advance();
+                        emit.stage.push(&row)?;
+                        if emit.stage.done() {
+                            return Ok(true);
+                        }
+                        documents.consumed(start + end);
+                        continue;
+                    }
+                }
+                Scanned::Short if !documents.ended && documents.buffer.len() - start <= WHOLE => {
+                    documents.fill().with_context(|| format!("cannot read {input}"))?;
+                    continue;
+                }
+                Scanned::Short | Scanned::Other => {}
+            }
+        }
+        let Some(next) = documents.next().with_context(|| format!("cannot read {input}"))? else {
+            break;
+        };
+        let (start, end) = match next {
+            Next::Document(start, end) => (start, end),
+            Next::Rest(rest) => {
+                count += stream(rest, path, emit, input)?;
+                break;
+            }
+        };
+        let mut parsed = serde_json::Deserializer::from_slice(&documents.buffer[start..end]);
+        let rows = Rows { path, emit: &mut *emit };
+        match rows.deserialize(&mut parsed).and_then(|()| parsed.end()) {
+            Ok(()) => count += 1,
+            Err(error) => match emit.failure.take() {
+                Some(failure) => return Err(failure),
+                None if emit.done => return Ok(true),
+                None => bail!("cannot read {input}: {}", documents.located(&error)),
+            },
+        }
+        if emit.done {
+            return Ok(true);
+        }
+        documents.consumed(end);
+    }
+    // A path that no document has is taken for a mistake. One that only some have is
+    // not, as the documents of an input need not be alike.
+    if !path.is_empty() && count > 0 && !emit.found {
+        bail!(
+            "cannot read {input}: no document has anything at the \"rows\" path \"{}\"",
+            source.rows.as_deref().unwrap_or_default()
+        );
+    }
+    Ok(false)
+}
+
+/// NDJSON as `chunks` reads it on several threads.
+///
+/// Glossary:
+///   names    the fields that the stages' tally or tests read, which a batch gives as
+///            columns in that order
+///
+/// A chunk is cut where a line ends, and each line that is not blank must be one object
+/// that `Indexed::scan()` takes whole.
+///
+/// NOTE: a chunk with any other line, such as part of a document written over several
+/// lines, is `Outcome::Again`, and the input is read by `documents()` from there. A
+/// chunk with a row that lacks one of the names is `Outcome::All`, as Lua may read a
+/// global of that name.
+mod lines {
+    use anyhow::Result;
+
+    use super::{Field, Indexed, Scanned};
+    use crate::chunks::{self, Outcome};
+    use crate::native;
+    use crate::partial::{self, Partial};
+    use crate::record::{Layout, Record};
+    use crate::stage::{Batch, Compiled, Slice, Stage};
+    use crate::value::Value;
+
+    pub struct Ndjson {
+        partial: Option<Partial>,
+        tests: Vec<native::Expr>,
+        compiled: Option<Compiled>,
+        names: Vec<String>,
+    }
+
+    impl Ndjson {
+        pub fn new(stage: &dyn Stage) -> Ndjson {
+            let partial = stage.partial().filter(|partial| partial.by_name);
+            let compiled = stage.compiled();
+            let tests = match &compiled {
+                Some(compiled) => compiled.tests.clone(),
+                None => stage.tests(),
+            };
+            let names = match &partial {
+                Some(partial) => partial.names.clone(),
+                None => {
+                    let mut names = Vec::new();
+                    for name in tests.iter().flat_map(native::columns) {
+                        if !names.contains(&name) {
+                            names.push(name);
+                        }
+                    }
+                    names
+                }
+            };
+            Ndjson {
+                partial,
+                tests,
+                compiled,
+                names,
+            }
+        }
+    }
+
+    /// The rows of a chunk.
+    #[derive(Default)]
+    pub struct Lines {
+        text: String,
+        fields: Vec<Field>,
+        /// Where each row's text starts and ends in `text`, and where its fields start
+        /// in `fields`.
+        rows: Vec<(u32, u32, u32)>,
+        lines: usize,
+    }
+
+    impl Lines {
+        /// The rows of `bytes`, if each line that is not blank is one object.
+        fn of(bytes: &[u8]) -> Option<Lines> {
+            let text = std::str::from_utf8(bytes).ok()?;
+            u32::try_from(bytes.len()).ok()?;
+            let mut lines = Lines::default();
+            let mut scratch = Vec::new();
+            let blank = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\r');
+            let mut at = 0;
+            while at < bytes.len() {
+                let end = memchr::memchr(b'\n', &bytes[at..]).map_or(bytes.len(), |end| at + end);
+                let line = &bytes[at..end];
+                let next = end + 1;
+                lines.lines += usize::from(end < bytes.len());
+                let Some(start) = line.iter().position(|byte| !blank(byte)) else {
+                    at = next;
+                    continue;
+                };
+                let start = at + start;
+                let Scanned::Row(length) = Indexed::scan(&bytes[start..end], &mut scratch) else {
+                    return None;
+                };
+                if bytes[start..end][0] != b'{' || !bytes[start + length..end].iter().all(blank) {
+                    return None;
+                }
+                lines
+                    .rows
+                    .push((start as u32, (start + length) as u32, lines.fields.len() as u32));
+                lines.fields.extend_from_slice(&scratch);
+                at = next;
+            }
+            lines.text = text.to_string();
+            Some(lines)
+        }
+
+        fn len(&self) -> usize {
+            self.rows.len()
+        }
+
+        fn row(&self, row: usize) -> Indexed<'_> {
+            let (start, end, first) = self.rows[row];
+            let last = self.rows.get(row + 1).map_or(self.fields.len(), |next| next.2 as usize);
+            Indexed {
+                text: &self.text[start as usize..end as usize],
+                fields: &self.fields[first as usize..last],
+            }
+        }
+    }
+
+    impl chunks::Rows for Lines {
+        fn len(&self) -> usize {
+            Lines::len(self)
+        }
+
+        fn push(&self, row: usize, passed: usize, stage: &mut dyn Stage) -> Result<()> {
+            stage.push_passed(&self.row(row), passed)
+        }
+
+        fn lines(&self) -> usize {
+            self.lines
+        }
+    }
+
+    /// The rows of a chunk as a batch, whose column at a position is the field of each
+    /// row called by the name at that position of `names`.
+    struct Chunk<'a> {
+        lines: &'a Lines,
+        names: &'a [String],
+    }
+
+    impl Chunk<'_> {
+        /// Whether every row has a field of every name.
+        fn whole(&self) -> bool {
+            (0..self.lines.len()).all(|row| {
+                let row = self.lines.row(row);
+                self.names.iter().all(|name| row.position(name).is_some())
+            })
+        }
+    }
+
+    impl Batch for Chunk<'_> {
+        fn rows(&self) -> usize {
+            self.lines.len()
+        }
+
+        fn column(&self, position: usize) -> Result<Slice<'_>> {
+            Ok(chunks::column(self.lines.len(), move |row| self.value(position, row)))
+        }
+
+        fn value(&self, position: usize, row: usize) -> Value<'_> {
+            let row = self.lines.row(row);
+            match self.names.get(position).and_then(|name| row.position(name)) {
+                Some(field) => row.value(field),
+                None => Value::Null,
+            }
+        }
+
+        fn push(&self, row: usize, stage: &mut dyn Stage) -> Result<()> {
+            stage.push(&self.lines.row(row))
+        }
+
+        fn visit(&self, row: usize, f: &mut dyn FnMut(&dyn Record) -> Result<()>) -> Result<()> {
+            f(&self.lines.row(row))
+        }
+    }
+
+    impl chunks::Format for Ndjson {
+        type Rows = Lines;
+
+        fn ends(&self, bytes: &[u8]) -> Option<usize> {
+            memchr::memrchr(b'\n', bytes).map(|end| end + 1)
+        }
+
+        fn parse(&self, bytes: &[u8]) -> (Lines, Outcome) {
+            let Some(lines) = Lines::of(bytes) else {
+                return (Lines::default(), Outcome::Again);
+            };
+            let chunk = Chunk {
+                lines: &lines,
+                names: &self.names,
+            };
+            let asked = self.partial.is_some() || self.compiled.is_some() || !self.tests.is_empty();
+            if !asked || !chunk.whole() {
+                return (lines, Outcome::All);
+            }
+            let tally = self
+                .partial
+                .as_ref()
+                .and_then(|partial| partial::tally(partial, &chunk));
+            let tests = Layout::named(self.names.clone());
+            let outcome = match (tally, &self.compiled) {
+                (Some(tally), _) => Outcome::Tally(tally),
+                (None, Some(compiled)) => chunks::written(&chunk, compiled, &tests, &Layout::in_records()),
+                (None, None) => chunks::chosen(&chunk, &self.tests, &tests),
+            };
+            (lines, outcome)
+        }
+    }
 }
 
 /// The size of a read into `Documents::buffer`.
@@ -370,14 +607,13 @@ impl<'a> Indexed<'a> {
     fn slice(&self, (start, end): (u32, u32)) -> &'a str {
         &self.text[start as usize..end as usize]
     }
-}
 
-impl Record for Indexed<'_> {
-    fn len(&self) -> usize {
-        self.fields.len()
+    /// The position of the first field called `name`.
+    fn position(&self, name: &str) -> Option<usize> {
+        self.fields.iter().position(|field| self.slice(field.name) == name)
     }
 
-    fn get(&self, position: usize) -> Value<'_> {
+    fn value(&self, position: usize) -> Value<'a> {
         let Some(field) = self.fields.get(position) else {
             return Value::Null;
         };
@@ -397,6 +633,16 @@ impl Record for Indexed<'_> {
             _ => crate::value::number(text).unwrap_or_else(|| text.parse().map_or(Value::Null, Value::Float)),
         }
     }
+}
+
+impl Record for Indexed<'_> {
+    fn len(&self) -> usize {
+        self.fields.len()
+    }
+
+    fn get(&self, position: usize) -> Value<'_> {
+        self.value(position)
+    }
 
     fn named(&self) -> bool {
         true
@@ -407,8 +653,7 @@ impl Record for Indexed<'_> {
     }
 
     fn field(&self, name: &str) -> Option<Value<'_>> {
-        let position = self.fields.iter().position(|field| self.slice(field.name) == name)?;
-        Some(self.get(position))
+        Some(self.value(self.position(name)?))
     }
 }
 
@@ -417,6 +662,27 @@ impl Record for Indexed<'_> {
 struct Scan<'a> {
     bytes: &'a [u8],
     at: usize,
+}
+
+/// How many bytes at the start of `bytes` are plain text of a string: neither a quote,
+/// a backslash nor a control character. Eight bytes are tested at once, as a word of
+/// whose bytes the high bit marks those that are not plain.
+fn plain(bytes: &[u8]) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    // The high bit of each byte that is zero, and maybe of bytes after the first such.
+    let zero = |word: u64| word.wrapping_sub(ONES) & !word & HIGH;
+    let mut at = 0;
+    while let Some(eight) = bytes.get(at..at + 8) {
+        let word = u64::from_le_bytes(eight.try_into().expect("eight bytes"));
+        let control = word.wrapping_sub(ONES * 0x20) & !word & HIGH;
+        let marked = zero(word ^ (ONES * u64::from(b'"'))) | zero(word ^ (ONES * u64::from(b'\\'))) | control;
+        if marked != 0 {
+            return at + marked.trailing_zeros() as usize / 8;
+        }
+        at += 8;
+    }
+    at
 }
 
 /// How deep `Scan::value()` follows nested arrays and objects. It is below the limit of
@@ -452,6 +718,7 @@ impl Scan<'_> {
         let start = self.at;
         let mut escaped = false;
         loop {
+            self.at += plain(&self.bytes[self.at..]);
             match self.next()? {
                 b'"' => break,
                 byte if byte < 0x20 => return None,
@@ -1018,6 +1285,25 @@ impl Stage for JsonSink {
         self.writer.flush()?;
         Ok(())
     }
+
+    fn compiled(&self) -> Option<Compiled> {
+        if self.colour || self.pretty || format::sort_keys() {
+            return None;
+        }
+        Some(Compiled {
+            tests: Vec::new(),
+            columns: None,
+            writing: Writing::Json(self.names.clone()),
+        })
+    }
+
+    fn write(&mut self, written: &Written) -> Result<()> {
+        self.writer.write_all(&written.bytes)?;
+        if listen::live() {
+            self.writer.flush()?;
+        }
+        Ok(())
+    }
 }
 
 /// Puts the keys of every object inside `value` in order.
@@ -1153,6 +1439,32 @@ impl Serialize for Line<'_> {
                 positions.map(|position| (record.name(position).unwrap_or_default(), record.get(position))),
             ),
             None => serializer.collect_seq(positions.map(|position| record.get(position))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain;
+
+    #[test]
+    fn plain_text_ends_where_a_byte_by_byte_scan_ends() {
+        let ends = |byte: &u8| matches!(byte, b'"' | b'\\') || *byte < 0x20;
+        let mut bytes: Vec<u8> = "caf\u{e9} na\u{ef}ve text of a string ".bytes().collect();
+        bytes.extend([0x7f, 0x80, 0xff, b'!', b'#', b'[', b']']);
+        for special in [b'"', b'\\', 0x00, 0x1f, b'\n'] {
+            for at in 0..bytes.len() {
+                let mut text = bytes.clone();
+                text[at] = special;
+                // A later special byte must not hide an earlier one.
+                text.push(b'"');
+                for start in 0..text.len() {
+                    let expected = text[start..].iter().position(ends).unwrap();
+                    let found = plain(&text[start..]);
+                    // Fewer than eight bytes left are left to the caller.
+                    assert!(found == expected || (found < expected && text.len() - start - found < 8));
+                }
+            }
         }
     }
 }

@@ -503,12 +503,21 @@ pub fn keyed(name: &str, key: String, value: Value<'static>) -> Result<Value<'st
     })))
 }
 
+/// How many threads to work with, as `THREADS` sets it.
+pub fn threads() -> usize {
+    match THREADS.load(AtomicOrdering::Relaxed) {
+        0 => std::thread::available_parallelism().map_or(1, usize::from),
+        threads => threads,
+    }
+}
+
 impl Source {
     /// How many threads to read with; see `threads`.
     pub fn threads(&self) -> usize {
-        match self.threads.get().unwrap_or(THREADS.load(AtomicOrdering::Relaxed)) {
-            0 => std::thread::available_parallelism().map_or(1, usize::from),
-            threads => threads,
+        match self.threads.get() {
+            Some(0) => std::thread::available_parallelism().map_or(1, usize::from),
+            Some(threads) => threads,
+            None => threads(),
         }
     }
 

@@ -254,20 +254,45 @@ impl Stage for Group {
         if self.masks.len() != 1 {
             return None;
         }
-        let names: Option<Vec<String>> = self.layout.columns()?.iter().cloned().collect();
+        // Of a stream whose records name their own fields, the names are those of the
+        // fields read, and otherwise every column of the input.
+        let by_name = self.layout.names_in_records();
+        let mut names: Vec<String> = match by_name {
+            true => Vec::new(),
+            false => self.layout.columns()?.iter().cloned().collect::<Option<_>>()?,
+        };
+        let place = |reader: &Reader, names: &mut Vec<String>| match by_name {
+            false => reader.position(),
+            true => {
+                let field = reader.field()?;
+                Some(names.iter().position(|name| name == field).unwrap_or_else(|| {
+                    names.push(field.to_string());
+                    names.len() - 1
+                }))
+            }
+        };
         let (mut keys, mut aggregates) = (Vec::new(), Vec::new());
         for column in &self.readers {
             match column {
-                Column::Key(reader) => keys.push(reader.position()?),
+                Column::Key(reader) => keys.push(place(reader, &mut names)?),
                 Column::Aggregate(kind, reader) => {
                     if !matches!(kind, Kind::Count | Kind::Sum | Kind::Avg | Kind::Min | Kind::Max) {
                         return None;
                     }
                     let of = match reader {
                         None => Of::Rows,
-                        Some(reader) => match (reader.position(), reader.native()) {
+                        Some(reader) => match (place(reader, &mut names), reader.native()) {
                             (Some(position), _) => Of::Column(position),
-                            (None, Some(native)) => Of::Native(native.clone()),
+                            (None, Some(native)) => {
+                                if by_name {
+                                    for name in crate::native::columns(native) {
+                                        if !names.contains(&name) {
+                                            names.push(name);
+                                        }
+                                    }
+                                }
+                                Of::Native(native.clone())
+                            }
                             (None, None) => return None,
                         },
                     };
@@ -277,7 +302,8 @@ impl Stage for Group {
         }
         Some(Partial {
             tests: Vec::new(),
-            names: names?,
+            names,
+            by_name,
             keys,
             aggregates,
         })

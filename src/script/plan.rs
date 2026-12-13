@@ -618,6 +618,18 @@ impl Stage for Root<'_> {
         self.stage.tests()
     }
 
+    fn push_passed(&mut self, record: &dyn Record, passed: usize) -> Result<()> {
+        self.stage.push_passed(record, passed)
+    }
+
+    fn compiled(&self) -> Option<crate::stage::Compiled> {
+        self.stage.compiled()
+    }
+
+    fn write(&mut self, written: &crate::stage::Written) -> Result<()> {
+        self.stage.write(written)
+    }
+
     fn merge(&mut self, tally: &crate::partial::Tally) -> Result<bool> {
         self.stage.merge(tally)
     }

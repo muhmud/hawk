@@ -188,6 +188,9 @@ enum Values {
     /// The mantissas of decimals of the scale given, from a fixed-length column of at
     /// most 16 bytes.
     Decimal(Vec<i128>, i64),
+    /// Text coded by the column's dictionary: the code of each value, and the text of
+    /// each code; see `paged`.
+    Coded(Vec<u32>, Vec<String>),
     /// A field that is a group, a list or a map; see `nested()`.
     Made(Vec<Value<'static>>),
 }
@@ -223,6 +226,22 @@ impl Column {
     /// and length of its bytes code it. Text read from another page has codes of its
     /// own.
     fn codes(&self) -> Option<Coded<'_>> {
+        if let Values::Coded(codes, words) = &self.values {
+            let codes = match &self.places {
+                None => Cow::Borrowed(&codes[..]),
+                Some(places) => places
+                    .iter()
+                    .map(|place| match *place {
+                        NONE => NULL_CODE,
+                        place => codes[place as usize],
+                    })
+                    .collect(),
+            };
+            return Some(Coded {
+                codes,
+                words: words.iter().map(String::as_str).collect(),
+            });
+        }
         let Values::Bytes(values, Held::Text) = &self.values else {
             return None;
         };
@@ -303,6 +322,7 @@ impl Column {
             Values::Decimal(values, scale) => values
                 .get(place)
                 .map(|mantissa| Value::Scalar(Scalar::Decimal(Decimal::fit(*mantissa, *scale)))),
+            Values::Coded(codes, words) => values_coded(codes, words, place),
             Values::Made(values) => values.as_slice().get(place).map(Value::borrowed),
         }
         .unwrap_or(Value::Null)
@@ -368,11 +388,29 @@ fn values<T: DataType>(
     Ok((values, Some(places.collect())))
 }
 
+/// The text of the value at `place` of a coded column.
+fn values_coded<'a>(codes: &[u32], words: &'a [String], place: usize) -> Option<Value<'a>> {
+    let word = words.get(*codes.get(place)? as usize)?;
+    Some(Value::Str(Cow::Borrowed(word)))
+}
+
 /// The leaf column `leaf` of `group`, for the rows `rows` or for all of them.
 fn leaf(group: &dyn RowGroupReader, leaf: usize, rows: Option<&[u32]>) -> parquet::errors::Result<Column> {
     let metadata = group.metadata();
     let column = metadata.column(leaf).column_descr_ptr();
     let (total, nullable, held) = (metadata.num_rows() as usize, column.max_def_level(), Held::of(&column));
+    let paged = match (column.physical_type(), held) {
+        (Physical::BYTE_ARRAY, Held::Text) => Some(paged::Kind::Text),
+        (Physical::FIXED_LEN_BYTE_ARRAY, Held::Decimal(scale)) if (1..=16).contains(&column.type_length()) => {
+            Some(paged::Kind::Decimal(column.type_length() as usize, scale))
+        }
+        _ => None,
+    };
+    if let Some(kind) = paged.filter(|_| rows.is_none() && column.max_rep_level() == 0 && nullable <= 1) {
+        if let Some(column) = paged::column(group, leaf, total, nullable, kind) {
+            return Ok(column);
+        }
+    }
     let unsigned = column.converted_type() == ConvertedType::UINT_32;
     macro_rules! read {
         ($reader:expr, $make:expr) => {{
@@ -401,6 +439,251 @@ fn leaf(group: &dyn RowGroupReader, leaf: usize, rows: Option<&[u32]>) -> parque
             })
         }
     })
+}
+
+/// Reading a column page by page, for the columns that the column reader makes slowly:
+/// text coded by a dictionary, which it gives as a value for every row, and decimals of
+/// up to 16 bytes, which it gives as an allocation for every row.
+///
+/// Glossary:
+///   levels   whether each row of a column that may be null has a value: its definition
+///            levels, of which 1 is a value and 0 a null
+///   hybrid   Parquet's run-length and bit-packed encoding of levels and codes
+///
+/// NOTE: a page in any other form, such as a column of text whose dictionary grew too
+/// large and that goes on in plain pages, gives `None`, and the column is read by the
+/// column reader.
+mod paged {
+    use parquet::basic::Encoding;
+    use parquet::column::page::Page;
+    use parquet::file::reader::RowGroupReader;
+
+    use super::{mantissa, Column, Values, NONE};
+
+    #[derive(Clone, Copy)]
+    pub enum Kind {
+        Text,
+        /// Decimals of this many bytes and this scale.
+        Decimal(usize, i64),
+    }
+
+    /// The values a column's pages have given.
+    enum Read {
+        Codes(Vec<u32>),
+        Mantissas(Vec<i128>),
+    }
+
+    /// What the dictionary page of a column holds.
+    enum Dictionary {
+        Words(Vec<String>),
+        Mantissas(Vec<i128>),
+    }
+
+    /// The column `leaf` of `group`, of `total` rows, whose values are of `kind`, if
+    /// every page of it is in a form read here.
+    pub fn column(group: &dyn RowGroupReader, leaf: usize, total: usize, nullable: i16, kind: Kind) -> Option<Column> {
+        let pages = group.get_column_page_reader(leaf).ok()?;
+        let mut dictionary = None;
+        let mut read = match kind {
+            Kind::Text => Read::Codes(Vec::with_capacity(total)),
+            Kind::Decimal(..) => Read::Mantissas(Vec::with_capacity(total)),
+        };
+        let mut levels: Vec<u32> = Vec::new();
+        for page in pages {
+            let (data, count, encoding) = match page.ok()? {
+                Page::DictionaryPage {
+                    buf,
+                    num_values,
+                    encoding,
+                    ..
+                } => {
+                    if !matches!(encoding, Encoding::PLAIN | Encoding::PLAIN_DICTIONARY) {
+                        return None;
+                    }
+                    dictionary = Some(plain_dictionary(&buf, num_values as usize, kind)?);
+                    continue;
+                }
+                Page::DataPage {
+                    buf,
+                    num_values,
+                    encoding,
+                    def_level_encoding,
+                    ..
+                } => {
+                    let count = num_values as usize;
+                    let mut start = 0;
+                    if nullable == 1 {
+                        if def_level_encoding != Encoding::RLE {
+                            return None;
+                        }
+                        let length = u32::from_le_bytes(buf.get(..4)?.try_into().ok()?) as usize;
+                        levels.extend(hybrid(buf.get(4..4 + length)?, 1, count)?);
+                        start = 4 + length;
+                    }
+                    (buf.slice(start..), count, encoding)
+                }
+                Page::DataPageV2 {
+                    buf,
+                    num_values,
+                    encoding,
+                    def_levels_byte_len,
+                    rep_levels_byte_len,
+                    ..
+                } => {
+                    if rep_levels_byte_len != 0 {
+                        return None;
+                    }
+                    let count = num_values as usize;
+                    let length = def_levels_byte_len as usize;
+                    if nullable == 1 {
+                        levels.extend(hybrid(buf.get(..length)?, 1, count)?);
+                    }
+                    (buf.slice(length..), count, encoding)
+                }
+            };
+            // The values of a page are those of its rows that are not null.
+            let present = match nullable {
+                1 => levels[levels.len() - count..]
+                    .iter()
+                    .filter(|level| **level == 1)
+                    .count(),
+                _ => count,
+            };
+            match (encoding, &mut read, &dictionary) {
+                (Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY, read, Some(dictionary)) => {
+                    let width = *data.first()?;
+                    let codes = hybrid(data.get(1..)?, width, present)?;
+                    match (read, dictionary) {
+                        (Read::Codes(found), Dictionary::Words(words)) => {
+                            if codes.iter().any(|code| *code as usize >= words.len()) {
+                                return None;
+                            }
+                            found.extend(codes);
+                        }
+                        (Read::Mantissas(found), Dictionary::Mantissas(mantissas)) => {
+                            for code in codes {
+                                found.push(*mantissas.get(code as usize)?);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                (Encoding::PLAIN, Read::Mantissas(found), _) => {
+                    let Kind::Decimal(length, _) = kind else {
+                        return None;
+                    };
+                    let bytes = data.get(..present * length)?;
+                    found.extend(bytes.chunks_exact(length).map(mantissa));
+                }
+                _ => return None,
+            }
+        }
+        if nullable == 1 && levels.len() != total {
+            return None;
+        }
+        let places = match nullable == 1 && levels.contains(&0) {
+            false => None,
+            true => {
+                let mut next = 0;
+                let places = levels.iter().map(|level| match level {
+                    1 => {
+                        next += 1;
+                        next - 1
+                    }
+                    _ => NONE,
+                });
+                Some(places.collect::<Vec<u32>>())
+            }
+        };
+        let present = places
+            .as_ref()
+            .map_or(total, |places| places.iter().filter(|place| **place != NONE).count());
+        let values = match (read, dictionary, kind) {
+            (Read::Codes(codes), Some(Dictionary::Words(words)), _) if codes.len() == present => {
+                Values::Coded(codes, words)
+            }
+            (Read::Mantissas(mantissas), _, Kind::Decimal(_, scale)) if mantissas.len() == present => {
+                Values::Decimal(mantissas, scale)
+            }
+            _ => return None,
+        };
+        Some(Column {
+            values,
+            places,
+            coded: Default::default(),
+        })
+    }
+
+    /// The values of a dictionary page of `count` values in the plain encoding.
+    fn plain_dictionary(mut data: &[u8], count: usize, kind: Kind) -> Option<Dictionary> {
+        Some(match kind {
+            Kind::Text => {
+                let mut words = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let length = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
+                    words.push(std::str::from_utf8(data.get(4..4 + length)?).ok()?.to_string());
+                    data = &data[4 + length..];
+                }
+                Dictionary::Words(words)
+            }
+            Kind::Decimal(length, _) => {
+                Dictionary::Mantissas(data.get(..count * length)?.chunks_exact(length).map(mantissa).collect())
+            }
+        })
+    }
+
+    /// `count` values of `width` bits that `data` holds in the hybrid encoding: runs of one
+    /// value, and groups of eight values packed from the lowest bit.
+    pub fn hybrid(mut data: &[u8], width: u8, count: usize) -> Option<Vec<u32>> {
+        if width > 32 {
+            return None;
+        }
+        let width = usize::from(width);
+        let mut found = Vec::with_capacity(count);
+        while found.len() < count {
+            let mut header = 0u64;
+            let mut shift = 0;
+            loop {
+                let (byte, rest) = data.split_first()?;
+                data = rest;
+                header |= u64::from(byte & 0x7f) << shift;
+                if byte & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+                if shift > 63 {
+                    return None;
+                }
+            }
+            let left = count - found.len();
+            if header & 1 == 0 {
+                let run = (header >> 1) as usize;
+                let bytes = width.div_ceil(8);
+                let mut value = [0u8; 4];
+                value[..bytes].copy_from_slice(data.get(..bytes)?);
+                data = &data[bytes..];
+                found.extend(std::iter::repeat_n(u32::from_le_bytes(value), run.min(left)));
+            } else {
+                let groups = (header >> 1) as usize;
+                let packed = data.get(..groups * width)?;
+                data = &data[groups * width..];
+                let mask = if width == 32 {
+                    u32::MAX as u64
+                } else {
+                    (1u64 << width) - 1
+                };
+                for place in 0..(groups * 8).min(left) {
+                    let bit = place * width;
+                    let mut window = [0u8; 8];
+                    let start = bit / 8;
+                    let end = (start + 8).min(packed.len());
+                    window[..end - start].copy_from_slice(&packed[start..end]);
+                    found.push(((u64::from_le_bytes(window) >> (bit % 8)) & mask) as u32);
+                }
+            }
+        }
+        Some(found)
+    }
 }
 
 /// The whole number that at most 16 bytes hold, most significant first and in two's
@@ -1068,17 +1351,56 @@ enum Kind {
     /// A column with a float in it, and otherwise only numbers.
     Double,
     /// A column with a decimal in it, and otherwise only whole numbers, with the most
-    /// digits after the point that any of them has. It is written as `DECIMAL(38, n)`.
-    Decimal(u32),
+    /// digits after the point that any of them has. It is written as `DECIMAL(18, n)` in
+    /// 8 bytes when its values need no more than `NARROW` digits, and otherwise as
+    /// `DECIMAL(38, n)` in 16.
+    Decimal(u32, Width),
     Date,
     Timestamp,
     /// Anything else, as its text. A list or an object is its JSON.
     Text,
 }
 
+/// How a decimal column is held; see `Kind::Decimal`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Width {
+    Narrow,
+    Wide,
+}
+
+/// The most digits that the values of a decimal column in the first rows may need for it
+/// to be written in 8 bytes, which hold 18. The 3 to spare are for larger values in
+/// later rows, which could not be written in 8 bytes.
+const NARROW: u64 = 15;
+
 impl Kind {
     /// The kind of a column that holds `values`. Nulls do not count.
-    fn of<'a>(values: impl Iterator<Item = &'a Value<'static>>) -> Kind {
+    fn of<'a>(values: impl Iterator<Item = &'a Value<'static>> + Clone) -> Kind {
+        match Kind::of_values(values.clone()) {
+            Kind::Decimal(scale, _) => {
+                // The digits a value has before the point, which with the scale are the
+                // digits it needs.
+                let whole = |value: &Value| match value {
+                    Value::Int(value) => Some(value.unsigned_abs().checked_ilog10().map_or(1, |digits| digits + 1)),
+                    Value::Scalar(Scalar::Decimal(decimal)) => {
+                        let big = decimal.big().with_scale(0).abs();
+                        Some(big.to_string().len() as u32)
+                    }
+                    _ => None,
+                };
+                let widest = values.filter_map(whole).max().unwrap_or(1);
+                let width = match u64::from(widest) + u64::from(scale) <= NARROW {
+                    true => Width::Narrow,
+                    false => Width::Wide,
+                };
+                Kind::Decimal(scale, width)
+            }
+            kind => kind,
+        }
+    }
+
+    /// `of()` before the width of a decimal column is known.
+    fn of_values<'a>(values: impl Iterator<Item = &'a Value<'static>>) -> Kind {
         let mut kind: Option<Kind> = None;
         for value in values {
             let this = match value {
@@ -1087,7 +1409,7 @@ impl Kind {
                 Value::Int(_) => Kind::Int,
                 Value::Float(_) => Kind::Double,
                 Value::Scalar(Scalar::Decimal(decimal)) => {
-                    Kind::Decimal(decimal.big().fractional_digit_count().max(0) as u32)
+                    Kind::Decimal(decimal.big().fractional_digit_count().max(0) as u32, Width::Wide)
                 }
                 Value::Scalar(Scalar::Date(_)) => Kind::Date,
                 Value::Scalar(Scalar::Timestamp(_)) => Kind::Timestamp,
@@ -1096,11 +1418,11 @@ impl Kind {
             kind = Some(match (kind, this) {
                 (None, this) => this,
                 (Some(kind), this) if kind == this => kind,
-                (Some(Kind::Decimal(a)), Kind::Decimal(b)) => Kind::Decimal(a.max(b)),
-                (Some(Kind::Int), Kind::Decimal(scale)) | (Some(Kind::Decimal(scale)), Kind::Int) => {
-                    Kind::Decimal(scale)
+                (Some(Kind::Decimal(a, _)), Kind::Decimal(b, _)) => Kind::Decimal(a.max(b), Width::Wide),
+                (Some(Kind::Int), Kind::Decimal(scale, _)) | (Some(Kind::Decimal(scale, _)), Kind::Int) => {
+                    Kind::Decimal(scale, Width::Wide)
                 }
-                (Some(Kind::Int | Kind::Double | Kind::Decimal(_)), Kind::Int | Kind::Double | Kind::Decimal(_)) => {
+                (Some(Kind::Int | Kind::Double | Kind::Decimal(..)), Kind::Int | Kind::Double | Kind::Decimal(..)) => {
                     Kind::Double
                 }
                 _ => Kind::Text,
@@ -1114,7 +1436,7 @@ impl Kind {
             Kind::Bool => "true and false",
             Kind::Int => "whole numbers",
             Kind::Double => "numbers",
-            Kind::Decimal(_) => "decimals",
+            Kind::Decimal(..) => "decimals",
             Kind::Date => "dates",
             Kind::Timestamp => "timestamps",
             Kind::Text => "text",
@@ -1126,7 +1448,10 @@ impl Kind {
             Kind::Bool => (Physical::BOOLEAN, None, None),
             Kind::Int => (Physical::INT64, None, None),
             Kind::Double => (Physical::DOUBLE, None, None),
-            Kind::Decimal(scale) => (
+            Kind::Decimal(scale, Width::Narrow) => {
+                (Physical::INT64, Some(LogicalType::decimal(scale as i32, 18)), None)
+            }
+            Kind::Decimal(scale, Width::Wide) => (
                 Physical::FIXED_LEN_BYTE_ARRAY,
                 Some(LogicalType::decimal(scale as i32, 38)),
                 Some(16),
@@ -1142,8 +1467,9 @@ impl Kind {
         let mut column = Type::primitive_type_builder(name, physical)
             .with_repetition(Repetition::OPTIONAL)
             .with_logical_type(logical);
-        if let Kind::Decimal(scale) = self {
-            column = column.with_precision(38).with_scale(scale as i32);
+        if let Kind::Decimal(scale, width) = self {
+            let precision = if width == Width::Narrow { 18 } else { 38 };
+            column = column.with_precision(precision).with_scale(scale as i32);
         }
         if let Some(length) = length {
             column = column.with_length(length);
@@ -1310,8 +1636,8 @@ impl ParquetSink {
                         None,
                     )?;
                 }
-                Kind::Decimal(scale) => {
-                    let values = held.iter().map(|value| {
+                Kind::Decimal(scale, width) => {
+                    let mantissas = held.iter().map(|value| {
                         let decimal = match value {
                             Value::Int(value) => BigDecimal::from(*value),
                             Value::Scalar(Scalar::Decimal(decimal)) => decimal.big(),
@@ -1321,14 +1647,35 @@ impl ParquetSink {
                             return Err(unfit(value));
                         }
                         let (digits, _) = decimal.with_scale(i64::from(*scale)).into_bigint_and_exponent();
-                        let digits = i128::try_from(digits).map_err(|_| unfit(value))?;
-                        Ok(FixedLenByteArray::from(ByteArray::from(digits.to_be_bytes().to_vec())))
+                        i128::try_from(digits).map_err(|_| unfit(value))
                     });
-                    column.typed::<FixedLenByteArrayType>().write_batch(
-                        &values.collect::<Result<Vec<_>>>()?,
-                        Some(&present),
-                        None,
-                    )?;
+                    let mantissas = mantissas.collect::<Result<Vec<_>>>()?;
+                    match width {
+                        // A mantissa of more than 18 digits does not fit `DECIMAL(18, n)`.
+                        Width::Narrow => {
+                            let narrow = mantissas.iter().zip(&held).map(|(mantissa, value)| {
+                                i64::try_from(*mantissa)
+                                    .ok()
+                                    .filter(|mantissa| mantissa.unsigned_abs() < 10u64.pow(18))
+                                    .ok_or_else(|| unfit(value))
+                            });
+                            column.typed::<Int64Type>().write_batch(
+                                &narrow.collect::<Result<Vec<_>>>()?,
+                                Some(&present),
+                                None,
+                            )?;
+                        }
+                        Width::Wide => {
+                            let wide = mantissas.iter().map(|mantissa| {
+                                FixedLenByteArray::from(ByteArray::from(mantissa.to_be_bytes().to_vec()))
+                            });
+                            column.typed::<FixedLenByteArrayType>().write_batch(
+                                &wide.collect::<Vec<_>>(),
+                                Some(&present),
+                                None,
+                            )?;
+                        }
+                    }
                 }
                 Kind::Date => {
                     let values = held.iter().map(|value| match value {
@@ -1421,5 +1768,31 @@ impl Stage for ParquetSink {
         }
         self.pass_on()?;
         Ok(self.output.flush()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paged::hybrid;
+
+    /// The hybrid encoding as the Parquet format has it: a run is a header of its length
+    /// shifted left once, then its value in as many bytes as the width takes; a group of
+    /// eight packed values is a header of the groups shifted left once and set to 1, then
+    /// the values from the lowest bit.
+    #[test]
+    fn reads_runs_and_packed_groups() {
+        // A run of 5 threes at width 2, then one group of 0..8 at width 3.
+        let data = [10, 3, 3, 0b1000_1000, 0b1100_0110, 0b1111_1010];
+        assert_eq!(hybrid(&data, 2, 5), Some(vec![3; 5]));
+        let both = [&[10u8, 3][..], &[3, 0b1000_1000, 0b1100_0110, 0b1111_1010]].concat();
+        assert_eq!(hybrid(&both, 3, 13), Some(vec![3, 3, 3, 3, 3, 0, 1, 2, 3, 4, 5, 6, 7]));
+        // A packed group holds eight values, of which only those asked for are taken.
+        assert_eq!(
+            hybrid(&[3, 0b1000_1000, 0b1100_0110, 0b1111_1010], 3, 3),
+            Some(vec![0, 1, 2])
+        );
+        // A width of 0 is all zeros, and data that ends too soon is refused.
+        assert_eq!(hybrid(&[8], 0, 4), Some(vec![0; 4]));
+        assert_eq!(hybrid(&[3, 1], 3, 8), None);
     }
 }

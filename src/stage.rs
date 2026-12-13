@@ -51,6 +51,18 @@ pub trait Stage {
         Ok(false)
     }
 
+    /// What this stage and those after it do to each row, if a thread can do all of it
+    /// and write the rows as the sink would; see `Compiled`. A stage that gives it takes
+    /// such rows in `write()`.
+    fn compiled(&self) -> Option<Compiled> {
+        None
+    }
+
+    /// Takes rows that a thread worked out and wrote as `compiled()` gave.
+    fn write(&mut self, _written: &Written) -> Result<()> {
+        bail!("rows written by a thread were given to a stage that cannot take them")
+    }
+
     /// Whether no row of a run of rows that `summary` describes can change what this
     /// stage puts out, nor fail, so that a reader may pass over the run unread. `Filter`
     /// says so when its test is false for every row the bounds allow.
@@ -69,6 +81,12 @@ pub trait Stage {
     /// one. A test has no effects, so a row left out changes nothing else.
     fn tests(&self) -> Vec<native::Expr> {
         Vec::new()
+    }
+
+    /// Pushes `record`, which a reader found passes the first `passed` of `tests()`, so
+    /// that a `where` it passes does not test it again.
+    fn push_passed(&mut self, record: &dyn Record, _passed: usize) -> Result<()> {
+        self.push(record)
     }
 
     /// Takes in what another thread worked out of a batch for `partial()`, as if the
@@ -141,6 +159,58 @@ pub trait Batch {
     /// those rows alone. `None` gives `Chosen`, which reads the whole column.
     fn pick<'s>(&'s self, _rows: &'s [u32]) -> Option<Box<dyn Batch + 's>> {
         None
+    }
+}
+
+/// What the stages from a reader on do to each row, when a thread can do all of it: the
+/// tests of `where`s, then the columns of a `select`, then the writing of the row by a
+/// sink. A thread that is unsure of a row leaves its chunk to the stages.
+pub struct Compiled {
+    /// The tests of the `where`s, in order.
+    pub tests: Vec<native::Expr>,
+    /// The columns of a `select`, or `None` for the rows as they are read.
+    pub columns: Option<Vec<Projection>>,
+    pub writing: Writing,
+}
+
+/// How a thread works out one column of a `select`.
+pub enum Projection {
+    Position(usize),
+    Field(String),
+    Native(native::Expr),
+}
+
+/// How a thread writes a row.
+pub enum Writing {
+    /// As `csv::sink()` writes it with this delimiter.
+    Csv(u8),
+    /// As `JsonSink` writes it on one line, with these names; see `json::Line`.
+    Json(Option<Vec<String>>),
+}
+
+/// Rows that a thread wrote as the sink would have.
+pub struct Written {
+    pub bytes: Vec<u8>,
+    /// Where each row ends in `bytes`.
+    pub ends: Vec<u32>,
+    /// Whether each row is empty as `io::Echo` has it.
+    pub empty: Vec<bool>,
+}
+
+impl Written {
+    pub fn rows(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// The rows from `start` up to `end`.
+    pub fn part(&self, start: usize, end: usize) -> Written {
+        let at = |row: usize| if row == 0 { 0 } else { self.ends[row - 1] };
+        let offset = at(start);
+        Written {
+            bytes: self.bytes[offset as usize..at(end) as usize].to_vec(),
+            ends: self.ends[start..end].iter().map(|row| row - offset).collect(),
+            empty: self.empty[start..end].to_vec(),
+        }
     }
 }
 
@@ -322,8 +392,33 @@ impl Stage for Filter {
 
     fn partial(&self) -> Option<Partial> {
         let mut partial = self.next.partial()?;
-        partial.tests.insert(0, self.native.clone()?);
+        let native = self.native.clone()?;
+        if partial.by_name {
+            for name in native::columns(&native) {
+                if !partial.names.contains(&name) {
+                    partial.names.push(name);
+                }
+            }
+        }
+        partial.tests.insert(0, native);
         Some(partial)
+    }
+
+    fn push_passed(&mut self, record: &dyn Record, passed: usize) -> Result<()> {
+        match passed {
+            0 => self.push(record),
+            passed => self.next.push_passed(record, passed - 1),
+        }
+    }
+
+    fn compiled(&self) -> Option<Compiled> {
+        let mut compiled = self.next.compiled()?;
+        compiled.tests.insert(0, self.native.clone()?);
+        Some(compiled)
+    }
+
+    fn write(&mut self, written: &Written) -> Result<()> {
+        self.next.write(written)
     }
 
     fn tests(&self) -> Vec<native::Expr> {
@@ -531,6 +626,29 @@ impl Reader {
         }
     }
 
+    /// The field this reads as it is, if it reads one field of a record that names its
+    /// own fields.
+    pub fn field(&self) -> Option<&str> {
+        match &self.0 {
+            Source::Path(Path {
+                whole: None,
+                head: Head::Field(name),
+                rest,
+            }) if rest.is_empty() => Some(name),
+            _ => None,
+        }
+    }
+
+    /// How a thread works out this column, if it can.
+    pub fn projection(&self) -> Option<Projection> {
+        match (&self.0, self.field()) {
+            (Source::Position(position), _) => Some(Projection::Position(*position)),
+            (_, Some(field)) => Some(Projection::Field(field.to_string())),
+            (Source::Native(native, _), _) => Some(Projection::Native(native.clone())),
+            _ => None,
+        }
+    }
+
     /// The position of the column this reads, if it reads one column as it is.
     pub fn position(&self) -> Option<usize> {
         match &self.0 {
@@ -628,6 +746,20 @@ impl Stage for Select {
 
     fn done(&self) -> bool {
         self.next.done()
+    }
+
+    /// NOTE: only the `where`s before a `select` are worked out on threads.
+    fn compiled(&self) -> Option<Compiled> {
+        let mut compiled = self.next.compiled()?;
+        if compiled.columns.is_some() || !compiled.tests.is_empty() {
+            return None;
+        }
+        compiled.columns = Some(self.readers.iter().map(Reader::projection).collect::<Option<_>>()?);
+        Some(compiled)
+    }
+
+    fn write(&mut self, written: &Written) -> Result<()> {
+        self.next.write(written)
     }
 }
 

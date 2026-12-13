@@ -25,8 +25,13 @@ use crate::value::Value;
 pub struct Partial {
     /// The tests of the `where`s before the grouping, in order.
     pub tests: Vec<native::Expr>,
-    /// The names of the input's columns, which `tests` and `Of::Native` read.
+    /// The names of the input's columns, which `tests` and `Of::Native` read, and which
+    /// the positions of `keys` and `Of::Column` are places in.
     pub names: Vec<String>,
+    /// Whether `names` are the fields that the partial reads, of a stream whose records
+    /// name their own fields, and not every column of the input in order. A batch then
+    /// gives as a column the field of each row of that name.
+    pub by_name: bool,
     /// The positions of the key columns.
     pub keys: Vec<usize>,
     pub aggregates: Vec<(Kind, Of)>,

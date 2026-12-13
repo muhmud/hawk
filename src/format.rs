@@ -14,6 +14,7 @@ use crate::csv;
 use crate::grid::{Grid, Screen, Style};
 use crate::io::{Echo, Input, Output};
 use crate::json::{self, JsonSink};
+use crate::keyed::{self, Dialect, KeyedSink, LogfmtSink};
 use crate::listen;
 use crate::record::{Layout, Record, Row};
 use crate::sqlite;
@@ -37,9 +38,10 @@ pub struct Look {
     pub pretty: Option<bool>,
     /// Whether the output already holds rows, so that a header row is not written again.
     pub resumed: bool,
-    /// YAML and TOML: the file the rows were read from, if they are the rows of one
-    /// such file read without a `rows` path. An output that replaces it is edited; see
-    /// `yaml::Editor` and `toml::TomlSink`.
+    /// The file the rows were read from, if they are the rows of one file read without
+    /// a `rows` path in a format that is edited in place: YAML, TOML, env and
+    /// properties. An output that replaces it is edited; see `yaml::Editor`,
+    /// `toml::TomlSink` and `keyed::KeyedSink`.
     pub edits: Option<PathBuf>,
     /// YAML: `Source::documents` of the source of the rows, if it is YAML.
     pub documents: Option<Rc<Cell<bool>>>,
@@ -85,6 +87,12 @@ pub enum Format {
     Json,
     Yaml,
     Toml,
+    /// A row to a line of `key=value` fields; see `keyed`.
+    Logfmt,
+    /// A file of `NAME=value` lines, as a shell reads.
+    Env,
+    /// A file of `key=value` lines, as Java reads.
+    Properties,
     /// Lines of fields divided by spaces, as awk reads them.
     Text,
     /// A SQLite database file, which is only read.
@@ -102,6 +110,9 @@ impl Format {
             "json" => Some(Format::Json),
             "yaml" => Some(Format::Yaml),
             "toml" => Some(Format::Toml),
+            "logfmt" => Some(Format::Logfmt),
+            "env" => Some(Format::Env),
+            "properties" => Some(Format::Properties),
             "text" => Some(Format::Text),
             "sqlite" => Some(Format::Sqlite),
             "table" => Some(Format::Table),
@@ -111,12 +122,20 @@ impl Format {
 
     /// The format that the extension of `path` stands for, if it is a known one.
     pub fn of_path(path: &Path) -> Option<Format> {
+        // `.env`, and `.env.local` and the like.
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        if name == ".env" || name.starts_with(".env.") {
+            return Some(Format::Env);
+        }
         match path.extension()?.to_str()? {
             "csv" => Some(Format::Csv),
             "tsv" | "tab" => Some(Format::Tsv),
             "json" | "jsonl" | "ndjson" => Some(Format::Json),
             "yaml" | "yml" => Some(Format::Yaml),
             "toml" => Some(Format::Toml),
+            "logfmt" => Some(Format::Logfmt),
+            "env" => Some(Format::Env),
+            "properties" => Some(Format::Properties),
             "txt" | "log" => Some(Format::Text),
             "db" | "sqlite" | "sqlite3" => Some(Format::Sqlite),
             _ => None,
@@ -137,6 +156,13 @@ impl Format {
             }),
             _ => None,
         };
+        // The file that the output replaces, if it is the one the rows were read from.
+        let edited = || match (output, &look.edits) {
+            (Output::Replace { target, .. }, Some(read)) if read.canonicalize().is_ok_and(|read| read == *target) => {
+                Some(target.clone())
+            }
+            _ => None,
+        };
         let sink: Box<dyn Stage> = match self {
             Format::Table => Box::new(Grid::new(writer, look, screen())),
             Format::Csv => Box::new(csv::sink(writer, b',', !look.resumed)),
@@ -146,22 +172,14 @@ impl Format {
                 let pretty = look.pretty.or(CHOSEN.get().and_then(|chosen| chosen.pretty));
                 Box::new(JsonSink::new(writer, pretty.unwrap_or(on_screen), coloured(output)))
             }
-            Format::Yaml => match (output, &look.edits) {
-                (Output::Replace { target, .. }, Some(read))
-                    if read.canonicalize().is_ok_and(|read| read == *target) =>
-                {
-                    Box::new(Editor::new(writer, target.clone()))
-                }
-                _ => Box::new(YamlSink::new(writer, coloured(output), look.documents.clone())),
+            Format::Yaml => match edited() {
+                Some(target) => Box::new(Editor::new(writer, target)),
+                None => Box::new(YamlSink::new(writer, coloured(output), look.documents.clone())),
             },
-            Format::Toml => match (output, &look.edits) {
-                (Output::Replace { target, .. }, Some(read))
-                    if read.canonicalize().is_ok_and(|read| read == *target) =>
-                {
-                    Box::new(TomlSink::new(writer, Some(target.clone())))
-                }
-                _ => Box::new(TomlSink::new(writer, None)),
-            },
+            Format::Toml => Box::new(TomlSink::new(writer, edited())),
+            Format::Logfmt => Box::new(LogfmtSink::new(writer)),
+            Format::Env => Box::new(KeyedSink::new(writer, Dialect::Env, edited())),
+            Format::Properties => Box::new(KeyedSink::new(writer, Dialect::Properties, edited())),
             Format::Text => Box::new(text::sink(
                 writer,
                 header && !look.resumed,
@@ -511,6 +529,9 @@ impl Source {
             Format::Json => json::read(self, cursor, stage),
             Format::Yaml => yaml::read(self, cursor, stage),
             Format::Toml => toml::read(self, cursor, stage),
+            Format::Logfmt => keyed::read_logfmt(self, cursor, stage),
+            Format::Env => keyed::read(self, cursor, stage, Dialect::Env),
+            Format::Properties => keyed::read(self, cursor, stage, Dialect::Properties),
             Format::Text => text::read(self, cursor, stage),
         }
     }

@@ -441,6 +441,31 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
       edit takes about 60 times the size of the file in memory.
     - A file read with a `rows` path is not edited. Written back, it holds only the
       rows.
+- logfmt is read and written (`-i logfmt`, `-o logfmt`, files ending `.logfmt`). A
+  line is a row: `level=info msg="it works" took=3`. A key with no `=` is `true`, a key
+  with nothing after its `=` is null, and a value is a number where it looks like
+  one unless it is quoted.
+
+  ```sh
+  hawk -i logfmt '{ "level", total = sum("took") }' app.log
+  ```
+- `.env` files and Java properties files are read and written (`-i env`,
+  `-i properties`; files named `.env` or `.env.*`, or ending `.env` or
+  `.properties`). A file is one row.
+
+  ```sh
+  hawk -o json . .env
+  hawk 'update(function(r) r.db.port = 6543 end):write("app.properties")' app.properties
+  ```
+
+  - env: `export` before a name, single and double quotes, a quoted value over
+    several lines, and a comment after an unquoted value are read.
+  - properties: a key with dots is a path, so `db.port=5432` is read as
+    `{ db = { port = 5432 } }`, and written back as `db.port`. An item of a list is
+    written under its position from 0, `hosts.0=a`.
+  - Written back to itself, a file is edited: comments, empty lines and the lines of
+    unchanged keys stay as written, a changed value has its line written again, and
+    a new key goes at the end.
 - TOML is read and written. Files ending `.toml` are read as TOML, as is any input with
   `-i toml`, and `-o toml` writes it:
 

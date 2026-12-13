@@ -485,7 +485,14 @@ impl Session {
             let yaml = read.format() == Format::Yaml;
             let look = Look {
                 edits: match (&read.inputs[..], &read.rows) {
-                    ([Input::File(path)], None) if yaml || read.format() == Format::Toml => Some(path.clone()),
+                    ([Input::File(path)], None)
+                        if matches!(
+                            read.format(),
+                            Format::Yaml | Format::Toml | Format::Env | Format::Properties
+                        ) =>
+                    {
+                        Some(path.clone())
+                    }
                     _ => None,
                 },
                 documents: yaml.then(|| read.documents.clone()),

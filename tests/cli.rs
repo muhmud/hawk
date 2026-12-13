@@ -3323,3 +3323,81 @@ fn a_toml_file_written_back_keeps_what_was_not_changed() {
     assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{}", run.stderr);
     assert_eq!(run.stderr, "");
 }
+
+#[test]
+fn logfmt_is_read_and_written() {
+    let lines = "level=info msg=\"it works\" took=3 ok\nlevel=error msg=\"a \\\"b\\\"\" took=40 user=\n";
+    let run = hawk(&["-i", "logfmt", "-o", "json", "."], lines);
+    assert_eq!(
+        run.stdout,
+        "{\"level\":\"info\",\"msg\":\"it works\",\"took\":3,\"ok\":true}\n\
+         {\"level\":\"error\",\"msg\":\"a \\\"b\\\"\",\"took\":40,\"user\":null}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["-i", "logfmt", "where(|took > 5|)"], lines);
+    assert_eq!(
+        run.stdout, "level=error msg=\"a \\\"b\\\"\" took=40 user=\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["-o", "logfmt", "."], r#"{"a":"x y","b":[1,2],"d":1.50}"#);
+    assert_eq!(run.stdout, "a=\"x y\" b=[1,2] d=1.50\n", "{}", run.stderr);
+}
+
+const DOTENV: &str = "# database
+export DB_HOST=localhost
+DB_PORT=5432   # default
+NAME=\"my app\"
+KEY='a#b'
+MULTI=\"line one
+line two\"
+EMPTY=
+";
+
+#[test]
+fn an_env_file_is_one_row_and_is_edited_in_place() {
+    let dir = dir("env");
+    let path = file(&dir, ".env", DOTENV);
+    let run = hawk(&["-o", "json", ".", &path], "");
+    assert_eq!(
+        run.stdout,
+        "{\"DB_HOST\":\"localhost\",\"DB_PORT\":5432,\"NAME\":\"my app\",\"KEY\":\"a#b\",\
+         \"MULTI\":\"line one\\nline two\",\"EMPTY\":\"\"}\n",
+        "{}",
+        run.stderr
+    );
+    let program = format!("update(function(r) r.DB_HOST = 'db'; r.NEW = 'x y'; r.KEY = nil end):write('{path}')");
+    let run = hawk(&[&program, &path], "");
+    let expected = DOTENV
+        .replace("DB_HOST=localhost", "DB_HOST=db")
+        .replace("KEY='a#b'\n", "")
+        + "NEW=\"x y\"\n";
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{}", run.stderr);
+    let error = failure(&["-i", "csv", "-o", "env", "."], "a\n1\n2\n");
+    assert!(error.contains("holds one row"), "{error}");
+}
+
+#[test]
+fn a_properties_file_is_one_row_with_dotted_keys_as_paths() {
+    let text =
+        "# settings\ndb.host = localhost\ndb.port: 5432\ngreeting=Hello \\\n    World\n! other\npath=c:\\\\temp\n";
+    let dir = dir("properties");
+    let path = file(&dir, "app.properties", text);
+    let run = hawk(&["-o", "json", ".", &path], "");
+    assert_eq!(
+        run.stdout,
+        "{\"db\":{\"host\":\"localhost\",\"port\":5432},\"greeting\":\"Hello World\",\"path\":\"c:\\\\temp\"}\n",
+        "{}",
+        run.stderr
+    );
+    let program = format!("update(function(r) r.db.port = 1; r.db.user = 'me' end):write('{path}')");
+    let run = hawk(&[&program, &path], "");
+    let expected = text.replace("db.port: 5432", "db.port=1") + "db.user=me\n";
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{}", run.stderr);
+    let run = hawk(
+        &["-o", "properties", "."],
+        r#"{"a":{"b":[1,{"c":"x y"}]},"k e y":" v"}"#,
+    );
+    assert_eq!(run.stdout, "a.b.0=1\na.b.1.c=x y\nk\\ e\\ y=\\ v\n", "{}", run.stderr);
+}

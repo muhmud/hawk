@@ -77,8 +77,8 @@ const TValue *luaT_gettmbyobj (lua_State *L, const TValue *o, TMS event) {
     case LUA_TUSERDATA:
       mt = uvalue(o)->metatable;
       break;
-    case LUA_TNUMBER:  /* hawk: only a decimal has the metatable of numbers */
-      mt = ttisdecimal(o) ? G(L)->mt[LUA_TNUMBER] : NULL;
+    case LUA_TNUMBER:  /* hawk: a decimal has a metatable of its own */
+      mt = ttisdecimal(o) ? G(L)->decmt : G(L)->mt[LUA_TNUMBER];
       break;
     default:
       mt = G(L)->mt[ttype(o)];

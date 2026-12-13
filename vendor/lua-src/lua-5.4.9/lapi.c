@@ -845,8 +845,8 @@ LUA_API int lua_getmetatable (lua_State *L, int objindex) {
     case LUA_TUSERDATA:
       mt = uvalue(obj)->metatable;
       break;
-    default:
-      mt = G(L)->mt[ttype(obj)];
+    default:  /* hawk: a decimal has a metatable of its own */
+      mt = ttisdecimal(obj) ? G(L)->decmt : G(L)->mt[ttype(obj)];
       break;
   }
   if (mt != NULL) {
@@ -1020,7 +1020,8 @@ LUA_API int lua_setmetatable (lua_State *L, int objindex) {
       break;
     }
     default: {
-      G(L)->mt[ttype(obj)] = mt;
+      if (ttisdecimal(obj)) G(L)->decmt = mt;  /* hawk */
+      else G(L)->mt[ttype(obj)] = mt;
       break;
     }
   }

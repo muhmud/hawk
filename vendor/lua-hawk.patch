@@ -1,6 +1,6 @@
 diff -ru a/lapi.c b/lapi.c
---- a/lapi.c	2026-12-13 16:07:21.422315057 +0300
-+++ b/lapi.c	2026-12-13 16:07:21.427781061 +0300
+--- a/lapi.c	2026-12-13 16:10:16.342602248 +0300
++++ b/lapi.c	2026-12-13 16:10:16.345916999 +0300
 @@ -300,6 +300,29 @@
  }
  
@@ -86,9 +86,30 @@ diff -ru a/lapi.c b/lapi.c
    if (pisnum)
      *pisnum = isnum;
    return res;
+@@ -785,8 +845,8 @@
+     case LUA_TUSERDATA:
+       mt = uvalue(obj)->metatable;
+       break;
+-    default:
+-      mt = G(L)->mt[ttype(obj)];
++    default:  /* hawk: a decimal has a metatable of its own */
++      mt = ttisdecimal(obj) ? G(L)->decmt : G(L)->mt[ttype(obj)];
+       break;
+   }
+   if (mt != NULL) {
+@@ -960,7 +1020,8 @@
+       break;
+     }
+     default: {
+-      G(L)->mt[ttype(obj)] = mt;
++      if (ttisdecimal(obj)) G(L)->decmt = mt;  /* hawk */
++      else G(L)->mt[ttype(obj)] = mt;
+       break;
+     }
+   }
 diff -ru a/lauxlib.c b/lauxlib.c
---- a/lauxlib.c	2026-12-13 16:07:21.422529253 +0300
-+++ b/lauxlib.c	2026-12-13 16:07:21.427921575 +0300
+--- a/lauxlib.c	2026-12-13 16:10:16.342708756 +0300
++++ b/lauxlib.c	2026-12-13 16:10:16.346043355 +0300
 @@ -917,7 +917,11 @@
    else {
      switch (lua_type(L, idx)) {
@@ -103,8 +124,8 @@ diff -ru a/lauxlib.c b/lauxlib.c
          else
            lua_pushfstring(L, "%f", (LUAI_UACNUMBER)lua_tonumber(L, idx));
 diff -ru a/lbaselib.c b/lbaselib.c
---- a/lbaselib.c	2026-12-13 16:07:21.422705199 +0300
-+++ b/lbaselib.c	2026-12-13 16:07:21.428032052 +0300
+--- a/lbaselib.c	2026-12-13 16:10:16.342782577 +0300
++++ b/lbaselib.c	2026-12-13 16:10:16.346123357 +0300
 @@ -80,6 +80,13 @@
  
  static int luaB_tonumber (lua_State *L) {
@@ -141,9 +162,20 @@ diff -ru a/lbaselib.c b/lbaselib.c
      }
    }
    else {
+diff -ru a/lgc.c b/lgc.c
+--- a/lgc.c	2026-12-13 16:10:16.343258510 +0300
++++ b/lgc.c	2026-12-13 16:10:16.346622968 +0300
+@@ -336,6 +336,7 @@
+   int i;
+   for (i=0; i < LUA_NUMTAGS; i++)
+     markobjectN(g, g->mt[i]);
++  markobjectN(g, g->decmt);  /* hawk */
+ }
+ 
+ 
 diff -ru a/llex.c b/llex.c
---- a/llex.c	2026-12-13 16:07:21.423919916 +0300
-+++ b/llex.c	2026-12-13 16:07:21.429055011 +0300
+--- a/llex.c	2026-12-13 16:10:16.343428129 +0300
++++ b/llex.c	2026-12-13 16:10:16.346792666 +0300
 @@ -176,6 +176,8 @@
    ls->lastline = 1;
    ls->source = source;
@@ -154,8 +186,8 @@ diff -ru a/llex.c b/llex.c
  }
  
 diff -ru a/llex.h b/llex.h
---- a/llex.h	2026-12-13 16:07:21.423988251 +0300
-+++ b/llex.h	2026-12-13 16:07:21.429102221 +0300
+--- a/llex.h	2026-12-13 16:10:16.343458878 +0300
++++ b/llex.h	2026-12-13 16:10:16.346828741 +0300
 @@ -75,6 +75,8 @@
    struct Dyndata *dyd;  /* dynamic structures used by the parser */
    TString *source;  /* current source name */
@@ -166,8 +198,8 @@ diff -ru a/llex.h b/llex.h
  
  
 diff -ru a/lmathlib.c b/lmathlib.c
---- a/lmathlib.c	2026-12-13 16:07:21.424077231 +0300
-+++ b/lmathlib.c	2026-12-13 16:07:21.429194042 +0300
+--- a/lmathlib.c	2026-12-13 16:10:16.343522703 +0300
++++ b/lmathlib.c	2026-12-13 16:10:16.346889362 +0300
 @@ -32,6 +32,11 @@
      if (n < 0) n = (lua_Integer)(0u - (lua_Unsigned)n);
      lua_pushinteger(L, n);
@@ -191,8 +223,8 @@ diff -ru a/lmathlib.c b/lmathlib.c
      luaL_checkany(L, 1);
      luaL_pushfail(L);
 diff -ru a/lobject.c b/lobject.c
---- a/lobject.c	2026-12-13 16:07:21.424283315 +0300
-+++ b/lobject.c	2026-12-13 16:07:21.429371336 +0300
+--- a/lobject.c	2026-12-13 16:10:16.343654405 +0300
++++ b/lobject.c	2026-12-13 16:10:16.347049355 +0300
 @@ -352,9 +352,94 @@
  /*
  ** Convert a number object to a string, adding it to a buffer
@@ -289,8 +321,8 @@ diff -ru a/lobject.c b/lobject.c
      len = lua_integer2str(buff, MAXNUMBER2STR, ivalue(obj));
    else {
 diff -ru a/lobject.h b/lobject.h
---- a/lobject.h	2026-12-13 16:07:21.424335183 +0300
-+++ b/lobject.h	2026-12-13 16:07:21.429423153 +0300
+--- a/lobject.h	2026-12-13 16:10:16.343688795 +0300
++++ b/lobject.h	2026-12-13 16:10:16.347091067 +0300
 @@ -327,8 +327,25 @@
  #define ttisfloat(o)		checktag((o), LUA_VNUMFLT)
  #define ttisinteger(o)		checktag((o), LUA_VNUMINT)
@@ -337,8 +369,8 @@ diff -ru a/lobject.h b/lobject.h
  
  
 diff -ru a/lparser.c b/lparser.c
---- a/lparser.c	2026-12-13 16:07:21.424604293 +0300
-+++ b/lparser.c	2026-12-13 16:07:21.429639243 +0300
+--- a/lparser.c	2026-12-13 16:10:16.343856807 +0300
++++ b/lparser.c	2026-12-13 16:10:16.347259313 +0300
 @@ -201,6 +201,7 @@
                    dyd->actvar.size, Vardesc, SHRT_MAX, "local variables");
    var = &dyd->actvar.arr[dyd->actvar.n++];
@@ -790,8 +822,8 @@ diff -ru a/lparser.c b/lparser.c
    check_readonly(ls, &v);
    luaK_storevar(ls->fs, &v, &b);
 diff -ru a/lparser.h b/lparser.h
---- a/lparser.h	2026-12-13 16:07:21.424664371 +0300
-+++ b/lparser.h	2026-12-13 16:07:21.429699658 +0300
+--- a/lparser.h	2026-12-13 16:10:16.343898131 +0300
++++ b/lparser.h	2026-12-13 16:10:16.347307834 +0300
 @@ -99,6 +99,7 @@
      lu_byte kind;
      lu_byte ridx;  /* register holding the variable */
@@ -800,9 +832,31 @@ diff -ru a/lparser.h b/lparser.h
      TString *name;  /* variable name */
    } vd;
    TValue k;  /* constant value (if any) */
+diff -ru a/lstate.c b/lstate.c
+--- a/lstate.c	2026-12-13 16:10:16.343962913 +0300
++++ b/lstate.c	2026-12-13 16:10:16.347366049 +0300
+@@ -412,6 +412,7 @@
+   setgcparam(g->genmajormul, LUAI_GENMAJORMUL);
+   g->genminormul = LUAI_GENMINORMUL;
+   for (i=0; i < LUA_NUMTAGS; i++) g->mt[i] = NULL;
++  g->decmt = NULL;  /* hawk */
+   if (luaD_rawrunprotected(L, f_luaopen, NULL) != LUA_OK) {
+     /* memory allocation error: free partial state */
+     close_state(L);
+diff -ru a/lstate.h b/lstate.h
+--- a/lstate.h	2026-12-13 16:10:16.343997842 +0300
++++ b/lstate.h	2026-12-13 16:10:16.347398350 +0300
+@@ -297,6 +297,7 @@
+   TString *memerrmsg;  /* message for memory-allocation errors */
+   TString *tmname[TM_N];  /* array with tag-method names */
+   struct Table *mt[LUA_NUMTYPES];  /* metatables for basic types */
++  struct Table *decmt;  /* hawk: the metatable of decimals */
+   TString *strcache[STRCACHE_N][STRCACHE_M];  /* cache for strings in API */
+   lua_WarnFunction warnf;  /* warning function */
+   void *ud_warn;         /* auxiliary data to 'warnf' */
 diff -ru a/ltable.c b/ltable.c
---- a/ltable.c	2026-12-13 16:07:21.425034521 +0300
-+++ b/ltable.c	2026-12-13 16:07:21.430053439 +0300
+--- a/ltable.c	2026-12-13 16:10:16.344149300 +0300
++++ b/ltable.c	2026-12-13 16:10:16.347555788 +0300
 @@ -92,7 +92,7 @@
  
  static const Node dummynode_ = {
@@ -997,14 +1051,14 @@ diff -ru a/ltable.c b/ltable.c
        return getgeneric(t, key, 0);
    }
 diff -ru a/ltm.c b/ltm.c
---- a/ltm.c	2026-12-13 16:07:21.425204630 +0300
-+++ b/ltm.c	2026-12-13 16:07:21.430182749 +0300
+--- a/ltm.c	2026-12-13 16:10:16.344247655 +0300
++++ b/ltm.c	2026-12-13 16:10:16.347655780 +0300
 @@ -77,6 +77,9 @@
      case LUA_TUSERDATA:
        mt = uvalue(o)->metatable;
        break;
-+    case LUA_TNUMBER:  /* hawk: only a decimal has the metatable of numbers */
-+      mt = ttisdecimal(o) ? G(L)->mt[LUA_TNUMBER] : NULL;
++    case LUA_TNUMBER:  /* hawk: a decimal has a metatable of its own */
++      mt = ttisdecimal(o) ? G(L)->decmt : G(L)->mt[LUA_TNUMBER];
 +      break;
      default:
        mt = G(L)->mt[ttype(o)];
@@ -1033,8 +1087,8 @@ diff -ru a/ltm.c b/ltm.c
      return !l_isfalse(s2v(L->top.p));
  #if defined(LUA_COMPAT_LT_LE)
 diff -ru a/lua.h b/lua.h
---- a/lua.h	2026-12-13 16:07:21.425347176 +0300
-+++ b/lua.h	2026-12-13 16:07:21.430254967 +0300
+--- a/lua.h	2026-12-13 16:10:16.344304828 +0300
++++ b/lua.h	2026-12-13 16:10:16.347711133 +0300
 @@ -194,6 +194,9 @@
  LUA_API int             (lua_isstring) (lua_State *L, int idx);
  LUA_API int             (lua_iscfunction) (lua_State *L, int idx);
@@ -1046,8 +1100,8 @@ diff -ru a/lua.h b/lua.h
  LUA_API int             (lua_type) (lua_State *L, int idx);
  LUA_API const char     *(lua_typename) (lua_State *L, int tp);
 diff -ru a/lvm.c b/lvm.c
---- a/lvm.c	2026-12-13 16:07:21.425664400 +0300
-+++ b/lvm.c	2026-12-13 16:07:21.430649467 +0300
+--- a/lvm.c	2026-12-13 16:10:16.344502674 +0300
++++ b/lvm.c	2026-12-13 16:10:16.348092953 +0300
 @@ -108,6 +108,10 @@
      *n = cast_num(ivalue(obj));
      return 1;

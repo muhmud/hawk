@@ -153,8 +153,8 @@ impl UserData for Typed {
     }
 }
 
-/// The metatable of numbers, which in hawk's Lua only a decimal held as a number has;
-/// see `vendor/README.md`. Lua adds, subtracts, multiplies and orders such decimals
+/// The metatable of a decimal that Lua holds as a number, which hawk's Lua keeps apart
+/// from that of other numbers; see `vendor/README.md`. Lua adds, subtracts, multiplies and orders such decimals
 /// itself, and calls these for what it leaves: a division, a float or another kind of
 /// value as the other operand, and a result that does not fit. They work as the
 /// operators of a `Typed` decimal do.
@@ -415,7 +415,15 @@ pub fn define(lua: &Lua, env: &mlua::Table) -> mlua::Result<()> {
         })?;
         env.set(name, unit)?;
     }
-    lua.set_type_metatable::<mlua::Number>(Some(numbers(lua)?));
+    // SAFETY: the closure sets the metatable on the stack as that of the decimal above
+    // it and pops the decimal, neither of which can raise an error.
+    unsafe {
+        lua.exec_raw::<()>((numbers(lua)?, Passed::Decimal(0, 0)), |state| {
+            mlua::ffi::lua_insert(state, -2);
+            mlua::ffi::lua_setmetatable(state, -2);
+            mlua::ffi::lua_pop(state, 1);
+        })?;
+    }
     Kind::ALL
         .iter()
         .try_for_each(|kind| env.set(kind.name(), lua.create_userdata(Type(*kind))?))

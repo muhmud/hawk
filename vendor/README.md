@@ -39,7 +39,8 @@ a later Lua. Each change is marked `hawk:` in the source.
   from outside a protected call.
 
 - **A decimal is a kind of number** (`lobject.h`, `lobject.c`, `ltm.c`, `lvm.c`,
-  `ltable.c`, `lapi.c`, `lauxlib.c`, `lbaselib.c`, `lmathlib.c`). Beside integer and
+  `ltable.c`, `lapi.c`, `lstate.h`, `lstate.c`, `lgc.c`, `lauxlib.c`, `lbaselib.c`,
+  `lmathlib.c`). Beside integer and
   float there is the variant `LUA_VNUMDEC`. Its value is held in the integer field as
   a mantissa of 56 bits above a scale of 8, so `12.50` is the mantissa 1250 and the
   scale 2, and nothing is allocated for it. The mantissa is at most `DECMAX` either
@@ -48,11 +49,11 @@ a later Lua. Each change is marked `hawk:` in the source.
     `type()` gives `number` and `math.type()` gives `decimal`.
   - Lua itself works out `+`, `-`, `*` and unary minus of two decimals or a decimal
     and an integer, and orders and compares a decimal with any number.
-  - Anything else goes to the metatable of numbers, which only a decimal has:
-    `luaT_gettmbyobj()` gives no metatable for an integer or a float. That is a
-    division, `//`, `%`, `^`, a float or a value of another type as the other operand,
-    and a result that does not fit. hawk sets that metatable in `numbers()` of
-    `src/script/typed.rs`.
+  - Anything else goes to the metatable of decimals, which is `decmt` of the global
+    state and apart from the metatable of other numbers. `lua_setmetatable()` and
+    `lua_getmetatable()` on a decimal set and get it. That is a division, `//`, `%`,
+    `^`, a float or a value of another type as the other operand, and a result that
+    does not fit. hawk sets that metatable in `define()` of `src/script/typed.rs`.
   - As a table key a decimal loses the zeros that end its fraction, and is an integer
     key if it has no fraction left, so `12.5` and `12.50` are one key and `3.00` is the
     key `3`.

@@ -14,9 +14,11 @@
 use std::borrow::Cow;
 use std::hash::{BuildHasher, Hasher};
 
+use crate::bits::Bits;
 use crate::group::{group_bounds, group_counts, group_sums, Kind, Part};
 use crate::native::{self, Evaluated, Vector};
 use crate::record::Layout;
+use crate::simd;
 use crate::stage::{picked, Batch, Coded, Slice};
 use crate::value::Value;
 
@@ -78,16 +80,21 @@ pub struct Tally {
 /// which an aggregate passes over as `Accumulator::step()` does.
 enum Input<'a> {
     Rows,
-    Whole(Cow<'a, [i64]>, Option<Vec<bool>>),
-    Decimal(Cow<'a, [i64]>, u8, Option<Vec<bool>>),
+    Whole(Cow<'a, [i64]>, Option<Bits>),
+    Decimal(Cow<'a, [i64]>, u8, Option<Bits>),
     /// Values of another kind, which only a count takes.
-    Other(Vec<bool>),
+    Other(Bits),
 }
 
 /// The tally of `batch` for `partial`, or `None` if it is not certain to merge to what
 /// the stages would make of the batch.
 pub fn tally(partial: &Partial, batch: &dyn Batch) -> Option<Tally> {
     let layout = Layout::named(partial.names.clone());
+    if partial.keys.is_empty() {
+        if let Some(tally) = fused(partial, batch, &layout) {
+            return Some(tally);
+        }
+    }
     // The rows that the tests pass, as places in `batch`.
     let mut rows: Option<Vec<u32>> = None;
     for test in &partial.tests {
@@ -197,16 +204,95 @@ pub fn tally(partial: &Partial, batch: &dyn Batch) -> Option<Tally> {
     Some(Tally { groups })
 }
 
+/// The tally of `batch` for a `partial` with no keys, worked out from the columns of
+/// every row with the rows the tests pass as `Bits`, or `None` to leave it to the
+/// path that picks those rows.
+///
+/// NOTE: a test is worked out for every row, though only the rows the earlier tests
+/// pass count. So an unsure row counts only if they pass it, and anything else that
+/// would give up here is left to the other path, which gives up only as the stages do.
+fn fused(partial: &Partial, batch: &dyn Batch, layout: &Layout) -> Option<Tally> {
+    let mut passed = Bits::ones(batch.rows());
+    for test in &partial.tests {
+        let truths = native::truths(test, batch, layout).ok()??;
+        if truths.unsure.is_some_and(|unsure| unsure.and(&passed).any()) {
+            return None;
+        }
+        passed = passed.and(&truths.passed);
+    }
+    let mut tallied = Vec::with_capacity(partial.aggregates.len());
+    for (kind, of) in &partial.aggregates {
+        let input = match of {
+            Of::Rows => Input::Rows,
+            Of::Column(position) => column(batch, *position, *kind)?,
+            Of::Native(expr) => match native::evaluate(expr, batch, layout).ok()?? {
+                Evaluated { unsure: Some(_), .. } => return None,
+                Evaluated {
+                    vector: Vector::Int(values),
+                    nulls,
+                    ..
+                } => Input::Whole(values, nulls),
+                Evaluated {
+                    vector: Vector::Decimal(values, scale),
+                    nulls,
+                    ..
+                } => Input::Decimal(values, scale, nulls),
+                Evaluated { nulls: Some(nulls), .. } if *kind == Kind::Count => Input::Other(nulls),
+                _ if *kind == Kind::Count => Input::Rows,
+                _ => return None,
+            },
+        };
+        let (values, scale, nulls) = match &input {
+            Input::Rows => (None, None, None),
+            Input::Other(nulls) => (None, None, Some(nulls)),
+            Input::Whole(values, nulls) => (Some(values), None, nulls.as_ref()),
+            Input::Decimal(values, scale, nulls) => (Some(values), Some(*scale), nulls.as_ref()),
+        };
+        // The rows the tests pass that have a value.
+        let held = match nulls {
+            Some(nulls) => passed.and_not(nulls),
+            None => passed.clone(),
+        };
+        let count = held.count();
+        tallied.push(match (kind, values) {
+            (Kind::Count, _) => Tallied::Count(count as i64),
+            (_, Some(_)) if count == 0 => Tallied::Nothing,
+            (Kind::Sum, Some(values)) => match (simd::masked_total(values, &held, false), scale) {
+                (total, None) => Tallied::Whole(total),
+                (total, Some(scale)) => Tallied::Decimal(total, scale),
+            },
+            (Kind::Avg, Some(values)) => Tallied::Average {
+                total: simd::masked_total(values, &held, false),
+                reach: simd::masked_total(values, &held, true) as u128,
+                count: count as u64,
+                scale,
+            },
+            (Kind::Min | Kind::Max, Some(values)) => {
+                Tallied::Bound(simd::masked_bound(values, &held, *kind == Kind::Min)?, scale)
+            }
+            _ => return None,
+        });
+    }
+    Some(Tally {
+        groups: vec![(Box::new([]), tallied)],
+    })
+}
+
 /// The column at `position` as an aggregate of `kind` takes it.
 fn column(view: &dyn Batch, position: usize, kind: Kind) -> Option<Input<'_>> {
     let rows = view.rows();
-    let nulls = || (0..rows).map(|row| view.is_null(position, row)).collect::<Vec<_>>();
+    let nulls = || Bits::of(rows, |row| view.is_null(position, row));
     // The values of a column with nulls, each put in its row.
-    let spread = |values: &[i64], nulls: &[bool]| -> Vec<i64> {
+    let spread = |values: &[i64], nulls: &Bits| -> Vec<i64> {
         let mut next = values.iter();
-        nulls
-            .iter()
-            .map(|null| if *null { 0 } else { next.next().copied().unwrap_or(0) })
+        (0..rows)
+            .map(|row| {
+                if nulls.get(row) {
+                    0
+                } else {
+                    next.next().copied().unwrap_or(0)
+                }
+            })
             .collect()
     };
     let wide = |values: Vec<i64>, scale: Option<i64>| -> Option<Input<'static>> {
@@ -257,7 +343,7 @@ fn tallied(kind: Kind, input: &Input<'_>, places: &[usize], groups: usize) -> Op
                 Input::Decimal(_, scale, _) => Some(*scale),
                 _ => None,
             };
-            group_sums(places, values, groups, nulls.as_deref())
+            group_sums(places, values, groups, nulls.as_ref())
                 .into_iter()
                 .map(|run| match (run, scale) {
                     (None, _) => Tallied::Nothing,
@@ -273,7 +359,7 @@ fn tallied(kind: Kind, input: &Input<'_>, places: &[usize], groups: usize) -> Op
             };
             let mut averages: Vec<Option<(i128, u128, u64)>> = vec![None; groups];
             for (row, (place, value)) in places.iter().zip(values.iter()).enumerate() {
-                if !nulls.as_ref().is_some_and(|nulls| nulls[row]) {
+                if !nulls.as_ref().is_some_and(|nulls| nulls.get(row)) {
                     let (total, reach, count) = averages[*place].get_or_insert((0, 0, 0));
                     *total += i128::from(*value);
                     *reach += u128::from(value.unsigned_abs());
@@ -298,7 +384,7 @@ fn tallied(kind: Kind, input: &Input<'_>, places: &[usize], groups: usize) -> Op
                 Input::Decimal(_, scale, _) => Some(*scale),
                 _ => None,
             };
-            group_bounds(places, values, groups, nulls.as_deref(), kind == Kind::Min)
+            group_bounds(places, values, groups, nulls.as_ref(), kind == Kind::Min)
                 .into_iter()
                 .map(|bound| bound.map_or(Tallied::Nothing, |bound| Tallied::Bound(bound, scale)))
                 .collect()

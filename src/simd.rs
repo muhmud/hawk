@@ -13,6 +13,8 @@
 use std::sync::OnceLock;
 
 use fearless_simd::{dispatch, prelude::*, Level};
+
+use crate::bits::{packed, Bits};
 use fearless_simd_macros::simd;
 
 fn level() -> Level {
@@ -76,6 +78,69 @@ pub fn total(values: &[i64]) -> i128 {
     i128::from(dispatch!(level, simd => total_kernel(simd, values)))
 }
 
+#[simd]
+fn masked_total_kernel<S: Simd>(_: S, values: &[i64], words: &[u64], absolute: bool) -> i64 {
+    let mut total = 0i64;
+    for (word, chunk) in words.iter().zip(values.chunks(64)) {
+        let value = |value: &i64| if absolute { value.wrapping_abs() } else { *value };
+        total = match *word {
+            0 => total,
+            u64::MAX => chunk.iter().fold(total, |total, each| total.wrapping_add(value(each))),
+            word => chunk.iter().enumerate().fold(total, |total, (row, each)| {
+                total.wrapping_add(value(each) & ((word >> row) & 1).wrapping_neg() as i64)
+            }),
+        };
+    }
+    total
+}
+
+/// The sum of the `values` whose rows `mask` sets, exactly, or with `absolute` the sum
+/// of their distances from zero.
+pub fn masked_total(values: &[i64], mask: &Bits, absolute: bool) -> i128 {
+    let count = mask.count() as u128;
+    // The kernel wraps, so it is used only when no sum of this many values this far
+    // from zero can pass the largest integer.
+    if u128::from(reach(values)) * count > i64::MAX as u128 {
+        let chosen = mask.places(0).into_iter().map(|row| values[row as usize]);
+        return match absolute {
+            true => chosen.map(|value| i128::from(value.unsigned_abs())).sum(),
+            false => chosen.map(i128::from).sum(),
+        };
+    }
+    let level = level();
+    i128::from(dispatch!(level, simd => masked_total_kernel(simd, values, mask.words(), absolute)))
+}
+
+#[simd]
+fn masked_bound_kernel<S: Simd>(_: S, values: &[i64], words: &[u64], least: bool) -> i64 {
+    let none = if least { i64::MAX } else { i64::MIN };
+    let mut bound = none;
+    for (word, chunk) in words.iter().zip(values.chunks(64)) {
+        if *word == 0 {
+            continue;
+        }
+        bound = chunk.iter().enumerate().fold(bound, |bound, (row, value)| {
+            let value = if (word >> row) & 1 == 1 { *value } else { none };
+            if least {
+                bound.min(value)
+            } else {
+                bound.max(value)
+            }
+        });
+    }
+    bound
+}
+
+/// The least of the `values` whose rows `mask` sets, or with `least` false the
+/// greatest, or `None` if it sets none.
+pub fn masked_bound(values: &[i64], mask: &Bits, least: bool) -> Option<i64> {
+    if mask.count() == 0 {
+        return None;
+    }
+    let level = level();
+    Some(dispatch!(level, simd => masked_bound_kernel(simd, values, mask.words(), least)))
+}
+
 /// A comparison of two values.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Test {
@@ -87,18 +152,27 @@ pub enum Test {
     Ge,
 }
 
+/// Compares 64 pairs at a time into a flag for each, which vectorises, and packs the
+/// flags into a word of `Bits`.
 macro_rules! compare {
     ($name:ident, $kind:ty) => {
         #[simd]
-        fn $name<S: Simd>(_: S, test: Test, a: &[$kind], b: &[$kind], out: &mut [bool]) {
-            let each = out.iter_mut().zip(a).zip(b);
-            match test {
-                Test::Eq => each.for_each(|((out, a), b)| *out = a == b),
-                Test::Ne => each.for_each(|((out, a), b)| *out = a != b),
-                Test::Lt => each.for_each(|((out, a), b)| *out = a < b),
-                Test::Le => each.for_each(|((out, a), b)| *out = a <= b),
-                Test::Gt => each.for_each(|((out, a), b)| *out = a > b),
-                Test::Ge => each.for_each(|((out, a), b)| *out = a >= b),
+        fn $name<S: Simd>(_: S, test: Test, a: &[$kind], b: &[$kind], out: &mut [u64]) {
+            let mut flags = [0u8; 64];
+            for ((word, a), b) in out.iter_mut().zip(a.chunks(64)).zip(b.chunks(64)) {
+                let each = flags.iter_mut().zip(a).zip(b);
+                match test {
+                    Test::Eq => each.for_each(|((flag, a), b)| *flag = u8::from(a == b)),
+                    Test::Ne => each.for_each(|((flag, a), b)| *flag = u8::from(a != b)),
+                    Test::Lt => each.for_each(|((flag, a), b)| *flag = u8::from(a < b)),
+                    Test::Le => each.for_each(|((flag, a), b)| *flag = u8::from(a <= b)),
+                    Test::Gt => each.for_each(|((flag, a), b)| *flag = u8::from(a > b)),
+                    Test::Ge => each.for_each(|((flag, a), b)| *flag = u8::from(a >= b)),
+                }
+                *word = flags[..a.len()]
+                    .chunks(8)
+                    .enumerate()
+                    .fold(0, |word, (byte, flags)| word | packed(flags) << (8 * byte));
             }
         }
     };
@@ -108,19 +182,19 @@ compare!(compare_wholes, i64);
 compare!(compare_floats, f64);
 
 /// Whether `test` holds of each pair of `a` and `b`, which are as long as each other.
-pub fn wholes(test: Test, a: &[i64], b: &[i64]) -> Vec<bool> {
-    let mut out = vec![false; a.len()];
+pub fn wholes(test: Test, a: &[i64], b: &[i64]) -> Bits {
+    let mut words = vec![0; a.len().div_ceil(64)];
     let level = level();
-    dispatch!(level, simd => compare_wholes(simd, test, a, b, &mut out));
-    out
+    dispatch!(level, simd => compare_wholes(simd, test, a, b, &mut words));
+    Bits::from_words(words, a.len())
 }
 
 /// As `wholes()`. A pair with a float that is not a number passes only `Test::Ne`.
-pub fn floats(test: Test, a: &[f64], b: &[f64]) -> Vec<bool> {
-    let mut out = vec![false; a.len()];
+pub fn floats(test: Test, a: &[f64], b: &[f64]) -> Bits {
+    let mut words = vec![0; a.len().div_ceil(64)];
     let level = level();
-    dispatch!(level, simd => compare_floats(simd, test, a, b, &mut out));
-    out
+    dispatch!(level, simd => compare_floats(simd, test, a, b, &mut words));
+    Bits::from_words(words, a.len())
 }
 
 /// One of the four operations of arithmetic.
@@ -182,45 +256,6 @@ pub fn scaled(values: &[i64], by: i64) -> Vec<i64> {
     let level = level();
     dispatch!(level, simd => scale_kernel(simd, values, by, &mut out));
     out
-}
-
-/// How two truths are joined.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Join {
-    And,
-    Or,
-    /// The first and not the second.
-    AndNot,
-}
-
-#[simd]
-fn join_kernel<S: Simd>(_: S, join: Join, a: &[bool], b: &[bool], out: &mut [bool]) {
-    let each = out.iter_mut().zip(a).zip(b);
-    match join {
-        Join::And => each.for_each(|((out, a), b)| *out = *a & *b),
-        Join::Or => each.for_each(|((out, a), b)| *out = *a | *b),
-        Join::AndNot => each.for_each(|((out, a), b)| *out = *a & !*b),
-    }
-}
-
-pub fn joined(join: Join, a: &[bool], b: &[bool]) -> Vec<bool> {
-    let mut out = vec![false; a.len()];
-    let level = level();
-    dispatch!(level, simd => join_kernel(simd, join, a, b, &mut out));
-    out
-}
-
-/// The places of the true entries of `truths`, in order. Every place is written and
-/// the count moves on only past a true one, so there is no branch to predict.
-pub fn chosen(truths: &[bool]) -> Vec<u32> {
-    let mut places = vec![0u32; truths.len()];
-    let mut count = 0;
-    for (place, truth) in truths.iter().enumerate() {
-        places[count] = place as u32;
-        count += usize::from(*truth);
-    }
-    places.truncate(count);
-    places
 }
 
 #[cfg(test)]
@@ -292,8 +327,9 @@ mod tests {
                     reals().map(|(a, b)| a >= b).collect(),
                 ),
             ] {
-                assert_eq!(wholes(test, &a, &b), whole, "{test:?}");
-                assert_eq!(floats(test, &x, &y), float, "{test:?}");
+                let of = |truths: &[bool]| Bits::of(truths.len(), |row| truths[row]);
+                assert_eq!(wholes(test, &a, &b), of(&whole), "{test:?}");
+                assert_eq!(floats(test, &x, &y), of(&float), "{test:?}");
             }
             assert_eq!(
                 worked(Work::Add, &a, &b),
@@ -320,20 +356,24 @@ mod tests {
                 bits(worked_floats(Work::Mul, &x, &y)),
                 bits(reals().map(|(a, b)| a * b).collect())
             );
-            let (p, q): (Vec<bool>, Vec<bool>) = (
-                a.iter().map(|value| value % 2 == 0).collect(),
-                b.iter().map(|value| value % 3 == 0).collect(),
-            );
-            assert_eq!(
-                joined(Join::And, &p, &q),
-                p.iter().zip(&q).map(|(a, b)| *a && *b).collect::<Vec<_>>()
-            );
-            assert_eq!(
-                joined(Join::Or, &p, &q),
-                p.iter().zip(&q).map(|(a, b)| *a || *b).collect::<Vec<_>>()
-            );
-            let places: Vec<u32> = (0..count as u32).filter(|place| p[*place as usize]).collect();
-            assert_eq!(chosen(&p), places);
+        }
+        for count in [0, 1, 63, 64, 65, 200, 1000] {
+            let values = numbers(count);
+            let small: Vec<i64> = values.iter().map(|value| value % 1000).collect();
+            for (seed, every) in [(0, 1), (1, 3), (2, 64), (3, 1_000_000)] {
+                let mask = Bits::of(count, |row| (row + seed) % every == 0);
+                let set = || (0..count).filter(|row| mask.get(*row));
+                for values in [&values, &small] {
+                    let expected = (
+                        set().map(|row| i128::from(values[row])).sum::<i128>(),
+                        set().map(|row| u128::from(values[row].unsigned_abs())).sum::<u128>(),
+                    );
+                    assert_eq!(masked_total(values, &mask, false), expected.0, "{count} {every}");
+                    assert_eq!(masked_total(values, &mask, true) as u128, expected.1, "{count} {every}");
+                    assert_eq!(masked_bound(values, &mask, true), set().map(|row| values[row]).min());
+                    assert_eq!(masked_bound(values, &mask, false), set().map(|row| values[row]).max());
+                }
+            }
         }
         assert_eq!(total(&[i64::MAX, i64::MAX, 1]), 2 * i128::from(i64::MAX) + 1);
         assert_eq!(total(&[i64::MIN, i64::MIN]), 2 * i128::from(i64::MIN));

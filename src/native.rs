@@ -24,10 +24,11 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
+use crate::bits::Bits;
 use crate::decimal::{Decimal, MANTISSA, SCALE};
 use crate::record::{Layout, Row};
 use crate::scalar::{self, Scalar};
-use crate::simd::{self, Join, Test, Work};
+use crate::simd::{self, Test, Work};
 use crate::stage::{Batch, Bounds, Slice, Summary, NULL_CODE};
 use crate::value::Value;
 
@@ -321,7 +322,7 @@ pub enum Vector<'a> {
     Text(Vec<Cow<'a, str>>),
     /// Text as a code for each row and the text of each code; see `Coded`.
     Coded(Cow<'a, [u32]>, Arc<[&'a str]>),
-    Bool(Cow<'a, [bool]>),
+    Bool(Bits),
 }
 
 impl<'a> Vector<'a> {
@@ -336,7 +337,7 @@ impl<'a> Vector<'a> {
                 Some(word) => Value::Str(Cow::Borrowed(word)),
                 None => Value::Null,
             })),
-            Vector::Bool(values) => Slice::Other(Box::new(|row| Value::Bool(values[row]))),
+            Vector::Bool(values) => Slice::Other(Box::new(|row| Value::Bool(values.get(row)))),
         }
     }
 
@@ -351,7 +352,7 @@ impl<'a> Vector<'a> {
                 Some(word) => Value::Str(Cow::Owned(word.to_string())),
                 None => Value::Null,
             },
-            Vector::Bool(values) => Value::Bool(values[row]),
+            Vector::Bool(values) => Value::Bool(values.get(row)),
         }
     }
 
@@ -373,7 +374,7 @@ impl<'a> Vector<'a> {
             Vector::Decimal(values, scale) => Vector::Decimal(Cow::Borrowed(&values[range]), *scale),
             Vector::Text(values) => Vector::Text(values[range].to_vec()),
             Vector::Coded(codes, words) => Vector::Coded(Cow::Borrowed(&codes[range]), words.clone()),
-            Vector::Bool(values) => Vector::Bool(Cow::Borrowed(&values[range])),
+            Vector::Bool(values) => Vector::Bool(values.part(range)),
         }
     }
 
@@ -386,7 +387,7 @@ impl<'a> Vector<'a> {
                 Vector::Text(values.into_iter().map(|text| Cow::Owned(text.into_owned())).collect())
             }
             coded @ Vector::Coded(..) => coded.decoded().into_owned(),
-            Vector::Bool(values) => Vector::Bool(Cow::Owned(values.into_owned())),
+            Vector::Bool(values) => Vector::Bool(values),
         }
     }
 
@@ -417,7 +418,10 @@ impl<'a> Vector<'a> {
             (Vector::Decimal(a, scale), Vector::Decimal(b, other)) if scale == other => {
                 Vector::Decimal(joined(a, &b), scale)
             }
-            (Vector::Bool(a), Vector::Bool(b)) => Vector::Bool(joined(a, &b)),
+            (Vector::Bool(mut a), Vector::Bool(b)) => {
+                a.extend(&b);
+                Vector::Bool(a)
+            }
             (Vector::Text(a), Vector::Text(b)) => Vector::Text(
                 a.into_iter()
                     .chain(b)
@@ -434,8 +438,8 @@ impl<'a> Vector<'a> {
 #[derive(Debug)]
 pub struct Evaluated<'a> {
     pub vector: Vector<'a>,
-    pub nulls: Option<Vec<bool>>,
-    pub unsure: Option<Vec<bool>>,
+    pub nulls: Option<Bits>,
+    pub unsure: Option<Bits>,
 }
 
 impl Evaluated<'_> {
@@ -449,12 +453,12 @@ impl Evaluated<'_> {
 
     /// Whether Lua must work out `row`.
     pub fn is_unsure(&self, row: usize) -> bool {
-        self.unsure.as_ref().is_some_and(|unsure| unsure[row])
+        self.unsure.as_ref().is_some_and(|unsure| unsure.get(row))
     }
 
     /// Whether `row` is nil.
     pub fn is_null(&self, row: usize) -> bool {
-        self.nulls.as_ref().is_some_and(|nulls| nulls[row])
+        self.nulls.as_ref().is_some_and(|nulls| nulls.get(row))
     }
 
     /// The value of `row`, which must not be unsure.
@@ -475,11 +479,11 @@ impl Evaluated<'_> {
 }
 
 /// The rows unsure in either `a` or `b`.
-fn either(a: Option<&[bool]>, b: Option<&[bool]>) -> Option<Vec<bool>> {
+fn either(a: Option<&Bits>, b: Option<&Bits>) -> Option<Bits> {
     match (a, b) {
         (None, None) => None,
-        (Some(only), None) | (None, Some(only)) => Some(only.to_vec()),
-        (Some(a), Some(b)) => Some(simd::joined(Join::Or, a, b)),
+        (Some(only), None) | (None, Some(only)) => Some(only.clone()),
+        (Some(a), Some(b)) => Some(a.or(b)),
     }
 }
 
@@ -504,30 +508,28 @@ fn small(mantissa: i128) -> Option<i64> {
 
 /// Puts each of `values`, the values of the rows of a column that have one, in its
 /// row, with `T::default()` in a null row, and gives which rows are null.
-fn spread<T: Copy + Default>(values: &[T], batch: &dyn Batch, position: usize) -> (Vec<T>, Vec<bool>) {
+fn spread<T: Copy + Default>(values: &[T], batch: &dyn Batch, position: usize) -> (Vec<T>, Bits) {
     let rows = batch.rows();
-    let (mut spread, mut nulls) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
+    let nulls = Bits::of(rows, |row| batch.is_null(position, row));
     let mut next = values.iter();
-    for row in 0..rows {
-        let null = batch.is_null(position, row);
-        spread.push(match null {
+    let spread = (0..rows)
+        .map(|row| match nulls.get(row) {
             true => T::default(),
             false => next.next().copied().unwrap_or_default(),
-        });
-        nulls.push(null);
-    }
+        })
+        .collect();
     (spread, nulls)
 }
 
 /// Each of `values` that is a small decimal, and in the place of any other a 0 that
 /// is unsure.
-fn smalls(values: impl Iterator<Item = i128>, unsure: &mut Option<Vec<bool>>, rows: usize) -> Vec<i64> {
+fn smalls(values: impl Iterator<Item = i128>, unsure: &mut Option<Bits>, rows: usize) -> Vec<i64> {
     values
         .enumerate()
         .map(|(row, value)| match small(value) {
             Some(mantissa) => mantissa,
             None => {
-                unsure.get_or_insert_with(|| vec![false; rows])[row] = true;
+                unsure.get_or_insert_with(|| Bits::zeros(rows)).set(row);
                 0
             }
         })
@@ -547,7 +549,7 @@ fn column<'a>(name: &str, batch: &'a dyn Batch, layout: &Layout) -> Result<Optio
         values: Cow<'a, [T]>,
         batch: &dyn Batch,
         position: usize,
-    ) -> (Cow<'a, [T]>, Option<Vec<bool>>) {
+    ) -> (Cow<'a, [T]>, Option<Bits>) {
         match values.len() == batch.rows() {
             true => (values, None),
             false => {
@@ -603,10 +605,10 @@ fn column<'a>(name: &str, batch: &'a dyn Batch, layout: &Layout) -> Result<Optio
             (Vector::Decimal(Cow::Owned(mantissas), scale), nulls)
         }
         Slice::Other(_) if let Some(coded) = batch.codes(position) => {
-            let nulls = coded
-                .codes
+            let codes = &coded.codes;
+            let nulls = codes
                 .contains(&NULL_CODE)
-                .then(|| coded.codes.iter().map(|code| *code == NULL_CODE).collect());
+                .then(|| Bits::of(codes.len(), |row| codes[row] == NULL_CODE));
             (Vector::Coded(coded.codes, coded.words.into()), nulls)
         }
         Slice::Other(value) => {
@@ -616,7 +618,7 @@ fn column<'a>(name: &str, batch: &'a dyn Batch, layout: &Layout) -> Result<Optio
                 match value(row) {
                     Value::Str(text) => texts.push(text),
                     Value::Null => {
-                        nulls.get_or_insert_with(|| vec![false; rows])[row] = true;
+                        nulls.get_or_insert_with(|| Bits::zeros(rows)).set(row);
                         texts.push(Cow::Borrowed(""));
                     }
                     _ => return Ok(None),
@@ -686,7 +688,7 @@ fn decoded<'s>(vector: &'s Vector<'_>) -> Vector<'s> {
         Vector::Int(values) => Vector::Int(Cow::Borrowed(values)),
         Vector::Float(values) => Vector::Float(Cow::Borrowed(values)),
         Vector::Decimal(values, scale) => Vector::Decimal(Cow::Borrowed(values), *scale),
-        Vector::Bool(values) => Vector::Bool(Cow::Borrowed(values)),
+        Vector::Bool(values) => Vector::Bool(values.clone()),
     }
 }
 
@@ -703,12 +705,9 @@ fn compare(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'stat
                     holds(op, Some(if flip { order.reverse() } else { order }))
                 })
                 .collect();
-            return Some(Vector::Bool(
-                codes
-                    .iter()
-                    .map(|code| truths.get(*code as usize).copied().unwrap_or(false))
-                    .collect(),
-            ));
+            return Some(Vector::Bool(Bits::of(codes.len(), |row| {
+                truths.get(codes[row] as usize).copied().unwrap_or(false)
+            })));
         }
         (Vector::Coded(..), _) | (_, Vector::Coded(..)) => {
             return compare(op, &decoded(left), &decoded(right));
@@ -716,7 +715,7 @@ fn compare(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'stat
         _ => {}
     }
     let zipped = |order: &dyn Fn(usize) -> Option<Ordering>, rows: usize| {
-        Vector::Bool((0..rows).map(|row| holds(op, order(row))).collect())
+        Vector::Bool(Bits::of(rows, |row| holds(op, order(row))))
     };
     let test = match op {
         Op::Eq => Test::Eq,
@@ -733,7 +732,7 @@ fn compare(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'stat
         // neither can pass the largest integer on the way.
         let fits = |values: &[i64], by: i128| i128::from(simd::reach(values)) * by <= i128::from(i64::MAX);
         if fits(a, up) && fits(b, down) {
-            return Vector::Bool(simd::wholes(test, &wide(a, up), &wide(b, down)).into());
+            return Vector::Bool(simd::wholes(test, &wide(a, up), &wide(b, down)));
         }
         zipped(
             &|row| Some((i128::from(a[row]) * up).cmp(&(i128::from(b[row]) * down))),
@@ -742,8 +741,8 @@ fn compare(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'stat
     };
     let flipped = |order: Option<Ordering>| order.map(Ordering::reverse);
     Some(match (left, right) {
-        (Vector::Int(a), Vector::Int(b)) => Vector::Bool(simd::wholes(test, a, b).into()),
-        (Vector::Float(a), Vector::Float(b)) => Vector::Bool(simd::floats(test, a, b).into()),
+        (Vector::Int(a), Vector::Int(b)) => Vector::Bool(simd::wholes(test, a, b)),
+        (Vector::Float(a), Vector::Float(b)) => Vector::Bool(simd::floats(test, a, b)),
         (Vector::Int(a), Vector::Float(b)) => zipped(&|row| int_float(a[row], b[row]), a.len()),
         (Vector::Float(a), Vector::Int(b)) => zipped(&|row| flipped(int_float(b[row], a[row])), a.len()),
         (Vector::Decimal(a, scale), Vector::Decimal(b, other)) => aligned(a, *scale, b, *other),
@@ -754,18 +753,17 @@ fn compare(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'stat
             zipped(&|row| flipped(decimal_float(b[row], *scale, a[row])), a.len())
         }
         (Vector::Text(a), Vector::Text(b)) => zipped(&|row| Some(a[row].as_bytes().cmp(b[row].as_bytes())), a.len()),
-        (Vector::Bool(a), Vector::Bool(b)) if matches!(op, Op::Eq | Op::Ne) => Vector::Bool(
-            a.iter()
-                .zip(b.iter())
-                .map(|(a, b)| (a == b) == (op == Op::Eq))
-                .collect(),
-        ),
+        (Vector::Bool(a), Vector::Bool(b)) if op == Op::Eq => Vector::Bool(a.xor(b).not()),
+        (Vector::Bool(a), Vector::Bool(b)) if op == Op::Ne => Vector::Bool(a.xor(b)),
         // A number is never equal to text, and Lua refuses to order them.
         (Vector::Text(values), Vector::Int(_) | Vector::Float(_) | Vector::Decimal(..))
         | (Vector::Int(_) | Vector::Float(_) | Vector::Decimal(..), Vector::Text(values))
             if matches!(op, Op::Eq | Op::Ne) =>
         {
-            Vector::Bool(vec![op == Op::Ne; values.len()].into())
+            Vector::Bool(match op {
+                Op::Ne => Bits::ones(values.len()),
+                _ => Bits::zeros(values.len()),
+            })
         }
         _ => return None,
     })
@@ -879,7 +877,7 @@ fn gather<'e, 'a>(expr: &'e Expr, batch: &'a dyn Batch, layout: &Layout, leaves:
 /// Arithmetic on it fails, so such a row is left to Lua to fail on.
 fn chunk<'s>(expr: &Expr, leaves: &'s Leaves<'_, '_>, range: Span<usize>) -> Option<Evaluated<'s>> {
     let rows = range.len();
-    let part = |mask: &Option<Vec<bool>>, range: Span<usize>| mask.as_ref().map(|mask| mask[range].to_vec());
+    let part = |mask: &Option<Bits>, range: Span<usize>| mask.as_ref().map(|mask| mask.part(range));
     Some(match expr {
         Expr::Column(name) => {
             let (_, leaf) = leaves.iter().find(|(known, _)| known == name)?;
@@ -899,8 +897,8 @@ fn chunk<'s>(expr: &Expr, leaves: &'s Leaves<'_, '_>, range: Span<usize>) -> Opt
                 unsure,
             } => Evaluated {
                 vector: Vector::Bool(match &nulls {
-                    None => values.iter().map(|value| !value).collect(),
-                    Some(nulls) => values.iter().zip(nulls).map(|(value, null)| !value || *null).collect(),
+                    None => values.not(),
+                    Some(nulls) => values.not().or(nulls),
                 }),
                 nulls: None,
                 unsure,
@@ -918,44 +916,32 @@ fn chunk<'s>(expr: &Expr, leaves: &'s Leaves<'_, '_>, range: Span<usize>) -> Opt
             Evaluated {
                 vector,
                 nulls: None,
-                unsure: either(unsure.as_deref(), nulls.as_deref()),
+                unsure: either(unsure.as_ref(), nulls.as_ref()),
             }
         }
         Expr::Binary(op, left, right) => {
             let (a, b) = (chunk(left, leaves, range.clone())?, chunk(right, leaves, range)?);
-            let unsure = either(a.unsure.as_deref(), b.unsure.as_deref());
+            let unsure = either(a.unsure.as_ref(), b.unsure.as_ref());
             let (a_nulls, b_nulls) = (a.nulls, b.nulls);
             let (mut a, mut b) = (a.vector, b.vector);
-            let nil = |nulls: &Option<Vec<bool>>, row: usize| nulls.as_ref().is_some_and(|nulls| nulls[row]);
+            // The rows of a side that are nil, as `Bits` of every row.
+            let nil = |nulls: &Option<Bits>| nulls.clone().unwrap_or_else(|| Bits::zeros(rows));
             let result = match op {
                 Op::And | Op::Or => match (&a, &b) {
                     (Vector::Bool(a), Vector::Bool(b)) if a_nulls.is_none() && b_nulls.is_none() => {
-                        let join = if *op == Op::And { Join::And } else { Join::Or };
-                        Evaluated::sure(Vector::Bool(simd::joined(join, a, b).into()))
+                        Evaluated::sure(Vector::Bool(if *op == Op::And { a.and(b) } else { a.or(b) }))
                     }
                     // `a and b` is `a` if it is false or nil, and else `b`. `a or b` is
                     // `a` if it is true, and else `b`.
                     (Vector::Bool(a), Vector::Bool(b)) => {
-                        let (mut values, mut nulls) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
-                        for row in 0..rows {
-                            let keeps_a = match op {
-                                Op::And => nil(&a_nulls, row) || !a[row],
-                                _ => !nil(&a_nulls, row) && a[row],
-                            };
-                            match keeps_a {
-                                true => {
-                                    values.push(a[row]);
-                                    nulls.push(nil(&a_nulls, row));
-                                }
-                                false => {
-                                    values.push(b[row]);
-                                    nulls.push(nil(&b_nulls, row));
-                                }
-                            }
-                        }
+                        let (a_nil, b_nil) = (nil(&a_nulls), nil(&b_nulls));
+                        let keeps_a = match op {
+                            Op::And => a_nil.or(&a.not()),
+                            _ => a.and_not(&a_nil),
+                        };
                         Evaluated {
-                            vector: Vector::Bool(values.into()),
-                            nulls: Some(nulls),
+                            vector: Vector::Bool(Bits::select(&keeps_a, a, b)),
+                            nulls: Some(Bits::select(&keeps_a, &a_nil, &b_nil)),
                             unsure: None,
                         }
                     }
@@ -975,36 +961,35 @@ fn chunk<'s>(expr: &Expr, leaves: &'s Leaves<'_, '_>, range: Span<usize>) -> Opt
                         _ => {}
                     }
                     let result = arithmetic(*op, &a, &b)?;
-                    let failing = either(a_nulls.as_deref(), b_nulls.as_deref());
+                    let failing = either(a_nulls.as_ref(), b_nulls.as_ref());
                     Evaluated {
                         vector: result.vector,
                         nulls: None,
-                        unsure: either(result.unsure.as_deref(), failing.as_deref()),
+                        unsure: either(result.unsure.as_ref(), failing.as_ref()),
                     }
                 }
                 _ => {
                     let mut compared = compare(*op, &a, &b)?;
+                    // A row with a nil side is equal only when both are nil, and is
+                    // otherwise unordered.
                     if a_nulls.is_some() || b_nulls.is_some() {
                         let Vector::Bool(values) = &mut compared else {
                             unreachable!("a comparison gives truths");
                         };
-                        let values = values.to_mut();
-                        for (row, value) in values.iter_mut().enumerate() {
-                            let (a_nil, b_nil) = (nil(&a_nulls, row), nil(&b_nulls, row));
-                            if a_nil || b_nil {
-                                *value = match op {
-                                    Op::Eq => a_nil && b_nil,
-                                    Op::Ne => !(a_nil && b_nil),
-                                    _ => false,
-                                };
-                            }
-                        }
+                        let (a_nil, b_nil) = (nil(&a_nulls), nil(&b_nulls));
+                        let both = a_nil.and(&b_nil);
+                        let nil_rows = match op {
+                            Op::Eq => both,
+                            Op::Ne => both.not(),
+                            _ => Bits::zeros(rows),
+                        };
+                        *values = Bits::select(&a_nil.or(&b_nil), &nil_rows, values);
                     }
                     Evaluated::sure(compared)
                 }
             };
             Evaluated {
-                unsure: either(unsure.as_deref(), result.unsure.as_deref()),
+                unsure: either(unsure.as_ref(), result.unsure.as_ref()),
                 nulls: result.nulls,
                 vector: result.vector,
             }
@@ -1040,13 +1025,10 @@ pub fn evaluate<'a>(expr: &Expr, batch: &'a dyn Batch, layout: &Layout) -> Resul
     let (mut vector, mut nulls, mut unsure) = (first.vector, first.nulls, first.unsure);
     let mut done = vector.len();
     // `mask` followed by `more` for `length` more rows.
-    let longer = |mask: &mut Option<Vec<bool>>, more: Option<Vec<bool>>, done: usize, length: usize| {
+    let longer = |mask: &mut Option<Bits>, more: Option<Bits>, done: usize, length: usize| {
         if more.is_some() || mask.is_some() {
-            let all = mask.get_or_insert_with(|| vec![false; done]);
-            match more {
-                Some(more) => all.extend(more),
-                None => all.extend(std::iter::repeat_n(false, length)),
-            }
+            let all = mask.get_or_insert_with(|| Bits::zeros(done));
+            all.extend(&more.unwrap_or_else(|| Bits::zeros(length)));
         }
     };
     for part in parts {
@@ -1068,47 +1050,55 @@ pub struct Choice {
     pub unsure: Vec<u32>,
 }
 
-/// The rows of `batch` for which `expr` is true as Lua has it, where only `false`
-/// and nil are not. `None` gives up.
-pub fn choose(expr: &Expr, batch: &dyn Batch, layout: &Layout) -> Result<Option<Choice>> {
+/// The rows of a batch that a test passes, and those whose test Lua must work out.
+pub struct Truths {
+    pub passed: Bits,
+    pub unsure: Option<Bits>,
+}
+
+/// The rows of `batch` for which `expr` is true as Lua has it, where only `false` and
+/// nil are not, as `Bits`. An unsure row is not passed. `None` gives up.
+pub fn truths(expr: &Expr, batch: &dyn Batch, layout: &Layout) -> Result<Option<Truths>> {
     let mut leaves = Vec::new();
     if !gather(expr, batch, layout, &mut leaves)? {
         return Ok(None);
     }
     let parts = chunks(batch.rows(), |range| {
-        let start = range.start as u32;
         let rows = range.len();
         let Evaluated { vector, nulls, unsure } = chunk(expr, &leaves, range)?;
-        let truths: Cow<'_, [bool]> = match vector {
+        let truths = match vector {
             Vector::Bool(values) => values,
-            _ => Cow::Owned(vec![true; rows]),
+            _ => Bits::ones(rows),
         };
         // A nil is false as Lua has it.
         let truths = match nulls {
             None => truths,
-            Some(nulls) => Cow::Owned(simd::joined(Join::AndNot, &truths, &nulls)),
+            Some(nulls) => truths.and_not(&nulls),
         };
-        let offset = |places: Vec<u32>| places.into_iter().map(|place| place + start).collect::<Vec<_>>();
         Some(match unsure {
-            None => (offset(simd::chosen(&truths)), Vec::new()),
-            Some(unsure) => (
-                offset(simd::chosen(&simd::joined(Join::AndNot, &truths, &unsure))),
-                offset(simd::chosen(&unsure)),
-            ),
+            None => (truths, Bits::zeros(rows)),
+            Some(unsure) => (truths.and_not(&unsure), unsure),
         })
     });
     let Some(parts) = parts else {
         return Ok(None);
     };
-    let (chosen, unsure) =
-        parts
-            .into_iter()
-            .fold((Vec::new(), Vec::new()), |(mut chosen, mut unsure), (more, less)| {
-                chosen.extend(more);
-                unsure.extend(less);
-                (chosen, unsure)
-            });
-    Ok(Some(Choice { chosen, unsure }))
+    let (mut passed, mut unsure) = (Bits::zeros(0), Bits::zeros(0));
+    for (more, less) in parts {
+        passed.extend(&more);
+        unsure.extend(&less);
+    }
+    let unsure = unsure.any().then_some(unsure);
+    Ok(Some(Truths { passed, unsure }))
+}
+
+/// The rows of `batch` for which `expr` is true as Lua has it, as places. `None` gives
+/// up.
+pub fn choose(expr: &Expr, batch: &dyn Batch, layout: &Layout) -> Result<Option<Choice>> {
+    Ok(truths(expr, batch, layout)?.map(|truths| Choice {
+        chosen: truths.passed.places(0),
+        unsure: truths.unsure.map_or_else(Vec::new, |unsure| unsure.places(0)),
+    }))
 }
 
 /// The value of `expr` for `row`, or `None` to leave the row to Lua. It gives what

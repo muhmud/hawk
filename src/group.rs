@@ -13,6 +13,7 @@ use std::hash::{BuildHasher, Hasher};
 
 use anyhow::{anyhow, bail, Result};
 
+use crate::bits::Bits;
 use crate::decimal::Decimal;
 use crate::native;
 use crate::partial::{Of, Partial, Tallied, Tally};
@@ -433,9 +434,9 @@ impl Group {
         }
         // The rows of each aggregate that Lua works out, and its values for them in
         // order, found row by row as on the row path, before any group changes.
-        let unsure: Vec<Option<&[bool]>> = vectors
+        let unsure: Vec<Option<&Bits>> = vectors
             .iter()
-            .map(|evaluated| evaluated.as_ref().and_then(|evaluated| evaluated.unsure.as_deref()))
+            .map(|evaluated| evaluated.as_ref().and_then(|evaluated| evaluated.unsure.as_ref()))
             .collect();
         let doubtful = unsure.iter().any(Option::is_some);
         let mut worked: Vec<std::vec::IntoIter<Value<'static>>> = Vec::new();
@@ -465,7 +466,7 @@ impl Group {
             let mut found: Vec<Vec<Value<'static>>> = vec![Vec::new(); unsure.len()];
             let (readers, layout) = (&mut self.readers, &self.layout);
             for row in 0..rows {
-                if !unsure.iter().any(|unsure| unsure.is_some_and(|unsure| unsure[row])) {
+                if !unsure.iter().any(|unsure| unsure.is_some_and(|unsure| unsure.get(row))) {
                     continue;
                 }
                 batch.visit(row, &mut |record| {
@@ -475,7 +476,7 @@ impl Group {
                     });
                     for (aggregate, reader) in aggregates.enumerate() {
                         if let (Some(reader), Some(unsure)) = (reader, unsure[aggregate]) {
-                            if unsure[row] {
+                            if unsure.get(row) {
                                 found[aggregate].push(reader.read(Row { layout, record })?.owned());
                             }
                         }
@@ -656,10 +657,10 @@ impl Group {
 
 /// How many rows each of `groups` groups has, where `places` gives the group of each
 /// row, leaving out the rows that `nulls` says are null.
-pub fn group_counts(places: &[usize], groups: usize, nulls: Option<&[bool]>) -> Vec<i64> {
+pub fn group_counts(places: &[usize], groups: usize, nulls: Option<&Bits>) -> Vec<i64> {
     let mut counts = vec![0i64; groups];
     for (row, place) in places.iter().enumerate() {
-        if !nulls.is_some_and(|nulls| nulls[row]) {
+        if !nulls.is_some_and(|nulls| nulls.get(row)) {
             counts[*place] += 1;
         }
     }
@@ -668,10 +669,10 @@ pub fn group_counts(places: &[usize], groups: usize, nulls: Option<&[bool]>) -> 
 
 /// The sum of the `values` of each group, as `group_counts()` finds the groups, or
 /// `None` for a group with no value.
-pub fn group_sums(places: &[usize], values: &[i64], groups: usize, nulls: Option<&[bool]>) -> Vec<Option<i128>> {
+pub fn group_sums(places: &[usize], values: &[i64], groups: usize, nulls: Option<&Bits>) -> Vec<Option<i128>> {
     let mut sums = vec![None; groups];
     for (row, (place, value)) in places.iter().zip(values).enumerate() {
-        if !nulls.is_some_and(|nulls| nulls[row]) {
+        if !nulls.is_some_and(|nulls| nulls.get(row)) {
             *sums[*place].get_or_insert(0) += i128::from(*value);
         }
     }
@@ -684,12 +685,12 @@ pub fn group_bounds(
     places: &[usize],
     values: &[i64],
     groups: usize,
-    nulls: Option<&[bool]>,
+    nulls: Option<&Bits>,
     least: bool,
 ) -> Vec<Option<i64>> {
     let mut bounds: Vec<Option<i64>> = vec![None; groups];
     for (row, (place, value)) in places.iter().zip(values).enumerate() {
-        if nulls.is_some_and(|nulls| nulls[row]) {
+        if nulls.is_some_and(|nulls| nulls.get(row)) {
             continue;
         }
         let bound = &mut bounds[*place];

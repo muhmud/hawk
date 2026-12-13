@@ -1,3 +1,4 @@
+mod bits;
 mod chunks;
 mod csv;
 mod decimal;

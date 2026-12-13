@@ -4016,6 +4016,10 @@ fn tallies_merge_as_one_thread_works() {
         "where(|k > 20|):select { 'name', a = avg(|id - k|) }",
         "select { 'k', a = avg('big') }",
         "select { a = avg('big'), b = avg('id') }",
+        "where(|maybe ~= nil|):where(|maybe * 2 > 40|):select { n = count(), t = sum('id'), a = min('maybe'), b = max('maybe'), c = avg('big') }",
+        "where(|price > 250 and k < 5|):select { n = count('maybe'), t = sum('maybe'), m = min('big'), x = max('price'), a = avg('maybe') }",
+        "where(|k > 1000|):select { n = count(), t = sum('maybe'), m = min('id'), a = avg('id') }",
+        "where(|k ~= 1|):where(|price * price * price * price > 100|):select { n = count(), t = sum('id') }",
     ];
     for program in programs {
         let one = hawk(&["-j", "1", "-o", "json", program, &out], "");

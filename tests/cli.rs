@@ -4212,3 +4212,48 @@ fn split_outputs_keep_every_row_past_the_open_file_limit() {
         assert_eq!(back.stdout, "k,v\n299,299\n299,599\n", "{extension}\n{}", back.stderr);
     }
 }
+
+/// The text `false` of a CSV field is false to `all` and `any`, and a JSON string
+/// `"false"` is text, which is true.
+#[test]
+fn all_and_any_read_the_text_false_as_false() {
+    let run = hawk(
+        &["-i", "csv", "-o", "csv", "select { a = all('f'), b = any('f') }"],
+        "f\ntrue\nfalse\n",
+    );
+    assert_eq!(run.stdout, "a,b\nfalse,true\n", "{}", run.stderr);
+    let run = hawk(&["-i", "csv", "-o", "csv", "select { b = any('f') }"], "f\nfalse\n\n");
+    assert_eq!(run.stdout, "b\nfalse\n", "{}", run.stderr);
+    let run = hawk(&["-o", "json", "select { a = all('f') }"], "{\"f\":\"false\"}\n");
+    assert_eq!(run.stdout, "{\"a\":true}\n", "{}", run.stderr);
+}
+
+/// Rows held by a sort, a join and a snapshot keep every kind of value, the names of
+/// rows that name their own fields, and the spacing of text rows.
+#[test]
+fn held_rows_keep_their_values_names_and_lines() {
+    let json = "{\"id\":2,\"tags\":[\"a\",null],\"at\":{\"x\":1.5}}\n{\"id\":1,\"other\":true}\n";
+    let run = hawk(&["-o", "json", "sort { 'id' }"], json);
+    assert_eq!(
+        run.stdout, "{\"id\":1,\"other\":true}\n{\"id\":2,\"tags\":[\"a\",null],\"at\":{\"x\":1.5}}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(
+        &[
+            "-o",
+            "json",
+            "update { d = |date('2024-03-01')| }:sort { desc 'id' } { 'id', 'd' }",
+        ],
+        json,
+    );
+    assert_eq!(
+        run.stdout, "{\"id\":2,\"d\":\"2024-03-01\"}\n{\"id\":1,\"d\":\"2024-03-01\"}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["-i", "text", "sort { desc(2) }"], "a   1\nb  2\n");
+    assert_eq!(run.stdout, "b  2\na   1\n", "{}", run.stderr);
+    let run = hawk(&["-i", "csv", "-o", "csv", "sort { 'n' }:head(2)"], "n\n3\n007\n1\n2\n");
+    assert_eq!(run.stdout, "n\n1\n2\n", "{}", run.stderr);
+}

@@ -11,7 +11,8 @@ use crate::format::{self, Cursor, Format, Look, Source};
 use crate::group::{Distinct, Group, GroupColumn, GroupExpr, Kind as GroupKind, Pivot, Sets};
 use crate::io::{Input, Output};
 use crate::pair::{Combine, Join, JoinKind, Pair, Port, SetOp};
-use crate::record::{Keeper, Kept, Layout, Record, Row};
+use crate::record::{Layout, Record, Row};
+use crate::rows::Rows;
 use crate::sort::{Direction, Head, Keep, KeptRows, Sample, Skip, Sort, SortKey};
 use crate::stage::{
     self, Act, Acted, Begin, Column, Drop, Dropped, Expect, Expr, Fanout, Filter, Finish, Mark, Match, Rule, Select,
@@ -235,14 +236,13 @@ impl Node {
 /// The rows of a `Node::Snapshot`, and the layout they arrived with.
 pub struct Held {
     layout: Layout,
-    rows: Vec<Kept>,
+    rows: Rows,
 }
 
 /// Passes rows on, and puts a copy of them all in `held` when the input ends.
 struct Snapshot {
     held: Rc<RefCell<Option<Held>>>,
     taken: Held,
-    keeper: Keeper,
     next: Box<dyn Stage>,
 }
 
@@ -253,7 +253,7 @@ impl Stage for Snapshot {
     }
 
     fn push(&mut self, record: &dyn Record) -> Result<()> {
-        self.taken.rows.push(self.keeper.keep(record));
+        self.taken.rows.push(record);
         match self.next.done() {
             true => Ok(()),
             false => self.next.push(record),
@@ -570,8 +570,8 @@ impl Session {
                     let held = held.borrow();
                     let held = held.as_ref().expect("a snapshot without rows has a parent");
                     stage.start(&held.layout)?;
-                    for row in &held.rows {
-                        stage.push(row)?;
+                    for row in held.rows.iter() {
+                        stage.push(&row)?;
                     }
                     stage.finish()?;
                 }
@@ -744,9 +744,8 @@ fn stage_after(
                         held: held.clone(),
                         taken: Held {
                             layout: Layout::unknown(),
-                            rows: Vec::new(),
+                            rows: Rows::default(),
                         },
-                        keeper: Keeper::default(),
                         next,
                     }),
                     Node::Where { test, .. } => {

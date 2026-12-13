@@ -16,7 +16,8 @@ use std::rc::Rc;
 use anyhow::Result;
 
 use crate::group::Keys;
-use crate::record::{Keeper, Kept, Layout, Record, Row};
+use crate::record::{Layout, Record, Row};
+use crate::rows::{Held, Rows};
 use crate::stage::{self, Expr, Named, Reader, Stage};
 use crate::value::Value;
 
@@ -24,8 +25,7 @@ use crate::value::Value;
 #[derive(Default)]
 pub struct Side {
     pub layout: Layout,
-    pub rows: Vec<Kept>,
-    keeper: Keeper,
+    pub rows: Rows,
 }
 
 impl Side {
@@ -38,13 +38,13 @@ impl Side {
             return None;
         }
         let (mut names, mut seen) = (Vec::new(), HashSet::new());
-        let mut last: Option<&Rc<[String]>> = None;
-        for row in &self.rows {
+        let mut last = None;
+        for row in self.rows.iter() {
             let found = row.names()?;
-            if last.is_some_and(|last| Rc::ptr_eq(last, found)) {
+            if last.is_some() && last == row.names_number() {
                 continue;
             }
-            last = Some(found);
+            last = row.names_number();
             for name in found.iter() {
                 if seen.insert(name.as_str()) {
                     names.push(name.clone());
@@ -55,7 +55,7 @@ impl Side {
     }
 
     fn width(&self) -> usize {
-        self.rows.iter().map(Record::len).max().unwrap_or(0)
+        self.rows.iter().map(|row| row.len()).max().unwrap_or(0)
     }
 
     /// The number in `known` of the key of each row by `columns`, or `None` for a row
@@ -66,10 +66,10 @@ impl Side {
             readers.push(Reader::new(column, &self.layout)?.0);
         }
         let mut keys = Vec::with_capacity(self.rows.len());
-        for record in &self.rows {
+        for record in self.rows.iter() {
             let row = Row {
                 layout: &self.layout,
-                record,
+                record: &record,
             };
             let mut values = Vec::with_capacity(readers.len());
             for reader in &mut readers {
@@ -103,18 +103,18 @@ impl Side {
             (listed, order, number)
         });
         // The names of the last row that named its own, their order and their number.
-        let mut last: Option<(Rc<[String]>, Vec<usize>, usize)> = None;
-        let mut whole = |row: &Kept| {
-            let named = match row.names() {
-                Some(listed) => {
-                    if !last.as_ref().is_some_and(|(last, ..)| Rc::ptr_eq(last, listed)) {
+        let mut last: Option<(usize, Vec<usize>, usize)> = None;
+        let mut whole = |row: Held<'_>| {
+            let named = match (row.names(), row.names_number()) {
+                (Some(listed), Some(names)) => {
+                    if !last.as_ref().is_some_and(|(last, ..)| *last == names) {
                         let (order, number) = sorted(listed);
-                        last = Some((listed.clone(), order, number));
+                        last = Some((names, order, number));
                     }
                     last.as_ref()
-                        .map(|(listed, order, number)| (listed.len(), &order[..], *number))
+                        .map(|(_, order, number)| (listed.len(), &order[..], *number))
                 }
-                None => given
+                _ => given
                     .as_ref()
                     .map(|(listed, order, number)| (listed.len(), &order[..], *number)),
             };
@@ -155,7 +155,7 @@ impl Emitter {
         }
     }
 
-    fn push(&self, row: &Kept, next: &mut dyn Stage) -> Result<()> {
+    fn push(&self, row: &Held<'_>, next: &mut dyn Stage) -> Result<()> {
         match (&self.names, row.named()) {
             (Some(names), false) => next.push(&Named { names, record: row }),
             _ => next.push(row),
@@ -173,8 +173,9 @@ struct Finder {
     wanted: Vec<String>,
     /// The place of each wanted name in a row that does not name its own fields.
     fixed: Vec<Option<usize>>,
-    /// The places for the names of the last row that named its own, and those names.
-    last: Option<(Rc<[String]>, Places)>,
+    /// The places for the names of the last row that named its own, and the number of
+    /// those names; see `Held::names_number()`.
+    last: Option<(usize, Places)>,
 }
 
 impl Finder {
@@ -187,17 +188,17 @@ impl Finder {
     }
 
     /// The place in `row` of each wanted name, if it has it.
-    fn places(&mut self, row: &Kept) -> &[Option<usize>] {
-        let Some(names) = row.names() else {
+    fn places(&mut self, row: &Held<'_>) -> &[Option<usize>] {
+        let (Some(names), Some(number)) = (row.names(), row.names_number()) else {
             return &self.fixed;
         };
-        if !self.last.as_ref().is_some_and(|(last, _)| Rc::ptr_eq(last, names)) {
+        if !self.last.as_ref().is_some_and(|(last, _)| *last == number) {
             let places = self
                 .wanted
                 .iter()
                 .map(|name| names.iter().position(|field| field == name))
                 .collect();
-            self.last = Some((names.clone(), places));
+            self.last = Some((number, places));
         }
         &self.last.as_ref().expect("set above").1
     }
@@ -257,8 +258,7 @@ impl Stage for Port {
 
     fn push(&mut self, record: &dyn Record) -> Result<()> {
         let side = &mut self.pair.borrow_mut().sides[self.side];
-        let kept = side.keeper.keep(record);
-        side.rows.push(kept);
+        side.rows.push(record);
         Ok(())
     }
 
@@ -325,6 +325,7 @@ impl Combine for Join {
         let mut paired = vec![false; right.rows.len()];
         let left_rows = Emitter::new(&left);
         for (row, key) in left.rows.iter().zip(&left_keys) {
+            let row = &row;
             let pairs: &[usize] = match (self.kind, key) {
                 (JoinKind::Cross, _) => &everything,
                 (_, Some(key)) => matches.get(*key).map_or(&[], Vec::as_slice),
@@ -338,14 +339,14 @@ impl Combine for Join {
                 _ => {
                     for place in pairs {
                         paired[*place] = true;
-                        joiner.push(Some(row), Some(&right.rows[*place]), next)?;
+                        joiner.push(Some(row), Some(&right.rows.get(*place)), next)?;
                     }
                 }
             }
         }
         if matches!(self.kind, JoinKind::Right | JoinKind::Full) {
             for (row, _) in right.rows.iter().zip(&paired).filter(|(_, paired)| !**paired) {
-                joiner.push(None, Some(row), next)?;
+                joiner.push(None, Some(&row), next)?;
             }
         }
         Ok(())
@@ -406,7 +407,7 @@ impl Joiner {
         }
     }
 
-    fn push(&mut self, l: Option<&Kept>, r: Option<&Kept>, next: &mut dyn Stage) -> Result<()> {
+    fn push(&mut self, l: Option<&Held<'_>>, r: Option<&Held<'_>>, next: &mut dyn Stage) -> Result<()> {
         let Some((columns, sources)) = &self.named else {
             let mut values = Vec::with_capacity(self.widths.0 + self.widths.1);
             for (row, width) in [(l, self.widths.0), (r, self.widths.1)] {
@@ -424,7 +425,7 @@ impl Joiner {
             _ => &[],
         };
         // A shared key column takes the right row's value where the left row has none.
-        fn value<'r>(row: Option<&'r Kept>, places: &[Option<usize>], place: Option<usize>) -> Option<Value<'r>> {
+        fn value<'r>(row: Option<&'r Held<'_>>, places: &[Option<usize>], place: Option<usize>) -> Option<Value<'r>> {
             let found = places.get(place?).copied().flatten()?;
             Some(row?.get(found))
         }
@@ -460,8 +461,8 @@ impl Combine for SetOp {
     fn combine(&mut self, left: Side, right: Side, next: &mut dyn Stage) -> Result<()> {
         if *self == SetOp::Concat {
             for (side, rows) in [(&left, Emitter::new(&left)), (&right, Emitter::new(&right))] {
-                for row in &side.rows {
-                    rows.push(row, next)?;
+                for row in side.rows.iter() {
+                    rows.push(&row, next)?;
                 }
             }
             return Ok(());
@@ -482,7 +483,7 @@ impl Combine for SetOp {
                 SetOp::Except => !theirs[key] && first(key),
             };
             if passes {
-                emitter.push(row, next)?;
+                emitter.push(&row, next)?;
             }
         }
         let emitter = Emitter::new(&right);
@@ -492,7 +493,7 @@ impl Combine for SetOp {
                 SetOp::Intersect | SetOp::Except => false,
             };
             if passes {
-                emitter.push(row, next)?;
+                emitter.push(&row, next)?;
             }
         }
         Ok(())

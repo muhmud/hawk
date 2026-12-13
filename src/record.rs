@@ -81,12 +81,13 @@ impl Record for Value<'_> {
     }
 }
 
-/// A row that a stage holds on to after the call that pushed it. It reads as the record
-/// it was copied from. Make one with a `Keeper`.
+/// A row that a stage holds on to after the call that pushed it, for a stage that holds
+/// a few rows and lets go of some as it goes, as `tail` does. It reads as the record it
+/// was copied from. Make one with a `Keeper`. A stage that holds every row uses
+/// `rows::Rows`.
 ///
-/// NOTE: a held row is kept small, as a sort or a join holds millions of them. Its
-/// text is one allocation, its fields point into it, and its names are shared with the
-/// rows kept before it that have the same names.
+/// Its text is one allocation, its fields point into it, and its names are shared with
+/// the rows kept before it that have the same names.
 pub struct Kept {
     /// The line the record was read as, if any, then the text of every field that is
     /// not part of that line.
@@ -116,12 +117,6 @@ enum Packed {
 }
 
 impl Kept {
-    /// The names of the fields, if the record names its own. Rows kept one after
-    /// another with the same names share them.
-    pub fn names(&self) -> Option<&Rc<[String]>> {
-        self.names.as_ref()
-    }
-
     fn text(&self, (start, length): Span) -> &str {
         &self.text[start as usize..(start + length) as usize]
     }

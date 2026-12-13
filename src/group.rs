@@ -47,7 +47,8 @@ pub enum Kind {
     Collect,
     /// The text of the values with this between them.
     StringAgg(&'static str),
-    /// Whether every value is true. Anything but false is true.
+    /// Whether every value is true. A value is false if it is false or the untyped text
+    /// `false`, as CSV gives it, and true otherwise.
     All,
     /// Whether any value is true.
     Any,
@@ -1094,6 +1095,13 @@ impl Accumulator {
     /// Takes in the value of one row. `None` is a row of an aggregate that has no
     /// column, which is a `count()`. A null value is skipped.
     pub fn step(&mut self, value: Option<Value<'_>>) -> Result<()> {
+        // The untyped text `false`, as CSV gives it, is false to `all()` and `any()`.
+        let value = match value {
+            Some(Value::Text(text)) if matches!(self, Accumulator::Truth(..)) && text == "false" => {
+                Some(Value::Bool(false))
+            }
+            value => value,
+        };
         let value = match value.map(Value::infer) {
             Some(Value::Null) => return Ok(()),
             Some(value) => value,

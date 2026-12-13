@@ -6,6 +6,7 @@ use anyhow::Result;
 
 use crate::group::compare;
 use crate::record::{Keeper, Kept, Layout, Record, Row};
+use crate::rows::Rows;
 use crate::stage::{Expr, Reader, Stage};
 use crate::value::Value;
 
@@ -37,8 +38,10 @@ pub struct Sort {
     /// Whether each key is descending.
     descending: Vec<Direction>,
     layout: Layout,
-    rows: Vec<(Box<[Value<'static>]>, Kept)>,
-    keeper: Keeper,
+    /// The rows held, in the order they arrived.
+    rows: Rows,
+    /// The values of the keys of each row, inferred, as a row at the same place.
+    keyed: Rows,
     next: Box<dyn Stage>,
 }
 
@@ -50,8 +53,8 @@ impl Sort {
             readers: Vec::new(),
             descending: Vec::new(),
             layout: Layout::unknown(),
-            rows: Vec::new(),
-            keeper: Keeper::default(),
+            rows: Rows::default(),
+            keyed: Rows::default(),
             next,
         }
     }
@@ -74,19 +77,20 @@ impl Stage for Sort {
         };
         let mut values = Vec::with_capacity(self.readers.len());
         for reader in &mut self.readers {
-            values.push(reader.read(row)?.infer().owned());
+            values.push(reader.read(row)?.infer());
         }
-        self.rows.push((values.into(), self.keeper.keep(record)));
+        self.keyed.push(&values);
+        self.rows.push(record);
         match self.limit {
-            Some(limit) if self.rows.len() >= limit.max(LIMIT_FLOOR).saturating_mul(LIMIT_SLACK) => self.order(),
+            Some(limit) if self.rows.len() >= limit.max(LIMIT_FLOOR).saturating_mul(LIMIT_SLACK) => self.trim(),
             _ => Ok(()),
         }
     }
 
     fn finish(&mut self) -> Result<()> {
-        self.order()?;
-        for (_, row) in &std::mem::take(&mut self.rows) {
-            self.next.push(row)?;
+        let (rows, keyed) = (std::mem::take(&mut self.rows), std::mem::take(&mut self.keyed));
+        for place in self.ordered(&keyed)? {
+            self.next.push(&rows.get(place))?;
         }
         self.next.finish()
     }
@@ -98,19 +102,39 @@ const LIMIT_SLACK: usize = 2;
 const LIMIT_FLOOR: usize = 1024;
 
 impl Sort {
-    /// Puts the rows held in order, and drops those past the limit.
-    fn order(&mut self) -> Result<()> {
+    /// The places of the rows of `keyed` in order, and with a limit only the first so
+    /// many. The places are sorted, and the rows stay where they are.
+    fn ordered(&self, keyed: &Rows) -> Result<Vec<usize>> {
+        let width = self.descending.len();
+        let mut values: Vec<Value<'_>> = Vec::with_capacity(keyed.len() * width);
+        for row in keyed.iter() {
+            values.extend((0..width).map(|position| row.value(position)));
+        }
+        let keys = |place: usize| &values[place * width..(place + 1) * width];
         let mut failure = None;
-        self.rows.sort_by(|(a, _), (b, _)| {
-            order("sort", a, b, &self.descending).unwrap_or_else(|error| {
+        let mut places: Vec<usize> = (0..keyed.len()).collect();
+        places.sort_by(|a, b| {
+            order("sort", keys(*a), keys(*b), &self.descending).unwrap_or_else(|error| {
                 failure.get_or_insert(error);
                 Ordering::Equal
             })
         });
         if let Some(limit) = self.limit {
-            self.rows.truncate(limit);
+            places.truncate(limit);
         }
-        failure.map_or(Ok(()), Err)
+        failure.map_or(Ok(places), Err)
+    }
+
+    /// Keeps only the first `limit` rows in order, for a sort that has a limit.
+    fn trim(&mut self) -> Result<()> {
+        let places = self.ordered(&self.keyed)?;
+        let (mut rows, mut keyed) = (Rows::default(), Rows::default());
+        for place in places {
+            rows.push(&self.rows.get(place));
+            keyed.push(&self.keyed.get(place));
+        }
+        (self.rows, self.keyed) = (rows, keyed);
+        Ok(())
     }
 }
 

@@ -258,6 +258,241 @@ impl Scalar {
     }
 }
 
+/// The label lists of the enum values a `rows::Rows` holds, which a held enum names by
+/// its place here. A list is found by its address, as every value of one enum shares it.
+#[derive(Default)]
+pub struct Labels(Vec<Rc<Vec<String>>>);
+
+impl Labels {
+    fn number(&mut self, labels: &Rc<Vec<String>>) -> u32 {
+        let place = match self.0.iter().position(|known| Rc::ptr_eq(known, labels)) {
+            Some(place) => place,
+            None => {
+                self.0.push(labels.clone());
+                self.0.len() - 1
+            }
+        };
+        place as u32
+    }
+}
+
+/// The byte that tells the kind of an encoded scalar; see `Scalar::encode()`.
+#[repr(u8)]
+enum Tag {
+    Int128,
+    SmallDecimal,
+    BigDecimal,
+    Money,
+    Uuid,
+    Ip4,
+    Ip6,
+    Bytes,
+    Timestamp,
+    DateTime,
+    Date,
+    Time,
+    Duration,
+    Enum,
+}
+
+const MODES: [RoundingMode; 7] = [
+    RoundingMode::Up,
+    RoundingMode::Down,
+    RoundingMode::Ceiling,
+    RoundingMode::Floor,
+    RoundingMode::HalfUp,
+    RoundingMode::HalfDown,
+    RoundingMode::HalfEven,
+];
+
+fn put_big(out: &mut Vec<u8>, big: &BigDecimal) {
+    let (mantissa, scale) = big.as_bigint_and_exponent();
+    let bytes = mantissa.to_signed_bytes_le();
+    out.extend_from_slice(&scale.to_le_bytes());
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&bytes);
+}
+
+fn take_big(input: &mut &[u8]) -> BigDecimal {
+    let scale = i64::from_le_bytes(crate::rows::take(input));
+    let length = u32::from_le_bytes(crate::rows::take(input)) as usize;
+    let mantissa = bigdecimal::num_bigint::BigInt::from_signed_bytes_le(crate::rows::take_slice(input, length));
+    BigDecimal::new(mantissa, scale)
+}
+
+impl Scalar {
+    /// Writes the scalar to `out` as bytes that `decode()` reads back to the same
+    /// scalar. An enum's labels are put in `labels`, and the bytes hold their place.
+    pub fn encode(&self, out: &mut Vec<u8>, labels: &mut Labels) {
+        match self {
+            Scalar::Int128(value) => {
+                out.push(Tag::Int128 as u8);
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            Scalar::Decimal(Decimal::Small(mantissa, scale)) => {
+                out.push(Tag::SmallDecimal as u8);
+                out.extend_from_slice(&mantissa.to_le_bytes());
+                out.push(*scale);
+            }
+            Scalar::Decimal(Decimal::Big(big)) => {
+                out.push(Tag::BigDecimal as u8);
+                put_big(out, big);
+            }
+            Scalar::Money(amount, currency, places) => {
+                out.push(Tag::Money as u8);
+                put_big(out, amount);
+                out.extend_from_slice(&currency.0);
+                match places {
+                    None => out.push(0),
+                    Some(places) => {
+                        let mode = MODES.iter().position(|mode| *mode == places.mode).unwrap_or(0);
+                        out.extend_from_slice(&[1, places.count, mode as u8]);
+                    }
+                }
+            }
+            Scalar::Uuid(value) => {
+                out.push(Tag::Uuid as u8);
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            Scalar::Ip(ip) => {
+                match ip.addr {
+                    IpAddr::V4(addr) => {
+                        out.push(Tag::Ip4 as u8);
+                        out.extend_from_slice(&addr.octets());
+                    }
+                    IpAddr::V6(addr) => {
+                        out.push(Tag::Ip6 as u8);
+                        out.extend_from_slice(&addr.octets());
+                    }
+                }
+                match ip.prefix {
+                    None => out.push(0),
+                    Some(prefix) => out.extend_from_slice(&[1, prefix]),
+                }
+            }
+            Scalar::Bytes(bytes) => {
+                out.push(Tag::Bytes as u8);
+                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(bytes);
+            }
+            Scalar::Timestamp(time) => {
+                out.push(Tag::Timestamp as u8);
+                out.extend_from_slice(&time.as_nanosecond().to_le_bytes());
+            }
+            Scalar::DateTime(time) => {
+                out.push(Tag::DateTime as u8);
+                put_date(out, time.date());
+                put_time(out, time.time());
+            }
+            Scalar::Date(date) => {
+                out.push(Tag::Date as u8);
+                put_date(out, *date);
+            }
+            Scalar::Time(time) => {
+                out.push(Tag::Time as u8);
+                put_time(out, *time);
+            }
+            Scalar::Duration(duration) => {
+                out.push(Tag::Duration as u8);
+                out.extend_from_slice(&duration.as_secs().to_le_bytes());
+                out.extend_from_slice(&duration.subsec_nanos().to_le_bytes());
+            }
+            Scalar::Enum(names, place) => {
+                out.push(Tag::Enum as u8);
+                out.extend_from_slice(&labels.number(names).to_le_bytes());
+                out.extend_from_slice(&(*place as u32).to_le_bytes());
+            }
+        }
+    }
+
+    /// Reads a scalar that `encode()` wrote at the start of `input`, and moves `input`
+    /// past it.
+    pub fn decode(input: &mut &[u8], labels: &Labels) -> Scalar {
+        use crate::rows::{take, take_slice};
+        let [tag] = take(input);
+        match tag {
+            tag if tag == Tag::Int128 as u8 => Scalar::Int128(i128::from_le_bytes(take(input))),
+            tag if tag == Tag::SmallDecimal as u8 => {
+                let mantissa = i64::from_le_bytes(take(input));
+                let [scale] = take(input);
+                Scalar::Decimal(Decimal::Small(mantissa, scale))
+            }
+            tag if tag == Tag::BigDecimal as u8 => Scalar::Decimal(Decimal::Big(take_big(input))),
+            tag if tag == Tag::Money as u8 => {
+                let amount = take_big(input);
+                let currency = Currency(take(input));
+                let places = match take(input) {
+                    [0] => None,
+                    _ => {
+                        let [count, mode] = take(input);
+                        Some(Places {
+                            count,
+                            mode: MODES[usize::from(mode)],
+                        })
+                    }
+                };
+                Scalar::Money(amount, currency, places)
+            }
+            tag if tag == Tag::Uuid as u8 => Scalar::Uuid(u128::from_le_bytes(take(input))),
+            tag if tag == Tag::Ip4 as u8 || tag == Tag::Ip6 as u8 => {
+                let addr = match tag == Tag::Ip4 as u8 {
+                    true => IpAddr::from(take::<4>(input)),
+                    false => IpAddr::from(take::<16>(input)),
+                };
+                let prefix = match take(input) {
+                    [0] => None,
+                    _ => Some(take::<1>(input)[0]),
+                };
+                Scalar::Ip(Ip { addr, prefix })
+            }
+            tag if tag == Tag::Bytes as u8 => {
+                let length = u32::from_le_bytes(take(input)) as usize;
+                Scalar::Bytes(take_slice(input, length).to_vec())
+            }
+            tag if tag == Tag::Timestamp as u8 => Scalar::Timestamp(
+                jiff::Timestamp::from_nanosecond(i128::from_le_bytes(take(input))).expect("encoded from a timestamp"),
+            ),
+            tag if tag == Tag::DateTime as u8 => {
+                let date = take_date(input);
+                Scalar::DateTime(date.to_datetime(take_time(input)))
+            }
+            tag if tag == Tag::Date as u8 => Scalar::Date(take_date(input)),
+            tag if tag == Tag::Time as u8 => Scalar::Time(take_time(input)),
+            tag if tag == Tag::Duration as u8 => {
+                let seconds = i64::from_le_bytes(take(input));
+                Scalar::Duration(jiff::SignedDuration::new(seconds, i32::from_le_bytes(take(input))))
+            }
+            tag if tag == Tag::Enum as u8 => {
+                let names = labels.0[u32::from_le_bytes(take(input)) as usize].clone();
+                Scalar::Enum(names, u32::from_le_bytes(take(input)) as usize)
+            }
+            other => unreachable!("{other} is not a scalar tag that encode() writes"),
+        }
+    }
+}
+
+fn put_date(out: &mut Vec<u8>, date: jiff::civil::Date) {
+    out.extend_from_slice(&date.year().to_le_bytes());
+    out.extend_from_slice(&[date.month() as u8, date.day() as u8]);
+}
+
+fn take_date(input: &mut &[u8]) -> jiff::civil::Date {
+    let year = i16::from_le_bytes(crate::rows::take(input));
+    let [month, day] = crate::rows::take(input);
+    jiff::civil::Date::new(year, month as i8, day as i8).expect("encoded from a date")
+}
+
+fn put_time(out: &mut Vec<u8>, time: jiff::civil::Time) {
+    out.extend_from_slice(&[time.hour() as u8, time.minute() as u8, time.second() as u8]);
+    out.extend_from_slice(&time.subsec_nanosecond().to_le_bytes());
+}
+
+fn take_time(input: &mut &[u8]) -> jiff::civil::Time {
+    let [hour, minute, second] = crate::rows::take(input);
+    let nanos = i32::from_le_bytes(crate::rows::take(input));
+    jiff::civil::Time::new(hour as i8, minute as i8, second as i8, nanos).expect("encoded from a time")
+}
+
 /// A float as the decimal it prints as.
 pub fn decimal_of(float: f64) -> Result<BigDecimal> {
     BigDecimal::from_str(&float.to_string()).map_err(|_| anyhow!("{float} has no decimal form"))

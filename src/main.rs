@@ -14,6 +14,7 @@ mod partial;
 mod patch;
 mod path;
 mod record;
+mod rows;
 mod scalar;
 mod script;
 mod simd;

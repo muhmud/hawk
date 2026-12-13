@@ -263,7 +263,8 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
 - A join and the set steps hold both streams in memory until they end.
 - More aggregates: `count_distinct`, `median`, `percentile(column, 0.95)`, `stddev` and
   `variance` (of a sample), `collect`, which gives an array, `string_agg(column, ", ")`,
-  and `all` and `any`, which say whether every value or any value is true.
+  and `all` and `any`, which say whether every value or any value is true. A value is
+  true unless it is false, or the text `false` in a CSV or text field.
 - `:rollup()`, `:cube()` and `:grouping_sets { ... }` after a `select` with aggregates
   add subtotals. The key columns a subtotal leaves out are empty in its rows:
 

@@ -5,10 +5,12 @@
 //!   group        the rows that have the same key
 //!   aggregate    one value worked out from all the rows of a group, e.g. `sum("qty")`
 //!   accumulator  the running state of one aggregate for one group
+//!   part         one value of a key as `Group::batch()` remembers it, e.g. `Int(7)`
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 
 use anyhow::{anyhow, bail, Result};
 
@@ -116,6 +118,11 @@ pub struct Group {
     /// The place in `groups` of the group with each key; see `key()`.
     places: HashMap<String, usize>,
     groups: Vec<Members>,
+    /// The place in `groups` of each key that `batch()` has met, by its parts. It is
+    /// in front of `places`, which still decides each new key, so `7` and `7.0` are
+    /// two entries here and one group.
+    parts: hashbrown::HashTable<(Box<[Part]>, usize)>,
+    hasher: foldhash::fast::FixedState,
     sets: Sets,
     /// For each set, whether it has each key column, in column order.
     masks: Vec<Vec<bool>>,
@@ -147,8 +154,32 @@ impl Group {
             layout: Layout::unknown(),
             places: HashMap::new(),
             groups: Vec::new(),
+            parts: hashbrown::HashTable::new(),
+            hasher: foldhash::fast::FixedState::default(),
             next,
         }
+    }
+
+    /// `place()` for set 0, through `parts`.
+    fn find(&mut self, key: &[Value<'_>]) -> usize {
+        let mut hasher = self.hasher.build_hasher();
+        if !key.iter().all(|value| Part::feed(value, &mut hasher)) {
+            return self.place(0, key);
+        }
+        let hash = hasher.finish();
+        let same = |(parts, _): &(Box<[Part]>, usize)| parts.iter().zip(key).all(|(part, value)| part.is(value));
+        if let Some((_, place)) = self.parts.find(hash, same) {
+            return *place;
+        }
+        let place = self.place(0, key);
+        let parts = key.iter().map(Part::of).collect();
+        let hasher = &self.hasher;
+        self.parts.insert_unique(hash, (parts, place), |(parts, _)| {
+            let mut hasher = hasher.build_hasher();
+            parts.iter().for_each(|part| part.hash(&mut hasher));
+            hasher.finish()
+        });
+        place
     }
 
     /// The place in `groups` of the group of set `set` with these values for the key
@@ -320,37 +351,12 @@ impl Stage for Group {
         if rows == 0 {
             return Ok(true);
         }
-        // The group of each row. With one key, the group of each whole number and text
-        // seen in this batch is kept, which saves writing the key of every row out.
         let mut places = Vec::with_capacity(rows);
-        let (mut wholes, mut texts) = (HashMap::new(), HashMap::<String, usize>::new());
+        let mut key = Vec::with_capacity(keys.len());
         for row in 0..rows {
-            let place = match keys[..] {
-                [position] => match batch.value(position, row) {
-                    Value::Int(whole) => match wholes.get(&whole) {
-                        Some(place) => *place,
-                        None => {
-                            let place = self.place(0, &[Value::Int(whole)]);
-                            wholes.insert(whole, place);
-                            place
-                        }
-                    },
-                    Value::Str(text) => match texts.get(&*text) {
-                        Some(place) => *place,
-                        None => {
-                            let place = self.place(0, &[Value::Str(Cow::Borrowed(&text))]);
-                            texts.insert(text.into_owned(), place);
-                            place
-                        }
-                    },
-                    other => self.place(0, &[other]),
-                },
-                _ => {
-                    let key: Vec<Value<'_>> = keys.iter().map(|position| batch.value(*position, row)).collect();
-                    self.place(0, &key)
-                }
-            };
-            places.push(place);
+            key.clear();
+            key.extend(keys.iter().map(|position| batch.value(*position, row)));
+            places.push(self.find(&key));
         }
         for (aggregate, (slice, position)) in slices.into_iter().zip(&columns).enumerate() {
             let held = match &slice {
@@ -362,6 +368,10 @@ impl Stage for Group {
             let sums = matches!(
                 self.groups[places[0]].accumulators[aggregate],
                 Accumulator::Sum(_) | Accumulator::Total(_)
+            );
+            let bounds = matches!(
+                self.groups[places[0]].accumulators[aggregate],
+                Accumulator::Min(_) | Accumulator::Max(_)
             );
             // A sum that is no longer a whole number takes its values one by one, in
             // the order of the rows.
@@ -394,6 +404,30 @@ impl Stage for Group {
                         if any {
                             members.accumulators[aggregate].add(total)?;
                         }
+                    }
+                }
+                Some(Slice::Int64(ref values) | Slice::Decimal64(ref values, _)) if bounds && held == rows => {
+                    let least = matches!(self.groups[places[0]].accumulators[aggregate], Accumulator::Min(_));
+                    let mut tally: Vec<Option<i64>> = vec![None; self.groups.len()];
+                    for (place, value) in places.iter().zip(values.iter()) {
+                        let best = &mut tally[*place];
+                        if best.is_none_or(|best| if least { *value < best } else { *value > best }) {
+                            *best = Some(*value);
+                        }
+                    }
+                    let scale = match slice {
+                        Some(Slice::Decimal64(_, scale)) => Some(scale),
+                        _ => None,
+                    };
+                    for (members, best) in self.groups.iter_mut().zip(tally) {
+                        let value = match (best, scale) {
+                            (None, _) => continue,
+                            (Some(best), None) => Value::Int(best),
+                            (Some(best), Some(scale)) => {
+                                Value::Scalar(Scalar::Decimal(Decimal::fit(best.into(), scale)))
+                            }
+                        };
+                        members.accumulators[aggregate].step(Some(value))?;
                     }
                 }
                 Some(Slice::Decimal64(values, scale)) if sums && held == rows => {
@@ -610,6 +644,88 @@ pub fn key(values: &[Value<'_>]) -> String {
         key.push_str(&format!("{kind}:{}:{text}", text.len()));
     }
     key
+}
+
+/// A value of a key exactly as it is, for the kinds of value `Group::batch()`
+/// remembers. Two values with equal parts have the same `key()`.
+#[derive(Debug, PartialEq)]
+enum Part {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(u64),
+    Str(Box<str>),
+    Text(Box<str>),
+    Decimal(i64, u8),
+}
+
+impl Part {
+    /// The part of `value`, which `feed()` has taken.
+    fn of(value: &Value<'_>) -> Part {
+        match value {
+            Value::Null => Part::Null,
+            Value::Bool(value) => Part::Bool(*value),
+            Value::Int(value) => Part::Int(*value),
+            Value::Float(value) => Part::Float(value.to_bits()),
+            Value::Str(text) => Part::Str(text.as_ref().into()),
+            Value::Text(text) => Part::Text(text.as_ref().into()),
+            Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => Part::Decimal(*mantissa, *scale),
+            _ => unreachable!("feed() takes no other value"),
+        }
+    }
+
+    /// Hashes `value` as `hash()` hashes its part, and gives whether it has one.
+    fn feed(value: &Value<'_>, hasher: &mut impl Hasher) -> bool {
+        match value {
+            Value::Null => hasher.write_u8(0),
+            Value::Bool(value) => hasher.write_u16(0x100 | u16::from(*value)),
+            Value::Int(value) => {
+                hasher.write_u8(2);
+                hasher.write_i64(*value);
+            }
+            Value::Float(value) => {
+                hasher.write_u8(3);
+                hasher.write_u64(value.to_bits());
+            }
+            Value::Str(text) | Value::Text(text) => {
+                hasher.write_u8(if matches!(value, Value::Str(_)) { 4 } else { 5 });
+                hasher.write(text.as_bytes());
+                hasher.write_u8(0xff);
+            }
+            Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => {
+                hasher.write_u8(6);
+                hasher.write_i64(*mantissa);
+                hasher.write_u8(*scale);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn hash(&self, hasher: &mut impl Hasher) {
+        let value = match self {
+            Part::Null => Value::Null,
+            Part::Bool(value) => Value::Bool(*value),
+            Part::Int(value) => Value::Int(*value),
+            Part::Float(bits) => Value::Float(f64::from_bits(*bits)),
+            Part::Str(text) => Value::Str(Cow::Borrowed(text)),
+            Part::Text(text) => Value::Text(Cow::Borrowed(text)),
+            Part::Decimal(mantissa, scale) => Value::Scalar(Scalar::Decimal(Decimal::Small(*mantissa, *scale))),
+        };
+        Part::feed(&value, hasher);
+    }
+
+    fn is(&self, value: &Value<'_>) -> bool {
+        match (self, value) {
+            (Part::Null, Value::Null) => true,
+            (Part::Bool(a), Value::Bool(b)) => a == b,
+            (Part::Int(a), Value::Int(b)) => a == b,
+            (Part::Float(a), Value::Float(b)) => *a == b.to_bits(),
+            (Part::Str(a), Value::Str(b)) | (Part::Text(a), Value::Text(b)) => **a == **b,
+            (Part::Decimal(a, s), Value::Scalar(Scalar::Decimal(Decimal::Small(b, t)))) => a == b && s == t,
+            _ => false,
+        }
+    }
 }
 
 /// The running state of one aggregate for one group.

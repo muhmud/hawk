@@ -3727,3 +3727,52 @@ fn native_expressions_match_lua() {
     assert_eq!(shadowed, "{\"n\":5}\n");
     assert_eq!(both("where(|i > 2|):select { n = count() }"), "{\"n\":2}\n");
 }
+
+/// A Parquet file of several row groups gives the same results whatever number of
+/// threads decode it, and the rows keep their order and their numbers.
+#[test]
+fn threads_change_nothing_but_speed() {
+    let dir = dir("threads");
+    let out = dir.join("t.parquet").to_str().unwrap().to_string();
+    let mut csv = String::from("id,k,price,name\n");
+    for id in 0..300_000i64 {
+        let price = if id % 1000 == 7 {
+            String::new()
+        } else {
+            format!("{}.{:02}", id % 997, id % 100)
+        };
+        csv.push_str(&format!("{id},{},{price},n{}\n", id % 13, id % 31));
+    }
+    let run = hawk(&["-i", "csv", &format!("write('{out}')")], &csv);
+    assert_eq!(run.stderr, "");
+    let programs = [
+        "select { n = count(), t = sum(|id * 2|), p = sum('price'), m = max('price') }",
+        "select { 'k', 'name', n = count(), t = sum('id'), p = max('price'), q = sum(|k * id|) }",
+        "where(|id % 2 == 0 and k > 3|):select { 'k', n = count() }",
+        "where(|k == 5 and id > 1000|):select { 'id', r = |at.row| }:head(3)",
+        "select { 'id' }:head(2)",
+        "where(|id > 299990|):select { 'id', r = |at.row| }",
+    ];
+    for program in programs {
+        let one = hawk(&["-j", "1", "-o", "json", program, &out], "");
+        assert_eq!(one.stderr, "", "{program}");
+        for threads in ["2", "5"] {
+            let many = hawk(&["-j", threads, "-o", "json", program, &out], "");
+            assert_eq!(
+                (many.stdout, many.stderr),
+                (one.stdout.clone(), String::new()),
+                "{program} -j {threads}"
+            );
+        }
+        let set = hawk(&["-o", "json", &format!("threads(3):{program}"), &out], "");
+        assert_eq!(set.stdout, one.stdout, "threads(3):{program}");
+    }
+    let zero = hawk(&["-o", "json", "threads(0):select { n = count() }", &out], "");
+    assert!(
+        zero.stderr.contains("threads: expected a count of at least 1, got 0"),
+        "{}",
+        zero.stderr
+    );
+    let zero = hawk(&["-j", "0", "-o", "json", "select { n = count() }", &out], "");
+    assert!(!zero.stderr.is_empty());
+}

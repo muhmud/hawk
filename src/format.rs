@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::OnceLock;
 
 use anyhow::{bail, Result};
@@ -435,7 +436,14 @@ pub struct Source {
     /// as in a file of Kubernetes manifests. `YamlSink` then writes each row as a
     /// document.
     pub documents: Rc<Cell<bool>>,
+    /// Parquet: how many threads decode row groups, as `threads()` of a stream sets
+    /// it. When `None`, `THREADS` decides.
+    pub threads: Rc<Cell<Option<usize>>>,
 }
+
+/// How many threads a source uses when its stream does not say, as `--threads` sets
+/// it. 0 is one for each processor.
+pub static THREADS: AtomicUsize = AtomicUsize::new(0);
 
 /// One step of the `rows` path of a source, which leads from a document to its rows.
 /// `data[].items[]` is `Key(data), Items, Key(items), Items`, and `users.*` is
@@ -474,6 +482,14 @@ pub fn keyed(name: &str, key: String, value: Value<'static>) -> Result<Value<'st
 }
 
 impl Source {
+    /// How many threads to read with; see `threads`.
+    pub fn threads(&self) -> usize {
+        match self.threads.get().unwrap_or(THREADS.load(AtomicOrdering::Relaxed)) {
+            0 => std::thread::available_parallelism().map_or(1, usize::from),
+            threads => threads,
+        }
+    }
+
     /// The steps of `rows`. Without `rows` there are none.
     pub fn hops(&self) -> Result<Vec<Hop>> {
         let mut hops = Vec::new();

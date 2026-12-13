@@ -188,7 +188,7 @@ pub enum Node {
 
 impl Node {
     /// The node whose rows this one receives, which every node but a source has.
-    fn parent(&self) -> Option<&Rc<Node>> {
+    pub(super) fn parent(&self) -> Option<&Rc<Node>> {
         match self {
             Node::Source(_) => None,
             Node::Snapshot { parent, held } => held.borrow().is_none().then_some(parent),
@@ -224,7 +224,7 @@ impl Node {
 
 impl Node {
     /// The node whose rows are the right side of this one, if it takes two streams.
-    fn other(&self) -> Option<&Rc<Node>> {
+    pub(super) fn other(&self) -> Option<&Rc<Node>> {
         match self {
             Node::Join { other, .. } | Node::Combine { other, .. } => Some(other),
             _ => None,

@@ -498,6 +498,15 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
     function or a local of the program, is worked out row by row as for any other
     format, and so is a run of rows in which a column that is read has a null. The
     results are the same either way.
+  - The row groups of a Parquet file after the first are decoded on other threads,
+    one for each processor unless `-j`/`--threads` says otherwise, or `threads(n)`
+    for one stream:
+
+    ```lua
+    threads(2):select { "customer", total = sum(|price * qty|) }
+    ```
+
+    The program itself runs on one thread, and the rows keep their order.
   - A file is read from a path, not from standard input. With no `-o`, the result
     of a program that reads Parquet is written as CSV when it is not shown as a table.
 - Spreadsheets are read: Excel (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`) and OpenDocument

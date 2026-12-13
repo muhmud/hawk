@@ -251,6 +251,11 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
         "head",
         lua.create_function(move |_, count: u64| Ok(stream.head(count)))?,
     )?;
+    let stream = input.clone();
+    env.set(
+        "threads",
+        lua.create_function(move |_, count: i64| stream.threads(count))?,
+    )?;
     for kind in [
         Kind::Count,
         Kind::Sum,

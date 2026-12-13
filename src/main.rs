@@ -95,6 +95,10 @@ struct Args {
     #[arg(long, value_name = "COUNT")]
     connections: Option<u64>,
 
+    /// How many threads decode a Parquet file (default: one for each processor)
+    #[arg(short = 'j', long, value_name = "COUNT", value_parser = clap::value_parser!(u32).range(1..))]
+    threads: Option<u32>,
+
     /// Read and run Lua a line at a time; every argument is then an input file
     #[arg(long)]
     repl: bool,
@@ -241,6 +245,9 @@ fn run(args: Args) -> Result<()> {
     if inputs.is_empty() && !args.repl {
         inputs.push(Input::Stdin);
     }
+    if let Some(threads) = args.threads {
+        format::THREADS.store(threads as usize, std::sync::atomic::Ordering::Relaxed);
+    }
     let header = match (args.header, args.no_header) {
         (true, _) => Some(true),
         (_, true) => Some(false),
@@ -260,6 +267,7 @@ fn run(args: Args) -> Result<()> {
         table: args.table,
         connections: args.connections,
         documents: Default::default(),
+        threads: Default::default(),
     };
     match (args.repl, &program) {
         (true, first) => script::repl::run(first.as_ref(), source, header, args.output_format, &args.vars),

@@ -71,6 +71,7 @@ impl Stream {
             table: None,
             connections: None,
             documents: Default::default(),
+            threads: Default::default(),
         };
         for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
             let (key, value) = pair?;
@@ -314,6 +315,29 @@ impl Stream {
     }
 
     /// `head(count)`, which passes on the first `count` rows.
+    /// `threads(count)`: how many threads read every source of this stream, which
+    /// for now means decoding the row groups of a Parquet file; see `Source::threads`.
+    pub fn threads(&self, count: i64) -> mlua::Result<Self> {
+        let count = usize::try_from(count)
+            .ok()
+            .filter(|count| *count > 0)
+            .ok_or_else(|| Error::runtime(format!("threads: expected a count of at least 1, got {count}")))?;
+        let mut pending = vec![&self.node];
+        while let Some(node) = pending.pop() {
+            if let Node::Source(source) = &**node {
+                source.threads.set(Some(count));
+            }
+            pending.extend(node.parent());
+            pending.extend(node.other());
+        }
+        Ok(Stream {
+            node: self.node.clone(),
+            session: self.session.clone(),
+            matching: None,
+            state: self.state.clone(),
+        })
+    }
+
     pub fn head(&self, count: u64) -> Self {
         self.derive(Node::Head {
             parent: self.node.clone(),
@@ -1327,6 +1351,7 @@ impl UserData for Stream {
             this.subtotals("grouping_sets", Sets::Named(named))
         });
         methods.add_method("head", |_, this, count: u64| Ok(this.head(count)));
+        methods.add_method("threads", |_, this, count: i64| this.threads(count));
         methods.add_method("reduce", |lua, this, (start, function): (Value, Function)| {
             this.reduce(lua, start, function)
         });

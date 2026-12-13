@@ -14,9 +14,11 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::{anyhow, bail, Context, Result};
 use bigdecimal::num_bigint::BigInt;
@@ -408,19 +410,186 @@ impl Batch for Whole<'_> {
     }
 
     fn value(&self, position: usize, row: usize) -> Value<'_> {
-        // A `Lazy` cannot lend a value for longer than it lives, so the column is
-        // read here as `Lazy::get()` reads it.
-        if self.record(row).get(position) == Value::Null {
+        let Some(cell) = self.columns.get(position) else {
+            return Value::Null;
+        };
+        // A `Lazy` cannot lend a value for longer than it lives, so it only loads the
+        // column, and the value is read here.
+        if cell.get().is_none() && self.record(row).get(position) == Value::Null {
             return Value::Null;
         }
-        self.columns[position]
-            .get()
-            .map_or(Value::Null, |column| column.get(row))
+        cell.get().map_or(Value::Null, |column| column.get(row))
     }
 
     fn push(&self, row: usize, stage: &mut dyn Stage) -> Result<()> {
         self.cursor.skip(row as i64 - self.current.replace(row as i64));
         stage.push(&self.record(row))
+    }
+}
+
+/// Offers the rows of a row group to `stage` as a batch, else pushes them one by one,
+/// and gives whether the stage is done.
+fn run(
+    held: &[OnceCell<Column>],
+    rows: usize,
+    load: &dyn Fn(usize) -> parquet::errors::Result<Column>,
+    cursor: &Cursor,
+    stage: &mut dyn Stage,
+    input: &Input,
+) -> Result<bool> {
+    let failed = |error: parquet::errors::ParquetError| anyhow!("cannot read {input}: {error}");
+    let failure = RefCell::new(None);
+    let whole = Whole {
+        columns: held,
+        rows,
+        load,
+        failure: &failure,
+        cursor,
+        current: Cell::new(-1),
+    };
+    let taken = stage
+        .batch(&whole)
+        .map_err(|error| error.context(format!("cannot read {input}")))?;
+    if let Some(error) = failure.borrow_mut().take() {
+        return Err(failed(error));
+    }
+    if taken {
+        cursor.skip(rows as i64 - 1 - whole.current.get());
+        return Ok(stage.done());
+    }
+    for row in 0..rows {
+        cursor.advance();
+        stage.push(&Lazy {
+            columns: held,
+            row,
+            load,
+            failure: &failure,
+        })?;
+        if let Some(error) = failure.borrow_mut().take() {
+            return Err(failed(error));
+        }
+        if stage.done() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The row groups after the first of a file, decoded by `threads` threads, each of
+/// which opens the file itself. They decode the columns `wanted`, and keep at most
+/// two row groups a thread ahead of the one being read.
+///
+/// NOTE: a column that is not wanted, or that failed to decode, is left for
+/// `Lazy` to read, which reports any failure as the row path would.
+struct Ahead {
+    shared: Arc<(Mutex<Queue>, Condvar)>,
+    decoded: Receiver<(usize, Decoded)>,
+    early: HashMap<usize, Vec<OnceCell<Column>>>,
+    width: usize,
+}
+
+/// The columns of a row group that a thread of `Ahead` decoded, each by `leaf()`.
+struct Decoded(Vec<OnceCell<Column>>);
+
+// SAFETY: a `Column` holds values that are not `Send` only in `Values::Made`, which
+// `nested()` makes and `leaf()` never does.
+unsafe impl Send for Decoded {}
+
+/// The row groups that the threads of `Ahead` have claimed and the reader has taken.
+struct Queue {
+    claimed: usize,
+    taken: usize,
+    stop: bool,
+}
+
+impl Ahead {
+    fn start<'scope>(
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        path: &'scope std::path::Path,
+        threads: usize,
+        groups: usize,
+        wanted: Vec<bool>,
+        leaves: &'scope [Option<usize>],
+    ) -> Ahead {
+        let shared = Arc::new((
+            Mutex::new(Queue {
+                claimed: 1,
+                taken: 1,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let (send, decoded) = std::sync::mpsc::channel();
+        let wanted = Arc::new(wanted);
+        for _ in 0..threads {
+            let (shared, send, wanted) = (shared.clone(), send.clone(), wanted.clone());
+            scope.spawn(move || {
+                let Ok(reader) = File::open(path)
+                    .map_err(drop)
+                    .and_then(|file| SerializedFileReader::new(file).map_err(drop))
+                else {
+                    return;
+                };
+                loop {
+                    let number = {
+                        let (queue, wake) = &*shared;
+                        let mut queue = queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        while !queue.stop && queue.claimed < groups && queue.claimed >= queue.taken + 2 * threads {
+                            queue = wake.wait(queue).unwrap_or_else(|poisoned| poisoned.into_inner());
+                        }
+                        if queue.stop || queue.claimed >= groups {
+                            return;
+                        }
+                        queue.claimed += 1;
+                        queue.claimed - 1
+                    };
+                    let held: Vec<OnceCell<Column>> = leaves.iter().map(|_| OnceCell::new()).collect();
+                    if let Ok(group) = reader.get_row_group(number) {
+                        for (field, cell) in held.iter().enumerate().filter(|(field, _)| wanted[*field]) {
+                            if let Some(Ok(column)) = leaves[field].map(|column| leaf(group.as_ref(), column)) {
+                                let _ = cell.set(column);
+                            }
+                        }
+                    }
+                    if send.send((number, Decoded(held))).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        Ahead {
+            shared,
+            decoded,
+            early: HashMap::new(),
+            width: leaves.len(),
+        }
+    }
+
+    /// The columns of row group `number`, as far as they were decoded.
+    fn take(&mut self, number: usize) -> Vec<OnceCell<Column>> {
+        let held = loop {
+            if let Some(held) = self.early.remove(&number) {
+                break held;
+            }
+            match self.decoded.recv() {
+                Ok((decoded, Decoded(held))) if decoded == number => break held,
+                Ok((decoded, Decoded(held))) => drop(self.early.insert(decoded, held)),
+                // Every thread failed to open the file, so the reader decodes it.
+                Err(_) => break (0..self.width).map(|_| OnceCell::new()).collect(),
+            }
+        };
+        let (queue, wake) = &*self.shared;
+        queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).taken = number + 1;
+        wake.notify_all();
+        held
+    }
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        let (queue, wake) = &*self.shared;
+        queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).stop = true;
+        wake.notify_all();
     }
 }
 
@@ -460,51 +629,34 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
             }
         }
         cursor.enter(input);
-        for group in 0..reader.num_row_groups() {
-            let group = reader.get_row_group(group).map_err(failed)?;
-            let held: Vec<OnceCell<Column>> = leaves.iter().map(|_| OnceCell::new()).collect();
-            let failure = RefCell::new(None);
-            let load = |field: usize| match leaves[field] {
-                Some(column) => leaf(group.as_ref(), column),
-                None => nested(group.as_ref(), schema, field),
-            };
-            let rows = group.metadata().num_rows() as usize;
-            let whole = Whole {
-                columns: &held,
-                rows,
-                load: &load,
-                failure: &failure,
-                cursor,
-                current: Cell::new(-1),
-            };
-            let taken = stage
-                .batch(&whole)
-                .map_err(|error| error.context(format!("cannot read {input}")))?;
-            if let Some(error) = failure.borrow_mut().take() {
-                return Err(failed(error));
-            }
-            if taken {
-                cursor.skip(rows as i64 - 1 - whole.current.get());
-                if stage.done() {
-                    return stage.finish();
+        let groups = reader.num_row_groups();
+        let threads = source.threads().min(groups.saturating_sub(1));
+        let stopped = std::thread::scope(|scope| -> Result<bool> {
+            let mut ahead: Option<Ahead> = None;
+            for number in 0..groups {
+                let group = reader.get_row_group(number).map_err(failed)?;
+                let held = match &mut ahead {
+                    Some(ahead) => ahead.take(number),
+                    None => leaves.iter().map(|_| OnceCell::new()).collect(),
+                };
+                let load = |field: usize| match leaves[field] {
+                    Some(column) => leaf(group.as_ref(), column),
+                    None => nested(group.as_ref(), schema, field),
+                };
+                if run(&held, group.metadata().num_rows() as usize, &load, cursor, stage, input)? {
+                    return Ok(true);
                 }
-                continue;
-            }
-            for row in 0..rows {
-                cursor.advance();
-                stage.push(&Lazy {
-                    columns: &held,
-                    row,
-                    load: &load,
-                    failure: &failure,
-                })?;
-                if let Some(error) = failure.borrow_mut().take() {
-                    return Err(failed(error));
-                }
-                if stage.done() {
-                    return stage.finish();
+                // The first row group shows which columns the program reads, and
+                // the rest are decoded on other threads before they are reached.
+                if number == 0 && threads > 1 {
+                    let wanted: Vec<bool> = held.iter().map(|cell| cell.get().is_some()).collect();
+                    ahead = Some(Ahead::start(scope, path, threads, groups, wanted, &leaves));
                 }
             }
+            Ok(false)
+        })?;
+        if stopped {
+            return stage.finish();
         }
     }
     stage.finish()

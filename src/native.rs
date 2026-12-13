@@ -383,17 +383,22 @@ impl Vector<'_> {
     }
 }
 
-/// The values of an expression for the rows of a batch, and which rows Lua must work
-/// out. Those rows hold a stand-in value, such as 0.
+/// The values of an expression for the rows of a batch, which rows are nil, and which
+/// rows Lua must work out. Those rows hold a stand-in value, such as 0.
 #[derive(Debug)]
 pub struct Evaluated<'a> {
     pub vector: Vector<'a>,
+    pub nulls: Option<Vec<bool>>,
     pub unsure: Option<Vec<bool>>,
 }
 
 impl Evaluated<'_> {
     fn sure(vector: Vector<'_>) -> Evaluated<'_> {
-        Evaluated { vector, unsure: None }
+        Evaluated {
+            vector,
+            nulls: None,
+            unsure: None,
+        }
     }
 
     /// Whether Lua must work out `row`.
@@ -401,9 +406,23 @@ impl Evaluated<'_> {
         self.unsure.as_ref().is_some_and(|unsure| unsure[row])
     }
 
+    /// Whether `row` is nil.
+    pub fn is_null(&self, row: usize) -> bool {
+        self.nulls.as_ref().is_some_and(|nulls| nulls[row])
+    }
+
+    /// The value of `row`, which must not be unsure.
+    pub fn value(&self, row: usize) -> Value<'static> {
+        match self.is_null(row) {
+            true => Value::Null,
+            false => self.vector.value(row),
+        }
+    }
+
     fn into_owned(self) -> Evaluated<'static> {
         Evaluated {
             vector: self.vector.into_owned(),
+            nulls: self.nulls,
             unsure: self.unsure,
         }
     }
@@ -438,10 +457,10 @@ fn small(mantissa: i128) -> Option<i64> {
 }
 
 /// Puts each of `values`, the values of the rows of a column that have one, in its
-/// row, with `T::default()` in a null row, which is unsure.
+/// row, with `T::default()` in a null row, and gives which rows are null.
 fn spread<T: Copy + Default>(values: &[T], batch: &dyn Batch, position: usize) -> (Vec<T>, Vec<bool>) {
     let rows = batch.rows();
-    let (mut spread, mut unsure) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
+    let (mut spread, mut nulls) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
     let mut next = values.iter();
     for row in 0..rows {
         let null = batch.is_null(position, row);
@@ -449,9 +468,9 @@ fn spread<T: Copy + Default>(values: &[T], batch: &dyn Batch, position: usize) -
             true => T::default(),
             false => next.next().copied().unwrap_or_default(),
         });
-        unsure.push(null);
+        nulls.push(null);
     }
-    (spread, unsure)
+    (spread, nulls)
 }
 
 /// Each of `values` that is a small decimal, and in the place of any other a 0 that
@@ -470,14 +489,13 @@ fn smalls(values: impl Iterator<Item = i128>, unsure: &mut Option<Vec<bool>>, ro
 }
 
 /// The column called `name` as a vector, if its values are of a kind this module
-/// works with. A null row is unsure, and so is a decimal that is not small.
+/// works with. A null row is nil, and a decimal that is not small is unsure.
 fn column<'a>(name: &str, batch: &'a dyn Batch, layout: &Layout) -> Result<Option<Evaluated<'a>>> {
     let Some(position) = layout.position(name) else {
         return Ok(None);
     };
     let rows = batch.rows();
     let scaled = |scale: i64| u8::try_from(scale).ok().filter(|scale| *scale <= SCALE);
-    let slice = batch.column(position)?;
     // A column with nulls is spread out to a value for every row.
     fn full<'a, T: Copy + Default>(
         values: Cow<'a, [T]>,
@@ -487,87 +505,74 @@ fn column<'a>(name: &str, batch: &'a dyn Batch, layout: &Layout) -> Result<Optio
         match values.len() == batch.rows() {
             true => (values, None),
             false => {
-                let (values, unsure) = spread(&values, batch, position);
-                (Cow::Owned(values), Some(unsure))
+                let (values, nulls) = spread(&values, batch, position);
+                (Cow::Owned(values), Some(nulls))
             }
         }
     }
-    Ok(Some(match slice {
+    let mut unsure = None;
+    let (vector, nulls) = match batch.column(position)? {
         Slice::Int64(values) => {
-            let (values, unsure) = full(values, batch, position);
-            Evaluated {
-                vector: Vector::Int(values),
-                unsure,
-            }
+            let (values, nulls) = full(values, batch, position);
+            (Vector::Int(values), nulls)
         }
         Slice::Int32(values) => {
-            let (values, unsure) = full(values, batch, position);
-            Evaluated {
-                vector: Vector::Int(values.iter().map(|value| i64::from(*value)).collect()),
-                unsure,
-            }
+            let (values, nulls) = full(values, batch, position);
+            (
+                Vector::Int(values.iter().map(|value| i64::from(*value)).collect()),
+                nulls,
+            )
         }
         Slice::Double(values) => {
-            let (values, unsure) = full(values, batch, position);
-            Evaluated {
-                vector: Vector::Float(values),
-                unsure,
-            }
+            let (values, nulls) = full(values, batch, position);
+            (Vector::Float(values), nulls)
         }
         Slice::Decimal64(values, scale) => {
             let Some(scale) = scaled(scale) else {
                 return Ok(None);
             };
-            let (values, mut unsure) = full(values, batch, position);
+            let (values, nulls) = full(values, batch, position);
             let values = match values.iter().all(|value| (-MANTISSA..=MANTISSA).contains(value)) {
                 true => values,
                 false => Cow::Owned(smalls(values.iter().map(|value| i128::from(*value)), &mut unsure, rows)),
             };
-            Evaluated {
-                vector: Vector::Decimal(values, scale),
-                unsure,
-            }
+            (Vector::Decimal(values, scale), nulls)
         }
         Slice::Decimal32(values, scale) => {
             let Some(scale) = scaled(scale) else {
                 return Ok(None);
             };
-            let (values, unsure) = full(values, batch, position);
-            Evaluated {
-                vector: Vector::Decimal(values.iter().map(|value| i64::from(*value)).collect(), scale),
-                unsure,
-            }
+            let (values, nulls) = full(values, batch, position);
+            (
+                Vector::Decimal(values.iter().map(|value| i64::from(*value)).collect(), scale),
+                nulls,
+            )
         }
         Slice::Decimal128(values, scale) => {
             let Some(scale) = scaled(scale) else {
                 return Ok(None);
             };
-            let (values, mut unsure) = full(values, batch, position);
+            let (values, nulls) = full(values, batch, position);
             let mantissas = smalls(values.iter().copied(), &mut unsure, rows);
-            Evaluated {
-                vector: Vector::Decimal(Cow::Owned(mantissas), scale),
-                unsure,
-            }
+            (Vector::Decimal(Cow::Owned(mantissas), scale), nulls)
         }
         Slice::Other(value) => {
             let mut texts = Vec::with_capacity(rows);
-            let mut unsure = None;
+            let mut nulls = None;
             for row in 0..rows {
                 match value(row) {
                     Value::Str(text) => texts.push(text),
                     Value::Null => {
-                        unsure.get_or_insert_with(|| vec![false; rows])[row] = true;
+                        nulls.get_or_insert_with(|| vec![false; rows])[row] = true;
                         texts.push(Cow::Borrowed(""));
                     }
                     _ => return Ok(None),
                 }
             }
-            Evaluated {
-                vector: Vector::Text(texts),
-                unsure,
-            }
+            (Vector::Text(texts), nulls)
         }
-    }))
+    };
+    Ok(Some(Evaluated { vector, nulls, unsure }))
 }
 
 /// Orders an integer and a float by value, as Lua does, where converting the integer
@@ -716,7 +721,11 @@ fn arithmetic(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Evaluated
             ),
             _ => return None,
         };
-        Some(Evaluated { vector, unsure })
+        Some(Evaluated {
+            vector,
+            nulls: None,
+            unsure,
+        })
     };
     match (left, right) {
         (Vector::Int(a), Vector::Int(b)) if op != Op::Div => {
@@ -769,14 +778,20 @@ fn gather<'e, 'a>(expr: &'e Expr, batch: &'a dyn Batch, layout: &Layout, leaves:
 
 /// The values of `expr` for the rows `range` of the batch that `leaves` were read
 /// from. `None` gives up.
+///
+/// A nil is worked out as in hawk's Lua: ordering it with anything is false, it is
+/// equal only to nil, `not` makes it true, and `and` and `or` pass it on as Lua does.
+/// Arithmetic on it fails, so such a row is left to Lua to fail on.
 fn chunk<'s>(expr: &Expr, leaves: &'s Leaves<'_, '_>, range: Span<usize>) -> Option<Evaluated<'s>> {
     let rows = range.len();
+    let part = |mask: &Option<Vec<bool>>, range: Span<usize>| mask.as_ref().map(|mask| mask[range].to_vec());
     Some(match expr {
         Expr::Column(name) => {
             let (_, leaf) = leaves.iter().find(|(known, _)| known == name)?;
             Evaluated {
                 vector: leaf.vector.part(range.clone()),
-                unsure: leaf.unsure.as_ref().map(|unsure| unsure[range].to_vec()),
+                nulls: part(&leaf.nulls, range.clone()),
+                unsure: part(&leaf.unsure, range),
             }
         }
         Expr::Int(value) => Evaluated::sure(Vector::Int(vec![*value; rows].into())),
@@ -785,32 +800,69 @@ fn chunk<'s>(expr: &Expr, leaves: &'s Leaves<'_, '_>, range: Span<usize>) -> Opt
         Expr::Not(inner) => match chunk(inner, leaves, range)? {
             Evaluated {
                 vector: Vector::Bool(values),
+                nulls,
                 unsure,
             } => Evaluated {
-                vector: Vector::Bool(values.iter().map(|value| !value).collect()),
+                vector: Vector::Bool(match &nulls {
+                    None => values.iter().map(|value| !value).collect(),
+                    Some(nulls) => values.iter().zip(nulls).map(|(value, null)| !value || *null).collect(),
+                }),
+                nulls: None,
                 unsure,
             },
             _ => return None,
         },
         Expr::Negate(inner) => {
-            let Evaluated { vector, unsure } = chunk(inner, leaves, range)?;
+            let Evaluated { vector, nulls, unsure } = chunk(inner, leaves, range)?;
             let vector = match vector {
                 Vector::Int(values) => Vector::Int(values.iter().map(|value| value.wrapping_neg()).collect()),
                 Vector::Float(values) => Vector::Float(values.iter().map(|value| -value).collect()),
                 Vector::Decimal(values, scale) => Vector::Decimal(values.iter().map(|value| -value).collect(), scale),
                 _ => return None,
             };
-            Evaluated { vector, unsure }
+            Evaluated {
+                vector,
+                nulls: None,
+                unsure: either(unsure.as_deref(), nulls.as_deref()),
+            }
         }
         Expr::Binary(op, left, right) => {
             let (a, b) = (chunk(left, leaves, range.clone())?, chunk(right, leaves, range)?);
             let unsure = either(a.unsure.as_deref(), b.unsure.as_deref());
+            let (a_nulls, b_nulls) = (a.nulls, b.nulls);
             let (mut a, mut b) = (a.vector, b.vector);
+            let nil = |nulls: &Option<Vec<bool>>, row: usize| nulls.as_ref().is_some_and(|nulls| nulls[row]);
             let result = match op {
                 Op::And | Op::Or => match (&a, &b) {
-                    (Vector::Bool(a), Vector::Bool(b)) => {
+                    (Vector::Bool(a), Vector::Bool(b)) if a_nulls.is_none() && b_nulls.is_none() => {
                         let join = if *op == Op::And { Join::And } else { Join::Or };
                         Evaluated::sure(Vector::Bool(simd::joined(join, a, b).into()))
+                    }
+                    // `a and b` is `a` if it is false or nil, and else `b`. `a or b` is
+                    // `a` if it is true, and else `b`.
+                    (Vector::Bool(a), Vector::Bool(b)) => {
+                        let (mut values, mut nulls) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
+                        for row in 0..rows {
+                            let keeps_a = match op {
+                                Op::And => nil(&a_nulls, row) || !a[row],
+                                _ => !nil(&a_nulls, row) && a[row],
+                            };
+                            match keeps_a {
+                                true => {
+                                    values.push(a[row]);
+                                    nulls.push(nil(&a_nulls, row));
+                                }
+                                false => {
+                                    values.push(b[row]);
+                                    nulls.push(nil(&b_nulls, row));
+                                }
+                            }
+                        }
+                        Evaluated {
+                            vector: Vector::Bool(values.into()),
+                            nulls: Some(nulls),
+                            unsure: None,
+                        }
                     }
                     _ => return None,
                 },
@@ -827,12 +879,38 @@ fn chunk<'s>(expr: &Expr, leaves: &'s Leaves<'_, '_>, range: Span<usize>) -> Opt
                         (_, Some(Some(parts))) => b = decimal(parts),
                         _ => {}
                     }
-                    arithmetic(*op, &a, &b)?
+                    let result = arithmetic(*op, &a, &b)?;
+                    let failing = either(a_nulls.as_deref(), b_nulls.as_deref());
+                    Evaluated {
+                        vector: result.vector,
+                        nulls: None,
+                        unsure: either(result.unsure.as_deref(), failing.as_deref()),
+                    }
                 }
-                _ => Evaluated::sure(compare(*op, &a, &b)?),
+                _ => {
+                    let mut compared = compare(*op, &a, &b)?;
+                    if a_nulls.is_some() || b_nulls.is_some() {
+                        let Vector::Bool(values) = &mut compared else {
+                            unreachable!("a comparison gives truths");
+                        };
+                        let values = values.to_mut();
+                        for (row, value) in values.iter_mut().enumerate() {
+                            let (a_nil, b_nil) = (nil(&a_nulls, row), nil(&b_nulls, row));
+                            if a_nil || b_nil {
+                                *value = match op {
+                                    Op::Eq => a_nil && b_nil,
+                                    Op::Ne => !(a_nil && b_nil),
+                                    _ => false,
+                                };
+                            }
+                        }
+                    }
+                    Evaluated::sure(compared)
+                }
             };
             Evaluated {
                 unsure: either(unsure.as_deref(), result.unsure.as_deref()),
+                nulls: result.nulls,
                 vector: result.vector,
             }
         }
@@ -864,23 +942,29 @@ pub fn evaluate<'a>(expr: &Expr, batch: &'a dyn Batch, layout: &Layout) -> Resul
     let Some(first) = parts.next() else {
         return Ok(Some(Evaluated::sure(Vector::Int(Cow::Owned(Vec::new())))));
     };
-    let (mut vector, mut unsure) = (first.vector, first.unsure);
+    let (mut vector, mut nulls, mut unsure) = (first.vector, first.nulls, first.unsure);
     let mut done = vector.len();
-    for part in parts {
-        if part.unsure.is_some() || unsure.is_some() {
-            let all = unsure.get_or_insert_with(|| vec![false; done]);
-            match part.unsure {
+    // `mask` followed by `more` for `length` more rows.
+    let longer = |mask: &mut Option<Vec<bool>>, more: Option<Vec<bool>>, done: usize, length: usize| {
+        if more.is_some() || mask.is_some() {
+            let all = mask.get_or_insert_with(|| vec![false; done]);
+            match more {
                 Some(more) => all.extend(more),
-                None => all.extend(std::iter::repeat_n(false, part.vector.len())),
+                None => all.extend(std::iter::repeat_n(false, length)),
             }
         }
-        done += part.vector.len();
-        let Some(longer) = vector.extend(part.vector) else {
+    };
+    for part in parts {
+        let length = part.vector.len();
+        longer(&mut nulls, part.nulls, done, length);
+        longer(&mut unsure, part.unsure, done, length);
+        done += length;
+        let Some(extended) = vector.extend(part.vector) else {
             return Ok(None);
         };
-        vector = longer;
+        vector = extended;
     }
-    Ok(Some(Evaluated { vector, unsure }))
+    Ok(Some(Evaluated { vector, nulls, unsure }))
 }
 
 /// The rows of a batch that a test passes, and those whose test Lua must work out.
@@ -890,7 +974,7 @@ pub struct Choice {
 }
 
 /// The rows of `batch` for which `expr` is true as Lua has it, where only `false`
-/// is not, as no value here is nil. `None` gives up.
+/// and nil are not. `None` gives up.
 pub fn choose(expr: &Expr, batch: &dyn Batch, layout: &Layout) -> Result<Option<Choice>> {
     let mut leaves = Vec::new();
     if !gather(expr, batch, layout, &mut leaves)? {
@@ -899,10 +983,15 @@ pub fn choose(expr: &Expr, batch: &dyn Batch, layout: &Layout) -> Result<Option<
     let parts = chunks(batch.rows(), |range| {
         let start = range.start as u32;
         let rows = range.len();
-        let Evaluated { vector, unsure } = chunk(expr, &leaves, range)?;
+        let Evaluated { vector, nulls, unsure } = chunk(expr, &leaves, range)?;
         let truths: Cow<'_, [bool]> = match vector {
             Vector::Bool(values) => values,
             _ => Cow::Owned(vec![true; rows]),
+        };
+        // A nil is false as Lua has it.
+        let truths = match nulls {
+            None => truths,
+            Some(nulls) => Cow::Owned(simd::joined(Join::AndNot, &truths, &nulls)),
         };
         let offset = |places: Vec<u32>| places.into_iter().map(|place| place + start).collect::<Vec<_>>();
         Some(match unsure {
@@ -969,7 +1058,7 @@ impl Batch for One<'_> {
 pub fn value(expr: &Expr, row: Row<'_>) -> Option<Value<'static>> {
     let one = One(row.record);
     let evaluated = evaluate(expr, &one, row.layout).ok()??;
-    (!evaluated.is_unsure(0)).then(|| evaluated.vector.value(0))
+    (!evaluated.is_unsure(0)).then(|| evaluated.value(0))
 }
 
 /// What `expr` can be for the rows that `excludes()` looks at.

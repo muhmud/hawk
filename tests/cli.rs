@@ -3871,11 +3871,11 @@ fn row_groups_are_passed_over_only_when_no_row_can_pass() {
     }
 }
 
-/// In a batch with nulls, Lua works out only the rows a native expression is unsure
-/// of, and the results, failures and rows written before a failure are those of the
-/// row path.
+/// A null is worked out as hawk's Lua works out nil, and a row where that fails is
+/// left to Lua alone. Results, failures and the rows written before a failure are
+/// those of the row path and of Lua functions.
 #[test]
-fn nulls_are_left_to_lua_row_by_row() {
+fn nulls_are_worked_out_as_lua_does() {
     let dir = dir("nulls");
     let out = dir.join("t.parquet").to_str().unwrap().to_string();
     let mut csv = String::from("id,n,d,s\n");
@@ -3912,6 +3912,12 @@ fn nulls_are_left_to_lua_row_by_row() {
         "select { t = sum(|n * 2|) }",
         "select { 's', c = count(|s == 'k1'|) }",
         "where(|s < 'k3'|):select { 's', c = count(), t = sum(|d|) }",
+        "where(|n == n and not (n >= 3)|):select { c = count(), t = sum('id') }",
+        "where(|n ~= 3 or s == 'k1'|):select { 's', c = count() }",
+        "where(|not (d > 50) and s < 'k2'|):select { c = count(), t = max('d') }",
+        "select { 's', a = count(|n > 3 and d > 10|), b = count(|n > 3 or s == 'k1'|), c = sum(|d * 2|) }",
+        "select { x = |n > 3 and d > 10|, y = |n == nil|, z = |not (s ~= 'k1')| }:head(12)",
+        "where(|id > 8990 and id < 9010|):select { 'id', x = |n > 3 or n == 0|, y = |d < 5 and n ~= 1| }",
         "where(|n + 1 > 10|):select { 'id' }:head(3)",
         "where(|id > 8900 and n + 1 > 10|):select { 'id' }:head(2)",
         "where(|id > 8900 and n + 1 > 10|):select { 'id' }:head(20)",
@@ -3945,8 +3951,17 @@ fn tallies_merge_as_one_thread_works() {
         // Later row groups bring new keys, and `big` passes 64 bits within a group.
         let k = if id < 65_536 { id % 3 } else { id % 7 + id / 65_536 * 10 };
         let big = 4_000_000_000_000_000_000i64 - id;
-        let maybe = if id % 977 == 0 { String::new() } else { format!("{}.5", id % 41) };
-        csv.push_str(&format!("{id},{k},{big},{}.{:02},n{},{maybe}\n", id % 500, id % 100, id % 13));
+        let maybe = if id % 977 == 0 {
+            String::new()
+        } else {
+            format!("{}.5", id % 41)
+        };
+        csv.push_str(&format!(
+            "{id},{k},{big},{}.{:02},n{},{maybe}\n",
+            id % 500,
+            id % 100,
+            id % 13
+        ));
     }
     let run = hawk(&["-i", "csv", &format!("write('{out}')")], &csv);
     assert_eq!(run.stderr, "");

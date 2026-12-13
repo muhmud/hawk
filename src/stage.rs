@@ -245,7 +245,7 @@ impl Stage for Filter {
             record,
         };
         let passed = match self.native.as_ref().and_then(|native| native::value(native, row)) {
-            Some(value) => value != Value::Bool(false),
+            Some(value) => !matches!(value, Value::Bool(false) | Value::Null),
             None => (self.test)(row)?,
         };
         if passed {

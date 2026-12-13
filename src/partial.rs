@@ -135,12 +135,15 @@ pub fn tally(partial: &Partial, batch: &dyn Batch) -> Option<Tally> {
                 Evaluated { unsure: Some(_), .. } => return None,
                 Evaluated {
                     vector: Vector::Int(values),
+                    nulls,
                     ..
-                } => Input::Whole(values, None),
+                } => Input::Whole(values, nulls),
                 Evaluated {
                     vector: Vector::Decimal(values, scale),
+                    nulls,
                     ..
-                } => Input::Decimal(values, scale, None),
+                } => Input::Decimal(values, scale, nulls),
+                Evaluated { nulls: Some(nulls), .. } if *kind == Kind::Count => Input::Other(nulls),
                 _ if *kind == Kind::Count => Input::Rows,
                 _ => return None,
             },

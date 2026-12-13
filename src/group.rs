@@ -543,12 +543,16 @@ impl Group {
                 }
                 _ => None,
             };
-            if let (Some(unsure), Some(Some(evaluated))) = (unsure[aggregate], vectors.get(aggregate)) {
-                let mut found = std::mem::take(&mut worked[aggregate]);
+            // An expression with nil or unsure rows takes its values row by row.
+            let evaluated = vectors.get(aggregate).and_then(Option::as_ref);
+            if let Some(evaluated) =
+                evaluated.filter(|evaluated| evaluated.nulls.is_some() || evaluated.unsure.is_some())
+            {
+                let mut found = worked.get_mut(aggregate).map(std::mem::take).unwrap_or_default();
                 for (row, place) in places.iter().enumerate() {
-                    let value = match unsure[row] {
+                    let value = match evaluated.is_unsure(row) {
                         true => found.next().unwrap_or(Value::Null),
-                        false => evaluated.vector.value(row),
+                        false => evaluated.value(row),
                     };
                     self.groups[*place].accumulators[aggregate].step(Some(value))?;
                 }

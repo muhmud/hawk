@@ -189,6 +189,11 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
         "source",
         lua.create_function(move |_, (path, options): (String, Option<Table>)| Stream::open(&opened, path, options))?,
     )?;
+    let session_of_from = session.clone();
+    env.set(
+        "from",
+        lua.create_function(move |_, rows: Table| Stream::from(&session_of_from, rows))?,
+    )?;
     env.set("input", input.clone())?;
     for kind in [
         Kind::Count,

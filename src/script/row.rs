@@ -849,6 +849,50 @@ fn from_table(table: Table, depth: usize) -> Result<Value<'static>> {
     }
 }
 
+/// The rows that `rows`, a list of tables of named columns, holds for `from()`, and the
+/// names of the columns in the order they first appear. A row without a column has a
+/// null in it, e.g. `{ { a = 1 }, { b = 2 } }` gives the columns `a, b` and the rows
+/// `1, null` and `null, 2`.
+pub fn from_rows(rows: Table) -> Result<(Vec<String>, Vec<Vec<Value<'static>>>)> {
+    let mut names: Vec<String> = Vec::new();
+    let mut found = Vec::new();
+    for (place, row) in rows.sequence_values::<mlua::Value>().enumerate() {
+        let fields = match row? {
+            mlua::Value::Table(row) => match from_table(row, 0)? {
+                Value::Object(fields) => fields.into_owned(),
+                _ => bail!(
+                    "from: row {} is a list; give each row its column names, e.g. {{ id = 1 }}",
+                    place + 1
+                ),
+            },
+            other => bail!(
+                "from: row {} is {}, not a table of columns",
+                place + 1,
+                other.type_name()
+            ),
+        };
+        for (name, _) in &fields {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        found.push(fields);
+    }
+    let rows = found
+        .into_iter()
+        .map(|mut fields| {
+            names
+                .iter()
+                .map(|name| match fields.iter().position(|(field, _)| field == name) {
+                    Some(place) => std::mem::replace(&mut fields[place].1, Value::Null),
+                    None => Value::Null,
+                })
+                .collect()
+        })
+        .collect();
+    Ok((names, rows))
+}
+
 /// The 1-based place in an array that a table key stands for, if it is one.
 fn key_place(key: &mlua::Value) -> Option<usize> {
     match key {

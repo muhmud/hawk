@@ -26,6 +26,7 @@ shows its rows. Any other value is printed.
   where 'total > 10'                      rows of the input files
   orders = source('orders.csv')           a name is kept for later entries
   orders { 'customer', n = count() }      (a local is not; leave out `local`)
+  codes = from { { code = 1, name = 'a' } } a stream of the rows of a table
 
 Every entry reads its files again. `orders = source('orders.csv'):snapshot()` reads
 them once, at the first entry that shows it, and holds the rows for later entries.

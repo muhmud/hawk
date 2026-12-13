@@ -233,6 +233,11 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
     level = enum { "low", "medium", "high" }
     return select { "ts", level = cast("level", level) }:where 'level >= "medium"'
     ```
+- `from { { id = 1, name = "a" }, { id = 2, name = "b" } }` is a stream of the rows of
+  a Lua table, each a table of named columns. The columns are in the order they first
+  appear, and a row without one of them has a null there. Nested tables are arrays and
+  objects, as in `update`. Its output is JSON unless a format is chosen. It reads no
+  input, so it serves for a small lookup table: `input:join(from { ... }, "code")`.
 - `a:join(b, "customer")` pairs the rows of two streams that are equal in a column,
   or in a list of them:
 

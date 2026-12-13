@@ -4,13 +4,15 @@ use std::rc::Rc;
 
 use mlua::{Error, Function, Lua, MetaMethod, Table, UserData, UserDataMethods, Value};
 
-use super::plan::{Frame, MatchOutput, MatchRule, Node, PathPart, SelectColumn, SelectExpr, Session};
+use super::plan::{Frame, Held, MatchOutput, MatchRule, Node, PathPart, SelectColumn, SelectExpr, Session};
 use super::row::{self, RowFunction, State, Template};
 use crate::format::{Format, Look, Source};
 use crate::grid::{self, Style};
 use crate::group::{Kind, Sets};
 use crate::io::{Input, Output};
 use crate::pair::{JoinKind, SetOp};
+use crate::record::Layout;
+use crate::rows::Rows;
 use crate::scalar::Scalar;
 use crate::sort::{Direction, KeptRows};
 use crate::window::{Exclude, Function as WindowFunction, Unit, RANGE_SCALE};
@@ -93,6 +95,31 @@ impl Stream {
             }
         }
         Ok(Stream::source(session, source))
+    }
+
+    /// `from(rows)`: the rows of a Lua table, each a table of named columns, e.g.
+    /// `from { { id = 1, name = "a" }, { id = 2, name = "b" } }`; see `row::from_rows()`.
+    /// It is a filled snapshot, which `execute()` replays as a source. Its unread parent
+    /// says that output is JSON unless chosen.
+    pub fn from(session: &Rc<Session>, rows: Table) -> mlua::Result<Self> {
+        let (names, rows) = row::from_rows(rows).map_err(|error| Error::runtime(error.to_string()))?;
+        let mut held = Rows::default();
+        for row in &rows {
+            held.push(row);
+        }
+        let parent = Source {
+            format: Some(Format::Json),
+            ..Default::default()
+        };
+        Ok(Stream {
+            node: Rc::new(Node::Snapshot {
+                parent: Rc::new(Node::Source(parent)),
+                held: Rc::new(RefCell::new(Some(Held::new(Layout::named(names), held)))),
+            }),
+            session: session.clone(),
+            matching: None,
+            state: None,
+        })
     }
 
     fn derive(&self, node: Node) -> Self {

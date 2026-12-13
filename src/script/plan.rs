@@ -239,6 +239,12 @@ pub struct Held {
     rows: Rows,
 }
 
+impl Held {
+    pub fn new(layout: Layout, rows: Rows) -> Self {
+        Held { layout, rows }
+    }
+}
+
 /// Passes rows on, and puts a copy of them all in `held` when the input ends.
 struct Snapshot {
     held: Rc<RefCell<Option<Held>>>,

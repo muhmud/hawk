@@ -4563,3 +4563,61 @@ fn rows_written_by_threads_match_one_thread() {
         }
     }
 }
+
+#[test]
+fn from_makes_a_stream_of_the_rows_of_a_table() {
+    // Columns come in the order they first appear, and a row without one has a null.
+    let run = hawk(
+        &[
+            "-o",
+            "csv",
+            "from { { id = 1, name = 'a' }, { id = 2, extra = true }, { name = 'c' } }",
+        ],
+        "",
+    );
+    assert_eq!(run.stdout, "id,name,extra\n1,a,\n2,,true\n,c,\n", "{}", run.stderr);
+    let run = hawk(
+        &[
+            "-o",
+            "json",
+            "from { { id = 1, tags = { 'x', 'y' }, at = { city = 'Rome' } } }",
+        ],
+        "",
+    );
+    assert_eq!(
+        run.stdout, "{\"id\":1,\"tags\":[\"x\",\"y\"],\"at\":{\"city\":\"Rome\"}}\n",
+        "{}",
+        run.stderr
+    );
+    // It is a stream like any other, and output is JSON unless chosen.
+    let run = hawk(
+        &["from { { id = 1, qty = 3 }, { id = 2, qty = 9 } }:where |qty > 5| { 'id' }"],
+        "",
+    );
+    assert_eq!(run.stdout, "{\"id\":2}\n", "{}", run.stderr);
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "-o",
+            "csv",
+            "input:join(from { { customer = 'a', city = 'Rome' } }, 'customer')",
+        ],
+        "customer,amount\na,10\nb,5\n",
+    );
+    assert_eq!(run.stdout, "customer,amount,city\na,10,Rome\n", "{}", run.stderr);
+    let run = hawk(
+        &[
+            "-o",
+            "csv",
+            "local f = from { { a = 1 } }; f:write(); f:select { b = 'a' }:write()",
+        ],
+        "",
+    );
+    assert_eq!(run.stdout, "a\n1\nb\n1\n", "{}", run.stderr);
+    assert_eq!(hawk(&["from {}"], "").stdout, "");
+    let error = failure(&["from { { 1, 2 } }"], "");
+    assert!(error.contains("from: row 1 is a list"), "{error}");
+    let error = failure(&["from { { a = 1 }, 'b' }"], "");
+    assert!(error.contains("from: row 2 is string"), "{error}");
+}

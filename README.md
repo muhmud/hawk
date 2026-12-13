@@ -441,6 +441,24 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
       edit takes about 60 times the size of the file in memory.
     - A file read with a `rows` path is not edited. Written back, it holds only the
       rows.
+- TOML is read and written. Files ending `.toml` are read as TOML, as is any input with
+  `-i toml`, and `-o toml` writes it:
+
+  ```sh
+  hawk '{ name = |package.name|, version = |package.version| }' Cargo.toml
+  hawk -o csv 'source("Cargo.toml", { rows = "bin" })'
+  hawk 'update(function(r) r.package.version = "0.2.0" end):write("Cargo.toml")' Cargo.toml
+  ```
+
+  - A file is one table, and so one row. `rows` takes the rows from a value inside
+    it, as for JSON.
+  - A date or time is a string until `cast` or `date()` makes it a date.
+  - Output is one document, so a stream of more than one row is an error. A table
+    is written under a `[header]`, and a list of tables under `[[header]]`s. TOML has
+    no null, so a field that is null is left out.
+  - A TOML file written back to itself is edited in place, as YAML is: comments,
+    spacing and the order of keys stay as written. A change of key order alone is
+    not written, as the order carries no meaning in TOML.
   - An input is read whole before its first row is used.
 - `sort { "customer", desc "total" }` orders rows by the listed columns, where `desc`
   means from high to low. A column may also be a position or a function of the row.

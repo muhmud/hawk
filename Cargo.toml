@@ -22,6 +22,8 @@ yaml-edit = { version = "0.3.6", default-features = false }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 terminal_size = "0.4.4"
 unicode-width = "0.2.3"
+toml = { version = "1.2.3", features = ["preserve_order"] }
+toml_edit = "0.25.21"
 
 # Lua with hawk's changes; see vendor/README.md.
 [patch.crates-io]

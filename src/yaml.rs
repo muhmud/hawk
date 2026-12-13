@@ -168,7 +168,7 @@ fn paint(text: &str) -> String {
 /// Adds to `rows` the rows that `path` leads to from `value`, and gives whether the
 /// path led anywhere. `key` is the name of the column for the key of a row found by a
 /// `Hop::Values`.
-fn found(value: Value<'static>, path: &[Hop], key: &str, rows: &mut Vec<Value<'static>>) -> Result<bool> {
+pub fn found(value: Value<'static>, path: &[Hop], key: &str, rows: &mut Vec<Value<'static>>) -> Result<bool> {
     let Some((hop, rest)) = path.split_first() else {
         match value {
             Value::Array(items) => rows.extend(items.into_owned()),

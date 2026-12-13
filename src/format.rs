@@ -19,6 +19,7 @@ use crate::record::{Layout, Record, Row};
 use crate::sqlite;
 use crate::stage::{Expr, Reader, Stage};
 use crate::text;
+use crate::toml::{self, TomlSink};
 use crate::value::Value;
 use crate::yaml::{self, Editor, YamlSink};
 
@@ -36,9 +37,9 @@ pub struct Look {
     pub pretty: Option<bool>,
     /// Whether the output already holds rows, so that a header row is not written again.
     pub resumed: bool,
-    /// YAML: the file the rows were read from, if they are the rows of one YAML file
-    /// read without a `rows` path. An output that replaces it is edited; see
-    /// `yaml::Editor`.
+    /// YAML and TOML: the file the rows were read from, if they are the rows of one
+    /// such file read without a `rows` path. An output that replaces it is edited; see
+    /// `yaml::Editor` and `toml::TomlSink`.
     pub edits: Option<PathBuf>,
     /// YAML: `Source::documents` of the source of the rows, if it is YAML.
     pub documents: Option<Rc<Cell<bool>>>,
@@ -83,6 +84,7 @@ pub enum Format {
     Tsv,
     Json,
     Yaml,
+    Toml,
     /// Lines of fields divided by spaces, as awk reads them.
     Text,
     /// A SQLite database file, which is only read.
@@ -99,6 +101,7 @@ impl Format {
             "tsv" => Some(Format::Tsv),
             "json" => Some(Format::Json),
             "yaml" => Some(Format::Yaml),
+            "toml" => Some(Format::Toml),
             "text" => Some(Format::Text),
             "sqlite" => Some(Format::Sqlite),
             "table" => Some(Format::Table),
@@ -113,6 +116,7 @@ impl Format {
             "tsv" | "tab" => Some(Format::Tsv),
             "json" | "jsonl" | "ndjson" => Some(Format::Json),
             "yaml" | "yml" => Some(Format::Yaml),
+            "toml" => Some(Format::Toml),
             "txt" | "log" => Some(Format::Text),
             "db" | "sqlite" | "sqlite3" => Some(Format::Sqlite),
             _ => None,
@@ -149,6 +153,14 @@ impl Format {
                     Box::new(Editor::new(writer, target.clone()))
                 }
                 _ => Box::new(YamlSink::new(writer, coloured(output), look.documents.clone())),
+            },
+            Format::Toml => match (output, &look.edits) {
+                (Output::Replace { target, .. }, Some(read))
+                    if read.canonicalize().is_ok_and(|read| read == *target) =>
+                {
+                    Box::new(TomlSink::new(writer, Some(target.clone())))
+                }
+                _ => Box::new(TomlSink::new(writer, None)),
             },
             Format::Text => Box::new(text::sink(
                 writer,
@@ -472,10 +484,11 @@ impl Source {
             bail!("there is no input; give hawk files to read, or use source()");
         }
         let format = self.format();
-        if (self.rows.is_some() || self.key.is_some()) && !matches!(format, Format::Json | Format::Yaml) {
-            bail!("source: \"rows\" and \"key\" apply to JSON and YAML only");
+        if (self.rows.is_some() || self.key.is_some()) && !matches!(format, Format::Json | Format::Yaml | Format::Toml)
+        {
+            bail!("source: \"rows\" and \"key\" apply to JSON, YAML and TOML only");
         }
-        if self.columns.is_some() && matches!(format, Format::Json | Format::Yaml) {
+        if self.columns.is_some() && matches!(format, Format::Json | Format::Yaml | Format::Toml) {
             bail!("source: \"columns\" applies to CSV and text only");
         }
         if self.separator.is_some() && format != Format::Text {
@@ -497,6 +510,7 @@ impl Source {
             Format::Tsv => csv::read(self, cursor, stage, b'\t'),
             Format::Json => json::read(self, cursor, stage),
             Format::Yaml => yaml::read(self, cursor, stage),
+            Format::Toml => toml::read(self, cursor, stage),
             Format::Text => text::read(self, cursor, stage),
         }
     }

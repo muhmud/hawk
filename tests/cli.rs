@@ -3245,3 +3245,81 @@ fn a_yaml_file_that_cannot_be_edited_is_written_again_with_a_warning() {
     );
     assert_eq!(stderr, "");
 }
+
+const CARGO: &str = "# The package.
+[package]
+name = \"demo\"      # the crate name
+version = \"0.1.0\"
+authors = [\"a\", \"b\"]   # two
+released = 2024-03-01
+price = 1.10
+
+[dependencies]
+serde = { version = \"1\", features = [\"derive\"] }   # for json
+
+# Binaries
+[[bin]]
+name = \"one\"   # first
+
+[[bin]]
+name = \"two\"
+";
+
+#[test]
+fn toml_is_read_and_written() {
+    let run = hawk(
+        &[
+            "-i",
+            "toml",
+            "-o",
+            "json",
+            "{ name = |package.name|, on = |package.released|, n = |#bin| }",
+        ],
+        CARGO,
+    );
+    assert_eq!(
+        run.stdout, "{\"name\":\"demo\",\"on\":\"2024-03-01\",\"n\":2}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["-o", "csv", "source('-', { format = 'toml', rows = 'bin' })"], CARGO);
+    assert_eq!(run.stdout, "name\none\ntwo\n", "{}", run.stderr);
+    // A row is a document: tables under headers, a null left out, and text from CSV
+    // as the number it reads as.
+    let run = hawk(
+        &["-i", "json", "-o", "toml", "."],
+        r#"{"a":{"b":{"c":1.50}},"n":null,"l":[{"x":1}],"s":"t"}"#,
+    );
+    assert_eq!(
+        run.stdout, "s = \"t\"\n\n[a.b]\nc = 1.50\n\n[[l]]\nx = 1\n",
+        "{}",
+        run.stderr
+    );
+    assert_eq!(
+        hawk(&["-i", "csv", "-o", "toml", "."], "a,b\n1,x\n").stdout,
+        "a = 1\nb = \"x\"\n"
+    );
+    let error = failure(&["-i", "csv", "-o", "toml", "."], "a\n1\n2\n");
+    assert!(error.contains("TOML holds one table"), "{error}");
+}
+
+#[test]
+fn a_toml_file_written_back_keeps_what_was_not_changed() {
+    let dir = dir("toml_edit");
+    let path = file(&dir, "Cargo.toml", CARGO);
+    let program = "update(function(r)
+        r.package.version = '0.2.0'; r.package.authors[2] = 'c'; r.dependencies.serde.version = '2'
+        r.dependencies.regex = '1'; r.bin[2].name = 'zwei'; r.package.price = nil
+        r.profile = { release = { lto = true } }
+    end):write('{}')";
+    let run = hawk(&[&program.replace("{}", &path), &path], "");
+    let expected = CARGO
+        .replace("\"0.1.0\"", "\"0.2.0\"")
+        .replace("[\"a\", \"b\"]", "[\"a\", \"c\"]")
+        .replace("version = \"1\"", "version = \"2\"")
+        .replace("# for json\n", "# for json\nregex = \"1\"\n")
+        .replace("price = 1.10\n", "")
+        .replace("name = \"two\"\n", "name = \"zwei\"\n\n[profile.release]\nlto = true\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{}", run.stderr);
+    assert_eq!(run.stderr, "");
+}

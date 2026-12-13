@@ -17,6 +17,7 @@ mod stage;
 mod table;
 mod temporal;
 mod text;
+mod toml;
 mod value;
 mod window;
 mod yaml;
@@ -72,7 +73,7 @@ struct Args {
 
     /// The format of the input (default: by file extension; standard input is json
     /// if it starts with a JSON object or array; otherwise text)
-    #[arg(short = 'i', long = "input-format", value_name = "FORMAT", value_parser = formats(&["csv", "tsv", "json", "yaml", "text", "sqlite"]))]
+    #[arg(short = 'i', long = "input-format", value_name = "FORMAT", value_parser = formats(&["csv", "tsv", "json", "yaml", "toml", "text", "sqlite"]))]
     input_format: Option<Format>,
 
     /// A database: the query whose rows are read
@@ -93,7 +94,7 @@ struct Args {
 
     /// The format of standard output (default: table on a terminal, where one value
     /// alone is written as text; otherwise the format of the input)
-    #[arg(short = 'o', long = "output-format", value_name = "FORMAT", value_parser = formats(&["csv", "tsv", "json", "yaml", "text", "table"]))]
+    #[arg(short = 'o', long = "output-format", value_name = "FORMAT", value_parser = formats(&["csv", "tsv", "json", "yaml", "toml", "text", "table"]))]
     output_format: Option<Format>,
 
     /// What goes between the fields of text output (default: the separator given

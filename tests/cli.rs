@@ -3517,3 +3517,30 @@ fn xml_is_written_as_it_is_read() {
     let error = failure(&["-i", "csv", "-o", "xml", "."], "a,b c\n1,x\n");
     assert!(error.contains("cannot be the name of an XML element"), "{error}");
 }
+
+/// Aggregates of plain columns with no key are taken from the columns of a Parquet
+/// file without rows being built, and must give what the rows give.
+#[test]
+fn aggregates_over_parquet_columns_match_those_over_rows() {
+    let dir = dir("parquet_columns");
+    let out = dir.join("t.parquet").to_str().unwrap().to_string();
+    let csv = "i,f,d,s,big\n1,1.5e0,1.50,b,9223372036854775807\n,2.5e0,,a,1\n3,,0.25,,\n-4,-1e0,2,c,-1\n";
+    let run = hawk(&["-i", "csv", &format!("write('{out}')")], csv);
+    assert_eq!(run.stderr, "");
+    let program = "{ n = count(), ci = count('i'), si = sum('i'), ai = avg('i'), lo = min('i'), hi = max('i'), \
+                   sf = sum('f'), af = avg('f'), mf = min('f'), sd = sum('d'), cs = count('s'), \
+                   ms = min('s'), fs = first('s'), u = count_distinct('i') }";
+    let columns = hawk(&["-o", "json", program, &out], "");
+    let rows = hawk(&["-i", "csv", "-o", "json", program], csv);
+    assert_eq!(columns.stdout, rows.stdout, "{}{}", columns.stderr, rows.stderr);
+    // A sum that passes the largest integer and comes back is that integer here, and
+    // a float from rows.
+    let sum = hawk(&["-o", "csv", "{ sb = sum('big') }", &out], "");
+    assert_eq!(sum.stdout, "sb\n9223372036854775807\n", "{}", sum.stderr);
+    // A key column, or an aggregate of an expression, is worked out from rows.
+    let keyed = hawk(
+        &["-o", "csv", "{ 's', t = sum('i'), e = sum(|(i or 0) * 2|) }", &out],
+        "",
+    );
+    assert_eq!(keyed.stdout, "s,t,e\nb,1,2\na,0,0\n,3,6\nc,-4,-8\n", "{}", keyed.stderr);
+}

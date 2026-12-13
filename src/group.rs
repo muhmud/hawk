@@ -13,7 +13,7 @@ use anyhow::{anyhow, bail, Result};
 
 use crate::record::{Layout, Record, Row};
 use crate::scalar::{self, Op, Scalar};
-use crate::stage::{Expr, Reader, Stage};
+use crate::stage::{Batch, Expr, Reader, Slice, Stage};
 use crate::value::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -252,6 +252,34 @@ impl Stage for Group {
             }
         }
         Ok(())
+    }
+
+    /// Takes a batch when there are no key columns and every aggregate is of a column
+    /// as it is, or of none. The one group then takes in each column whole; see
+    /// `Accumulator::take()`.
+    fn batch(&mut self, batch: &dyn Batch) -> Result<bool> {
+        let plain = |column: &Column| match column {
+            Column::Key(_) => false,
+            Column::Aggregate(_, None) => true,
+            Column::Aggregate(_, Some(reader)) => reader.position().is_some(),
+        };
+        if self.masks.len() != 1 || !self.readers.iter().all(plain) {
+            return Ok(false);
+        }
+        if self.groups.is_empty() {
+            let members = self.members(0, Vec::new());
+            self.groups.push(members);
+        }
+        for (accumulator, column) in self.groups[0].accumulators.iter_mut().zip(&self.readers) {
+            match column {
+                Column::Aggregate(_, Some(reader)) => {
+                    let position = reader.position().expect("checked above");
+                    accumulator.take(batch.rows(), Some(batch.column(position)?))?
+                }
+                _ => accumulator.take(batch.rows(), None)?,
+            }
+        }
+        Ok(true)
     }
 
     fn finish(&mut self) -> Result<()> {
@@ -595,6 +623,92 @@ impl Accumulator {
                 let holds = value != Value::Bool(false);
                 *truth = Some((every && holds, some || holds));
             }
+        }
+        Ok(())
+    }
+
+    /// Takes in a column of `rows` rows, or `rows` rows of an aggregate that has no
+    /// column. The result is what `step()` gives for the rows one by one, but for a sum
+    /// of integers that passes the largest integer on the way and comes back: `step()`
+    /// leaves that a float, and this gives the integer.
+    pub fn take(&mut self, rows: usize, column: Option<Slice<'_>>) -> Result<()> {
+        let Some(column) = column else {
+            return match self {
+                Accumulator::Count(count) => {
+                    *count += rows as i64;
+                    Ok(())
+                }
+                _ => (0..rows).try_for_each(|_| self.step(None)),
+            };
+        };
+        // Whole numbers as 64-bit integers, or one by one.
+        fn whole(column: &Slice<'_>, mut each: impl FnMut(i64)) -> bool {
+            match column {
+                Slice::Int64(values) => values.iter().for_each(|value| each(*value)),
+                Slice::Int32(values) => values.iter().for_each(|value| each(i64::from(*value))),
+                _ => return false,
+            }
+            true
+        }
+        let held = match &column {
+            Slice::Int64(values) => values.len(),
+            Slice::Int32(values) => values.len(),
+            Slice::Double(values) => values.len(),
+            Slice::Other(_) => 0,
+        };
+        match (&mut *self, &column) {
+            (Accumulator::Count(count), Slice::Int64(_) | Slice::Int32(_) | Slice::Double(_)) => *count += held as i64,
+            (Accumulator::Sum(Number::Int(sum)), Slice::Int64(_) | Slice::Int32(_)) => {
+                let mut total = i128::from(*sum);
+                whole(&column, |value| total += i128::from(value));
+                *self = Accumulator::Sum(match i64::try_from(total) {
+                    Ok(total) => Number::Int(total),
+                    Err(_) => Number::Float(total as f64),
+                });
+            }
+            (Accumulator::Sum(Number::Float(sum)), Slice::Double(values)) => {
+                values.iter().for_each(|value| *sum += value)
+            }
+            (
+                Accumulator::Avg {
+                    sum,
+                    exact: None,
+                    count,
+                },
+                Slice::Int64(_) | Slice::Int32(_),
+            ) => {
+                whole(&column, |value| *sum += value as f64);
+                *count += held as u64;
+            }
+            (
+                Accumulator::Avg {
+                    sum,
+                    exact: None,
+                    count,
+                },
+                Slice::Double(values),
+            ) => {
+                values.iter().for_each(|value| *sum += value);
+                *count += held as u64;
+            }
+            (Accumulator::Min(_) | Accumulator::Max(_), Slice::Int64(_) | Slice::Int32(_)) if held > 0 => {
+                let least = matches!(self, Accumulator::Min(_));
+                let mut found = if least { i64::MAX } else { i64::MIN };
+                whole(&column, |value| {
+                    found = if least { found.min(value) } else { found.max(value) }
+                });
+                self.step(Some(Value::Int(found)))?;
+            }
+            (_, Slice::Int64(values)) => values
+                .iter()
+                .try_for_each(|value| self.step(Some(Value::Int(*value))))?,
+            (_, Slice::Int32(values)) => values
+                .iter()
+                .try_for_each(|value| self.step(Some(Value::Int(i64::from(*value)))))?,
+            (_, Slice::Double(values)) => values
+                .iter()
+                .try_for_each(|value| self.step(Some(Value::Float(*value))))?,
+            (_, Slice::Other(value)) => (0..rows).try_for_each(|row| self.step(Some(value(row))))?,
         }
         Ok(())
     }

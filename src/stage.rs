@@ -37,6 +37,34 @@ pub trait Stage {
     fn done(&self) -> bool {
         false
     }
+
+    /// Takes in every row of `batch` at once, and gives whether it did. A reader that
+    /// holds its rows by column offers each run of rows here first, and pushes them one
+    /// by one if the answer is `false`. `Group` takes a batch when it can work on the
+    /// columns alone.
+    fn batch(&mut self, _batch: &dyn Batch) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+/// A run of rows from a source that holds them by column, such as a row group of a
+/// Parquet file.
+pub trait Batch {
+    fn rows(&self) -> usize;
+
+    /// The column at `position`.
+    fn column(&self, position: usize) -> Result<Slice<'_>>;
+}
+
+/// The values of one column of a `Batch`.
+pub enum Slice<'a> {
+    /// The values of the rows that have one, in order. The rows that are null have no
+    /// entry, so there may be fewer values than rows.
+    Int64(&'a [i64]),
+    Int32(&'a [i32]),
+    Double(&'a [f64]),
+    /// Any other column, as what gives the value of a row by its place in the batch.
+    Other(Box<dyn Fn(usize) -> Value<'a> + 'a>),
 }
 
 pub type Test = Box<dyn FnMut(Row<'_>) -> Result<bool>>;
@@ -205,6 +233,14 @@ fn resolve(name: String, layout: &Layout) -> Result<(Source, Option<String>)> {
 }
 
 impl Reader {
+    /// The position of the column this reads, if it reads one column as it is.
+    pub fn position(&self) -> Option<usize> {
+        match &self.0 {
+            Source::Position(position) => Some(*position),
+            _ => None,
+        }
+    }
+
     /// Resolves `expr` against `layout`, so that a bad column reference fails before any
     /// row is read. Also returns the name the column has in the input, if it has one.
     pub fn new(expr: Expr, layout: &Layout) -> Result<(Reader, Option<String>)> {

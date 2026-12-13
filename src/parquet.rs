@@ -38,7 +38,7 @@ use crate::io::Input;
 use crate::json::{self, Line};
 use crate::record::{Layout, Record};
 use crate::scalar::Scalar;
-use crate::stage::Stage;
+use crate::stage::{Batch, Slice, Stage};
 use crate::value::Value;
 
 fn epoch() -> jiff::civil::Date {
@@ -341,6 +341,34 @@ impl Record for Lazy<'_> {
     }
 }
 
+/// The rows of a row group as columns, for a stage that takes them whole; see
+/// `Stage::batch()`.
+struct Whole<'a> {
+    columns: &'a [OnceCell<Column>],
+    rows: usize,
+    load: &'a dyn Fn(usize) -> parquet::errors::Result<Column>,
+}
+
+impl Batch for Whole<'_> {
+    fn rows(&self) -> usize {
+        self.rows
+    }
+
+    fn column(&self, position: usize) -> Result<Slice<'_>> {
+        let cell = self.columns.get(position).context("the row group has no such column")?;
+        if cell.get().is_none() {
+            let _ = cell.set((self.load)(position)?);
+        }
+        let column = cell.get().expect("set above");
+        Ok(match &column.values {
+            Values::Int64(values, Held::Plain) => Slice::Int64(values),
+            Values::Int32(values, Held::Plain, false) => Slice::Int32(values),
+            Values::Double(values) => Slice::Double(values),
+            _ => Slice::Other(Box::new(move |row| column.get(row))),
+        })
+    }
+}
+
 /// Pushes every row of every input of `source` into `stage`. The inputs must have the
 /// same columns.
 pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<()> {
@@ -385,7 +413,20 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
                 Some(column) => leaf(group.as_ref(), column),
                 None => nested(group.as_ref(), schema, field),
             };
-            for row in 0..group.metadata().num_rows() as usize {
+            let rows = group.metadata().num_rows() as usize;
+            let whole = Whole {
+                columns: &held,
+                rows,
+                load: &load,
+            };
+            if stage
+                .batch(&whole)
+                .map_err(|error| error.context(format!("cannot read {input}")))?
+            {
+                (0..rows).for_each(|_| cursor.advance());
+                continue;
+            }
+            for row in 0..rows {
                 cursor.advance();
                 stage.push(&Lazy {
                     columns: &held,

@@ -482,6 +482,10 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
     before writing.
   - Only the columns a program uses are read from the file, so a query over two
     columns of a wide file costs two columns.
+  - A select of aggregates with no key column, each of a column as it is, such as
+    `{ n = count(), total = sum("qty"), last = max("day") }`, is worked out from the
+    columns without rows being built. A key column, a `where` before it, or an
+    aggregate of an expression such as `sum(|price * qty|)` goes row by row.
   - A file is read from a path, not from standard input. With no `-o`, the result
     of a program that reads Parquet is written as CSV when it is not shown as a table.
 - Spreadsheets are read: Excel (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`) and OpenDocument

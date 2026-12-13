@@ -607,6 +607,10 @@ impl Stage for Root<'_> {
     fn done(&self) -> bool {
         self.stage.done()
     }
+
+    fn batch(&mut self, batch: &dyn crate::stage::Batch) -> Result<bool> {
+        self.stage.batch(batch)
+    }
 }
 
 /// The source that the stream ending at `node` reads.

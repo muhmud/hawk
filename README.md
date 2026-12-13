@@ -498,6 +498,10 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
     function or a local of the program, is worked out row by row as for any other
     format, and so is a run of rows in which a column that is read has a null. The
     results are the same either way.
+  - A `where` whose test is worked out from the columns passes over a row group
+    whose statistics show that no row of it can pass, e.g. `where(|id > 990000|)`
+    on a file sorted by `id`. A row group with a null in a column the test reads
+    is always read.
   - The row groups of a Parquet file after the first are decoded on other threads,
     one for each processor unless `-j`/`--threads` says otherwise, or `threads(n)`
     for one stream:

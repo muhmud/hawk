@@ -11,6 +11,9 @@
 //!              result is not certain to be Lua's gives up: a null, a name that is not
 //!              a column, a decimal that stops being small, a comparison Lua refuses.
 //!
+//!   bounds     the least and greatest value a column can have in a run of rows; see
+//!              `excludes()`
+//!
 //! NOTE: what `evaluate()` gives must be what the lambda gives for each row. Where
 //! Lua's rule is not written here in full, the code gives up.
 
@@ -23,7 +26,7 @@ use crate::decimal::{Decimal, MANTISSA, SCALE};
 use crate::record::Layout;
 use crate::scalar;
 use crate::simd::{self, Join, Test, Work};
-use crate::stage::{Batch, Slice};
+use crate::stage::{Batch, Bounds, Slice, Summary};
 use crate::value::Value;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -604,6 +607,231 @@ pub fn evaluate<'a>(expr: &Expr, batch: &'a dyn Batch, layout: &Layout) -> Resul
     }))
 }
 
+/// What `expr` can be for the rows that `excludes()` looks at.
+#[derive(Clone, Debug)]
+enum Range {
+    /// A number from `low` to `high`. `whole` is whether it is a Lua integer, and
+    /// `nan` whether it may be a float that is not a number, which is outside them.
+    Number {
+        low: f64,
+        high: f64,
+        whole: bool,
+        decimal: bool,
+        nan: bool,
+    },
+    Text(Vec<u8>, Vec<u8>),
+    /// Whether it may be true, and whether it may be false.
+    Truth(bool, bool),
+}
+
+/// `low` and `high` moved apart by more than the rounding of floats can have moved
+/// them, scaled to `size`. A whole number below 2^53 is a float exactly, and is not
+/// moved.
+fn widened(low: f64, high: f64, size: f64, whole: bool) -> (f64, f64) {
+    if whole && size.abs() < 9_007_199_254_740_992.0 {
+        return (low, high);
+    }
+    let slack = size.abs() * 1e-9;
+    (low - slack, high + slack)
+}
+
+/// What `expr` can be for any row that `summary` describes. `None` if that is not
+/// known, or if the row path could fail on such a row, as Lua does on ordering a
+/// number and text.
+fn range(expr: &Expr, summary: &dyn Summary, layout: &Layout) -> Option<Range> {
+    let number = |low: f64, high: f64, whole: bool, decimal: bool, nan: bool| {
+        (!low.is_nan() && !high.is_nan()).then_some(Range::Number {
+            low,
+            high,
+            whole,
+            decimal,
+            nan,
+        })
+    };
+    match expr {
+        Expr::Column(name) => match summary.bounds(layout.position(name)?)? {
+            Bounds::Int(low, high) => {
+                let size = low.unsigned_abs().max(high.unsigned_abs()) as f64;
+                let (low, high) = widened(low as f64, high as f64, size, true);
+                number(low, high, true, false, false)
+            }
+            Bounds::Float(low, high) => number(low, high, false, false, true),
+            Bounds::Decimal(low, high, scale) => {
+                let power = 10f64.powi(i32::try_from(scale).ok()?);
+                let (low, high) = (low as f64 / power, high as f64 / power);
+                let (low, high) = widened(low, high, low.abs().max(high.abs()), false);
+                number(low, high, false, true, false)
+            }
+            Bounds::Text(low, high) => Some(Range::Text(low, high)),
+        },
+        Expr::Int(value) => number(*value as f64, *value as f64, true, false, false)
+            .map(|range| widen(range, value.unsigned_abs() as f64)),
+        Expr::Float(value) => number(*value, *value, false, false, false),
+        Expr::Text(text) => Some(Range::Text(text.as_bytes().to_vec(), text.as_bytes().to_vec())),
+        Expr::Not(inner) => match range(inner, summary, layout)? {
+            Range::Truth(can, cannot) => Some(Range::Truth(cannot, can)),
+            _ => None,
+        },
+        Expr::Negate(inner) => match range(inner, summary, layout)? {
+            Range::Number {
+                low,
+                high,
+                whole,
+                decimal,
+                nan,
+            } => number(-high, -low, whole, decimal, nan),
+            _ => None,
+        },
+        Expr::Binary(op, left, right) => {
+            let (a, b) = (range(left, summary, layout)?, range(right, summary, layout)?);
+            match op {
+                Op::And | Op::Or => match (a, b) {
+                    (Range::Truth(a, not_a), Range::Truth(b, not_b)) => Some(match op {
+                        Op::And => Range::Truth(a && b, not_a || not_b),
+                        _ => Range::Truth(a || b, not_a && not_b),
+                    }),
+                    _ => None,
+                },
+                Op::Add | Op::Sub | Op::Mul | Op::Div => {
+                    let (
+                        Range::Number {
+                            low: a_low,
+                            high: a_high,
+                            whole: a_whole,
+                            decimal: a_decimal,
+                            nan: a_nan,
+                        },
+                        Range::Number {
+                            low: b_low,
+                            high: b_high,
+                            whole: b_whole,
+                            decimal: b_decimal,
+                            nan: b_nan,
+                        },
+                    ) = (a, b)
+                    else {
+                        return None;
+                    };
+                    let (low, high) = match op {
+                        Op::Add => (a_low + b_low, a_high + b_high),
+                        Op::Sub => (a_low - b_high, a_high - b_low),
+                        Op::Div if b_low <= 0.0 && b_high >= 0.0 => return None,
+                        _ => {
+                            let corners = [(a_low, b_low), (a_low, b_high), (a_high, b_low), (a_high, b_high)]
+                                .map(|(a, b)| if *op == Op::Mul { a * b } else { a / b });
+                            let low = corners.iter().copied().fold(f64::INFINITY, f64::min);
+                            let high = corners.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                            if corners.iter().any(|corner| corner.is_nan()) {
+                                return None;
+                            }
+                            (low, high)
+                        }
+                    };
+                    let whole = a_whole && b_whole && *op != Op::Div;
+                    // Lua's integers wrap, which bounds cannot follow.
+                    if whole && (low.abs() >= 4e18 || high.abs() >= 4e18) {
+                        return None;
+                    }
+                    let size = [a_low, a_high, b_low, b_high, low, high]
+                        .iter()
+                        .fold(0f64, |size, value| size.max(value.abs()));
+                    let (low, high) = widened(low, high, size, whole);
+                    let decimal = (a_decimal || b_decimal) && *op != Op::Div;
+                    number(low, high, whole, decimal, a_nan || b_nan)
+                }
+                _ => compared(*op, a, b),
+            }
+        }
+    }
+}
+
+fn widen(range: Range, size: f64) -> Range {
+    match range {
+        Range::Number {
+            low,
+            high,
+            whole,
+            decimal,
+            nan,
+        } => {
+            let (low, high) = widened(low, high, size, whole);
+            Range::Number {
+                low,
+                high,
+                whole,
+                decimal,
+                nan,
+            }
+        }
+        range => range,
+    }
+}
+
+/// Whether `a op b` may be true and may be false, for values in these ranges.
+fn compared(op: Op, a: Range, b: Range) -> Option<Range> {
+    // `a < b` may be true if the least a is below the greatest b, and may be false
+    // if the greatest a is at or above the least b.
+    fn order<T: PartialOrd>(op: Op, a: (&T, &T), b: (&T, &T)) -> (bool, bool) {
+        let ((a_low, a_high), (b_low, b_high)) = (a, b);
+        let meet = a_low <= b_high && b_low <= a_high;
+        match op {
+            Op::Lt => (a_low < b_high, a_high >= b_low),
+            Op::Le => (a_low <= b_high, a_high > b_low),
+            Op::Gt => (a_high > b_low, a_low <= b_high),
+            Op::Ge => (a_high >= b_low, a_low < b_high),
+            Op::Eq => (meet, true),
+            _ => (true, meet),
+        }
+    }
+    let numeric = |range: &Range| matches!(range, Range::Number { .. });
+    Some(match (&a, &b) {
+        (
+            Range::Number {
+                low: a_low,
+                high: a_high,
+                decimal: a_decimal,
+                nan: a_nan,
+                ..
+            },
+            Range::Number {
+                low: b_low,
+                high: b_high,
+                decimal: b_decimal,
+                nan: b_nan,
+                ..
+            },
+        ) => {
+            let (can, cannot) = order(op, (a_low, a_high), (b_low, b_high));
+            match (*a_nan || *b_nan, op) {
+                (false, _) => Range::Truth(can, cannot),
+                // A decimal and a float that is not a number are equal in hawk's Lua.
+                (true, _) if *a_decimal || *b_decimal => Range::Truth(true, true),
+                (true, Op::Ne) => Range::Truth(true, cannot),
+                (true, _) => Range::Truth(can, true),
+            }
+        }
+        (Range::Text(a_low, a_high), Range::Text(b_low, b_high)) => {
+            let (can, cannot) = order(op, (a_low, a_high), (b_low, b_high));
+            Range::Truth(can, cannot)
+        }
+        // A number is never equal to text, and Lua fails to order them.
+        (Range::Text(..), other) | (other, Range::Text(..)) if numeric(other) => match op {
+            Op::Eq => Range::Truth(false, true),
+            Op::Ne => Range::Truth(true, false),
+            _ => return None,
+        },
+        (Range::Truth(..), Range::Truth(..)) if matches!(op, Op::Eq | Op::Ne) => Range::Truth(true, true),
+        _ => return None,
+    })
+}
+
+/// Whether `expr`, the test of a `where`, is false for every row that `summary`
+/// describes. Each column is held to its bounds and each operation widens them, as
+/// rounding may, so that a run is never passed over when a row might pass.
+pub fn excludes(expr: &Expr, summary: &dyn Summary, layout: &Layout) -> bool {
+    matches!(range(expr, summary, layout), Some(Range::Truth(false, _)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,5 +920,70 @@ mod tests {
         assert_eq!(int_float(3, 3.5), Some(Ordering::Less));
         assert_eq!(int_float(3, f64::NAN), None);
         assert_eq!(int_float(-5, f64::NEG_INFINITY), Some(Ordering::Greater));
+    }
+
+    struct Known(Vec<Option<Bounds>>);
+
+    impl Summary for Known {
+        fn bounds(&self, position: usize) -> Option<Bounds> {
+            self.0.get(position).cloned().flatten()
+        }
+    }
+
+    /// Bounds keep a row group whenever a row in them might pass, or might fail.
+    #[test]
+    fn excludes_only_what_no_row_can_pass() {
+        let layout = Layout::named(["i", "d", "f", "s", "u"].map(String::from));
+        let known = Known(vec![
+            Some(Bounds::Int(10, 20)),
+            Some(Bounds::Decimal(-525, 350, 2)),
+            Some(Bounds::Float(1.0, 2.0)),
+            Some(Bounds::Text(b"b".to_vec(), b"d".to_vec())),
+            None,
+        ]);
+        let excludes = |body: &str| excludes(&parse(body, None, &[]).unwrap(), &known, &layout);
+        for body in [
+            "i > 20",
+            "i < 10",
+            "i == 21",
+            "i * 2 > 40",
+            "i - 30 > -10",
+            "d < -5.26",
+            "d > 3.51",
+            "s < 'b'",
+            "s > 'd'",
+            "s == 'e'",
+            "s == 3",
+            "i > 15 and d > 4",
+            "not (i >= 10)",
+            "i / 2 > 10.01",
+            "f > 2",
+            "i > 20 or s > 'd'",
+        ] {
+            assert!(excludes(body), "{body}");
+        }
+        for body in [
+            "i > 19",
+            "i <= 10",
+            "i == 15",
+            "i ~= 15",
+            "d <= -5.25",
+            "d >= 3.5",
+            "d == 0",
+            "s >= 'd'",
+            "s ~= 3",
+            "u > 100",
+            "s < 3",
+            "f ~= 1",
+            "not (f > 0)",
+            "i / (i - 15) > 100",
+            "d == f",
+            "i > 20 or s == 'c'",
+            "i * 9223372036854775807 > 0",
+            "i",
+            "i == i",
+        ] {
+            assert!(!excludes(body), "{body}");
+        }
     }
 }

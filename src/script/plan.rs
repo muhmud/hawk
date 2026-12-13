@@ -608,6 +608,10 @@ impl Stage for Root<'_> {
         self.stage.done()
     }
 
+    fn skips(&self, summary: &dyn crate::stage::Summary) -> bool {
+        self.stage.skips(summary)
+    }
+
     fn batch(&mut self, batch: &dyn crate::stage::Batch) -> Result<bool> {
         self.stage.batch(batch)
     }

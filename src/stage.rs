@@ -49,6 +49,33 @@ pub trait Stage {
     fn batch(&mut self, _batch: &dyn Batch) -> Result<bool> {
         Ok(false)
     }
+
+    /// Whether no row of a run of rows that `summary` describes can change what this
+    /// stage puts out, nor fail, so that a reader may pass over the run unread. `Filter`
+    /// says so when its test is false for every row the bounds allow.
+    fn skips(&self, _summary: &dyn Summary) -> bool {
+        false
+    }
+}
+
+/// What a source knows of the values of a run of rows before reading them, such as
+/// the statistics of a row group of a Parquet file.
+pub trait Summary {
+    /// The least and greatest value of the column at `position`, if every row of
+    /// the run has a value there and the source knows them.
+    fn bounds(&self, position: usize) -> Option<Bounds>;
+}
+
+/// The least and greatest values of a column. They need not be values of it, only
+/// no greater and no less than every value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Bounds {
+    Int(i64, i64),
+    /// NOTE: a value that is not a number is outside these, as Parquet leaves it out.
+    Float(f64, f64),
+    /// Decimals as their mantissas, with the scale they share.
+    Decimal(i128, i128, i64),
+    Text(Vec<u8>, Vec<u8>),
 }
 
 /// A run of rows from a source that holds them by column, such as a row group of a
@@ -172,6 +199,14 @@ impl Stage for Filter {
 
     fn done(&self) -> bool {
         self.next.done()
+    }
+
+    fn skips(&self, summary: &dyn Summary) -> bool {
+        let excluded = self
+            .native
+            .as_ref()
+            .is_some_and(|native| native::excludes(native, summary, &self.layout));
+        excluded || self.next.skips(summary)
     }
 
     /// Takes a batch when the test is native. The rows that pass go on as a batch, or

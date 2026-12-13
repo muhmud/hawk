@@ -29,8 +29,10 @@ use parquet::data_type::{
     BoolType, ByteArray, ByteArrayType, DataType, DoubleType, FixedLenByteArray, FixedLenByteArrayType, Int32Type,
     Int64Type, Int96,
 };
+use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, RowGroupReader, SerializedFileReader};
+use parquet::file::statistics::Statistics as Stats;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::record::Field;
 use parquet::schema::types::{ColumnDescriptor, Type};
@@ -41,7 +43,7 @@ use crate::io::Input;
 use crate::json::{self, Line};
 use crate::record::{Layout, Record};
 use crate::scalar::Scalar;
-use crate::stage::{Batch, Slice, Stage};
+use crate::stage::{Batch, Bounds, Slice, Stage, Summary};
 use crate::value::Value;
 
 fn epoch() -> jiff::civil::Date {
@@ -475,9 +477,9 @@ fn run(
     Ok(false)
 }
 
-/// The row groups after the first of a file, decoded by `threads` threads, each of
-/// which opens the file itself. They decode the columns `wanted`, and keep at most
-/// two row groups a thread ahead of the one being read.
+/// The row groups after the first that is read of a file, decoded by `threads`
+/// threads, each of which opens the file itself. They keep at most two row groups a
+/// thread ahead of the one being read.
 ///
 /// NOTE: a column that is not wanted, or that failed to decode, is left for
 /// `Lazy` to read, which reports any failure as the row path would.
@@ -486,6 +488,65 @@ struct Ahead {
     decoded: Receiver<(usize, Decoded)>,
     early: HashMap<usize, Vec<OnceCell<Column>>>,
     width: usize,
+}
+
+/// What the threads of `Ahead` decode: the row groups from `first` on that are not
+/// `skipped`, and of each the columns `wanted`.
+struct Plan {
+    first: usize,
+    groups: usize,
+    skipped: Arc<Vec<bool>>,
+    wanted: Vec<bool>,
+}
+
+/// The statistics of a row group, as a `Summary` of its rows by field.
+struct Statistics<'a> {
+    group: &'a RowGroupMetaData,
+    leaves: &'a [Option<usize>],
+}
+
+impl Summary for Statistics<'_> {
+    fn bounds(&self, position: usize) -> Option<Bounds> {
+        let column = self.group.column((*self.leaves.get(position)?)?);
+        let statistics = column.statistics()?;
+        // Statistics from before the order of each type was set may be in another
+        // order.
+        if statistics.null_count_opt() != Some(0) || statistics.is_min_max_deprecated() {
+            return None;
+        }
+        let described = column.column_descr();
+        let signed = !matches!(
+            described.converted_type(),
+            ConvertedType::UINT_8 | ConvertedType::UINT_16 | ConvertedType::UINT_32 | ConvertedType::UINT_64
+        );
+        match (statistics, Held::of(described)) {
+            (Stats::Int64(values), Held::Plain) if signed => Some(Bounds::Int(*values.min_opt()?, *values.max_opt()?)),
+            (Stats::Int32(values), Held::Plain) if signed => Some(Bounds::Int(
+                i64::from(*values.min_opt()?),
+                i64::from(*values.max_opt()?),
+            )),
+            (Stats::Int64(values), Held::Decimal(scale)) => Some(Bounds::Decimal(
+                i128::from(*values.min_opt()?),
+                i128::from(*values.max_opt()?),
+                scale,
+            )),
+            (Stats::Int32(values), Held::Decimal(scale)) => Some(Bounds::Decimal(
+                i128::from(*values.min_opt()?),
+                i128::from(*values.max_opt()?),
+                scale,
+            )),
+            (Stats::FixedLenByteArray(values), Held::Decimal(scale)) => {
+                let (low, high) = (values.min_opt()?.data(), values.max_opt()?.data());
+                (low.len() <= 16 && high.len() <= 16).then(|| Bounds::Decimal(mantissa(low), mantissa(high), scale))
+            }
+            (Stats::Double(values), Held::Plain) => Some(Bounds::Float(*values.min_opt()?, *values.max_opt()?)),
+            (Stats::ByteArray(values), Held::Text) => Some(Bounds::Text(
+                values.min_opt()?.data().to_vec(),
+                values.max_opt()?.data().to_vec(),
+            )),
+            _ => None,
+        }
+    }
 }
 
 /// The columns of a row group that a thread of `Ahead` decoded, each by `leaf()`.
@@ -507,22 +568,22 @@ impl Ahead {
         scope: &'scope std::thread::Scope<'scope, '_>,
         path: &'scope std::path::Path,
         threads: usize,
-        groups: usize,
-        wanted: Vec<bool>,
+        plan: Plan,
         leaves: &'scope [Option<usize>],
     ) -> Ahead {
         let shared = Arc::new((
             Mutex::new(Queue {
-                claimed: 1,
-                taken: 1,
+                claimed: plan.first,
+                taken: plan.first,
                 stop: false,
             }),
             Condvar::new(),
         ));
         let (send, decoded) = std::sync::mpsc::channel();
-        let wanted = Arc::new(wanted);
+        let plan = Arc::new(plan);
+        let groups = plan.groups;
         for _ in 0..threads {
-            let (shared, send, wanted) = (shared.clone(), send.clone(), wanted.clone());
+            let (shared, send, plan) = (shared.clone(), send.clone(), plan.clone());
             scope.spawn(move || {
                 let Ok(reader) = File::open(path)
                     .map_err(drop)
@@ -543,9 +604,12 @@ impl Ahead {
                         queue.claimed += 1;
                         queue.claimed - 1
                     };
+                    if plan.skipped[number] {
+                        continue;
+                    }
                     let held: Vec<OnceCell<Column>> = leaves.iter().map(|_| OnceCell::new()).collect();
                     if let Ok(group) = reader.get_row_group(number) {
-                        for (field, cell) in held.iter().enumerate().filter(|(field, _)| wanted[*field]) {
+                        for (field, cell) in held.iter().enumerate().filter(|(field, _)| plan.wanted[*field]) {
                             if let Some(Ok(column)) = leaves[field].map(|column| leaf(group.as_ref(), column)) {
                                 let _ = cell.set(column);
                             }
@@ -631,9 +695,23 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
         cursor.enter(input);
         let groups = reader.num_row_groups();
         let threads = source.threads().min(groups.saturating_sub(1));
+        let skipped: Arc<Vec<bool>> = Arc::new(
+            (0..groups)
+                .map(|number| {
+                    stage.skips(&Statistics {
+                        group: reader.metadata().row_group(number),
+                        leaves: &leaves,
+                    })
+                })
+                .collect(),
+        );
         let stopped = std::thread::scope(|scope| -> Result<bool> {
             let mut ahead: Option<Ahead> = None;
             for number in 0..groups {
+                if skipped[number] {
+                    cursor.skip(reader.metadata().row_group(number).num_rows());
+                    continue;
+                }
                 let group = reader.get_row_group(number).map_err(failed)?;
                 let held = match &mut ahead {
                     Some(ahead) => ahead.take(number),
@@ -646,11 +724,17 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
                 if run(&held, group.metadata().num_rows() as usize, &load, cursor, stage, input)? {
                     return Ok(true);
                 }
-                // The first row group shows which columns the program reads, and
-                // the rest are decoded on other threads before they are reached.
-                if number == 0 && threads > 1 {
+                // The first row group read shows which columns the program reads,
+                // and the rest are decoded on other threads before they are reached.
+                if ahead.is_none() && threads > 1 && number + 1 < groups {
                     let wanted: Vec<bool> = held.iter().map(|cell| cell.get().is_some()).collect();
-                    ahead = Some(Ahead::start(scope, path, threads, groups, wanted, &leaves));
+                    let plan = Plan {
+                        first: number + 1,
+                        groups,
+                        skipped: skipped.clone(),
+                        wanted,
+                    };
+                    ahead = Some(Ahead::start(scope, path, threads, plan, &leaves));
                 }
             }
             Ok(false)

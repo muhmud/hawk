@@ -3776,3 +3776,67 @@ fn threads_change_nothing_but_speed() {
     let zero = hawk(&["-j", "0", "-o", "json", "select { n = count() }", &out], "");
     assert!(!zero.stderr.is_empty());
 }
+
+/// A `where` passes over a row group of a Parquet file whose statistics show that no
+/// row passes, and gives what the same rows as CSV give, row numbers and errors too.
+#[test]
+fn row_groups_are_passed_over_only_when_no_row_can_pass() {
+    let dir = dir("skips");
+    let out = dir.join("t.parquet").to_str().unwrap().to_string();
+    let mut csv = String::from("id,d,f,s,n\n");
+    for id in 0..200_000i64 {
+        // Each row group of 65,536 rows has its own range of every column.
+        let group = id / 65_536;
+        let d = format!("{}.{:02}", group * 100 - 150 + id % 50, id % 100);
+        let n = if group == 2 && id % 5000 == 0 {
+            String::new()
+        } else {
+            (group * 10).to_string()
+        };
+        csv.push_str(&format!("{id},{d},{}e0,t{group}x{},{n}\n", group as f64 * 1.5, id % 7));
+    }
+    let run = hawk(&["-i", "csv", &format!("write('{out}')")], &csv);
+    assert_eq!(run.stderr, "");
+    let tests = [
+        "id > 150000",
+        "id < 10",
+        "id >= 65536 and id < 65540",
+        "id * 2 > 399990",
+        "-id > -3",
+        "d < -149",
+        "d > 249.5",
+        "d == -100.25",
+        "d * 2 < -298",
+        "d - 100 > 149.9",
+        "d > 50 and d < 51",
+        "f > 3",
+        "f == 1.5",
+        "f < 0",
+        "f ~= 0",
+        "not (f >= 0)",
+        "s == 't1x3'",
+        "s < 't1'",
+        "s > 't2x6'",
+        "s >= 't3'",
+        "s == 3",
+        "s ~= 3",
+        "n > 15",
+        "n == 0",
+        "n < 5 or id > 199990",
+        "id / 1000 > 199.99",
+        "id > 1e9",
+        "1 > 2",
+        "id ~= id",
+    ];
+    for test in tests {
+        let program = format!("where(|{test}|):select {{ 'id', r = |at.row| }}:head(4)");
+        let columns = hawk(&["-o", "json", &program, &out], "");
+        let rows = hawk(&["-i", "csv", "-o", "json", &program], &csv);
+        assert_eq!(columns.stdout, rows.stdout, "{test}\n{}{}", columns.stderr, rows.stderr);
+        assert_eq!(columns.stderr.is_empty(), rows.stderr.is_empty(), "{test}");
+        let program = format!("where(|{test}|):select {{ c = count(), t = sum('id') }}");
+        let columns = hawk(&["-o", "json", &program, &out], "");
+        let rows = hawk(&["-i", "csv", "-o", "json", &program], &csv);
+        assert_eq!(columns.stdout, rows.stdout, "{test}\n{}{}", columns.stderr, rows.stderr);
+    }
+}

@@ -911,8 +911,6 @@ dependencies = [
 [[package]]
 name = "mlua"
 version = "0.12.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9d9ed6deb2d17dbd89b71140f7fb8c6a3e5d897cd1bbc82ffaec1658bed6983"
 dependencies = [
  "anyhow",
  "bstr",

@@ -31,3 +31,4 @@ quick-xml = "0.42.0"
 # Lua with hawk's changes; see vendor/README.md.
 [patch.crates-io]
 lua-src = { path = "vendor/lua-src" }
+mlua = { path = "vendor/mlua" }

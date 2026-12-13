@@ -127,19 +127,7 @@ impl UserData for Typed {
             ),
             (MetaMethod::Le, std::cmp::Ordering::is_le),
         ] {
-            methods.add_meta_function(meta, move |_, (a, b): (mlua::Value, mlua::Value)| {
-                let (a, b) = (operand(a)?, operand(b)?);
-                match scalar::compare(&a, &b).map_err(failed)? {
-                    Some(order) => Ok(holds(order)),
-                    None => Err(Error::runtime(format!(
-                        "cannot order \"{}\" ({}) and \"{}\" ({})",
-                        a.text(),
-                        a.kind(),
-                        b.text(),
-                        b.kind()
-                    ))),
-                }
-            });
+            methods.add_meta_function(meta, move |_, (a, b): (mlua::Value, mlua::Value)| ordered(a, b, holds));
         }
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.0.to_string()));
         methods.add_meta_function(MetaMethod::Concat, |_, (a, b): (mlua::Value, mlua::Value)| {
@@ -156,6 +144,73 @@ impl UserData for Typed {
                 _ => Err(Error::runtime("within: expected an ip and a network")),
             }
         });
+    }
+}
+
+/// The metatable of numbers, which in hawk's Lua only a decimal held as a number has;
+/// see `vendor/README.md`. Lua adds, subtracts, multiplies and orders such decimals
+/// itself, and calls these for what it leaves: a division, a float or another kind of
+/// value as the other operand, and a result that does not fit. They work as the
+/// operators of a `Typed` decimal do.
+fn numbers(lua: &Lua) -> mlua::Result<mlua::Table> {
+    let meta = lua.create_table()?;
+    for (name, op) in [
+        ("__add", Op::Add),
+        ("__sub", Op::Sub),
+        ("__mul", Op::Mul),
+        ("__div", Op::Div),
+    ] {
+        let function = lua.create_function(move |lua, (a, b): (mlua::Value, mlua::Value)| {
+            to_lua(lua, scalar::arithmetic(op, &operand(a)?, &operand(b)?).map_err(failed)?)
+        })?;
+        meta.raw_set(name, function)?;
+    }
+    for (name, op) in [
+        ("__idiv", Whole::Quotient),
+        ("__mod", Whole::Remainder),
+        ("__pow", Whole::Power),
+    ] {
+        let function = lua.create_function(move |lua, (a, b): (mlua::Value, mlua::Value)| {
+            to_lua(lua, scalar::whole(op, &operand(a)?, &operand(b)?).map_err(failed)?)
+        })?;
+        meta.raw_set(name, function)?;
+    }
+    let negated = lua.create_function(|lua, value: mlua::Value| {
+        to_lua(
+            lua,
+            scalar::arithmetic(Op::Mul, &operand(value)?, &Value::Int(-1)).map_err(failed)?,
+        )
+    })?;
+    meta.raw_set("__unm", negated)?;
+    for (name, holds) in [
+        ("__lt", std::cmp::Ordering::is_lt as fn(std::cmp::Ordering) -> bool),
+        ("__le", std::cmp::Ordering::is_le),
+    ] {
+        let function = lua.create_function(move |_, (a, b): (mlua::Value, mlua::Value)| ordered(a, b, holds))?;
+        meta.raw_set(name, function)?;
+    }
+    let field = lua.create_function(|_, (_, name): (mlua::Value, mlua::Value)| {
+        Ok(match name.as_string().map(|name| name.as_bytes() == b"kind".as_slice()) {
+            Some(true) => Some(Kind::Decimal.name()),
+            _ => None,
+        })
+    })?;
+    meta.raw_set("__index", field)?;
+    Ok(meta)
+}
+
+/// Whether `holds` is true of the order of two values of which one is a scalar.
+fn ordered(a: mlua::Value, b: mlua::Value, holds: fn(std::cmp::Ordering) -> bool) -> mlua::Result<bool> {
+    let (a, b) = (operand(a)?, operand(b)?);
+    match scalar::compare(&a, &b).map_err(failed)? {
+        Some(order) => Ok(holds(order)),
+        None => Err(Error::runtime(format!(
+            "cannot order \"{}\" ({}) and \"{}\" ({})",
+            a.text(),
+            a.kind(),
+            b.text(),
+            b.kind()
+        ))),
     }
 }
 
@@ -352,6 +407,7 @@ pub fn define(lua: &Lua, env: &mlua::Table) -> mlua::Result<()> {
         })?;
         env.set(name, unit)?;
     }
+    lua.set_type_metatable::<mlua::Number>(Some(numbers(lua)?));
     Kind::ALL
         .iter()
         .try_for_each(|kind| env.set(kind.name(), lua.create_userdata(Type(*kind))?))

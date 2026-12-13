@@ -32,6 +32,11 @@ static int math_abs (lua_State *L) {
     if (n < 0) n = (lua_Integer)(0u - (lua_Unsigned)n);
     lua_pushinteger(L, n);
   }
+  else if (lua_isdecimal(L, 1)) {  /* hawk */
+    int scale;
+    lua_settop(L, 1);
+    if (lua_todecimal(L, 1, &scale) < 0) lua_arith(L, LUA_OPUNM);
+  }
   else
     lua_pushnumber(L, l_mathop(fabs)(luaL_checknumber(L, 1)));
   return 1;
@@ -233,7 +238,8 @@ static int math_max (lua_State *L) {
 
 static int math_type (lua_State *L) {
   if (lua_type(L, 1) == LUA_TNUMBER)
-    lua_pushstring(L, (lua_isinteger(L, 1)) ? "integer" : "float");
+    lua_pushstring(L, lua_isdecimal(L, 1) ? "decimal" :
+                      (lua_isinteger(L, 1)) ? "integer" : "float");
   else {
     luaL_checkany(L, 1);
     luaL_pushfail(L);

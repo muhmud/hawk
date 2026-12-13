@@ -80,6 +80,13 @@ static const char *b_str2int (const char *s, int base, lua_Integer *pn) {
 
 static int luaB_tonumber (lua_State *L) {
   if (lua_isnoneornil(L, 2)) {  /* standard conversion? */
+    if (lua_isdecimal(L, 1)) {  /* hawk: an integer if whole, or a float */
+      int isnum;
+      lua_Integer i = lua_tointegerx(L, 1, &isnum);
+      if (isnum) lua_pushinteger(L, i);
+      else lua_pushnumber(L, lua_tonumber(L, 1));
+      return 1;
+    }
     if (lua_type(L, 1) == LUA_TNUMBER) {  /* already a number? */
       lua_settop(L, 1);  /* yes; return it */
       return 1;

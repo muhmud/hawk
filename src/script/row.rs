@@ -1,13 +1,17 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::os::raw::c_int;
 use std::rc::Rc;
+use std::str::FromStr;
 
 use anyhow::{bail, Result};
+use bigdecimal::{BigDecimal, ToPrimitive};
 use mlua::{AnyUserData, Function, Lua, MetaMethod, Table, UserData, UserDataMethods};
 
 use super::typed::Typed;
 use crate::record::Row;
 use crate::stage::Acted;
+use crate::scalar::Scalar;
 use crate::value::Value;
 
 /// A Lua function that is called once per row, with the row it reads from.
@@ -519,8 +523,33 @@ fn convert(
             }
             mlua::Value::Table(table)
         }
+        Value::Scalar(Scalar::Decimal(decimal)) => match compact(&decimal) {
+            Some((mantissa, scale)) => unsafe {
+                lua.exec_raw((), |state| lua_pushdecimal(state, mantissa, c_int::from(scale)))?
+            },
+            None => mlua::Value::UserData(lua.create_userdata(Typed(Scalar::Decimal(decimal)))?),
+        },
         Value::Scalar(scalar) => mlua::Value::UserData(lua.create_userdata(Typed(scalar))?),
     })
+}
+
+extern "C-unwind" {
+    /// Pushes a decimal of hawk's Lua; see `vendor/README.md`.
+    fn lua_pushdecimal(state: *mut mlua::ffi::lua_State, mantissa: i64, scale: c_int);
+}
+
+/// The most digits after the point, and the largest mantissa, of a decimal that Lua
+/// holds as a number. They are `LUA_DECSCALE` and `DECMAX` of hawk's Lua.
+const NATIVE_SCALE: i64 = 18;
+const NATIVE_MANTISSA: i64 = (1 << 55) - 1;
+
+/// `decimal` as the mantissa and scale of a decimal that Lua holds as a number, e.g.
+/// `12.50` as `(1250, 2)`, if it fits in one. A decimal that does not is a `Typed`.
+fn compact(decimal: &BigDecimal) -> Option<(i64, u8)> {
+    let (mantissa, scale) = decimal.as_bigint_and_exponent();
+    let mantissa = mantissa.to_i64()?;
+    let fits = (0..=NATIVE_SCALE).contains(&scale) && (-NATIVE_MANTISSA..=NATIVE_MANTISSA).contains(&mantissa);
+    fits.then_some((mantissa, scale as u8))
 }
 
 /// Puts the fields of every object in `updated` in the order they have in `original`,
@@ -612,6 +641,8 @@ pub(super) fn from_lua(value: mlua::Value, depth: usize) -> Result<Value<'static
             Ok(typed) => Value::Scalar(typed.0.clone()),
             Err(_) => bail!("a column cannot hold a value of type userdata"),
         },
+        // A decimal that Lua holds as a number, which mlua gives as `Other`.
+        mlua::Value::Other(_) => Value::Scalar(Scalar::Decimal(BigDecimal::from_str(&value.to_string()?)?)),
         other => bail!("a column cannot hold a value of type {}", other.type_name()),
     })
 }

@@ -77,6 +77,9 @@ const TValue *luaT_gettmbyobj (lua_State *L, const TValue *o, TMS event) {
     case LUA_TUSERDATA:
       mt = uvalue(o)->metatable;
       break;
+    case LUA_TNUMBER:  /* hawk: only a decimal has the metatable of numbers */
+      mt = ttisdecimal(o) ? G(L)->mt[LUA_TNUMBER] : NULL;
+      break;
     default:
       mt = G(L)->mt[ttype(o)];
   }
@@ -147,6 +150,10 @@ static int callbinTM (lua_State *L, const TValue *p1, const TValue *p2,
 
 void luaT_trybinTM (lua_State *L, const TValue *p1, const TValue *p2,
                     StkId res, TMS event) {
+  /* hawk: arithmetic of a decimal; what it leaves goes to a metamethod */
+  if ((ttisdecimal(p1) || ttisdecimal(p2)) && event >= TM_ADD &&
+      luaO_decarith(cast_int(event - TM_ADD) + LUA_OPADD, p1, p2, s2v(res)))
+    return;
   if (l_unlikely(!callbinTM(L, p1, p2, res, event))) {
     switch (event) {
       case TM_BAND: case TM_BOR: case TM_BXOR:
@@ -200,6 +207,11 @@ void luaT_trybiniTM (lua_State *L, const TValue *p1, lua_Integer i2,
 */
 int luaT_callorderTM (lua_State *L, const TValue *p1, const TValue *p2,
                       TMS event) {
+  if (ttisnumber(p1) && ttisnumber(p2) &&
+      (ttisdecimal(p1) || ttisdecimal(p2))) {  /* hawk */
+    int c = luaO_deccmp(p1, p2);
+    return (event == TM_LT) ? c < 0 : c <= 0;
+  }
   if (callbinTM(L, p1, p2, L->top.p, event))  /* try original event */
     return !l_isfalse(s2v(L->top.p));
 #if defined(LUA_COMPAT_LT_LE)

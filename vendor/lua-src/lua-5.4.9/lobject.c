@@ -352,9 +352,94 @@ int luaO_utf8esc (char *buff, unsigned long x) {
 /*
 ** Convert a number object to a string, adding it to a buffer
 */
+static const __int128 dectens[] = {
+  1LL, 10LL, 100LL, 1000LL, 10000LL, 100000LL, 1000000LL, 10000000LL,
+  100000000LL, 1000000000LL, 10000000000LL, 100000000000LL,
+  1000000000000LL, 10000000000000LL, 100000000000000LL,
+  1000000000000000LL, 10000000000000000LL, 100000000000000000LL,
+  1000000000000000000LL };
+
+#define DECMAX	(((lua_Integer)1 << 55) - 1)
+
+/* the mantissa and scale of an integer or a decimal; 0 for anything else */
+static int decparts (const TValue *o, lua_Integer *m, int *s) {
+  if (ttisdecimal(o)) { *m = decmant(o); *s = decscale(o); return 1; }
+  if (ttisinteger(o)) { *m = ivalue(o); *s = 0; return 1; }
+  return 0;
+}
+
+lua_Number luaO_dectonum (const TValue *o) {
+  return cast_num(decmant(o)) / cast_num(dectens[decscale(o)]);
+}
+
+/* orders two numbers of which one is a decimal: -1, 0 or 1 */
+int luaO_deccmp (const TValue *a, const TValue *b) {
+  lua_Integer ma, mb; int sa, sb;
+  if (decparts(a, &ma, &sa) && decparts(b, &mb, &sb)) {
+    __int128 x = ma, y = mb;
+    if (sa < sb) x *= dectens[sb - sa]; else y *= dectens[sa - sb];
+    return (x > y) - (x < y);
+  }
+  else {
+    lua_Number x = nvalue(a), y = nvalue(b);
+    return (x > y) - (x < y);
+  }
+}
+
+/* a decimal as the key of a table: without the zeros that end its fraction,
+   and as an integer when it has no fraction left, so that 12.5 and 12.50 are
+   one key, and 3.00 is the key 3. Gives 'o', or 'aux' filled in. */
+const TValue *luaO_deckey (const TValue *o, TValue *aux) {
+  lua_Integer m = decmant(o); int s = decscale(o);
+  while (s > 0 && m % 10 == 0) { m /= 10; s--; }
+  if (s == 0) { setivalue(aux, m); return aux; }
+  if (s == decscale(o)) return o;
+  setdecvalue(aux, m, s);
+  return aux;
+}
+
+/* arithmetic of two numbers of which one is a decimal. Gives 0, leaving the
+   operation to a metamethod, when the other is a float, the result does not
+   fit, or the operation is not one of these. */
+int luaO_decarith (int op, const TValue *a, const TValue *b, TValue *res) {
+  lua_Integer ma, mb; int sa, sb, s; __int128 r;
+  if (!decparts(a, &ma, &sa) || !decparts(b, &mb, &sb)) return 0;
+  switch (op) {
+    case LUA_OPADD: case LUA_OPSUB: {
+      __int128 x = ma, y = mb;
+      s = (sa > sb) ? sa : sb;
+      x *= dectens[s - sa]; y *= dectens[s - sb];
+      r = (op == LUA_OPADD) ? x + y : x - y;
+      break;
+    }
+    case LUA_OPMUL:
+      s = sa + sb;
+      if (s > LUA_DECSCALE) return 0;
+      r = (__int128)ma * mb;
+      break;
+    case LUA_OPUNM: s = sa; r = -(__int128)ma; break;
+    default: return 0;
+  }
+  if (r > DECMAX || r < -DECMAX) return 0;
+  setdecvalue(res, (lua_Integer)r, s);
+  return 1;
+}
+
+
 static int tostringbuff (TValue *obj, char *buff) {
   int len;
   lua_assert(ttisnumber(obj));
+  if (ttisdecimal(obj)) {
+    lua_Integer m = decmant(obj); int s = decscale(obj);
+    lua_Unsigned u = (m < 0) ? 0u - l_castS2U(m) : l_castS2U(m);
+    lua_Unsigned ten = (lua_Unsigned)dectens[s];
+    len = snprintf(buff, MAXNUMBER2STR, "%s%llu", (m < 0) ? "-" : "",
+                   (unsigned long long)(u / ten));
+    if (s > 0)
+      len += snprintf(buff + len, MAXNUMBER2STR - len, ".%0*llu", s,
+                      (unsigned long long)(u % ten));
+    return len;
+  }
   if (ttisinteger(obj))
     len = lua_integer2str(buff, MAXNUMBER2STR, ivalue(obj));
   else {

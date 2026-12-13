@@ -154,6 +154,8 @@ static Node *mainpositionTV (const Table *t, const TValue *key) {
       lua_Integer i = ivalue(key);
       return hashint(t, i);
     }
+    case LUA_VNUMDEC:  /* hawk */
+      return hashint(t, val_(key).i);
     case LUA_VNUMFLT: {
       lua_Number n = fltvalue(key);
       return hashmod(t, l_hashfloat(n));
@@ -222,6 +224,8 @@ static int equalkey (const TValue *k1, const Node *n2, int deadok) {
       return 1;
     case LUA_VNUMINT:
       return (ivalue(k1) == keyival(n2));
+    case LUA_VNUMDEC:  /* hawk */
+      return (val_(k1).i == keyival(n2));
     case LUA_VNUMFLT:
       return luai_numeq(fltvalue(k1), fltvalueraw(keyval(n2)));
     case LUA_VLIGHTUSERDATA:
@@ -726,6 +730,8 @@ static void luaH_newkey (lua_State *L, Table *t, const TValue *key,
     else if (l_unlikely(luai_numisnan(f)))
       luaG_runerror(L, "table index is NaN");
   }
+  else if (ttisdecimal(key))  /* hawk */
+    key = luaO_deckey(key, &aux);
   if (ttisnil(value))
     return;  /* do not insert nil values */
   mp = mainpositionTV(t, key);
@@ -863,8 +869,14 @@ const TValue *luaH_get (Table *t, const TValue *key) {
       lua_Integer k;
       if (luaV_flttointeger(fltvalue(key), &k, F2Ieq)) /* integral index? */
         return luaH_getint(t, k);  /* use specialized version */
-      /* else... */
-    }  /* FALLTHROUGH */
+      return getgeneric(t, key, 0);
+    }
+    case LUA_VNUMDEC: {  /* hawk */
+      TValue aux;
+      key = luaO_deckey(key, &aux);
+      if (ttisinteger(key)) return luaH_getint(t, ivalue(key));
+      return getgeneric(t, key, 0);
+    }
     default:
       return getgeneric(t, key, 0);
   }

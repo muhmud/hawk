@@ -327,8 +327,25 @@ typedef struct GCObject {
 #define ttisfloat(o)		checktag((o), LUA_VNUMFLT)
 #define ttisinteger(o)		checktag((o), LUA_VNUMINT)
 
+/* hawk: a decimal is a number held in the integer field as a mantissa of 56
+   bits above a scale of 8, e.g. 12.50 is the mantissa 1250 and the scale 2 */
+#define LUA_VNUMDEC	makevariant(LUA_TNUMBER, 2)
+#define LUA_DECSCALE	18
+#define ttisdecimal(o)		checktag((o), LUA_VNUMDEC)
+#define decmant(o)	check_exp(ttisdecimal(o), val_(o).i >> 8)
+#define decscale(o)	check_exp(ttisdecimal(o), cast_int(val_(o).i & 0xff))
+#define setdecvalue(obj,m,s) \
+  { TValue *io=(obj); val_(io).i=l_castU2S((l_castS2U(m) << 8) | cast(lua_Unsigned, s)); \
+    settt_(io, LUA_VNUMDEC); }
+LUAI_FUNC lua_Number luaO_dectonum (const TValue *o);
+LUAI_FUNC int luaO_deccmp (const TValue *a, const TValue *b);
+LUAI_FUNC const TValue *luaO_deckey (const TValue *o, TValue *aux);
+LUAI_FUNC int luaO_decarith (int op, const TValue *a, const TValue *b,
+                             TValue *res);
+
 #define nvalue(o)	check_exp(ttisnumber(o), \
-	(ttisinteger(o) ? cast_num(ivalue(o)) : fltvalue(o)))
+	(ttisinteger(o) ? cast_num(ivalue(o)) : \
+	 ttisdecimal(o) ? luaO_dectonum(o) : fltvalue(o)))
 #define fltvalue(o)	check_exp(ttisfloat(o), val_(o).n)
 #define ivalue(o)	check_exp(ttisinteger(o), val_(o).i)
 

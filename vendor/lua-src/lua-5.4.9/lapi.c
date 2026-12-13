@@ -300,6 +300,29 @@ LUA_API int lua_iscfunction (lua_State *L, int idx) {
 }
 
 
+/* hawk: decimals; see LUA_VNUMDEC */
+LUA_API int lua_isdecimal (lua_State *L, int idx) {
+  const TValue *o = index2value(L, idx);
+  return ttisdecimal(o);
+}
+
+
+LUA_API lua_Integer lua_todecimal (lua_State *L, int idx, int *scale) {
+  const TValue *o = index2value(L, idx);
+  if (!ttisdecimal(o)) { *scale = -1; return 0; }
+  *scale = decscale(o);
+  return decmant(o);
+}
+
+
+LUA_API void lua_pushdecimal (lua_State *L, lua_Integer mantissa, int scale) {
+  lua_lock(L);
+  setdecvalue(s2v(L->top.p), mantissa, scale);
+  api_incr_top(L);
+  lua_unlock(L);
+}
+
+
 LUA_API int lua_isinteger (lua_State *L, int idx) {
   const TValue *o = index2value(L, idx);
   return ttisinteger(o);

@@ -108,6 +108,10 @@ int luaV_tonumber_ (const TValue *obj, lua_Number *n) {
     *n = cast_num(ivalue(obj));
     return 1;
   }
+  else if (ttisdecimal(obj)) {  /* hawk */
+    *n = luaO_dectonum(obj);
+    return 1;
+  }
   else if (l_strton(obj, &v)) {  /* string coercible to number? */
     *n = nvalue(&v);  /* convert result of 'luaO_str2num' to a float */
     return 1;
@@ -141,6 +145,13 @@ int luaV_tointegerns (const TValue *obj, lua_Integer *p, F2Imod mode) {
     return luaV_flttointeger(fltvalue(obj), p, mode);
   else if (ttisinteger(obj)) {
     *p = ivalue(obj);
+    return 1;
+  }
+  else if (ttisdecimal(obj)) {  /* hawk: a decimal with no fraction */
+    TValue aux;
+    const TValue *whole = luaO_deckey(obj, &aux);
+    if (!ttisinteger(whole)) return 0;
+    *p = ivalue(whole);
     return 1;
   }
   else
@@ -487,6 +498,8 @@ l_sinline int LEfloatint (lua_Number f, lua_Integer i) {
 */
 l_sinline int LTnum (const TValue *l, const TValue *r) {
   lua_assert(ttisnumber(l) && ttisnumber(r));
+  if (ttisdecimal(l) || ttisdecimal(r))  /* hawk */
+    return luaO_deccmp(l, r) < 0;
   if (ttisinteger(l)) {
     lua_Integer li = ivalue(l);
     if (ttisinteger(r))
@@ -509,6 +522,8 @@ l_sinline int LTnum (const TValue *l, const TValue *r) {
 */
 l_sinline int LEnum (const TValue *l, const TValue *r) {
   lua_assert(ttisnumber(l) && ttisnumber(r));
+  if (ttisdecimal(l) || ttisdecimal(r))  /* hawk */
+    return luaO_deccmp(l, r) <= 0;
   if (ttisinteger(l)) {
     lua_Integer li = ivalue(l);
     if (ttisinteger(r))
@@ -591,6 +606,8 @@ int luaV_equalobj (lua_State *L, const TValue *t1, const TValue *t2) {
     }
     if (ttype(t1) != ttype(t2) || ttype(t1) != LUA_TNUMBER)
       return 0;  /* only numbers can be equal with different variants */
+    else if (ttisdecimal(t1) || ttisdecimal(t2))  /* hawk */
+      return luaO_deccmp(t1, t2) == 0;
     else {  /* two numbers with different variants */
       /* One of them is an integer. If the other does not have an
          integer value, they cannot be equal; otherwise, compare their
@@ -605,6 +622,7 @@ int luaV_equalobj (lua_State *L, const TValue *t1, const TValue *t2) {
   switch (ttypetag(t1)) {
     case LUA_VNIL: case LUA_VFALSE: case LUA_VTRUE: return 1;
     case LUA_VNUMINT: return (ivalue(t1) == ivalue(t2));
+    case LUA_VNUMDEC: return luaO_deccmp(t1, t2) == 0;  /* hawk */
     case LUA_VNUMFLT: return luai_numeq(fltvalue(t1), fltvalue(t2));
     case LUA_VLIGHTUSERDATA: return pvalue(t1) == pvalue(t2);
     case LUA_VLCF: return fvalue(t1) == fvalue(t2);
@@ -1660,6 +1678,11 @@ void luaV_execute (lua_State *L, CallInfo *ci) {
           TValue n;
           setivalue(&n, im);
           Protect(cond = luaV_equalobj(L, s2v(ra), &n));
+        }
+        else if (ttisdecimal(s2v(ra))) {  /* hawk */
+          TValue n;
+          setivalue(&n, im);
+          cond = luaO_deccmp(s2v(ra), &n) == 0;
         }
         else
           cond = 0;  /* other types cannot be equal to a number */

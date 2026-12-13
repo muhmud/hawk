@@ -38,6 +38,30 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
+
+/// Makes glibc's allocator keep freed memory for reuse. A row group's columns are
+/// buffers of hundreds of kilobytes, and each is then memory the process already has,
+/// which the system need not zero again.
+///
+/// NOTE: a buffer larger than 32 MB is still mapped, and freed memory stays with the
+/// process until an arena has 1 GB free at its top.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn keep_freed_memory() {
+    const M_TRIM_THRESHOLD: i32 = -1;
+    const M_MMAP_THRESHOLD: i32 = -3;
+    extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+    // SAFETY: `mallopt()` only sets the allocator's parameters, and is called before
+    // any other thread starts.
+    unsafe {
+        mallopt(M_MMAP_THRESHOLD, 32 << 20);
+        mallopt(M_TRIM_THRESHOLD, 1 << 30);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn keep_freed_memory() {}
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::Parser;
 
@@ -186,6 +210,7 @@ fn variable(text: &str) -> Result<(String, String), String> {
 }
 
 fn main() -> ExitCode {
+    keep_freed_memory();
     let args = Args::parse();
     let exit_status = args.exit_status;
     let result = run(args);

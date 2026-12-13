@@ -44,7 +44,7 @@ use crate::json::{self, Line};
 use crate::partial::{tally, Partial, Tally};
 use crate::record::{Layout, Record};
 use crate::scalar::Scalar;
-use crate::stage::{Batch, Bounds, Slice, Stage, Summary};
+use crate::stage::{Batch, Bounds, Known, Slice, Stage, Summary};
 use crate::value::Value;
 
 fn epoch() -> jiff::civil::Date {
@@ -529,46 +529,61 @@ struct Statistics<'a> {
 }
 
 impl Summary for Statistics<'_> {
-    fn bounds(&self, position: usize) -> Option<Bounds> {
+    fn column(&self, position: usize) -> Option<Known> {
         let column = self.group.column((*self.leaves.get(position)?)?);
         let statistics = column.statistics()?;
-        // Statistics from before the order of each type was set may be in another
-        // order.
-        if statistics.null_count_opt() != Some(0) || statistics.is_min_max_deprecated() {
-            return None;
+        let nulls = statistics.null_count_opt()?;
+        if nulls >= self.group.num_rows() as u64 {
+            return Some(Known {
+                bounds: None,
+                nulls: true,
+            });
         }
-        let described = column.column_descr();
-        let signed = !matches!(
-            described.converted_type(),
-            ConvertedType::UINT_8 | ConvertedType::UINT_16 | ConvertedType::UINT_32 | ConvertedType::UINT_64
-        );
-        match (statistics, Held::of(described)) {
-            (Stats::Int64(values), Held::Plain) if signed => Some(Bounds::Int(*values.min_opt()?, *values.max_opt()?)),
-            (Stats::Int32(values), Held::Plain) if signed => Some(Bounds::Int(
-                i64::from(*values.min_opt()?),
-                i64::from(*values.max_opt()?),
-            )),
-            (Stats::Int64(values), Held::Decimal(scale)) => Some(Bounds::Decimal(
-                i128::from(*values.min_opt()?),
-                i128::from(*values.max_opt()?),
-                scale,
-            )),
-            (Stats::Int32(values), Held::Decimal(scale)) => Some(Bounds::Decimal(
-                i128::from(*values.min_opt()?),
-                i128::from(*values.max_opt()?),
-                scale,
-            )),
-            (Stats::FixedLenByteArray(values), Held::Decimal(scale)) => {
-                let (low, high) = (values.min_opt()?.data(), values.max_opt()?.data());
-                (low.len() <= 16 && high.len() <= 16).then(|| Bounds::Decimal(mantissa(low), mantissa(high), scale))
-            }
-            (Stats::Double(values), Held::Plain) => Some(Bounds::Float(*values.min_opt()?, *values.max_opt()?)),
-            (Stats::ByteArray(values), Held::Text) => Some(Bounds::Text(
-                values.min_opt()?.data().to_vec(),
-                values.max_opt()?.data().to_vec(),
-            )),
-            _ => None,
+        Some(Known {
+            bounds: Some(bounds(column, statistics)?),
+            nulls: nulls > 0,
+        })
+    }
+}
+
+/// The bounds of the values of a column chunk that are not null.
+fn bounds(column: &parquet::file::metadata::ColumnChunkMetaData, statistics: &Stats) -> Option<Bounds> {
+    // Statistics from before the order of each type was set may be in another
+    // order.
+    if statistics.is_min_max_deprecated() {
+        return None;
+    }
+    let described = column.column_descr();
+    let signed = !matches!(
+        described.converted_type(),
+        ConvertedType::UINT_8 | ConvertedType::UINT_16 | ConvertedType::UINT_32 | ConvertedType::UINT_64
+    );
+    match (statistics, Held::of(described)) {
+        (Stats::Int64(values), Held::Plain) if signed => Some(Bounds::Int(*values.min_opt()?, *values.max_opt()?)),
+        (Stats::Int32(values), Held::Plain) if signed => Some(Bounds::Int(
+            i64::from(*values.min_opt()?),
+            i64::from(*values.max_opt()?),
+        )),
+        (Stats::Int64(values), Held::Decimal(scale)) => Some(Bounds::Decimal(
+            i128::from(*values.min_opt()?),
+            i128::from(*values.max_opt()?),
+            scale,
+        )),
+        (Stats::Int32(values), Held::Decimal(scale)) => Some(Bounds::Decimal(
+            i128::from(*values.min_opt()?),
+            i128::from(*values.max_opt()?),
+            scale,
+        )),
+        (Stats::FixedLenByteArray(values), Held::Decimal(scale)) => {
+            let (low, high) = (values.min_opt()?.data(), values.max_opt()?.data());
+            (low.len() <= 16 && high.len() <= 16).then(|| Bounds::Decimal(mantissa(low), mantissa(high), scale))
         }
+        (Stats::Double(values), Held::Plain) => Some(Bounds::Float(*values.min_opt()?, *values.max_opt()?)),
+        (Stats::ByteArray(values), Held::Text) => Some(Bounds::Text(
+            values.min_opt()?.data().to_vec(),
+            values.max_opt()?.data().to_vec(),
+        )),
+        _ => None,
     }
 }
 

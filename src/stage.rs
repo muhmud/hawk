@@ -77,9 +77,17 @@ pub trait Stage {
 /// What a source knows of the values of a run of rows before reading them, such as
 /// the statistics of a row group of a Parquet file.
 pub trait Summary {
-    /// The least and greatest value of the column at `position`, if every row of
-    /// the run has a value there and the source knows them.
-    fn bounds(&self, position: usize) -> Option<Bounds>;
+    /// What is known of the column at `position`, if anything.
+    fn column(&self, position: usize) -> Option<Known>;
+}
+
+/// What a `Summary` knows of a column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Known {
+    /// The bounds of the values that are not null, or `None` if every one is null.
+    pub bounds: Option<Bounds>,
+    /// Whether any row is null.
+    pub nulls: bool,
 }
 
 /// The least and greatest values of a column. They need not be values of it, only

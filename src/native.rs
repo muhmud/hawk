@@ -1089,10 +1089,131 @@ fn widened(low: f64, high: f64, size: f64, whole: bool) -> (f64, f64) {
     (low - slack, high + slack)
 }
 
-/// What `expr` can be for any row that `summary` describes. `None` if that is not
-/// known, or if the row path could fail on such a row, as Lua does on ordering a
-/// number and text.
+/// What `expr` can be for any row that `summary` describes, and whether it can be nil.
+/// `values` is `None` when it is only ever nil.
+struct Ranged {
+    values: Option<Range>,
+    nil: bool,
+}
+
+/// Whether a value in `ranged` may be true, and whether it may be false, where a nil
+/// is neither. `None` if it may be another kind of value.
+fn truth(ranged: &Ranged) -> Option<(bool, bool)> {
+    match &ranged.values {
+        None => Some((false, false)),
+        Some(Range::Truth(can, cannot)) => Some((*can, *cannot)),
+        Some(_) => None,
+    }
+}
+
+/// `Ranged` for `expr`. `None` if that is not known, or if the row path could fail on
+/// such a row, as Lua does on ordering a number and text, or on arithmetic with nil.
+///
+/// A nil is worked out as in `chunk()`.
+fn ranged(expr: &Expr, summary: &dyn Summary, layout: &Layout) -> Option<Ranged> {
+    let truths = |can: bool, cannot: bool, nil: bool| Ranged {
+        values: Some(Range::Truth(can, cannot)),
+        nil,
+    };
+    match expr {
+        Expr::Column(name) => {
+            let known = summary.column(layout.position(name)?)?;
+            let values = match known.bounds {
+                None => None,
+                Some(bounds) => Some(bounded(bounds)?),
+            };
+            Some(Ranged {
+                values,
+                nil: known.nulls,
+            })
+        }
+        Expr::Not(inner) => {
+            let inner = ranged(inner, summary, layout)?;
+            let (can, cannot) = truth(&inner)?;
+            Some(truths(cannot || inner.nil, can, false))
+        }
+        Expr::Binary(op @ (Op::And | Op::Or), left, right) => {
+            let (a, b) = (ranged(left, summary, layout)?, ranged(right, summary, layout)?);
+            let ((a_can, a_cannot), (b_can, b_cannot)) = (truth(&a)?, truth(&b)?);
+            Some(match op {
+                // `a and b` is `a` if it is false or nil, and else `b`.
+                Op::And => truths(
+                    a_can && b_can,
+                    a_cannot || (a_can && b_cannot),
+                    a.nil || (a_can && b.nil),
+                ),
+                // `a or b` is `a` if it is true, and else `b`.
+                _ => {
+                    let passes = a_cannot || a.nil;
+                    truths(a_can || (passes && b_can), passes && b_cannot, passes && b.nil)
+                }
+            })
+        }
+        Expr::Binary(op @ (Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge), left, right) => {
+            let (a, b) = (ranged(left, summary, layout)?, ranged(right, summary, layout)?);
+            let (mut can, mut cannot) = match (a.values, b.values) {
+                (Some(a), Some(b)) => truth(&Ranged {
+                    values: Some(compared(*op, a, b)?),
+                    nil: false,
+                })?,
+                _ => (false, false),
+            };
+            if a.nil || b.nil {
+                let both = a.nil && b.nil;
+                match op {
+                    Op::Eq => (can, cannot) = (can || both, true),
+                    Op::Ne => (can, cannot) = (true, cannot || both),
+                    _ => cannot = true,
+                }
+            }
+            Some(truths(can, cannot, false))
+        }
+        _ => Some(Ranged {
+            values: Some(range(expr, summary, layout)?),
+            nil: false,
+        }),
+    }
+}
+
+/// The range of a column with these bounds.
+fn bounded(bounds: Bounds) -> Option<Range> {
+    let number = |low: f64, high: f64, whole: bool, decimal: bool, nan: bool| {
+        (!low.is_nan() && !high.is_nan()).then_some(Range::Number {
+            low,
+            high,
+            whole,
+            decimal,
+            nan,
+        })
+    };
+    match bounds {
+        Bounds::Int(low, high) => {
+            let size = low.unsigned_abs().max(high.unsigned_abs()) as f64;
+            let (low, high) = widened(low as f64, high as f64, size, true);
+            number(low, high, true, false, false)
+        }
+        Bounds::Float(low, high) => number(low, high, false, false, true),
+        Bounds::Decimal(low, high, scale) => {
+            let power = 10f64.powi(i32::try_from(scale).ok()?);
+            let (low, high) = (low as f64 / power, high as f64 / power);
+            let (low, high) = widened(low, high, low.abs().max(high.abs()), false);
+            number(low, high, false, true, false)
+        }
+        Bounds::Text(low, high) => Some(Range::Text(low, high)),
+    }
+}
+
+/// What `expr` can be for any row that `summary` describes, where no part of it may be
+/// nil. `None` as for `ranged()`.
 fn range(expr: &Expr, summary: &dyn Summary, layout: &Layout) -> Option<Range> {
+    // A part that may be nil fails arithmetic, and is only worked out by `ranged()`.
+    let range = |expr: &Expr, summary: &dyn Summary, layout: &Layout| match ranged(expr, summary, layout)? {
+        Ranged {
+            values: Some(values),
+            nil: false,
+        } => Some(values),
+        _ => None,
+    };
     let number = |low: f64, high: f64, whole: bool, decimal: bool, nan: bool| {
         (!low.is_nan() && !high.is_nan()).then_some(Range::Number {
             low,
@@ -1103,29 +1224,11 @@ fn range(expr: &Expr, summary: &dyn Summary, layout: &Layout) -> Option<Range> {
         })
     };
     match expr {
-        Expr::Column(name) => match summary.bounds(layout.position(name)?)? {
-            Bounds::Int(low, high) => {
-                let size = low.unsigned_abs().max(high.unsigned_abs()) as f64;
-                let (low, high) = widened(low as f64, high as f64, size, true);
-                number(low, high, true, false, false)
-            }
-            Bounds::Float(low, high) => number(low, high, false, false, true),
-            Bounds::Decimal(low, high, scale) => {
-                let power = 10f64.powi(i32::try_from(scale).ok()?);
-                let (low, high) = (low as f64 / power, high as f64 / power);
-                let (low, high) = widened(low, high, low.abs().max(high.abs()), false);
-                number(low, high, false, true, false)
-            }
-            Bounds::Text(low, high) => Some(Range::Text(low, high)),
-        },
+        Expr::Column(_) | Expr::Not(_) => range(expr, summary, layout),
         Expr::Int(value) => number(*value as f64, *value as f64, true, false, false)
             .map(|range| widen(range, value.unsigned_abs() as f64)),
         Expr::Float(value) => number(*value, *value, false, false, false),
         Expr::Text(text) => Some(Range::Text(text.as_bytes().to_vec(), text.as_bytes().to_vec())),
-        Expr::Not(inner) => match range(inner, summary, layout)? {
-            Range::Truth(can, cannot) => Some(Range::Truth(cannot, can)),
-            _ => None,
-        },
         Expr::Negate(inner) => match range(inner, summary, layout)? {
             Range::Number {
                 low,
@@ -1139,13 +1242,6 @@ fn range(expr: &Expr, summary: &dyn Summary, layout: &Layout) -> Option<Range> {
         Expr::Binary(op, left, right) => {
             let (a, b) = (range(left, summary, layout)?, range(right, summary, layout)?);
             match op {
-                Op::And | Op::Or => match (a, b) {
-                    (Range::Truth(a, not_a), Range::Truth(b, not_b)) => Some(match op {
-                        Op::And => Range::Truth(a && b, not_a || not_b),
-                        _ => Range::Truth(a || b, not_a && not_b),
-                    }),
-                    _ => None,
-                },
                 Op::Add | Op::Sub | Op::Mul | Op::Div => {
                     let (
                         Range::Number {
@@ -1193,7 +1289,7 @@ fn range(expr: &Expr, summary: &dyn Summary, layout: &Layout) -> Option<Range> {
                     let decimal = (a_decimal || b_decimal) && *op != Op::Div;
                     number(low, high, whole, decimal, a_nan || b_nan)
                 }
-                _ => compared(*op, a, b),
+                _ => range(expr, summary, layout),
             }
         }
     }
@@ -1283,12 +1379,19 @@ fn compared(op: Op, a: Range, b: Range) -> Option<Range> {
 /// describes. Each column is held to its bounds and each operation widens them, as
 /// rounding may, so that a run is never passed over when a row might pass.
 pub fn excludes(expr: &Expr, summary: &dyn Summary, layout: &Layout) -> bool {
-    matches!(range(expr, summary, layout), Some(Range::Truth(false, _)))
+    matches!(
+        ranged(expr, summary, layout),
+        Some(Ranged {
+            values: None | Some(Range::Truth(false, _)),
+            ..
+        })
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stage::Known;
 
     #[test]
     fn reads_what_it_can_work_out_and_nothing_else() {
@@ -1376,10 +1479,10 @@ mod tests {
         assert_eq!(int_float(-5, f64::NEG_INFINITY), Some(Ordering::Greater));
     }
 
-    struct Known(Vec<Option<Bounds>>);
+    struct Columns(Vec<Option<Known>>);
 
-    impl Summary for Known {
-        fn bounds(&self, position: usize) -> Option<Bounds> {
+    impl Summary for Columns {
+        fn column(&self, position: usize) -> Option<Known> {
             self.0.get(position).cloned().flatten()
         }
     }
@@ -1387,13 +1490,27 @@ mod tests {
     /// Bounds keep a row group whenever a row in them might pass, or might fail.
     #[test]
     fn excludes_only_what_no_row_can_pass() {
-        let layout = Layout::named(["i", "d", "f", "s", "u"].map(String::from));
-        let known = Known(vec![
-            Some(Bounds::Int(10, 20)),
-            Some(Bounds::Decimal(-525, 350, 2)),
-            Some(Bounds::Float(1.0, 2.0)),
-            Some(Bounds::Text(b"b".to_vec(), b"d".to_vec())),
+        let layout = Layout::named(["i", "d", "f", "s", "u", "m", "z"].map(String::from));
+        let known = |bounds: Bounds| {
+            Some(Known {
+                bounds: Some(bounds),
+                nulls: false,
+            })
+        };
+        let known = Columns(vec![
+            known(Bounds::Int(10, 20)),
+            known(Bounds::Decimal(-525, 350, 2)),
+            known(Bounds::Float(1.0, 2.0)),
+            known(Bounds::Text(b"b".to_vec(), b"d".to_vec())),
             None,
+            Some(Known {
+                bounds: Some(Bounds::Int(1, 5)),
+                nulls: true,
+            }),
+            Some(Known {
+                bounds: None,
+                nulls: true,
+            }),
         ]);
         let excludes = |body: &str| excludes(&parse(body, None, &[]).unwrap(), &known, &layout);
         for body in [
@@ -1413,6 +1530,12 @@ mod tests {
             "i / 2 > 10.01",
             "f > 2",
             "i > 20 or s > 'd'",
+            "m > 5",
+            "m == 9",
+            "z > 1",
+            "z == 1",
+            "z",
+            "m > 5 or z == 1",
         ] {
             assert!(excludes(body), "{body}");
         }
@@ -1436,6 +1559,14 @@ mod tests {
             "i * 9223372036854775807 > 0",
             "i",
             "i == i",
+            "m ~= 3",
+            "not (m > 5)",
+            "m + 1 > 100",
+            "z == z",
+            "not z",
+            "m == z",
+            "z ~= 1",
+            "not (m <= 5 or m > 0)",
         ] {
             assert!(!excludes(body), "{body}");
         }

@@ -15,6 +15,7 @@ mod path;
 mod record;
 mod scalar;
 mod script;
+mod simd;
 mod sort;
 mod sqlite;
 mod stage;

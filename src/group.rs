@@ -16,6 +16,7 @@ use crate::decimal::Decimal;
 use crate::native;
 use crate::record::{Layout, Record, Row};
 use crate::scalar::{self, Op, Scalar};
+use crate::simd;
 use crate::stage::{Batch, Expr, Reader, Slice, Stage};
 use crate::value::Value;
 
@@ -362,6 +363,12 @@ impl Stage for Group {
                 self.groups[places[0]].accumulators[aggregate],
                 Accumulator::Sum(_) | Accumulator::Total(_)
             );
+            // A sum that is no longer a whole number takes its values one by one, in
+            // the order of the rows.
+            let wholes = self
+                .groups
+                .iter()
+                .all(|members| matches!(members.accumulators[aggregate], Accumulator::Sum(Number::Int(_))));
             match slice {
                 // Every row has a value, so a count is a count of rows.
                 None => {
@@ -378,7 +385,7 @@ impl Stage for Group {
                         members.accumulators[aggregate].take(count as usize, None)?;
                     }
                 }
-                Some(Slice::Int64(values)) if sums && held == rows => {
+                Some(Slice::Int64(values)) if wholes && held == rows => {
                     let mut tally = vec![(0i128, false); self.groups.len()];
                     for (place, value) in places.iter().zip(values.iter()) {
                         tally[*place] = (tally[*place].0 + i128::from(*value), true);
@@ -790,7 +797,15 @@ impl Accumulator {
         }
         let column = match column {
             Slice::Decimal64(values, scale) => {
-                return self.take_decimals(values.iter().map(|value| i128::from(*value)), scale)
+                let decimal = |mantissa: i128| Value::Scalar(Scalar::Decimal(Decimal::fit(mantissa, scale)));
+                return match (&*self, simd::range(&values)) {
+                    (Accumulator::Sum(_) | Accumulator::Total(_), Some(_)) => {
+                        self.step(Some(decimal(simd::total(&values))))
+                    }
+                    (Accumulator::Min(_), Some((least, _))) => self.step(Some(decimal(least.into()))),
+                    (Accumulator::Max(_), Some((_, most))) => self.step(Some(decimal(most.into()))),
+                    _ => self.take_decimals(values.iter().map(|value| i128::from(*value)), scale),
+                };
             }
             Slice::Decimal32(values, scale) => {
                 return self.take_decimals(values.iter().map(|value| i128::from(*value)), scale)
@@ -806,7 +821,16 @@ impl Accumulator {
         };
         match (&mut *self, &column) {
             (Accumulator::Count(count), Slice::Int64(_) | Slice::Int32(_) | Slice::Double(_)) => *count += held as i64,
-            (Accumulator::Sum(_), Slice::Int64(_) | Slice::Int32(_)) => {
+            (Accumulator::Sum(Number::Int(_)), Slice::Int64(values)) => self.add(simd::total(values))?,
+            (Accumulator::Min(_), Slice::Int64(values)) if held > 0 => {
+                let least = simd::range(values).map_or(0, |(least, _)| least);
+                self.step(Some(Value::Int(least)))?;
+            }
+            (Accumulator::Max(_), Slice::Int64(values)) if held > 0 => {
+                let most = simd::range(values).map_or(0, |(_, most)| most);
+                self.step(Some(Value::Int(most)))?;
+            }
+            (Accumulator::Sum(Number::Int(_)), Slice::Int32(_)) => {
                 let mut total = 0i128;
                 whole(&column, |value| total += i128::from(value));
                 self.add(total)?;

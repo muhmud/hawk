@@ -22,6 +22,7 @@ use anyhow::Result;
 use crate::decimal::{Decimal, MANTISSA, SCALE};
 use crate::record::Layout;
 use crate::scalar;
+use crate::simd::{self, Join, Test, Work};
 use crate::stage::{Batch, Slice};
 use crate::value::Value;
 
@@ -314,9 +315,17 @@ impl Vector<'_> {
     /// no value here is nil.
     pub fn chosen(&self, rows: usize) -> Vec<u32> {
         match self {
-            Vector::Bool(values) => (0..rows as u32).filter(|row| values[*row as usize]).collect(),
+            Vector::Bool(values) => simd::chosen(values),
             _ => (0..rows as u32).collect(),
         }
+    }
+}
+
+/// `values` times `by`, a power of ten, with nothing copied when that is 1.
+fn wide(values: &[i64], by: i128) -> Cow<'_, [i64]> {
+    match by {
+        1 => Cow::Borrowed(values),
+        by => Cow::Owned(simd::scaled(values, by as i64)),
     }
 }
 
@@ -424,9 +433,23 @@ fn compare(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'stat
     let zipped = |order: &dyn Fn(usize) -> Option<Ordering>, rows: usize| {
         Vector::Bool((0..rows).map(|row| holds(op, order(row))).collect())
     };
+    let test = match op {
+        Op::Eq => Test::Eq,
+        Op::Ne => Test::Ne,
+        Op::Lt => Test::Lt,
+        Op::Le => Test::Le,
+        Op::Gt => Test::Gt,
+        _ => Test::Ge,
+    };
     let aligned = |a: &[i64], scale: u8, b: &[i64], other: u8| {
         let wider = scale.max(other);
         let (up, down) = (power(wider - scale), power(wider - other));
+        // Brought to one scale, the mantissas are compared as whole numbers if
+        // neither can pass the largest integer on the way.
+        let fits = |values: &[i64], by: i128| i128::from(simd::reach(values)) * by <= i128::from(i64::MAX);
+        if fits(a, up) && fits(b, down) {
+            return Vector::Bool(simd::wholes(test, &wide(a, up), &wide(b, down)));
+        }
         zipped(
             &|row| Some((i128::from(a[row]) * up).cmp(&(i128::from(b[row]) * down))),
             a.len(),
@@ -434,15 +457,8 @@ fn compare(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'stat
     };
     let flipped = |order: Option<Ordering>| order.map(Ordering::reverse);
     Some(match (left, right) {
-        (Vector::Int(a), Vector::Int(b)) => Vector::Bool(match op {
-            Op::Eq => a.iter().zip(b.iter()).map(|(a, b)| a == b).collect(),
-            Op::Ne => a.iter().zip(b.iter()).map(|(a, b)| a != b).collect(),
-            Op::Lt => a.iter().zip(b.iter()).map(|(a, b)| a < b).collect(),
-            Op::Le => a.iter().zip(b.iter()).map(|(a, b)| a <= b).collect(),
-            Op::Gt => a.iter().zip(b.iter()).map(|(a, b)| a > b).collect(),
-            _ => a.iter().zip(b.iter()).map(|(a, b)| a >= b).collect(),
-        }),
-        (Vector::Float(a), Vector::Float(b)) => zipped(&|row| a[row].partial_cmp(&b[row]), a.len()),
+        (Vector::Int(a), Vector::Int(b)) => Vector::Bool(simd::wholes(test, a, b)),
+        (Vector::Float(a), Vector::Float(b)) => Vector::Bool(simd::floats(test, a, b)),
         (Vector::Int(a), Vector::Float(b)) => zipped(&|row| int_float(a[row], b[row]), a.len()),
         (Vector::Float(a), Vector::Int(b)) => zipped(&|row| flipped(int_float(b[row], a[row])), a.len()),
         (Vector::Decimal(a, scale), Vector::Decimal(b, other)) => aligned(a, *scale, b, *other),
@@ -468,6 +484,12 @@ fn compare(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'stat
 }
 
 fn arithmetic(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'static>> {
+    let work = match op {
+        Op::Add => Work::Add,
+        Op::Sub => Work::Sub,
+        Op::Mul => Work::Mul,
+        _ => Work::Div,
+    };
     let floats = |values: &Vector<'_>| -> Option<Vec<f64>> {
         match values {
             Vector::Int(values) => Some(values.iter().map(|value| *value as f64).collect()),
@@ -476,15 +498,27 @@ fn arithmetic(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'s
         }
     };
     let decimals = |a: &[i64], scale: u8, b: &[i64], other: u8| -> Option<Vector<'static>> {
-        let (scale, other) = (scale, other);
         let pairs = a.iter().zip(b).map(|(a, b)| (i128::from(*a), i128::from(*b)));
+        let (far, further) = (i128::from(simd::reach(a)), i128::from(simd::reach(b)));
+        let limit = i128::from(MANTISSA);
         match op {
             Op::Add | Op::Sub => {
                 let wider = scale.max(other);
                 let (up, down) = (power(wider - scale), power(wider - other));
+                // Whole numbers do when no result can pass the largest mantissa.
+                if far * up + further * down <= limit {
+                    let work = if op == Op::Add { Work::Add } else { Work::Sub };
+                    return Some(Vector::Decimal(
+                        simd::worked(work, &wide(a, up), &wide(b, down)).into(),
+                        wider,
+                    ));
+                }
                 let sign = if op == Op::Add { 1 } else { -1 };
                 let mantissas: Option<Vec<i64>> = pairs.map(|(a, b)| small(a * up + sign * b * down)).collect();
                 Some(Vector::Decimal(mantissas?.into(), wider))
+            }
+            Op::Mul if scale + other <= SCALE && far * further <= limit => {
+                Some(Vector::Decimal(simd::worked(Work::Mul, a, b).into(), scale + other))
             }
             Op::Mul if scale + other <= SCALE => {
                 let mantissas: Option<Vec<i64>> = pairs.map(|(a, b)| small(a * b)).collect();
@@ -494,26 +528,13 @@ fn arithmetic(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'s
         }
     };
     match (left, right) {
-        (Vector::Int(a), Vector::Int(b)) if op != Op::Div => {
-            let pairs = a.iter().zip(b.iter());
-            Some(Vector::Int(match op {
-                Op::Add => pairs.map(|(a, b)| a.wrapping_add(*b)).collect(),
-                Op::Sub => pairs.map(|(a, b)| a.wrapping_sub(*b)).collect(),
-                _ => pairs.map(|(a, b)| a.wrapping_mul(*b)).collect(),
-            }))
-        }
+        (Vector::Int(a), Vector::Int(b)) if op != Op::Div => Some(Vector::Int(simd::worked(work, a, b).into())),
         (Vector::Decimal(a, scale), Vector::Decimal(b, other)) => decimals(a, *scale, b, *other),
         (Vector::Decimal(a, scale), Vector::Int(b)) => decimals(a, *scale, b, 0),
         (Vector::Int(a), Vector::Decimal(b, scale)) => decimals(a, 0, b, *scale),
         (a, b) => {
             let (a, b) = (floats(a)?, floats(b)?);
-            let pairs = a.iter().zip(&b);
-            Some(Vector::Float(match op {
-                Op::Add => pairs.map(|(a, b)| a + b).collect(),
-                Op::Sub => pairs.map(|(a, b)| a - b).collect(),
-                Op::Mul => pairs.map(|(a, b)| a * b).collect(),
-                _ => pairs.map(|(a, b)| a / b).collect(),
-            }))
+            Some(Vector::Float(simd::worked_floats(work, &a, &b).into()))
         }
     }
 }
@@ -552,10 +573,10 @@ pub fn evaluate<'a>(expr: &Expr, batch: &'a dyn Batch, layout: &Layout) -> Resul
             };
             let result = match op {
                 Op::And | Op::Or => match (&a, &b) {
-                    (Vector::Bool(a), Vector::Bool(b)) => Some(Vector::Bool(match op {
-                        Op::And => a.iter().zip(b).map(|(a, b)| *a && *b).collect(),
-                        _ => a.iter().zip(b).map(|(a, b)| *a || *b).collect(),
-                    })),
+                    (Vector::Bool(a), Vector::Bool(b)) => {
+                        let join = if *op == Op::And { Join::And } else { Join::Or };
+                        Some(Vector::Bool(simd::joined(join, a, b)))
+                    }
                     _ => None,
                 },
                 Op::Add | Op::Sub | Op::Mul | Op::Div => {

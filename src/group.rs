@@ -20,7 +20,7 @@ use crate::partial::{Of, Partial, Tallied, Tally};
 use crate::record::{Layout, Record, Row};
 use crate::scalar::{self, Op, Scalar};
 use crate::simd;
-use crate::stage::{Batch, Expr, Reader, Slice, Stage};
+use crate::stage::{Batch, Coded, Expr, Reader, Slice, Stage};
 use crate::value::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -506,8 +506,27 @@ impl Group {
         if keys.is_empty() {
             places = vec![self.place(0, &[]); rows];
         }
+        // With one key of coded text, the group of each code is found once, as its
+        // first row is met.
+        let coded = match keys[..] {
+            [position] => batch.codes(position),
+            _ => None,
+        };
+        if let Some(Coded { codes, words }) = &coded {
+            let mut found = vec![usize::MAX; words.len() + 1];
+            for code in codes.iter() {
+                let slot = (*code as usize).min(words.len());
+                if found[slot] == usize::MAX {
+                    found[slot] = match words.get(slot) {
+                        Some(word) => self.find(&[Value::Str(Cow::Borrowed(word))]),
+                        None => self.find(&[Value::Null]),
+                    };
+                }
+                places.push(found[slot]);
+            }
+        }
         let mut key = Vec::with_capacity(keys.len());
-        for row in (0..rows).filter(|_| !keys.is_empty()) {
+        for row in (0..rows).filter(|_| !keys.is_empty() && coded.is_none()) {
             key.clear();
             key.extend(keys.iter().map(|position| batch.value(*position, row)));
             places.push(self.find(&key));

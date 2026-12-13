@@ -17,7 +17,7 @@ use std::hash::{BuildHasher, Hasher};
 use crate::group::{Kind, Part};
 use crate::native::{self, Evaluated, Vector};
 use crate::record::Layout;
-use crate::stage::{Batch, Chosen, Slice};
+use crate::stage::{picked, Batch, Coded, Slice};
 use crate::value::Value;
 
 /// What the stages after a reader work out without Lua; see `Stage::partial()`.
@@ -80,7 +80,7 @@ pub fn tally(partial: &Partial, batch: &dyn Batch) -> Option<Tally> {
     for test in &partial.tests {
         let choice = match &rows {
             None => native::choose(test, batch, &layout).ok()??,
-            Some(rows) => native::choose(test, &Chosen { batch, rows }, &layout).ok()??,
+            Some(rows) => native::choose(test, &*picked(batch, rows), &layout).ok()??,
         };
         if !choice.unsure.is_empty() {
             return None;
@@ -90,9 +90,9 @@ pub fn tally(partial: &Partial, batch: &dyn Batch) -> Option<Tally> {
             Some(rows) => choice.chosen.iter().map(|row| rows[*row as usize]).collect(),
         });
     }
-    let chosen = rows.as_ref().map(|rows| Chosen { batch, rows });
+    let chosen = rows.as_ref().map(|rows| picked(batch, rows));
     let view: &dyn Batch = match &chosen {
-        Some(chosen) => chosen,
+        Some(chosen) => &**chosen,
         None => batch,
     };
     let count = view.rows();
@@ -101,17 +101,14 @@ pub fn tally(partial: &Partial, batch: &dyn Batch) -> Option<Tally> {
     let mut table: hashbrown::HashTable<(Box<[Part]>, usize)> = hashbrown::HashTable::new();
     let mut keys: Vec<Box<[Part]>> = Vec::new();
     let mut places = Vec::with_capacity(count);
-    let mut key = Vec::with_capacity(partial.keys.len());
-    for row in 0..count {
-        key.clear();
-        key.extend(partial.keys.iter().map(|position| view.value(*position, row)));
+    let mut find = |key: &[Value<'_>]| -> Option<usize> {
         let mut hashing = hasher.build_hasher();
         if !key.iter().all(|value| Part::feed(value, &mut hashing)) {
             return None;
         }
         let hash = hashing.finish();
-        let same = |(parts, _): &(Box<[Part]>, usize)| parts.iter().zip(&key).all(|(part, value)| part.is(value));
-        let place = match table.find(hash, same) {
+        let same = |(parts, _): &(Box<[Part]>, usize)| parts.iter().zip(key).all(|(part, value)| part.is(value));
+        Some(match table.find(hash, same) {
             Some((_, place)) => *place,
             None => {
                 let parts: Box<[Part]> = key.iter().map(Part::of).collect();
@@ -119,8 +116,36 @@ pub fn tally(partial: &Partial, batch: &dyn Batch) -> Option<Tally> {
                 table.insert_unique(hash, (parts, keys.len() - 1), |(parts, _)| Part::hashed(parts, &hasher));
                 keys.len() - 1
             }
-        };
-        places.push(place);
+        })
+    };
+    // With one key of coded text, the group of each code is found once, as its first
+    // row is met.
+    let coded = match partial.keys[..] {
+        [position] => view.codes(position),
+        _ => None,
+    };
+    match &coded {
+        Some(Coded { codes, words }) => {
+            let mut found = vec![usize::MAX; words.len() + 1];
+            for code in codes.iter() {
+                let slot = (*code as usize).min(words.len());
+                if found[slot] == usize::MAX {
+                    found[slot] = match words.get(slot) {
+                        Some(word) => find(&[Value::Str(Cow::Borrowed(word))])?,
+                        None => find(&[Value::Null])?,
+                    };
+                }
+                places.push(found[slot]);
+            }
+        }
+        None => {
+            let mut key = Vec::with_capacity(partial.keys.len());
+            for row in 0..count {
+                key.clear();
+                key.extend(partial.keys.iter().map(|position| view.value(*position, row)));
+                places.push(find(&key)?);
+            }
+        }
     }
     // With no key columns there is one group, even of no rows.
     if partial.keys.is_empty() && keys.is_empty() {

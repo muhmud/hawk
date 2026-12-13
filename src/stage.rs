@@ -123,7 +123,34 @@ pub trait Batch {
 
     /// Calls `f` with one row as a record, for Lua to work out something of it.
     fn visit(&self, row: usize, f: &mut dyn FnMut(&dyn Record) -> Result<()>) -> Result<()>;
+
+    /// The column at `position` as codes, if it is text that a source can code more
+    /// cheaply than it can give the text of each row.
+    fn codes(&self, _position: usize) -> Option<Coded<'_>> {
+        None
+    }
+
+    /// Some of the rows, in order, as a batch that reads a column it has not read for
+    /// those rows alone. `None` gives `Chosen`, which reads the whole column.
+    fn pick<'s>(&'s self, _rows: &'s [u32]) -> Option<Box<dyn Batch + 's>> {
+        None
+    }
 }
+
+/// `batch.pick(rows)`, or else `Chosen`.
+pub fn picked<'s>(batch: &'s dyn Batch, rows: &'s [u32]) -> Box<dyn Batch + 's> {
+    batch.pick(rows).unwrap_or_else(|| Box::new(Chosen { batch, rows }))
+}
+
+/// A column of text as a code for each row, or `NULL_CODE` for a null, and the text of
+/// each code. Rows with one code have one text, but rows with one text may have
+/// different codes, so a code may only stand in for its text.
+pub struct Coded<'a> {
+    pub codes: Cow<'a, [u32]>,
+    pub words: Vec<&'a str>,
+}
+
+pub const NULL_CODE: u32 = u32::MAX;
 
 /// The values of one column of a `Batch`.
 ///
@@ -207,6 +234,14 @@ impl Batch for Chosen<'_> {
 
     fn is_null(&self, position: usize, row: usize) -> bool {
         self.batch.is_null(position, self.rows[row] as usize)
+    }
+
+    fn codes(&self, position: usize) -> Option<Coded<'_>> {
+        let Coded { codes, words } = self.batch.codes(position)?;
+        Some(Coded {
+            codes: self.rows.iter().map(|row| codes[*row as usize]).collect(),
+            words,
+        })
     }
 
     fn push(&self, row: usize, stage: &mut dyn Stage) -> Result<()> {
@@ -335,8 +370,8 @@ impl Stage for Filter {
                 };
             }
         }
-        let chosen = Chosen { batch, rows: &rows };
-        if !self.next.batch(&chosen)? {
+        let chosen = picked(batch, &rows);
+        if !self.next.batch(&*chosen)? {
             for row in 0..rows.len() {
                 if self.next.done() {
                     break;

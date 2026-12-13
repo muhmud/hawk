@@ -20,6 +20,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::ops::Range as Span;
+use std::sync::Arc;
 
 use anyhow::Result;
 
@@ -27,7 +28,7 @@ use crate::decimal::{Decimal, MANTISSA, SCALE};
 use crate::record::{Layout, Record, Row};
 use crate::scalar::{self, Scalar};
 use crate::simd::{self, Join, Test, Work};
-use crate::stage::{Batch, Bounds, Slice, Stage, Summary};
+use crate::stage::{Batch, Bounds, Slice, Stage, Summary, NULL_CODE};
 use crate::value::Value;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -300,10 +301,12 @@ pub enum Vector<'a> {
     /// Small decimals as their mantissas, with the scale they share.
     Decimal(Cow<'a, [i64]>, u8),
     Text(Vec<Cow<'a, str>>),
+    /// Text as a code for each row and the text of each code; see `Coded`.
+    Coded(Cow<'a, [u32]>, Arc<[&'a str]>),
     Bool(Cow<'a, [bool]>),
 }
 
-impl Vector<'_> {
+impl<'a> Vector<'a> {
     /// The vector as a column of a batch.
     pub fn slice(&self) -> Slice<'_> {
         match self {
@@ -311,6 +314,10 @@ impl Vector<'_> {
             Vector::Float(values) => Slice::Double(Cow::Borrowed(values)),
             Vector::Decimal(values, scale) => Slice::Decimal64(Cow::Borrowed(values), i64::from(*scale)),
             Vector::Text(values) => Slice::Other(Box::new(|row| Value::Str(Cow::Borrowed(&values[row])))),
+            Vector::Coded(codes, words) => Slice::Other(Box::new(|row| match words.get(codes[row] as usize) {
+                Some(word) => Value::Str(Cow::Borrowed(word)),
+                None => Value::Null,
+            })),
             Vector::Bool(values) => Slice::Other(Box::new(|row| Value::Bool(values[row]))),
         }
     }
@@ -322,6 +329,10 @@ impl Vector<'_> {
             Vector::Float(values) => Value::Float(values[row]),
             Vector::Decimal(values, scale) => Value::Scalar(Scalar::Decimal(Decimal::Small(values[row], *scale))),
             Vector::Text(values) => Value::Str(Cow::Owned(values[row].to_string())),
+            Vector::Coded(codes, words) => match words.get(codes[row] as usize) {
+                Some(word) => Value::Str(Cow::Owned(word.to_string())),
+                None => Value::Null,
+            },
             Vector::Bool(values) => Value::Bool(values[row]),
         }
     }
@@ -331,6 +342,7 @@ impl Vector<'_> {
             Vector::Int(values) | Vector::Decimal(values, _) => values.len(),
             Vector::Float(values) => values.len(),
             Vector::Text(values) => values.len(),
+            Vector::Coded(codes, _) => codes.len(),
             Vector::Bool(values) => values.len(),
         }
     }
@@ -342,6 +354,7 @@ impl Vector<'_> {
             Vector::Float(values) => Vector::Float(Cow::Borrowed(&values[range])),
             Vector::Decimal(values, scale) => Vector::Decimal(Cow::Borrowed(&values[range]), *scale),
             Vector::Text(values) => Vector::Text(values[range].to_vec()),
+            Vector::Coded(codes, words) => Vector::Coded(Cow::Borrowed(&codes[range]), words.clone()),
             Vector::Bool(values) => Vector::Bool(Cow::Borrowed(&values[range])),
         }
     }
@@ -354,18 +367,33 @@ impl Vector<'_> {
             Vector::Text(values) => {
                 Vector::Text(values.into_iter().map(|text| Cow::Owned(text.into_owned())).collect())
             }
+            coded @ Vector::Coded(..) => coded.decoded().into_owned(),
             Vector::Bool(values) => Vector::Bool(Cow::Owned(values.into_owned())),
+        }
+    }
+
+    /// Coded text as text, and anything else as it is. A null code is "".
+    fn decoded(self) -> Vector<'a> {
+        match self {
+            Vector::Coded(codes, words) => Vector::Text(
+                codes
+                    .iter()
+                    .map(|code| Cow::Borrowed(words.get(*code as usize).copied().unwrap_or_default()))
+                    .collect(),
+            ),
+            other => other,
         }
     }
 
     /// `self` followed by `more`, if they are of one kind.
     fn extend(self, more: Vector<'_>) -> Option<Vector<'static>> {
+        let (this, more) = (self.decoded(), more.decoded());
         fn joined<T: Clone>(a: Cow<'_, [T]>, b: &[T]) -> Cow<'static, [T]> {
             let mut a = a.into_owned();
             a.extend_from_slice(b);
             Cow::Owned(a)
         }
-        Some(match (self, more) {
+        Some(match (this, more) {
             (Vector::Int(a), Vector::Int(b)) => Vector::Int(joined(a, &b)),
             (Vector::Float(a), Vector::Float(b)) => Vector::Float(joined(a, &b)),
             (Vector::Decimal(a, scale), Vector::Decimal(b, other)) if scale == other => {
@@ -556,6 +584,13 @@ fn column<'a>(name: &str, batch: &'a dyn Batch, layout: &Layout) -> Result<Optio
             let mantissas = smalls(values.iter().copied(), &mut unsure, rows);
             (Vector::Decimal(Cow::Owned(mantissas), scale), nulls)
         }
+        Slice::Other(_) if let Some(coded) = batch.codes(position) => {
+            let nulls = coded
+                .codes
+                .contains(&NULL_CODE)
+                .then(|| coded.codes.iter().map(|code| *code == NULL_CODE).collect());
+            (Vector::Coded(coded.codes, coded.words.into()), nulls)
+        }
         Slice::Other(value) => {
             let mut texts = Vec::with_capacity(rows);
             let mut nulls = None;
@@ -619,7 +654,49 @@ fn decimal_float(mantissa: i64, scale: u8, float: f64) -> Option<Ordering> {
     })
 }
 
+/// The text of `values` if every one is the same.
+fn constant<'a>(values: &[Cow<'a, str>]) -> Option<Cow<'a, str>> {
+    let first = values.first()?;
+    values.iter().all(|value| value == first).then(|| first.clone())
+}
+
+/// `vector` borrowed, with coded text as text.
+fn decoded<'s>(vector: &'s Vector<'_>) -> Vector<'s> {
+    match vector {
+        Vector::Coded(codes, words) => Vector::Coded(Cow::Borrowed(codes), words.clone()).decoded(),
+        Vector::Text(texts) => Vector::Text(texts.clone()),
+        Vector::Int(values) => Vector::Int(Cow::Borrowed(values)),
+        Vector::Float(values) => Vector::Float(Cow::Borrowed(values)),
+        Vector::Decimal(values, scale) => Vector::Decimal(Cow::Borrowed(values), *scale),
+        Vector::Bool(values) => Vector::Bool(Cow::Borrowed(values)),
+    }
+}
+
 fn compare(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'static>> {
+    // Coded text against text written in the program is compared once for each code.
+    match (left, right) {
+        (Vector::Coded(codes, words), Vector::Text(texts)) | (Vector::Text(texts), Vector::Coded(codes, words)) => {
+            let text = constant(texts)?;
+            let flip = matches!(left, Vector::Text(_));
+            let truths: Vec<bool> = words
+                .iter()
+                .map(|word| {
+                    let order = word.as_bytes().cmp(text.as_bytes());
+                    holds(op, Some(if flip { order.reverse() } else { order }))
+                })
+                .collect();
+            return Some(Vector::Bool(
+                codes
+                    .iter()
+                    .map(|code| truths.get(*code as usize).copied().unwrap_or(false))
+                    .collect(),
+            ));
+        }
+        (Vector::Coded(..), _) | (_, Vector::Coded(..)) => {
+            return compare(op, &decoded(left), &decoded(right));
+        }
+        _ => {}
+    }
     let zipped = |order: &dyn Fn(usize) -> Option<Ordering>, rows: usize| {
         Vector::Bool((0..rows).map(|row| holds(op, order(row))).collect())
     };

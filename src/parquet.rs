@@ -44,7 +44,7 @@ use crate::json::{self, Line};
 use crate::partial::{tally, Partial, Tally};
 use crate::record::{Layout, Record};
 use crate::scalar::Scalar;
-use crate::stage::{Batch, Bounds, Known, Slice, Stage, Summary};
+use crate::stage::{Batch, Bounds, Chosen, Coded, Known, Slice, Stage, Summary, NULL_CODE};
 use crate::value::Value;
 
 fn epoch() -> jiff::civil::Date {
@@ -197,11 +197,83 @@ enum Values {
 struct Column {
     values: Values,
     places: Option<Vec<u32>>,
+    /// For a column of text, its codes and the place of a value with each; see
+    /// `codes()`.
+    coded: OnceCell<Option<(Vec<u32>, Vec<u32>)>>,
 }
 
 const NONE: u32 = u32::MAX;
 
 impl Column {
+    /// The column as a `Slice`.
+    fn slice(&self) -> Slice<'_> {
+        match &self.values {
+            Values::Int64(values, Held::Plain) => Slice::Int64(values.into()),
+            Values::Int32(values, Held::Plain, false) => Slice::Int32(values.into()),
+            Values::Double(values) => Slice::Double(values.into()),
+            Values::Int64(values, Held::Decimal(scale)) => Slice::Decimal64(values.into(), *scale),
+            Values::Int32(values, Held::Decimal(scale), _) => Slice::Decimal32(values.into(), *scale),
+            Values::Decimal(values, scale) => Slice::Decimal128(values.into(), *scale),
+            _ => Slice::Other(Box::new(move |row| self.get(row))),
+        }
+    }
+
+    /// The column as codes, if it is text with few different values. A value read
+    /// from a page through the dictionary shares the bytes of its entry, so the place
+    /// and length of its bytes code it. Text read from another page has codes of its
+    /// own.
+    fn codes(&self) -> Option<Coded<'_>> {
+        let Values::Bytes(values, Held::Text) = &self.values else {
+            return None;
+        };
+        let (codes, firsts) = self
+            .coded
+            .get_or_init(|| {
+                let rows = self.places.as_ref().map_or(values.len(), Vec::len);
+                let mut seen: HashMap<(usize, usize), u32, foldhash::fast::FixedState> = HashMap::default();
+                let mut firsts = Vec::new();
+                let mut codes = Vec::with_capacity(rows);
+                for row in 0..rows {
+                    let place = match &self.places {
+                        Some(places) if places[row] == NONE => {
+                            codes.push(NULL_CODE);
+                            continue;
+                        }
+                        Some(places) => places[row] as usize,
+                        None => row,
+                    };
+                    let data = values[place].data();
+                    let code = *seen.entry((data.as_ptr() as usize, data.len())).or_insert_with(|| {
+                        firsts.push(place as u32);
+                        firsts.len() as u32 - 1
+                    });
+                    codes.push(code);
+                }
+                // Text with many different values is read as quickly row by row.
+                let few = firsts.len() * 4 <= rows;
+                let text = firsts
+                    .iter()
+                    .all(|place| std::str::from_utf8(values[*place as usize].data()).is_ok());
+                (few && text).then_some((codes, firsts))
+            })
+            .as_ref()?;
+        let words = firsts
+            .iter()
+            .map(|place| std::str::from_utf8(values[*place as usize].data()).unwrap_or_default())
+            .collect();
+        Some(Coded {
+            codes: Cow::Borrowed(codes),
+            words,
+        })
+    }
+
+    fn is_null(&self, row: usize) -> bool {
+        match &self.places {
+            Some(places) => places.get(row).is_none_or(|place| *place == NONE),
+            None => false,
+        }
+    }
+
     fn get(&self, row: usize) -> Value<'_> {
         let place = match &self.places {
             Some(places) => match places.get(row) {
@@ -240,21 +312,47 @@ impl Column {
 /// The values of a column, and `Column::places` for them.
 type Read<T> = (Vec<T>, Option<Vec<u32>>);
 
-/// Every value of the column that `reader` reads, and the place of each row's value
-/// if the column has nulls.
-fn all<T: DataType>(
+/// The values of the rows `rows` of the column that `reader` reads, or of all `total`
+/// rows, and the place of each row's value if the column has nulls. The rows between
+/// those wanted are skipped, which passes over whole pages without decoding them.
+fn values<T: DataType>(
     reader: &mut ColumnReaderImpl<T>,
-    rows: usize,
+    rows: Option<&[u32]>,
+    total: usize,
     nullable: i16,
 ) -> parquet::errors::Result<Read<T::T>> {
     let (mut values, mut levels) = (Vec::new(), Vec::new());
-    let mut read = 0;
-    while read < rows {
-        let (records, _, _) = reader.read_records(rows - read, Some(&mut levels), None, &mut values)?;
-        if records == 0 {
-            break;
+    let mut read = |reader: &mut ColumnReaderImpl<T>, count: usize| -> parquet::errors::Result<()> {
+        let mut done = 0;
+        while done < count {
+            let (records, _, _) = reader.read_records(count - done, Some(&mut levels), None, &mut values)?;
+            if records == 0 {
+                break;
+            }
+            done += records;
         }
-        read += records;
+        Ok(())
+    };
+    match rows {
+        None => read(reader, total)?,
+        Some(rows) => {
+            // Each run of consecutive rows is read at once.
+            let (mut at, mut next) = (0, 0);
+            while next < rows.len() {
+                let start = rows[next] as usize;
+                let mut end = start + 1;
+                next += 1;
+                while next < rows.len() && rows[next] as usize == end {
+                    end += 1;
+                    next += 1;
+                }
+                if start > at {
+                    reader.skip_records(start - at)?;
+                }
+                read(reader, end - start)?;
+                at = end;
+            }
+        }
     }
     if nullable == 0 || values.len() == levels.len() {
         return Ok((values, None));
@@ -270,18 +368,19 @@ fn all<T: DataType>(
     Ok((values, Some(places.collect())))
 }
 
-/// The leaf column `leaf` of `group`.
-fn leaf(group: &dyn RowGroupReader, leaf: usize) -> parquet::errors::Result<Column> {
+/// The leaf column `leaf` of `group`, for the rows `rows` or for all of them.
+fn leaf(group: &dyn RowGroupReader, leaf: usize, rows: Option<&[u32]>) -> parquet::errors::Result<Column> {
     let metadata = group.metadata();
     let column = metadata.column(leaf).column_descr_ptr();
-    let (rows, nullable, held) = (metadata.num_rows() as usize, column.max_def_level(), Held::of(&column));
+    let (total, nullable, held) = (metadata.num_rows() as usize, column.max_def_level(), Held::of(&column));
     let unsigned = column.converted_type() == ConvertedType::UINT_32;
     macro_rules! read {
         ($reader:expr, $make:expr) => {{
-            let (values, places) = all(&mut $reader, rows, nullable)?;
+            let (values, places) = values(&mut $reader, rows, total, nullable)?;
             Column {
                 values: $make(values),
                 places,
+                coded: OnceCell::new(),
             }
         }};
     }
@@ -315,7 +414,12 @@ fn mantissa(bytes: &[u8]) -> i128 {
 
 /// The values of the field `field` of the file's rows in `group`, a value to a row,
 /// for a field that is a group, a list or a map.
-fn nested(group: &dyn RowGroupReader, schema: &Type, field: usize) -> parquet::errors::Result<Column> {
+fn nested(
+    group: &dyn RowGroupReader,
+    schema: &Type,
+    field: usize,
+    rows: Option<&[u32]>,
+) -> parquet::errors::Result<Column> {
     let only = Type::group_type_builder(schema.name())
         .with_fields(vec![schema.get_fields()[field].clone()])
         .build()?;
@@ -327,12 +431,21 @@ fn nested(group: &dyn RowGroupReader, schema: &Type, field: usize) -> parquet::e
                 .next()
                 .map_or(Value::Null, |(_, field)| value(field)))
         })
-        .collect::<parquet::errors::Result<_>>()?;
+        .collect::<parquet::errors::Result<Vec<_>>>()?;
+    let values = match rows {
+        None => values,
+        Some(rows) => rows.iter().map(|row| values[*row as usize].clone()).collect(),
+    };
     Ok(Column {
         values: Values::Made(values),
         places: None,
+        coded: OnceCell::new(),
     })
 }
+
+/// Reads the column at a position of a row group, for the rows given in order or for
+/// every row.
+type Load<'a> = dyn Fn(usize, Option<&[u32]>) -> parquet::errors::Result<Column> + 'a;
 
 /// One row of a row group, which reads a column when a field of it is first asked
 /// for. A program that uses two columns of twenty has only those two read.
@@ -341,7 +454,7 @@ struct Lazy<'a> {
     row: usize,
     /// Reads the column at a position. A failure is kept in `failure`, and the field
     /// asked for is then null.
-    load: &'a dyn Fn(usize) -> parquet::errors::Result<Column>,
+    load: &'a Load<'a>,
     failure: &'a RefCell<Option<parquet::errors::ParquetError>>,
 }
 
@@ -355,7 +468,7 @@ impl Record for Lazy<'_> {
             return Value::Null;
         };
         if column.get().is_none() {
-            match (self.load)(position) {
+            match (self.load)(position, None) {
                 Ok(read) => drop(column.set(read)),
                 Err(error) => {
                     self.failure.borrow_mut().get_or_insert(error);
@@ -372,11 +485,13 @@ impl Record for Lazy<'_> {
 struct Whole<'a> {
     columns: &'a [OnceCell<Column>],
     rows: usize,
-    load: &'a dyn Fn(usize) -> parquet::errors::Result<Column>,
+    load: &'a Load<'a>,
     failure: &'a RefCell<Option<parquet::errors::ParquetError>>,
     cursor: &'a Cursor,
     /// The row the cursor is on, as a place in the batch. It is -1 before the first.
     current: Cell<i64>,
+    /// The positions of the columns a `Picked` has read.
+    picked: &'a RefCell<Vec<usize>>,
 }
 
 impl Whole<'_> {
@@ -398,7 +513,7 @@ impl Batch for Whole<'_> {
     fn column(&self, position: usize) -> Result<Slice<'_>> {
         let cell = self.columns.get(position).context("the row group has no such column")?;
         if cell.get().is_none() {
-            match (self.load)(position) {
+            match (self.load)(position, None) {
                 Ok(column) => drop(cell.set(column)),
                 Err(error) => {
                     self.failure.borrow_mut().get_or_insert(error);
@@ -406,16 +521,12 @@ impl Batch for Whole<'_> {
                 }
             }
         }
-        let column = cell.get().expect("set above");
-        Ok(match &column.values {
-            Values::Int64(values, Held::Plain) => Slice::Int64(values.into()),
-            Values::Int32(values, Held::Plain, false) => Slice::Int32(values.into()),
-            Values::Double(values) => Slice::Double(values.into()),
-            Values::Int64(values, Held::Decimal(scale)) => Slice::Decimal64(values.into(), *scale),
-            Values::Int32(values, Held::Decimal(scale), _) => Slice::Decimal32(values.into(), *scale),
-            Values::Decimal(values, scale) => Slice::Decimal128(values.into(), *scale),
-            _ => Slice::Other(Box::new(move |row| column.get(row))),
-        })
+        Ok(cell.get().expect("set above").slice())
+    }
+
+    fn codes(&self, position: usize) -> Option<Coded<'_>> {
+        self.column(position).ok()?;
+        self.columns.get(position)?.get()?.codes()
     }
 
     fn value(&self, position: usize, row: usize) -> Value<'_> {
@@ -432,10 +543,7 @@ impl Batch for Whole<'_> {
 
     fn is_null(&self, position: usize, row: usize) -> bool {
         match self.columns.get(position).and_then(OnceCell::get) {
-            Some(Column {
-                places: Some(places), ..
-            }) => places.get(row).is_none_or(|place| *place == NONE),
-            Some(_) => false,
+            Some(column) => column.is_null(row),
             None => self.value(position, row) == Value::Null,
         }
     }
@@ -449,6 +557,114 @@ impl Batch for Whole<'_> {
         self.cursor.skip(row as i64 - self.current.replace(row as i64));
         f(&self.record(row))
     }
+
+    /// Picks rows when they are at most a quarter of the batch. More are read as
+    /// quickly whole.
+    fn pick<'s>(&'s self, rows: &'s [u32]) -> Option<Box<dyn Batch + 's>> {
+        (rows.len() * 4 <= self.rows).then(|| {
+            Box::new(Picked {
+                whole: self,
+                chosen: Chosen { batch: self, rows },
+                columns: self.columns.iter().map(|_| OnceCell::new()).collect(),
+            }) as Box<dyn Batch + 's>
+        })
+    }
+}
+
+/// Some rows of a `Whole`, which reads a column the `Whole` has not read for those
+/// rows alone; see `values()`.
+struct Picked<'a> {
+    whole: &'a Whole<'a>,
+    /// The rows, which give the columns the `Whole` has read.
+    chosen: Chosen<'a>,
+    columns: Vec<OnceCell<Column>>,
+}
+
+impl Picked<'_> {
+    /// The column at `position` for the picked rows, or `None` if the `Whole` has
+    /// read it or it could not be read.
+    fn own(&self, position: usize) -> Option<&Column> {
+        if self.whole.columns.get(position)?.get().is_some() {
+            return None;
+        }
+        let cell = self.columns.get(position)?;
+        if cell.get().is_none() {
+            match (self.whole.load)(position, Some(self.chosen.rows)) {
+                Ok(column) => {
+                    self.whole.picked.borrow_mut().push(position);
+                    drop(cell.set(column));
+                }
+                Err(error) => {
+                    self.whole.failure.borrow_mut().get_or_insert(error);
+                    return None;
+                }
+            }
+        }
+        cell.get()
+    }
+}
+
+impl Batch for Picked<'_> {
+    fn rows(&self) -> usize {
+        self.chosen.rows.len()
+    }
+
+    fn column(&self, position: usize) -> Result<Slice<'_>> {
+        match self.own(position) {
+            Some(column) => Ok(column.slice()),
+            None if self.whole.failure.borrow().is_some() => bail!("a column could not be read"),
+            None => self.chosen.column(position),
+        }
+    }
+
+    fn value(&self, position: usize, row: usize) -> Value<'_> {
+        match self.own(position) {
+            Some(column) => column.get(row),
+            None => self.chosen.value(position, row),
+        }
+    }
+
+    fn is_null(&self, position: usize, row: usize) -> bool {
+        match self.own(position) {
+            Some(column) => column.is_null(row),
+            None => self.chosen.is_null(position, row),
+        }
+    }
+
+    fn codes(&self, position: usize) -> Option<Coded<'_>> {
+        match self.own(position) {
+            Some(column) => column.codes(),
+            None => self.chosen.codes(position),
+        }
+    }
+
+    fn push(&self, row: usize, stage: &mut dyn Stage) -> Result<()> {
+        let place = self.chosen.rows[row] as i64;
+        self.whole.cursor.skip(place - self.whole.current.replace(place));
+        stage.push(&PickedRow { picked: self, row })
+    }
+
+    fn visit(&self, row: usize, f: &mut dyn FnMut(&dyn Record) -> Result<()>) -> Result<()> {
+        let place = self.chosen.rows[row] as i64;
+        self.whole.cursor.skip(place - self.whole.current.replace(place));
+        f(&PickedRow { picked: self, row })
+    }
+}
+
+/// One row of a `Picked`.
+struct PickedRow<'a> {
+    picked: &'a Picked<'a>,
+    row: usize,
+}
+
+impl Record for PickedRow<'_> {
+    fn len(&self) -> usize {
+        self.picked.columns.len()
+    }
+
+    fn get(&self, position: usize) -> Value<'_> {
+        self.picked.value(position, self.row)
+    }
 }
 
 /// Offers the rows of a row group to `stage` as a batch, else pushes them one by one,
@@ -456,10 +672,11 @@ impl Batch for Whole<'_> {
 fn run(
     held: &[OnceCell<Column>],
     rows: usize,
-    load: &dyn Fn(usize) -> parquet::errors::Result<Column>,
+    load: &Load<'_>,
     cursor: &Cursor,
     stage: &mut dyn Stage,
     input: &Input,
+    picked: &RefCell<Vec<usize>>,
 ) -> Result<bool> {
     let failed = |error: parquet::errors::ParquetError| anyhow!("cannot read {input}: {error}");
     let failure = RefCell::new(None);
@@ -470,6 +687,7 @@ fn run(
         failure: &failure,
         cursor,
         current: Cell::new(-1),
+        picked,
     };
     let taken = stage.batch(&whole);
     if let Some(error) = failure.borrow_mut().take() {
@@ -649,17 +867,19 @@ impl Ahead {
                     let mut tallied = None;
                     if let Ok(group) = reader.get_row_group(number) {
                         for (field, cell) in held.iter().enumerate().filter(|(field, _)| plan.wanted[*field]) {
-                            if let Some(Ok(column)) = leaves[field].map(|column| leaf(group.as_ref(), column)) {
+                            if let Some(Ok(column)) = leaves[field].map(|column| leaf(group.as_ref(), column, None)) {
+                                // Text is coded here, off the program's thread.
+                                column.codes();
                                 let _ = cell.set(column);
                             }
                         }
                         if let Some(partial) = &plan.partial {
                             // Only leaf columns are read here; see `Decoded`.
-                            let load = |field: usize| match leaves[field] {
-                                Some(column) => leaf(group.as_ref(), column),
+                            let load = |field: usize, rows: Option<&[u32]>| match leaves[field] {
+                                Some(column) => leaf(group.as_ref(), column, rows),
                                 None => Err(parquet::errors::ParquetError::General("a nested column".into())),
                             };
-                            let (failure, cursor) = (RefCell::new(None), Cursor::default());
+                            let (failure, cursor, picked) = (RefCell::new(None), Cursor::default(), RefCell::default());
                             let whole = Whole {
                                 columns: &held,
                                 rows: group.metadata().num_rows() as usize,
@@ -667,6 +887,7 @@ impl Ahead {
                                 failure: &failure,
                                 cursor: &cursor,
                                 current: Cell::new(-1),
+                                picked: &picked,
                             };
                             tallied = tally(partial, &whole).filter(|_| failure.borrow().is_none());
                         }
@@ -787,17 +1008,25 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
                     },
                     None => leaves.iter().map(|_| OnceCell::new()).collect(),
                 };
-                let load = |field: usize| match leaves[field] {
-                    Some(column) => leaf(group.as_ref(), column),
-                    None => nested(group.as_ref(), schema, field),
+                let load = |field: usize, rows: Option<&[u32]>| match leaves[field] {
+                    Some(column) => leaf(group.as_ref(), column, rows),
+                    None => nested(group.as_ref(), schema, field, rows),
                 };
-                if run(&held, rows, &load, cursor, stage, input)? {
+                let picked = RefCell::new(Vec::new());
+                if run(&held, rows, &load, cursor, stage, input, &picked)? {
                     return Ok(true);
                 }
                 // The first row group read shows which columns the program reads,
                 // and the rest are decoded on other threads before they are reached.
                 if ahead.is_none() && threads > 1 && number + 1 < groups {
-                    let wanted: Vec<bool> = held.iter().map(|cell| cell.get().is_some()).collect();
+                    // A column that was picked is decoded whole, as other threads
+                    // decode it at no cost to the program's.
+                    let picked = picked.borrow();
+                    let wanted: Vec<bool> = held
+                        .iter()
+                        .enumerate()
+                        .map(|(field, cell)| cell.get().is_some() || picked.contains(&field))
+                        .collect();
                     let plan = Plan {
                         first: number + 1,
                         groups,

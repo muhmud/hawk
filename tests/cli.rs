@@ -3989,3 +3989,51 @@ fn tallies_merge_as_one_thread_works() {
         assert_eq!(rows.stdout, one.stdout, "{program}\n{}", rows.stderr);
     }
 }
+
+/// Text columns that Parquet codes through a dictionary, and those it does not, give
+/// what the CSV row path gives, in filters, comparisons and groups.
+#[test]
+fn coded_text_matches_rows() {
+    let dir = dir("coded");
+    let out = dir.join("t.parquet").to_str().unwrap().to_string();
+    let mut csv = String::from("id,few,many\n");
+    for id in 0..150_000i64 {
+        let few = match id % 9 {
+            0 => String::new(),
+            1 => "\"\"".to_string(),
+            n => format!("w{n}"),
+        };
+        // The second row group has a different word in every row.
+        let many = if id < 65_536 {
+            format!("m{}", id % 4)
+        } else {
+            format!("u{id}")
+        };
+        csv.push_str(&format!("{id},{few},{many}\n"));
+    }
+    let run = hawk(&["-i", "csv", &format!("write('{out}')")], &csv);
+    assert_eq!(run.stderr, "");
+    let programs = [
+        "where(|few == 'w3'|):select { c = count(), t = sum('id') }",
+        "where(|few ~= 'w3' and few < 'w6'|):select { 'few', c = count() }",
+        "where(|'w4' <= few|):select { c = count() }",
+        "where(|many == 'm2' or many == 'u70000'|):select { 'many', c = count() }",
+        "where(|many > 'u149990'|):select { c = count(), t = max('id') }",
+        "where(|many > 'u149990'|):select { 'id', 'many' }:head(3)",
+        "select { 'few', c = count(), t = sum('id') }",
+        "select { 'many', c = count() }:head(5)",
+        "where(|few == many|):select { c = count() }",
+    ];
+    for program in programs {
+        for threads in ["1", "3"] {
+            let columns = hawk(&["-j", threads, "-o", "json", program, &out], "");
+            let rows = hawk(&["-i", "csv", "-o", "json", program], &csv);
+            assert_eq!(
+                columns.stdout, rows.stdout,
+                "{program} -j {threads}\n{}{}",
+                columns.stderr, rows.stderr
+            );
+            assert_eq!(columns.stderr, rows.stderr, "{program}");
+        }
+    }
+}

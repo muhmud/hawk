@@ -441,6 +441,26 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
       edit takes about 60 times the size of the file in memory.
     - A file read with a `rows` path is not edited. Written back, it holds only the
       rows.
+- Parquet is read and written. Files ending `.parquet` or `.pq` are read as Parquet,
+  and `-o parquet` or `write("out.parquet")` writes it:
+
+  ```sh
+  hawk '{ "customer", total = sum(|price * qty|) }' orders.parquet
+  hawk 'write("orders.parquet")' orders.csv
+  ```
+
+  - A column is read with its type: a decimal is a decimal, a date a date, a timestamp
+    a timestamp. A struct is an object, and a list or a map is a list or an object.
+    A timestamp is taken to be in UTC.
+  - Written, a column is whole numbers, floats, decimals, booleans, dates,
+    timestamps or text, by what its values are. A list or an object is written as
+    its JSON text. A decimal column has one number of digits after the point, so
+    `1.50` beside `0.125` is written as `1.500`. Files are compressed with zstd.
+  - The first 65,536 rows decide the columns and their types. A later row with a new
+    column, or with a value its column cannot hold, is an error; `cast` the column
+    before writing.
+  - A file is read from a path, not from standard input. With no `-o`, the result
+    of a program that reads Parquet is written as CSV when it is not shown as a table.
 - Spreadsheets are read: Excel (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`) and OpenDocument
   (`.ods`). They are not written.
 

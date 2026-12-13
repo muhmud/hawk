@@ -16,6 +16,7 @@ use crate::io::{Echo, Input, Output};
 use crate::json::{self, JsonSink};
 use crate::keyed::{self, Dialect, KeyedSink, LogfmtSink};
 use crate::listen;
+use crate::parquet::{self, ParquetSink};
 use crate::record::{Layout, Record, Row};
 use crate::sqlite;
 use crate::stage::{Expr, Reader, Stage};
@@ -98,6 +99,7 @@ pub enum Format {
     Text,
     /// A SQLite database file, which is only read.
     Sqlite,
+    Parquet,
     /// A sheet of a spreadsheet file, which is only read; see `xlsx`.
     Xlsx,
     /// A table drawn for a person to read, which is only written; see `grid`.
@@ -119,6 +121,7 @@ impl Format {
             "text" => Some(Format::Text),
             "sqlite" => Some(Format::Sqlite),
             "xlsx" => Some(Format::Xlsx),
+            "parquet" => Some(Format::Parquet),
             "table" => Some(Format::Table),
             _ => None,
         }
@@ -142,6 +145,7 @@ impl Format {
             "properties" => Some(Format::Properties),
             "txt" | "log" => Some(Format::Text),
             "db" | "sqlite" | "sqlite3" => Some(Format::Sqlite),
+            "parquet" | "pq" => Some(Format::Parquet),
             "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" => Some(Format::Xlsx),
             _ => None,
         }
@@ -183,6 +187,10 @@ impl Format {
             },
             Format::Toml => Box::new(TomlSink::new(writer, edited())),
             Format::Logfmt => Box::new(LogfmtSink::new(writer)),
+            Format::Parquet if matches!(output, Output::Stdout) && on_terminal() => {
+                bail!("Parquet is not text, so it is not written to a terminal; write it to a file or a pipe")
+            }
+            Format::Parquet => Box::new(ParquetSink::new(writer)),
             Format::Env => Box::new(KeyedSink::new(writer, Dialect::Env, edited())),
             Format::Properties => Box::new(KeyedSink::new(writer, Dialect::Properties, edited())),
             Format::Text => Box::new(text::sink(
@@ -535,6 +543,7 @@ impl Source {
             Format::Table => bail!("a drawn table cannot be read; it is an output format"),
             Format::Sqlite => sqlite::read(self, cursor, stage),
             Format::Xlsx => xlsx::read(self, cursor, stage),
+            Format::Parquet => parquet::read(self, cursor, stage),
             Format::Csv => csv::read(self, cursor, stage, b','),
             Format::Tsv => csv::read(self, cursor, stage, b'\t'),
             Format::Json => json::read(self, cursor, stage),

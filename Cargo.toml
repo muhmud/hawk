@@ -25,6 +25,7 @@ unicode-width = "0.2.3"
 toml = { version = "1.2.3", features = ["preserve_order"] }
 toml_edit = "0.25.21"
 calamine = "0.40.0"
+parquet = { version = "60.2.0", default-features = false, features = ["snap", "zstd", "lz4", "flate2-rust_backend", "brotli"] }
 
 # Lua with hawk's changes; see vendor/README.md.
 [patch.crates-io]

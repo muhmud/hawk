@@ -3432,3 +3432,33 @@ fn a_sheet_of_a_spreadsheet_is_read() {
     let error = failure(&["-o", "xlsx", "."], "{}");
     assert!(error.contains("invalid value 'xlsx'"), "{error}");
 }
+
+#[test]
+fn parquet_is_written_and_read_back_with_its_types() {
+    let dir = dir("parquet");
+    let out = dir.join("o.parquet").to_str().unwrap().to_string();
+    let csv = "id,name,price,qty,day,x\n1,ann,1.50,2,2024-03-01,1\n2,bob,20,,2024-03-02,2.5e0\n3,,0.125,1,,\n";
+    let program = format!(
+        "update({{ day = |day and date(day)|, at = |day and timestamp(tostring(day) .. 'T10:00:00Z')|, \
+         tags = |{{id, name}}| }}):write('{out}')"
+    );
+    let run = hawk(&["-i", "csv", &program], csv);
+    assert_eq!(run.stderr, "");
+    // A decimal column has one scale, the largest of its first rows. A list is its JSON.
+    let run = hawk(&["-o", "json", ".", &out], "");
+    assert_eq!(
+        run.stdout,
+        "{\"id\":1,\"name\":\"ann\",\"price\":1.500,\"qty\":2,\"day\":\"2024-03-01\",\"x\":1.0,\
+         \"at\":\"2024-03-01T10:00:00Z\",\"tags\":\"[1,\\\"ann\\\"]\"}\n\
+         {\"id\":2,\"name\":\"bob\",\"price\":20.000,\"qty\":null,\"day\":\"2024-03-02\",\"x\":2.5,\
+         \"at\":\"2024-03-02T10:00:00Z\",\"tags\":\"[2,\\\"bob\\\"]\"}\n\
+         {\"id\":3,\"name\":null,\"price\":0.125,\"qty\":1,\"day\":null,\"x\":null,\"at\":null,\"tags\":\"[3]\"}\n",
+        "{}",
+        run.stderr
+    );
+    // The types are kept: a date has a year, and a decimal adds exactly.
+    let run = hawk(&["{ total = sum('price'), year = max(|day and day.year|) }", &out], "");
+    assert_eq!(run.stdout, "total,year\n21.625,2024\n", "{}", run.stderr);
+    let error = failure(&["-i", "parquet", "."], "");
+    assert!(error.contains("read from a file"), "{error}");
+}

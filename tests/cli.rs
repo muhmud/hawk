@@ -3979,6 +3979,10 @@ fn tallies_merge_as_one_thread_works() {
         "select { 'name', c = count(|price > 100|) }",
         "where(|id < 0|):select { n = count(), t = sum('id') }",
         "select { 'k', c = count('maybe'), t = sum('maybe'), a = min('maybe'), b = max('maybe') }",
+        "select { 'k', a = avg('id'), b = avg('price'), c = avg('maybe'), d = avg(|price * k|) }",
+        "where(|k > 20|):select { 'name', a = avg(|id - k|) }",
+        "select { 'k', a = avg('big') }",
+        "select { a = avg('big'), b = avg('id') }",
     ];
     for program in programs {
         let one = hawk(&["-j", "1", "-o", "json", program, &out], "");

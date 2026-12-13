@@ -283,8 +283,8 @@ impl Stage for Group {
     }
 
     /// Asks for the tally of a batch when every key is a column as it is, and every
-    /// aggregate is a count, sum, min or max of a column as it is, of a native
-    /// expression, or of none.
+    /// aggregate is a count, sum, average, min or max of a column as it is, of a
+    /// native expression, or of none.
     fn partial(&self) -> Option<Partial> {
         if self.masks.len() != 1 {
             return None;
@@ -295,7 +295,7 @@ impl Stage for Group {
             match column {
                 Column::Key(reader) => keys.push(reader.position()?),
                 Column::Aggregate(kind, reader) => {
-                    if !matches!(kind, Kind::Count | Kind::Sum | Kind::Min | Kind::Max) {
+                    if !matches!(kind, Kind::Count | Kind::Sum | Kind::Avg | Kind::Min | Kind::Max) {
                         return None;
                     }
                     let of = match reader {
@@ -318,11 +318,18 @@ impl Stage for Group {
         })
     }
 
-    /// Takes in a tally as `take_batch()` would have taken its batch, unless a sum of
-    /// whole numbers meets a group whose sum is no longer one, which `take_batch()`
-    /// works out row by row.
+    /// Takes in a tally as `take_batch()` would have taken its batch, unless an
+    /// accumulator could give another result from it than from the rows one by one;
+    /// see `Accumulator::takes()`.
     fn merge(&mut self, tally: &Tally) -> Result<bool> {
-        // Every run of whole numbers must fit the sum of its group, or of a new group.
+        let kinds: Vec<Kind> = self
+            .readers
+            .iter()
+            .filter_map(|column| match column {
+                Column::Key(_) => None,
+                Column::Aggregate(kind, _) => Some(*kind),
+            })
+            .collect();
         for (parts, tallied) in &tally.groups {
             let values: Vec<Value<'_>> = parts.iter().map(Part::value).collect();
             let members = self
@@ -330,14 +337,11 @@ impl Stage for Group {
                 .get(&format!("0:{}", key(&values)))
                 .map(|place| &self.groups[*place]);
             for (aggregate, tallied) in tallied.iter().enumerate() {
-                let Tallied::Whole(run) = tallied else {
-                    continue;
+                let takes = match members {
+                    Some(members) => members.accumulators[aggregate].takes(tallied),
+                    None => Accumulator::new(kinds[aggregate]).takes(tallied),
                 };
-                let fits = match members {
-                    Some(members) => members.accumulators[aggregate].fits(*run),
-                    None => Accumulator::new(Kind::Sum).fits(*run),
-                };
-                if !fits {
+                if !takes {
                     return Ok(false);
                 }
             }
@@ -354,6 +358,9 @@ impl Stage for Group {
                         accumulator.step(Some(Value::Scalar(Scalar::Decimal(total))))?
                     }
                     Tallied::Bound(bound, scale) => accumulator.step(Some(Tallied::bound(*bound, *scale)))?,
+                    Tallied::Average {
+                        total, count, scale, ..
+                    } => accumulator.average(*total, *count, *scale)?,
                     Tallied::Nothing => {}
                 }
             }
@@ -1219,6 +1226,47 @@ impl Accumulator {
             (_, Slice::Other(value)) => (0..rows).try_for_each(|row| self.step(Some(value(row))))?,
             (_, Slice::Decimal64(..) | Slice::Decimal32(..) | Slice::Decimal128(..)) => unreachable!("taken above"),
         }
+        Ok(())
+    }
+
+    /// Whether this can take in `tallied` and come to what it would from the values
+    /// one by one. An average of whole numbers adds them as floats, which keeps
+    /// them exactly while every sum is below 2^53, so no order of adding them can
+    /// change it.
+    pub fn takes(&self, tallied: &Tallied) -> bool {
+        const EXACT: f64 = 9_007_199_254_740_992.0;
+        match (self, tallied) {
+            (_, Tallied::Whole(total)) => self.fits(*total),
+            (Accumulator::Avg { sum, exact: None, .. }, Tallied::Average { reach, scale: None, .. }) => {
+                sum.fract() == 0.0 && sum.abs() + *reach as f64 <= EXACT
+            }
+            (Accumulator::Avg { exact, count, .. }, Tallied::Average { scale: Some(_), .. }) => {
+                exact.is_some() || *count == 0
+            }
+            (_, Tallied::Average { .. }) => false,
+            _ => true,
+        }
+    }
+
+    /// Takes in the total and count of some whole numbers, or of decimal mantissas of
+    /// `scale`, for an average that `takes()` them.
+    pub fn average(&mut self, total: i128, more: u64, scale: Option<u8>) -> Result<()> {
+        let Accumulator::Avg { sum, exact, count } = self else {
+            return Ok(());
+        };
+        match scale {
+            None => *sum += total as f64,
+            Some(scale) => {
+                let total = Value::Scalar(Scalar::Decimal(Decimal::fit(total, i64::from(scale))));
+                *exact = Some(match exact.take() {
+                    Some(exact) => {
+                        scalar::arithmetic(Op::Add, &exact, &total).map_err(|error| anyhow!("avg: {error}"))?
+                    }
+                    None => total,
+                });
+            }
+        }
+        *count += more;
         Ok(())
     }
 

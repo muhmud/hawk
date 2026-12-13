@@ -51,6 +51,14 @@ pub enum Tallied {
     Decimal(i128, u8),
     /// The least or greatest whole number, or decimal mantissa with its scale.
     Bound(i64, Option<u8>),
+    /// The total, the total of the sizes and the count of whole numbers, or of decimal
+    /// mantissas with their scale, for an average.
+    Average {
+        total: i128,
+        reach: u128,
+        count: u64,
+        scale: Option<u8>,
+    },
     /// No value, as for the sum or least value of no rows.
     Nothing,
 }
@@ -266,6 +274,33 @@ fn tallied(kind: Kind, input: &Input<'_>, places: &[usize], groups: usize) -> Op
                     (None, _) => Tallied::Nothing,
                     (Some(run), None) => Tallied::Whole(run),
                     (Some(run), Some(scale)) => Tallied::Decimal(run, scale),
+                })
+                .collect()
+        }
+        (Kind::Avg, Input::Whole(values, nulls) | Input::Decimal(values, _, nulls)) => {
+            let scale = match input {
+                Input::Decimal(_, scale, _) => Some(*scale),
+                _ => None,
+            };
+            let mut averages: Vec<Option<(i128, u128, u64)>> = vec![None; groups];
+            for (row, (place, value)) in places.iter().zip(values.iter()).enumerate() {
+                if !nulls.as_ref().is_some_and(|nulls| nulls[row]) {
+                    let (total, reach, count) = averages[*place].get_or_insert((0, 0, 0));
+                    *total += i128::from(*value);
+                    *reach += u128::from(value.unsigned_abs());
+                    *count += 1;
+                }
+            }
+            averages
+                .into_iter()
+                .map(|average| match average {
+                    None => Tallied::Nothing,
+                    Some((total, reach, count)) => Tallied::Average {
+                        total,
+                        reach,
+                        count,
+                        scale,
+                    },
                 })
                 .collect()
         }

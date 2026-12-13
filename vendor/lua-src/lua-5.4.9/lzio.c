@@ -31,6 +31,8 @@ int luaZ_fill (ZIO *z) {
     return EOZ;
   z->n = size - 1;  /* discount char being returned */
   z->p = buff;
+  z->start = buff;  /* hawk */
+  z->fills++;
   return cast_uchar(*(z->p++));
 }
 
@@ -41,6 +43,8 @@ void luaZ_init (lua_State *L, ZIO *z, lua_Reader reader, void *data) {
   z->data = data;
   z->n = 0;
   z->p = NULL;
+  z->start = NULL;  /* hawk */
+  z->fills = 0;
 }
 
 

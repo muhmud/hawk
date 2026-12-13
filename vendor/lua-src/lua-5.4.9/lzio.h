@@ -55,6 +55,8 @@ LUAI_FUNC size_t luaZ_read (ZIO* z, void *b, size_t n);	/* read next n bytes */
 struct Zio {
   size_t n;			/* bytes still unread */
   const char *p;		/* current position in buffer */
+  const char *start;		/* hawk: start of the buffer */
+  int fills;			/* hawk: how many buffers the reader has given */
   lua_Reader reader;		/* reader function */
   void *data;			/* additional data */
   lua_State *L;			/* Lua state (for reader) */

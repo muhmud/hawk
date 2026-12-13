@@ -372,6 +372,13 @@ impl Cursor {
         self.input_row.set(self.input_row.get() + 1);
     }
 
+    /// Makes the current row the one `rows` after it, for a reader that passes rows on
+    /// out of order or many at a time.
+    pub fn skip(&self, rows: i64) {
+        self.row.set(self.row.get().wrapping_add_signed(rows));
+        self.input_row.set(self.input_row.get().wrapping_add_signed(rows));
+    }
+
     /// The 1-based number of the current row among those of its source.
     pub fn row(&self) -> u64 {
         self.row.get()

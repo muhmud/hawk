@@ -5,6 +5,7 @@ use std::rc::Rc;
 use anyhow::{bail, Context, Result};
 
 use crate::format::Cursor;
+use crate::native;
 use crate::path::{self, Step};
 use crate::record::{Layout, Record, Row};
 use crate::value::Value;
@@ -40,8 +41,11 @@ pub trait Stage {
 
     /// Takes in every row of `batch` at once, and gives whether it did. A reader that
     /// holds its rows by column offers each run of rows here first, and pushes them one
-    /// by one if the answer is `false`. `Group` takes a batch when it can work on the
-    /// columns alone.
+    /// by one if the answer is `false`. `Group` and `Filter` take a batch when they can
+    /// work on the columns alone.
+    ///
+    /// NOTE: a stage that gives `false` must not have changed anything, as it is then
+    /// pushed the same rows.
     fn batch(&mut self, _batch: &dyn Batch) -> Result<bool> {
         Ok(false)
     }
@@ -54,21 +58,73 @@ pub trait Batch {
 
     /// The column at `position`.
     fn column(&self, position: usize) -> Result<Slice<'_>>;
+
+    /// The value of one row in the column at `position`.
+    fn value(&self, position: usize, row: usize) -> Value<'_>;
+
+    /// Pushes one row into `stage`, as the reader would have.
+    fn push(&self, row: usize, stage: &mut dyn Stage) -> Result<()>;
 }
 
 /// The values of one column of a `Batch`.
+///
+/// NOTE: the values of all but `Other` are those of the rows that have one, in order.
+/// The rows that are null have no entry, so the column has a value for every row only
+/// if it has as many values as the batch has rows.
 pub enum Slice<'a> {
-    /// The values of the rows that have one, in order. The rows that are null have no
-    /// entry, so there may be fewer values than rows.
-    Int64(&'a [i64]),
-    Int32(&'a [i32]),
-    Double(&'a [f64]),
+    Int64(Cow<'a, [i64]>),
+    Int32(Cow<'a, [i32]>),
+    Double(Cow<'a, [f64]>),
     /// Decimals as their mantissas, which all have the scale given; see `decimal.rs`.
-    Decimal64(&'a [i64], i64),
-    Decimal32(&'a [i32], i64),
-    Decimal128(&'a [i128], i64),
+    Decimal64(Cow<'a, [i64]>, i64),
+    Decimal32(Cow<'a, [i32]>, i64),
+    Decimal128(Cow<'a, [i128]>, i64),
     /// Any other column, as what gives the value of a row by its place in the batch.
     Other(Box<dyn Fn(usize) -> Value<'a> + 'a>),
+}
+
+/// Some of the rows of a batch, in order.
+pub struct Chosen<'a> {
+    pub batch: &'a dyn Batch,
+    /// The places in `batch` of the rows.
+    pub rows: &'a [u32],
+}
+
+impl Batch for Chosen<'_> {
+    fn rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn column(&self, position: usize) -> Result<Slice<'_>> {
+        fn taken<T: Copy>(values: &[T], rows: &[u32]) -> Cow<'static, [T]> {
+            rows.iter().map(|row| values[*row as usize]).collect()
+        }
+        let all = self.batch.rows();
+        let by_row = || Slice::Other(Box::new(move |row| self.value(position, row)));
+        Ok(match self.batch.column(position)? {
+            Slice::Int64(values) if values.len() == all => Slice::Int64(taken(&values, self.rows)),
+            Slice::Int32(values) if values.len() == all => Slice::Int32(taken(&values, self.rows)),
+            Slice::Double(values) if values.len() == all => Slice::Double(taken(&values, self.rows)),
+            Slice::Decimal64(values, scale) if values.len() == all => {
+                Slice::Decimal64(taken(&values, self.rows), scale)
+            }
+            Slice::Decimal32(values, scale) if values.len() == all => {
+                Slice::Decimal32(taken(&values, self.rows), scale)
+            }
+            Slice::Decimal128(values, scale) if values.len() == all => {
+                Slice::Decimal128(taken(&values, self.rows), scale)
+            }
+            _ => by_row(),
+        })
+    }
+
+    fn value(&self, position: usize, row: usize) -> Value<'_> {
+        self.batch.value(position, self.rows[row] as usize)
+    }
+
+    fn push(&self, row: usize, stage: &mut dyn Stage) -> Result<()> {
+        self.batch.push(self.rows[row] as usize, stage)
+    }
 }
 
 pub type Test = Box<dyn FnMut(Row<'_>) -> Result<bool>>;
@@ -77,14 +133,17 @@ pub type Compute = Box<dyn FnMut(Row<'_>) -> Result<Value<'static>>>;
 /// Passes on the rows for which `test` returns true.
 pub struct Filter {
     test: Test,
+    /// What `test` works out, where hawk can work it out itself; see `native.rs`.
+    native: Option<native::Expr>,
     layout: Layout,
     next: Box<dyn Stage>,
 }
 
 impl Filter {
-    pub fn new(test: Test, next: Box<dyn Stage>) -> Self {
+    pub fn new(test: Test, native: Option<native::Expr>, next: Box<dyn Stage>) -> Self {
         Filter {
             test,
+            native,
             layout: Layout::unknown(),
             next,
         }
@@ -114,6 +173,28 @@ impl Stage for Filter {
     fn done(&self) -> bool {
         self.next.done()
     }
+
+    /// Takes a batch when the test is native. The rows that pass go on as a batch, or
+    /// one by one if the next stage does not take it.
+    fn batch(&mut self, batch: &dyn Batch) -> Result<bool> {
+        let Some(native) = &self.native else {
+            return Ok(false);
+        };
+        let Some(tested) = native::evaluate(native, batch, &self.layout)? else {
+            return Ok(false);
+        };
+        let rows = tested.chosen(batch.rows());
+        let chosen = Chosen { batch, rows: &rows };
+        if !self.next.batch(&chosen)? {
+            for row in 0..rows.len() {
+                if self.next.done() {
+                    break;
+                }
+                chosen.push(row, &mut *self.next)?;
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// Where an output column of a `Select` gets its value.
@@ -129,6 +210,8 @@ pub enum Expr {
     /// The row as one value; see `Row::fields()`.
     Fields,
     Compute(Compute),
+    /// A `Compute` with what it works out, where that is native; see `native.rs`.
+    Native(native::Expr, Compute),
     /// The value of the `Expr` for a row that passes the test, and null for any other
     /// row. Without an `Expr` the value is true. An aggregate skips nulls, so this is
     /// how one takes in only some rows.
@@ -160,6 +243,7 @@ enum Source {
     Fields,
     Path(Path),
     Compute(Compute),
+    Native(native::Expr, Compute),
     Filtered(Test, Option<Box<Reader>>),
 }
 
@@ -237,6 +321,14 @@ fn resolve(name: String, layout: &Layout) -> Result<(Source, Option<String>)> {
 }
 
 impl Reader {
+    /// What this reads, where hawk can work it out from columns; see `native.rs`.
+    pub fn native(&self) -> Option<&native::Expr> {
+        match &self.0 {
+            Source::Native(native, _) => Some(native),
+            _ => None,
+        }
+    }
+
     /// The position of the column this reads, if it reads one column as it is.
     pub fn position(&self) -> Option<usize> {
         match &self.0 {
@@ -275,6 +367,7 @@ impl Reader {
                 (Source::Filtered(test, Some(Box::new(reader))), name)
             }
             Expr::Compute(compute) => (Source::Compute(compute), None),
+            Expr::Native(native, compute) => (Source::Native(native, compute), None),
         };
         Ok((Reader(source), name))
     }
@@ -294,7 +387,7 @@ impl Reader {
                 (true, Some(reader)) => reader.read(row)?,
             },
             Source::Path(path) => path.read(row.record),
-            Source::Compute(compute) => compute(row)?,
+            Source::Compute(compute) | Source::Native(_, compute) => compute(row)?,
         })
     }
 }

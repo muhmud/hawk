@@ -300,6 +300,23 @@ LUA_API int lua_iscfunction (lua_State *L, int idx) {
 }
 
 
+/* hawk: pushes the text of the expression of the lambda at 'idx', or nil if
+   the value is not a lambda or its text was not kept; see 'lambda' in
+   lparser.c */
+LUA_API void lua_lambdabody (lua_State *L, int idx) {
+  const TValue *o;
+  lua_lock(L);
+  o = index2value(L, idx);
+  if (ttisLclosure(o) && clLvalue(o)->p->body != NULL) {
+    setsvalue2s(L, L->top.p, clLvalue(o)->p->body);
+  }
+  else
+    setnilvalue(s2v(L->top.p));
+  api_incr_top(L);
+  lua_unlock(L);
+}
+
+
 /* hawk: decimals; see LUA_VNUMDEC */
 LUA_API int lua_isdecimal (lua_State *L, int idx) {
   const TValue *o = index2value(L, idx);

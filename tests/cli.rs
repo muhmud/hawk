@@ -3598,3 +3598,132 @@ fn a_decimal_is_exact_whichever_way_lua_holds_it() {
         "{error}"
     );
 }
+
+/// An expression that hawk works out from the columns of a Parquet file must give what
+/// Lua gives for each row, which is what the same rows as CSV get.
+#[test]
+fn native_expressions_match_lua() {
+    let dir = dir("native");
+    let out = dir.join("t.parquet").to_str().unwrap().to_string();
+    let csv = "i,f,d,s,n\n\
+               1,1.5e0,1.50,b,1\n\
+               -4,-2.5e-1,0.25,a,\n\
+               3,3e0,2.00,c,3\n\
+               9007199254740993,9.007199254740992e15,12345678901.25,b,4\n\
+               0,0e0,-0.05,,5\n";
+    let run = hawk(&["-i", "csv", &format!("write('{out}')")], csv);
+    assert_eq!(run.stderr, "");
+    let both = |program: &str| {
+        let columns = hawk(&["-o", "json", program, &out], "");
+        let rows = hawk(&["-i", "csv", "-o", "json", program], csv);
+        assert_eq!(
+            columns.stdout, rows.stdout,
+            "{program}\n{}{}",
+            columns.stderr, rows.stderr
+        );
+        assert_eq!(
+            columns.stderr,
+            rows.stderr.replace("-:", &format!("{out}:")),
+            "{program}"
+        );
+        columns.stdout
+    };
+    let numbers = [
+        "i + 1",
+        "i * i",
+        "i - f",
+        "i / 2",
+        "i / 0",
+        "f * 2.5",
+        "f / i",
+        "-i",
+        "-f",
+        "-d",
+        "d * i",
+        "d + d",
+        "d - 1",
+        "d * 1.5",
+        "d * (1 - 0.25)",
+        "d * d",
+        "i * 9223372036854775807",
+        "d * 100000000000000",
+        "d + i - 2 * d",
+        "1.5 * d - 0.5",
+        "(i + 2) * (i - 2)",
+        "i + n",
+        "d / 2",
+        "f + d",
+        "i // 2",
+        "i % 3",
+        "d ^ 2",
+        "#s",
+    ];
+    let tests = [
+        "i > 2",
+        "i == 3",
+        "i ~= 3",
+        "i <= -4",
+        "f < i",
+        "i < f",
+        "f >= 1.5",
+        "i == f",
+        "i ~= f",
+        "d > 1.5",
+        "d == 1.5",
+        "d ~= 2",
+        "d <= i",
+        "i < d",
+        "d == f",
+        "s == 'b'",
+        "s ~= \"b\"",
+        "s < 'c'",
+        "s >= 'b'",
+        "i == 'x'",
+        "s == 3",
+        "s ~= d",
+        "i > 1 and d < 5",
+        "not (i > 1) or s == 'a'",
+        "i > 0 == (d > 1)",
+        "not (i > 1 and f > 1) and not (s == 'c')",
+        "i > 1 and s",
+        "n == 3",
+        "n",
+        "i",
+        "s",
+        "d * i > 3.5",
+        "i * 2 > f + 1",
+        "-d < 0",
+        "i > 2 or i < 0",
+    ];
+    for expression in numbers.iter().chain(&tests) {
+        both(&format!("select {{ x = |{expression}| }}"));
+        both(&format!(
+            "select {{ x = |r => {}| }}",
+            expression.replace("i", "r.i").replace("f", "r.f")
+        ));
+        both(&format!("select {{ x = \"{}\" }}", expression.replace('"', "'")));
+        both(&format!(
+            "where(|{expression}|):select {{ n = count(), t = sum('i'), m = max('d') }}"
+        ));
+        both(&format!(
+            "where(|{expression}|):select {{ 's', n = count(), t = sum('d') }}"
+        ));
+        both(&format!("where(|{expression}|)"));
+    }
+    for expression in numbers {
+        both(&format!(
+            "select {{ t = sum(|{expression}|), m = max(|{expression}|), n = count(|{expression}|) }}"
+        ));
+        both(&format!(
+            "select {{ 's', t = sum(|{expression}|), a = avg(|{expression}|) }}"
+        ));
+    }
+    both("select { 's', 'i', n = count(), t = sum('f'), u = sum('d'), c = count('n'), v = sum('n'), l = min('s') }");
+    both("select { 'n', n = count(), t = sum('i') }");
+    both("select { 'd', n = count() }");
+    both("where(|i > -10|):where(|d < 100|):head(2)");
+    // A local of the program is not a column, whatever it is called.
+    let shadowed = both("local i = 100\nreturn where(|i > 50|):select { n = count() }");
+    assert_eq!(shadowed, "{\"n\":5}\n");
+    assert_eq!(both("where(|i > 2|):select { n = count() }"), "{\"n\":2}\n");
+}

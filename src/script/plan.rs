@@ -740,7 +740,8 @@ fn stage_after(
                     }),
                     Node::Where { test, .. } => {
                         let test = test.clone();
-                        Box::new(Filter::new(Box::new(move |row| test.test(row)), next))
+                        let native = test.native();
+                        Box::new(Filter::new(Box::new(move |row| test.test(row)), native, next))
                     }
                     Node::Between { start, stop, .. } => {
                         let (start, stop) = (start.clone(), stop.clone());
@@ -752,7 +753,7 @@ fn stage_after(
                             inside = !stop.test(row)?;
                             Ok(true)
                         };
-                        Box::new(Filter::new(Box::new(test), next))
+                        Box::new(Filter::new(Box::new(test), None, next))
                     }
                     Node::Select { columns, .. } => Box::new(Select::new(columns.iter().map(column).collect(), next)),
                     Node::Match { rules, all, .. } => {
@@ -979,7 +980,10 @@ fn expr(expr: &SelectExpr) -> Expr {
         }
         SelectExpr::Compute(function) => {
             let function = function.clone();
-            Expr::Compute(Box::new(move |row| function.compute(row)))
+            match function.native() {
+                Some(native) => Expr::Native(native, Box::new(move |row| function.compute(row))),
+                None => Expr::Compute(Box::new(move |row| function.compute(row))),
+            }
         }
         SelectExpr::Aggregate(..) => unreachable!("an aggregate is only allowed as a column of a select"),
     }

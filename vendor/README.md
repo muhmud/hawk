@@ -38,6 +38,12 @@ a later Lua. Each change is marked `hawk:` in the source.
   NOTE: `__tonumber` must not raise an error, as `lua_tonumberx()` is also called
   from outside a protected call.
 
+- **A lambda keeps the text of its expression** (`lparser.c`, `lzio.h`, `lzio.c`,
+  `lobject.h`, `lfunc.c`, `lgc.c`, `lapi.c`). `lua_lambdabody()` pushes it, e.g.
+  `qty > 1` for `|qty > 1|`, or nil for any other function. hawk reads it in
+  `RowFunction::native()` of `src/script/row.rs` to work the expression out itself.
+  The text is only kept when the reader gave the chunk in one piece, as
+  `luaL_loadbuffer()` does and `luaL_loadfile()` does not.
 - **A decimal is a kind of number** (`lobject.h`, `lobject.c`, `ltm.c`, `lvm.c`,
   `ltable.c`, `lapi.c`, `lstate.h`, `lstate.c`, `lgc.c`, `lauxlib.c`, `lbaselib.c`,
   `lmathlib.c`). Beside integer and

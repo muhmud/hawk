@@ -259,7 +259,7 @@ impl Scalar {
 }
 
 /// A float as the decimal it prints as.
-fn decimal_of(float: f64) -> Result<BigDecimal> {
+pub fn decimal_of(float: f64) -> Result<BigDecimal> {
     BigDecimal::from_str(&float.to_string()).map_err(|_| anyhow!("{float} has no decimal form"))
 }
 

@@ -1158,18 +1158,30 @@ static void body (LexState *ls, expdesc *e, int ismethod, int line) {
 ** Inside the bars a '|' ends the lambda, so a bitwise or there needs
 ** parentheses.
 */
+/*
+** hawk: how far into the chunk the current token ends, or -1 if that is not
+** known: the lexer is a token ahead, or the reader gave the chunk in parts.
+*/
+static ptrdiff_t tokenend (LexState *ls) {
+  if (ls->lookahead.token != TK_EOS || ls->z->fills != 1) return -1;
+  return (ls->z->p - ls->z->start) - (ls->current != EOZ ? 1 : 0);
+}
+
+
 static void lambda (LexState *ls, expdesc *e, int line) {
   FuncState new_fs;
   BlockCnt bl;
   expdesc result;
   int nparams = 0;
   int inbars = ls->inbars;
+  ptrdiff_t from = tokenend(ls), to;  /* hawk: where the expression is */
   new_fs.f = addprototype(ls);
   new_fs.f->linedefined = line;
   open_func(ls, &new_fs, &bl);
   checknext(ls, '|');
   if (ls->t.token == '=') {  /* '|=> expr|': no parameters */
     luaX_next(ls);
+    from = tokenend(ls);
     checknext(ls, '>');
   }
   else {
@@ -1180,6 +1192,7 @@ static void lambda (LexState *ls, expdesc *e, int line) {
         nparams++;
       } while (testnext(ls, ','));
       checknext(ls, '=');
+      from = tokenend(ls);
       checknext(ls, '>');
     }
     else {  /* the parameter is the environment of the expression */
@@ -1197,6 +1210,11 @@ static void lambda (LexState *ls, expdesc *e, int line) {
   ls->inbars = inbars;
   luaK_ret(&new_fs, luaK_exp2anyreg(&new_fs, &result), 1);
   new_fs.f->lastlinedefined = ls->linenumber;
+  to = tokenend(ls) - 1;
+  if (ls->t.token == '|' && from >= 0 && to >= from) {  /* hawk */
+    new_fs.f->body = luaS_newlstr(ls->L, ls->z->start + from, cast_sizet(to - from));
+    luaC_objbarrier(ls->L, new_fs.f, new_fs.f->body);
+  }
   check_match(ls, '|', '|', line);
   codeclosure(ls, e);
   close_func(ls);

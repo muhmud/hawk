@@ -6,12 +6,14 @@
 //!   aggregate    one value worked out from all the rows of a group, e.g. `sum("qty")`
 //!   accumulator  the running state of one aggregate for one group
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 
 use crate::decimal::Decimal;
+use crate::native;
 use crate::record::{Layout, Record, Row};
 use crate::scalar::{self, Op, Scalar};
 use crate::stage::{Batch, Expr, Reader, Slice, Stage};
@@ -148,17 +150,36 @@ impl Group {
         }
     }
 
-    fn members(&self, set: usize, keys: Vec<Value<'static>>) -> Members {
-        let accumulator = |column: &Column| match column {
-            Column::Key(_) => None,
-            Column::Aggregate(kind, _) => Some(Accumulator::new(*kind)),
-        };
-        Members {
-            set,
-            keys,
-            accumulators: self.readers.iter().filter_map(accumulator).collect(),
-        }
+    /// The place in `groups` of the group of set `set` with these values for the key
+    /// columns, which is made if there is none.
+    fn place(&mut self, set: usize, keys: &[Value<'_>]) -> usize {
+        place(&mut self.places, &mut self.groups, &self.readers, set, keys)
     }
+}
+
+/// `Group::place()`, for a caller that has lent out another field of the group.
+fn place(
+    places: &mut HashMap<String, usize>,
+    groups: &mut Vec<Members>,
+    readers: &[Column],
+    set: usize,
+    keys: &[Value<'_>],
+) -> usize {
+    let key = format!("{set}:{}", key(keys));
+    if let Some(place) = places.get(&key) {
+        return *place;
+    }
+    let accumulator = |column: &Column| match column {
+        Column::Key(_) => None,
+        Column::Aggregate(kind, _) => Some(Accumulator::new(*kind)),
+    };
+    groups.push(Members {
+        set,
+        keys: keys.iter().map(Value::owned).collect(),
+        accumulators: readers.iter().filter_map(accumulator).collect(),
+    });
+    places.insert(key, groups.len() - 1);
+    groups.len() - 1
 }
 
 impl Stage for Group {
@@ -238,16 +259,7 @@ impl Stage for Group {
                 .zip(&self.masks[set])
                 .map(|(key, kept)| if *kept { key.borrowed() } else { Value::Null })
                 .collect();
-            let key = format!("{set}:{}", key(&masked));
-            let place = match self.places.get(&key) {
-                Some(place) => *place,
-                None => {
-                    let members = self.members(set, masked.iter().map(Value::owned).collect());
-                    self.groups.push(members);
-                    self.places.insert(key, self.groups.len() - 1);
-                    self.groups.len() - 1
-                }
-            };
+            let place = place(&mut self.places, &mut self.groups, &self.readers, set, &masked);
             for (accumulator, value) in self.groups[place].accumulators.iter_mut().zip(&values) {
                 accumulator.step(value.as_ref().map(Value::borrowed))?;
             }
@@ -255,29 +267,155 @@ impl Stage for Group {
         Ok(())
     }
 
-    /// Takes a batch when there are no key columns and every aggregate is of a column
-    /// as it is, or of none. The one group then takes in each column whole; see
-    /// `Accumulator::take()`.
+    /// Takes a batch when every key is a column as it is, and every aggregate is of a
+    /// column as it is, of a native expression, or of none. Nothing is changed before
+    /// it is known that the batch is taken.
     fn batch(&mut self, batch: &dyn Batch) -> Result<bool> {
-        let plain = |column: &Column| match column {
-            Column::Key(_) => false,
-            Column::Aggregate(_, None) => true,
-            Column::Aggregate(_, Some(reader)) => reader.position().is_some(),
-        };
-        if self.masks.len() != 1 || !self.readers.iter().all(plain) {
+        if self.masks.len() != 1 {
             return Ok(false);
         }
-        if self.groups.is_empty() {
-            let members = self.members(0, Vec::new());
-            self.groups.push(members);
+        let rows = batch.rows();
+        let mut keys = Vec::new();
+        // For each aggregate, the column it is of or the values of its expression.
+        let mut columns = Vec::new();
+        let mut vectors = Vec::new();
+        for column in &self.readers {
+            let (position, vector) = match column {
+                Column::Key(reader) => match reader.position() {
+                    Some(position) => {
+                        keys.push(position);
+                        continue;
+                    }
+                    None => return Ok(false),
+                },
+                Column::Aggregate(_, None) => (None, None),
+                Column::Aggregate(_, Some(reader)) => match (reader.position(), reader.native()) {
+                    (Some(position), _) => (Some(position), None),
+                    (None, Some(native)) => match native::evaluate(native, batch, &self.layout)? {
+                        Some(vector) => (None, Some(vector)),
+                        None => return Ok(false),
+                    },
+                    (None, None) => return Ok(false),
+                },
+            };
+            columns.push(position);
+            vectors.push(vector);
         }
-        for (accumulator, column) in self.groups[0].accumulators.iter_mut().zip(&self.readers) {
-            match column {
-                Column::Aggregate(_, Some(reader)) => {
-                    let position = reader.position().expect("checked above");
-                    accumulator.take(batch.rows(), Some(batch.column(position)?))?
+        let mut slices = Vec::new();
+        for (position, vector) in columns.iter().zip(&vectors) {
+            slices.push(match (position, vector) {
+                (Some(position), _) => Some(batch.column(*position)?),
+                (None, Some(vector)) => Some(vector.slice()),
+                (None, None) => None,
+            });
+        }
+        if keys.is_empty() {
+            let place = self.place(0, &[]);
+            for (accumulator, slice) in self.groups[place].accumulators.iter_mut().zip(slices) {
+                accumulator.take(rows, slice)?;
+            }
+            return Ok(true);
+        }
+        if rows == 0 {
+            return Ok(true);
+        }
+        // The group of each row. With one key, the group of each whole number and text
+        // seen in this batch is kept, which saves writing the key of every row out.
+        let mut places = Vec::with_capacity(rows);
+        let (mut wholes, mut texts) = (HashMap::new(), HashMap::<String, usize>::new());
+        for row in 0..rows {
+            let place = match keys[..] {
+                [position] => match batch.value(position, row) {
+                    Value::Int(whole) => match wholes.get(&whole) {
+                        Some(place) => *place,
+                        None => {
+                            let place = self.place(0, &[Value::Int(whole)]);
+                            wholes.insert(whole, place);
+                            place
+                        }
+                    },
+                    Value::Str(text) => match texts.get(&*text) {
+                        Some(place) => *place,
+                        None => {
+                            let place = self.place(0, &[Value::Str(Cow::Borrowed(&text))]);
+                            texts.insert(text.into_owned(), place);
+                            place
+                        }
+                    },
+                    other => self.place(0, &[other]),
+                },
+                _ => {
+                    let key: Vec<Value<'_>> = keys.iter().map(|position| batch.value(*position, row)).collect();
+                    self.place(0, &key)
                 }
-                _ => accumulator.take(batch.rows(), None)?,
+            };
+            places.push(place);
+        }
+        for (aggregate, (slice, position)) in slices.into_iter().zip(&columns).enumerate() {
+            let held = match &slice {
+                Some(Slice::Int64(values) | Slice::Decimal64(values, _)) => values.len(),
+                Some(Slice::Double(values)) => values.len(),
+                _ => 0,
+            };
+            let counts = matches!(self.groups[places[0]].accumulators[aggregate], Accumulator::Count(_));
+            let sums = matches!(
+                self.groups[places[0]].accumulators[aggregate],
+                Accumulator::Sum(_) | Accumulator::Total(_)
+            );
+            match slice {
+                // Every row has a value, so a count is a count of rows.
+                None => {
+                    let mut tally = vec![0i64; self.groups.len()];
+                    places.iter().for_each(|place| tally[*place] += 1);
+                    for (members, count) in self.groups.iter_mut().zip(tally) {
+                        members.accumulators[aggregate].take(count as usize, None)?;
+                    }
+                }
+                Some(_) if counts && held == rows => {
+                    let mut tally = vec![0i64; self.groups.len()];
+                    places.iter().for_each(|place| tally[*place] += 1);
+                    for (members, count) in self.groups.iter_mut().zip(tally) {
+                        members.accumulators[aggregate].take(count as usize, None)?;
+                    }
+                }
+                Some(Slice::Int64(values)) if sums && held == rows => {
+                    let mut tally = vec![(0i128, false); self.groups.len()];
+                    for (place, value) in places.iter().zip(values.iter()) {
+                        tally[*place] = (tally[*place].0 + i128::from(*value), true);
+                    }
+                    for (members, (total, any)) in self.groups.iter_mut().zip(tally) {
+                        if any {
+                            members.accumulators[aggregate].add(total)?;
+                        }
+                    }
+                }
+                Some(Slice::Decimal64(values, scale)) if sums && held == rows => {
+                    let mut tally = vec![(0i128, false); self.groups.len()];
+                    for (place, value) in places.iter().zip(values.iter()) {
+                        tally[*place] = (tally[*place].0 + i128::from(*value), true);
+                    }
+                    for (members, (total, any)) in self.groups.iter_mut().zip(tally) {
+                        if any {
+                            let total = Value::Scalar(Scalar::Decimal(Decimal::fit(total, scale)));
+                            members.accumulators[aggregate].step(Some(total))?;
+                        }
+                    }
+                }
+                Some(slice) => {
+                    for (row, place) in places.iter().enumerate() {
+                        let value = match (&slice, position) {
+                            (Slice::Int64(values), _) if held == rows => Value::Int(values[row]),
+                            (Slice::Double(values), _) if held == rows => Value::Float(values[row]),
+                            (Slice::Other(value), _) => value(row),
+                            (_, Some(position)) => batch.value(*position, row),
+                            (Slice::Decimal64(values, scale), None) => {
+                                Value::Scalar(Scalar::Decimal(Decimal::fit(values[row].into(), *scale)))
+                            }
+                            (_, None) => unreachable!("an expression gives one of the kinds above"),
+                        };
+                        self.groups[*place].accumulators[aggregate].step(Some(value))?;
+                    }
+                }
             }
         }
         Ok(true)
@@ -286,8 +424,7 @@ impl Stage for Group {
     fn finish(&mut self) -> Result<()> {
         let keyed = self.readers.iter().any(|column| matches!(column, Column::Key(_)));
         if self.groups.is_empty() && !keyed {
-            let members = self.members(0, Vec::new());
-            self.groups.push(members);
+            self.place(0, &[]);
         }
         let mut groups = std::mem::take(&mut self.groups);
         groups.sort_by_key(|members| members.set);
@@ -669,13 +806,10 @@ impl Accumulator {
         };
         match (&mut *self, &column) {
             (Accumulator::Count(count), Slice::Int64(_) | Slice::Int32(_) | Slice::Double(_)) => *count += held as i64,
-            (Accumulator::Sum(Number::Int(sum)), Slice::Int64(_) | Slice::Int32(_)) => {
-                let mut total = i128::from(*sum);
+            (Accumulator::Sum(_), Slice::Int64(_) | Slice::Int32(_)) => {
+                let mut total = 0i128;
                 whole(&column, |value| total += i128::from(value));
-                *self = Accumulator::Sum(match i64::try_from(total) {
-                    Ok(total) => Number::Int(total),
-                    Err(_) => Number::Float(total as f64),
-                });
+                self.add(total)?;
             }
             (Accumulator::Sum(Number::Float(sum)), Slice::Double(values)) => {
                 values.iter().for_each(|value| *sum += value)
@@ -723,6 +857,21 @@ impl Accumulator {
             (_, Slice::Decimal64(..) | Slice::Decimal32(..) | Slice::Decimal128(..)) => unreachable!("taken above"),
         }
         Ok(())
+    }
+
+    /// Takes in the total of some whole numbers, for a sum.
+    fn add(&mut self, total: i128) -> Result<()> {
+        if let Accumulator::Sum(Number::Int(sum)) = self {
+            *self = Accumulator::Sum(match i64::try_from(i128::from(*sum) + total) {
+                Ok(total) => Number::Int(total),
+                Err(_) => Number::Float((i128::from(*sum) + total) as f64),
+            });
+            return Ok(());
+        }
+        self.step(Some(match i64::try_from(total) {
+            Ok(total) => Value::Int(total),
+            Err(_) => Value::Float(total as f64),
+        }))
     }
 
     /// Takes in decimals of one scale, given as their mantissas. A sum takes their total

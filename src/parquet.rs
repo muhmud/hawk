@@ -13,7 +13,7 @@
 //! read first.
 
 use std::borrow::Cow;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::fs::File;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -368,6 +368,21 @@ struct Whole<'a> {
     columns: &'a [OnceCell<Column>],
     rows: usize,
     load: &'a dyn Fn(usize) -> parquet::errors::Result<Column>,
+    failure: &'a RefCell<Option<parquet::errors::ParquetError>>,
+    cursor: &'a Cursor,
+    /// The row the cursor is on, as a place in the batch. It is -1 before the first.
+    current: Cell<i64>,
+}
+
+impl Whole<'_> {
+    fn record(&self, row: usize) -> Lazy<'_> {
+        Lazy {
+            columns: self.columns,
+            row,
+            load: self.load,
+            failure: self.failure,
+        }
+    }
 }
 
 impl Batch for Whole<'_> {
@@ -382,14 +397,30 @@ impl Batch for Whole<'_> {
         }
         let column = cell.get().expect("set above");
         Ok(match &column.values {
-            Values::Int64(values, Held::Plain) => Slice::Int64(values),
-            Values::Int32(values, Held::Plain, false) => Slice::Int32(values),
-            Values::Double(values) => Slice::Double(values),
-            Values::Int64(values, Held::Decimal(scale)) => Slice::Decimal64(values, *scale),
-            Values::Int32(values, Held::Decimal(scale), _) => Slice::Decimal32(values, *scale),
-            Values::Decimal(values, scale) => Slice::Decimal128(values, *scale),
+            Values::Int64(values, Held::Plain) => Slice::Int64(values.into()),
+            Values::Int32(values, Held::Plain, false) => Slice::Int32(values.into()),
+            Values::Double(values) => Slice::Double(values.into()),
+            Values::Int64(values, Held::Decimal(scale)) => Slice::Decimal64(values.into(), *scale),
+            Values::Int32(values, Held::Decimal(scale), _) => Slice::Decimal32(values.into(), *scale),
+            Values::Decimal(values, scale) => Slice::Decimal128(values.into(), *scale),
             _ => Slice::Other(Box::new(move |row| column.get(row))),
         })
+    }
+
+    fn value(&self, position: usize, row: usize) -> Value<'_> {
+        // A `Lazy` cannot lend a value for longer than it lives, so the column is
+        // read here as `Lazy::get()` reads it.
+        if self.record(row).get(position) == Value::Null {
+            return Value::Null;
+        }
+        self.columns[position]
+            .get()
+            .map_or(Value::Null, |column| column.get(row))
+    }
+
+    fn push(&self, row: usize, stage: &mut dyn Stage) -> Result<()> {
+        self.cursor.skip(row as i64 - self.current.replace(row as i64));
+        stage.push(&self.record(row))
     }
 }
 
@@ -442,12 +473,21 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
                 columns: &held,
                 rows,
                 load: &load,
+                failure: &failure,
+                cursor,
+                current: Cell::new(-1),
             };
-            if stage
+            let taken = stage
                 .batch(&whole)
-                .map_err(|error| error.context(format!("cannot read {input}")))?
-            {
-                (0..rows).for_each(|_| cursor.advance());
+                .map_err(|error| error.context(format!("cannot read {input}")))?;
+            if let Some(error) = failure.borrow_mut().take() {
+                return Err(failed(error));
+            }
+            if taken {
+                cursor.skip(rows as i64 - 1 - whole.current.get());
+                if stage.done() {
+                    return stage.finish();
+                }
                 continue;
             }
             for row in 0..rows {

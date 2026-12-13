@@ -9,6 +9,7 @@ use mlua::{AnyUserData, FromLua, Function, IntoLua, Lua, MetaMethod, Table, User
 
 use super::typed::Typed;
 use crate::decimal::Decimal;
+use crate::native;
 use crate::record::Row;
 use crate::scalar::Scalar;
 use crate::stage::Acted;
@@ -38,6 +39,8 @@ pub struct RowFunction {
     /// For a lambda written without parameters, such as `|qty > 1|`, the table it is
     /// called with in place of the row; see `scope()`.
     scope: Option<Table>,
+    /// The text of a function compiled by `expression()`.
+    text: Option<String>,
 }
 
 /// What `begin` returned for a stream. It is nil until the stream starts.
@@ -80,6 +83,7 @@ impl RowFunction {
             emitter: None,
             copy_metas: Default::default(),
             scope,
+            text: None,
         })
     }
 
@@ -138,6 +142,7 @@ impl RowFunction {
             .set_environment(env)
             .into_function()?;
         function.takes_row = false;
+        function.text = Some(text.to_string());
         Ok(function)
     }
 
@@ -277,6 +282,44 @@ impl RowFunction {
         let next = self.slot.with(row, || self.function.call((held, &self.handle)))?;
         *value.borrow_mut() = next;
         Ok(())
+    }
+
+    /// What the function works out, where hawk can work it out itself. That needs a
+    /// lambda whose text Lua kept and which reads nothing but the row: one with an
+    /// upvalue reads a local of the program, which may have the name of a column.
+    pub fn native(&self) -> Option<native::Expr> {
+        if let Some(text) = &self.text {
+            return native::parse(text, None, &["r", "at"]);
+        }
+        if self.emitter.is_some() {
+            return None;
+        }
+        // SAFETY: the closure reads the function on the stack and leaves two strings
+        // or nils above it, none of which can raise an error but for memory.
+        let (body, row) = unsafe {
+            self.lua
+                .exec_raw::<(Option<String>, Option<String>)>(&self.function, |state| {
+                    let closed = !mlua::ffi::lua_getupvalue(state, -1, 1).is_null();
+                    if closed {
+                        mlua::ffi::lua_pop(state, 1);
+                    }
+                    let name = mlua::ffi::lua_getlocal(state, std::ptr::null(), 1);
+                    match closed {
+                        true => mlua::ffi::lua_pushnil(state),
+                        false => lua_lambdabody(state, -1),
+                    }
+                    match name.is_null() {
+                        true => mlua::ffi::lua_pushnil(state),
+                        false => drop(mlua::ffi::lua_pushstring(state, name)),
+                    }
+                    mlua::ffi::lua_remove(state, -3);
+                })
+                .ok()?
+        };
+        match row?.as_str() {
+            "_ENV" => native::parse(&body?, None, &[]),
+            row => native::parse(&body?, Some(row), &[]),
+        }
     }
 
     pub fn compute(&self, row: Row<'_>) -> Result<Value<'static>> {
@@ -531,6 +574,8 @@ fn convert(
 }
 
 unsafe extern "C-unwind" {
+    // Pushes the text of a lambda's expression, or nil; see `vendor/README.md`.
+    fn lua_lambdabody(state: *mut mlua::ffi::lua_State, idx: c_int);
     // The decimals of hawk's Lua; see `vendor/README.md`.
     fn lua_isdecimal(state: *mut mlua::ffi::lua_State, idx: c_int) -> c_int;
     fn lua_todecimal(state: *mut mlua::ffi::lua_State, idx: c_int, scale: *mut c_int) -> i64;

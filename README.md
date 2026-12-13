@@ -484,10 +484,20 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
     columns of a wide file costs two columns.
   - A decimal column is summed, counted and searched for its least and greatest as
     whole numbers.
-  - A select of aggregates with no key column, each of a column as it is, such as
-    `{ n = count(), total = sum("qty"), last = max("day") }`, is worked out from the
-    columns without rows being built. A key column, a `where` before it, or an
-    aggregate of an expression such as `sum(|price * qty|)` goes row by row.
+  - A `where` and a select of aggregates are worked out from the columns, without
+    rows being built or Lua being called, when what they read is simple enough:
+
+    ```lua
+    where(|qty > 5 and price * qty < 100.5|)
+      :select { "customer", n = count(), total = sum(|price * qty|), last = max("day") }
+    ```
+
+    That is a test or an aggregate of columns, numbers and text joined by `+`, `-`,
+    `*`, `/`, the comparisons, `and`, `or`, `not` and brackets, written as a lambda
+    or as text, and key columns given by name. Anything else, such as a call of a
+    function or a local of the program, is worked out row by row as for any other
+    format, and so is a run of rows in which a column that is read has a null. The
+    results are the same either way.
   - A file is read from a path, not from standard input. With no `-o`, the result
     of a program that reads Parquet is written as CSV when it is not shown as a table.
 - Spreadsheets are read: Excel (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`) and OpenDocument

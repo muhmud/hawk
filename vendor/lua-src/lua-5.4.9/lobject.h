@@ -586,6 +586,7 @@ typedef struct Proto {
   AbsLineInfo *abslineinfo;  /* idem */
   LocVar *locvars;  /* information about local variables (debug information) */
   TString  *source;  /* used for debug information */
+  TString  *body;  /* hawk: the text of the expression of a lambda, or NULL */
   GCObject *gclist;
 } Proto;
 

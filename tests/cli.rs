@@ -3533,12 +3533,17 @@ fn aggregates_over_parquet_columns_match_those_over_rows() {
     let columns = hawk(&["-o", "json", program, &out], "");
     let rows = hawk(&["-i", "csv", "-o", "json", program], csv);
     assert_eq!(columns.stdout, rows.stdout, "{}{}", columns.stderr, rows.stderr);
-    // A sum that passes the largest integer is a float from there on, even if it
-    // comes back, as it is from rows.
+    // A sum of whole numbers is exact past 64 bits, so one that passes the largest
+    // integer and comes back is that integer, from columns and from rows.
     let sum = hawk(&["-o", "csv", "{ sb = sum('big') }", &out], "");
     let rows = hawk(&["-i", "csv", "-o", "csv", "{ sb = sum('big') }"], csv);
-    assert_eq!(sum.stdout, "sb\n9223372036854776000\n", "{}", sum.stderr);
+    assert_eq!(sum.stdout, "sb\n9223372036854775807\n", "{}", sum.stderr);
     assert_eq!(sum.stdout, rows.stdout);
+    let past = hawk(
+        &["-i", "csv", "-o", "csv", "{ s = sum('v') }"],
+        "v\n9223372036854775807\n9223372036854775807\n3\n",
+    );
+    assert_eq!(past.stdout, "s\n18446744073709551617\n", "{}", past.stderr);
     // A key column, or an aggregate of an expression, is worked out from rows.
     let keyed = hawk(
         &["-o", "csv", "{ 's', t = sum('i'), e = sum(|(i or 0) * 2|) }", &out],

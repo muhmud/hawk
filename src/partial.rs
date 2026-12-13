@@ -14,7 +14,7 @@
 use std::borrow::Cow;
 use std::hash::{BuildHasher, Hasher};
 
-use crate::group::{Kind, Part, Run};
+use crate::group::{Kind, Part};
 use crate::native::{self, Evaluated, Vector};
 use crate::record::Layout;
 use crate::stage::{Batch, Chosen, Slice};
@@ -46,7 +46,7 @@ pub enum Of {
 pub enum Tallied {
     Count(i64),
     /// A sum of whole numbers.
-    Whole(Run),
+    Whole(i128),
     /// A sum of decimals, as a mantissa of the scale given.
     Decimal(i128, u8),
     /// The least or greatest whole number, or decimal mantissa with its scale.
@@ -226,10 +226,10 @@ fn tallied(kind: Kind, input: &Input<'_>, places: &[usize], groups: usize) -> Op
             counts.into_iter().map(Tallied::Count).collect()
         }
         (Kind::Sum, Input::Whole(values, nulls) | Input::Decimal(values, _, nulls)) => {
-            let mut runs: Vec<Option<Run>> = vec![None; groups];
+            let mut runs: Vec<Option<i128>> = vec![None; groups];
             for (row, (place, value)) in places.iter().zip(values.iter()).enumerate() {
                 if !nulls.as_ref().is_some_and(|nulls| nulls[row]) {
-                    runs[*place].get_or_insert_default().push(*value);
+                    *runs[*place].get_or_insert(0) += i128::from(*value);
                 }
             }
             let scale = match input {
@@ -240,7 +240,7 @@ fn tallied(kind: Kind, input: &Input<'_>, places: &[usize], groups: usize) -> Op
                 .map(|run| match (run, scale) {
                     (None, _) => Tallied::Nothing,
                     (Some(run), None) => Tallied::Whole(run),
-                    (Some(run), Some(scale)) => Tallied::Decimal(run.total, scale),
+                    (Some(run), Some(scale)) => Tallied::Decimal(run, scale),
                 })
                 .collect()
         }

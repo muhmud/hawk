@@ -334,8 +334,8 @@ impl Stage for Group {
                     continue;
                 };
                 let fits = match members {
-                    Some(members) => members.accumulators[aggregate].fits(run),
-                    None => Accumulator::new(Kind::Sum).fits(run),
+                    Some(members) => members.accumulators[aggregate].fits(*run),
+                    None => Accumulator::new(Kind::Sum).fits(*run),
                 };
                 if !fits {
                     return Ok(false);
@@ -348,7 +348,7 @@ impl Stage for Group {
             for (accumulator, tallied) in self.groups[place].accumulators.iter_mut().zip(tallied) {
                 match tallied {
                     Tallied::Count(count) => accumulator.take(*count as usize, None)?,
-                    Tallied::Whole(run) => drop(accumulator.add(run)),
+                    Tallied::Whole(total) => drop(accumulator.add(*total)),
                     Tallied::Decimal(total, scale) => {
                         let total = Decimal::fit(*total, i64::from(*scale));
                         accumulator.step(Some(Value::Scalar(Scalar::Decimal(total))))?
@@ -531,14 +531,15 @@ impl Group {
             // could pass 64 bits on the way, and then takes its values row by row.
             let runs = match &slice {
                 Some(Slice::Int64(values)) if sums && held == rows => {
-                    let mut runs: Vec<Option<Run>> = vec![None; self.groups.len()];
+                    let mut runs: Vec<Option<i128>> = vec![None; self.groups.len()];
                     for (place, value) in places.iter().zip(values.iter()) {
-                        runs[*place].get_or_insert_default().push(*value);
+                        *runs[*place].get_or_insert(0) += i128::from(*value);
                     }
-                    let fit =
-                        self.groups.iter().zip(&runs).all(|(members, run)| {
-                            run.as_ref().is_none_or(|run| members.accumulators[aggregate].fits(run))
-                        });
+                    let fit = self
+                        .groups
+                        .iter()
+                        .zip(&runs)
+                        .all(|(members, run)| run.is_none_or(|run| members.accumulators[aggregate].fits(run)));
                     fit.then_some(runs)
                 }
                 _ => None,
@@ -578,7 +579,7 @@ impl Group {
                     let runs = runs.expect("checked by the guard");
                     for (members, run) in self.groups.iter_mut().zip(runs) {
                         if let Some(run) = run {
-                            members.accumulators[aggregate].add(&run);
+                            members.accumulators[aggregate].add(run);
                         }
                     }
                 }
@@ -913,38 +914,19 @@ impl Part {
     }
 }
 
-/// The sums of a run of whole numbers from 0: the total, and the least and greatest
-/// on the way, or bounds of them. They say whether a sum that takes in the run from
-/// elsewhere passes 64 bits, as on the row path it turns into a float where it does.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Run {
-    pub total: i128,
-    pub low: i128,
-    pub high: i128,
-}
-
-impl Run {
-    pub fn push(&mut self, value: i64) {
-        self.total += i128::from(value);
-        self.low = self.low.min(self.total);
-        self.high = self.high.max(self.total);
-    }
-
-    /// The run of `values`, with bounds that are no sum can be beyond.
-    pub fn of(values: &[i64]) -> Run {
-        let reach = i128::from(simd::reach(values)) * values.len() as i128;
-        Run {
-            total: simd::total(values),
-            low: -reach,
-            high: reach,
-        }
+/// A sum of whole numbers as a value: an integer where it fits 64 bits, and else a
+/// 128-bit one.
+fn integer(sum: i128) -> Value<'static> {
+    match i64::try_from(sum) {
+        Ok(sum) => Value::Int(sum),
+        Err(_) => Value::Scalar(Scalar::Int128(sum)),
     }
 }
 
 /// The running state of one aggregate for one group.
 pub enum Accumulator {
     Count(i64),
-    /// The sum is an integer until a value has a fractional part or the sum overflows.
+    /// The sum is a whole number of up to 128 bits until a value has a fractional part.
     Sum(Number),
     /// A sum that has met a scalar; see `scalar::arithmetic()`.
     Total(Value<'static>),
@@ -976,7 +958,7 @@ pub enum Accumulator {
 
 #[derive(Clone, Copy)]
 pub enum Number {
-    Int(i64),
+    Int(i128),
     Float(f64),
 }
 
@@ -1029,7 +1011,7 @@ impl Accumulator {
         if let (Accumulator::Sum(sum), Value::Scalar(_)) = (&*self, &value) {
             *self = Accumulator::Total(match sum {
                 Number::Int(0) => value.owned(),
-                Number::Int(sum) => add("sum", &Value::Int(*sum), &value)?,
+                Number::Int(sum) => add("sum", &integer(*sum), &value)?,
                 Number::Float(sum) => add("sum", &Value::Float(*sum), &value)?,
             });
             return Ok(());
@@ -1151,7 +1133,7 @@ impl Accumulator {
         match (&mut *self, &column) {
             (Accumulator::Count(count), Slice::Int64(_) | Slice::Int32(_) | Slice::Double(_)) => *count += held as i64,
             (Accumulator::Sum(Number::Int(_)), Slice::Int64(values)) => {
-                if !self.add(&Run::of(values)) {
+                if !self.add(simd::total(values)) {
                     values
                         .iter()
                         .try_for_each(|value| self.step(Some(Value::Int(*value))))?;
@@ -1166,9 +1148,8 @@ impl Accumulator {
                 self.step(Some(Value::Int(most)))?;
             }
             (Accumulator::Sum(Number::Int(_)), Slice::Int32(values)) => {
-                let mut run = Run::default();
-                values.iter().for_each(|value| run.push(i64::from(*value)));
-                if !self.add(&run) {
+                let total = values.iter().map(|value| i128::from(*value)).sum();
+                if !self.add(total) {
                     values
                         .iter()
                         .try_for_each(|value| self.step(Some(Value::Int(i64::from(*value)))))?;
@@ -1222,24 +1203,20 @@ impl Accumulator {
         Ok(())
     }
 
-    /// Whether this is a sum of whole numbers that can take in `run` without passing
-    /// 64 bits on the way, as `step()` would take its values one by one.
-    pub fn fits(&self, run: &Run) -> bool {
-        let Accumulator::Sum(Number::Int(sum)) = self else {
-            return false;
-        };
-        let sum = i128::from(*sum);
-        sum + run.low >= i128::from(i64::MIN) && sum + run.high <= i128::from(i64::MAX)
+    /// Whether this is a sum of whole numbers that can take in `total` exactly, as
+    /// `step()` would take its values one by one.
+    pub fn fits(&self, total: i128) -> bool {
+        matches!(self, Accumulator::Sum(Number::Int(sum)) if sum.checked_add(total).is_some())
     }
 
-    /// Takes in a run of whole numbers, for a sum, and gives whether it did; see
-    /// `fits()`. A caller that is refused steps through the values.
-    pub fn add(&mut self, run: &Run) -> bool {
-        if !self.fits(run) {
+    /// Takes in the total of some whole numbers, for a sum, and gives whether it did;
+    /// see `fits()`. A caller that is refused steps through the values.
+    pub fn add(&mut self, total: i128) -> bool {
+        if !self.fits(total) {
             return false;
         }
         if let Accumulator::Sum(Number::Int(sum)) = self {
-            *sum = (i128::from(*sum) + run.total) as i64;
+            *sum += total;
         }
         true
     }
@@ -1271,7 +1248,7 @@ impl Accumulator {
     pub fn value(&self) -> Value<'static> {
         match self {
             Accumulator::Count(count) => Value::Int(*count),
-            Accumulator::Sum(Number::Int(sum)) => Value::Int(*sum),
+            Accumulator::Sum(Number::Int(sum)) => integer(*sum),
             Accumulator::Sum(Number::Float(sum)) => Value::Float(*sum),
             Accumulator::Total(total) => total.clone(),
             Accumulator::Distinct(seen) => Value::Int(seen.len() as i64),
@@ -1326,7 +1303,7 @@ impl Accumulator {
 /// `value` as a number, for the aggregate called `aggregate`. `value` must be inferred.
 fn number(aggregate: &str, value: &Value<'_>) -> Result<Number> {
     match value {
-        Value::Int(value) => Ok(Number::Int(*value)),
+        Value::Int(value) => Ok(Number::Int(i128::from(*value))),
         Value::Float(value) => Ok(Number::Float(*value)),
         exact if scalar::float(exact).is_some() => Ok(Number::Float(scalar::float(exact).unwrap_or(f64::NAN))),
         other => bail!("{aggregate}: \"{}\" is not a number", other.text()),

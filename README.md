@@ -441,6 +441,21 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
       edit takes about 60 times the size of the file in memory.
     - A file read with a `rows` path is not edited. Written back, it holds only the
       rows.
+- Spreadsheets are read: Excel (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`) and OpenDocument
+  (`.ods`). They are not written.
+
+  ```sh
+  hawk '{ "customer", total = sum(|price * qty|) }' orders.xlsx
+  hawk --table People -o csv . book.xlsx
+  ```
+
+  - The rows are those of the first sheet, or of the one named with `--table` or
+    `source("book.xlsx", { table = "People" })`. The first row names the columns, unless
+    `--no-header` is given. Empty rows are skipped.
+  - A number is an integer if it is whole and otherwise a decimal. A date cell is a
+    date, or a datetime if it has a time of day.
+  - A formula gives the value saved in the file for it. hawk calculates nothing, so
+    a file written by a program that saved no values gives null there.
 - logfmt is read and written (`-i logfmt`, `-o logfmt`, files ending `.logfmt`). A
   line is a row: `level=info msg="it works" took=3`. A key with no `=` is `true`, a key
   with nothing after its `=` is null, and a value is a number where it looks like

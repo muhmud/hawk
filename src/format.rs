@@ -22,6 +22,7 @@ use crate::stage::{Expr, Reader, Stage};
 use crate::text;
 use crate::toml::{self, TomlSink};
 use crate::value::Value;
+use crate::xlsx;
 use crate::yaml::{self, Editor, YamlSink};
 
 /// How one output is written, beyond its format. A `None` leaves the choice to the
@@ -97,6 +98,8 @@ pub enum Format {
     Text,
     /// A SQLite database file, which is only read.
     Sqlite,
+    /// A sheet of a spreadsheet file, which is only read; see `xlsx`.
+    Xlsx,
     /// A table drawn for a person to read, which is only written; see `grid`.
     Table,
 }
@@ -115,6 +118,7 @@ impl Format {
             "properties" => Some(Format::Properties),
             "text" => Some(Format::Text),
             "sqlite" => Some(Format::Sqlite),
+            "xlsx" => Some(Format::Xlsx),
             "table" => Some(Format::Table),
             _ => None,
         }
@@ -138,6 +142,7 @@ impl Format {
             "properties" => Some(Format::Properties),
             "txt" | "log" => Some(Format::Text),
             "db" | "sqlite" | "sqlite3" => Some(Format::Sqlite),
+            "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" => Some(Format::Xlsx),
             _ => None,
         }
     }
@@ -186,6 +191,7 @@ impl Format {
                 look.separator.as_deref().unwrap_or(" "),
             )),
             Format::Sqlite => bail!("a SQLite database cannot be written; give another format with -o or write()"),
+            Format::Xlsx => bail!("a spreadsheet cannot be written; give another format with -o or write()"),
         };
         Ok(match output {
             Output::Stdout => Box::new(Echo::new(sink)),
@@ -399,7 +405,8 @@ pub struct Source {
     pub key: Option<String>,
     /// A database: the query whose rows are read.
     pub query: Option<String>,
-    /// A database: the table whose rows are read, when there is no `query`.
+    /// A database: the table whose rows are read, when there is no `query`. A
+    /// spreadsheet: the sheet whose rows are read, when it is not the first.
     pub table: Option<String>,
     /// A listening input: how many connections to read before the input ends. When
     /// `None`, it ends at Ctrl-C.
@@ -515,8 +522,11 @@ impl Source {
         if (self.widths.is_some() || self.record.is_some()) && format != Format::Text {
             bail!("source: \"widths\" and \"record\" apply to text only");
         }
-        if (self.query.is_some() || self.table.is_some()) && format != Format::Sqlite {
-            bail!("source: \"query\" and \"table\" apply to a database only");
+        if self.query.is_some() && format != Format::Sqlite {
+            bail!("source: \"query\" applies to a database only");
+        }
+        if self.table.is_some() && !matches!(format, Format::Sqlite | Format::Xlsx) {
+            bail!("source: \"table\" applies to a database and a spreadsheet only");
         }
         if self.connections.is_some() && !self.inputs.iter().any(|input| matches!(input, Input::Listen(_))) {
             bail!("source: \"connections\" applies to an input that listens, e.g. tcp://:9000");
@@ -524,6 +534,7 @@ impl Source {
         match format {
             Format::Table => bail!("a drawn table cannot be read; it is an output format"),
             Format::Sqlite => sqlite::read(self, cursor, stage),
+            Format::Xlsx => xlsx::read(self, cursor, stage),
             Format::Csv => csv::read(self, cursor, stage, b','),
             Format::Tsv => csv::read(self, cursor, stage, b'\t'),
             Format::Json => json::read(self, cursor, stage),

@@ -416,7 +416,7 @@ impl Session {
         let fallback = match (output, source(node).format()) {
             _ if matches!(**node, Node::Format { .. }) => Format::Text,
             (Output::Stdout, _) if format::on_terminal() && !matches!(**node, Node::Source(_)) => Format::Table,
-            (_, Format::Sqlite | Format::Table) => Format::Csv,
+            (_, Format::Sqlite | Format::Xlsx | Format::Table) => Format::Csv,
             (_, format) => format,
         };
         (fallback, true)
@@ -513,7 +513,7 @@ impl Session {
                         PathPart::Value(value) => format::Part::Value(expr(value)),
                     };
                     let unsplit = match source(node).format() {
-                        Format::Sqlite | Format::Table => Format::Csv,
+                        Format::Sqlite | Format::Xlsx | Format::Table => Format::Csv,
                         format => format,
                     };
                     Consumer::Split(Box::new(format::Split::new(

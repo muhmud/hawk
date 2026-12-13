@@ -1935,7 +1935,7 @@ fn a_sqlite_source_takes_a_query_or_a_table() {
     assert!(error.contains("cannot query"), "{error}");
     let error = hawk(&["--table", "orders", "{ 'id' }"], "id\n1\n").stderr;
     assert!(
-        error.contains(r#""query" and "table" apply to a database only"#),
+        error.contains(r#""table" applies to a database and a spreadsheet only"#),
         "{error}"
     );
 }
@@ -3400,4 +3400,35 @@ fn a_properties_file_is_one_row_with_dotted_keys_as_paths() {
         r#"{"a":{"b":[1,{"c":"x y"}]},"k e y":" v"}"#,
     );
     assert_eq!(run.stdout, "a.b.0=1\na.b.1.c=x y\nk\\ e\\ y=\\ v\n", "{}", run.stderr);
+}
+
+/// `tests/data/book.xlsx` has a sheet `Orders` of three rows, one after an empty row,
+/// with a date, a datetime, a boolean and a formula that has no stored value, and a
+/// sheet `People`.
+#[test]
+fn a_sheet_of_a_spreadsheet_is_read() {
+    let book = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/book.xlsx");
+    let run = hawk(
+        &[
+            "-o",
+            "json",
+            "{ 'id', 'price', 'qty', 'when', 'at', 'paid', year = |when and when.year| }",
+            book,
+        ],
+        "",
+    );
+    assert_eq!(
+        run.stdout,
+        "{\"id\":1,\"price\":1.5,\"qty\":2,\"when\":\"2024-03-01\",\"at\":\"2024-03-01T12:30:00\",\"paid\":true,\"year\":2024}\n\
+         {\"id\":2,\"price\":20,\"qty\":null,\"when\":\"2024-03-02\",\"at\":null,\"paid\":false,\"year\":2024}\n\
+         {\"id\":3,\"price\":0.1,\"qty\":1,\"when\":null,\"at\":null,\"paid\":null,\"year\":null}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["--table", "People", "-o", "csv", ".", book], "");
+    assert_eq!(run.stdout, "name,age\nann,30\n", "{}", run.stderr);
+    let error = failure(&["--table", "Nope", ".", book], "");
+    assert!(error.contains("its sheets are Orders, People"), "{error}");
+    let error = failure(&["-o", "xlsx", "."], "{}");
+    assert!(error.contains("invalid value 'xlsx'"), "{error}");
 }

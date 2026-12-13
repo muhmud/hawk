@@ -21,6 +21,7 @@ mod text;
 mod toml;
 mod value;
 mod window;
+mod xlsx;
 mod yaml;
 
 use std::io::IsTerminal;
@@ -74,14 +75,14 @@ struct Args {
 
     /// The format of the input (default: by file extension; standard input is json
     /// if it starts with a JSON object or array; otherwise text)
-    #[arg(short = 'i', long = "input-format", value_name = "FORMAT", value_parser = formats(&["csv", "tsv", "json", "yaml", "toml", "logfmt", "env", "properties", "text", "sqlite"]))]
+    #[arg(short = 'i', long = "input-format", value_name = "FORMAT", value_parser = formats(&["csv", "tsv", "json", "yaml", "toml", "logfmt", "env", "properties", "text", "sqlite", "xlsx"]))]
     input_format: Option<Format>,
 
     /// A database: the query whose rows are read
     #[arg(long, value_name = "SQL")]
     query: Option<String>,
 
-    /// A database: the table whose rows are read
+    /// A database: the table whose rows are read. A spreadsheet: the sheet
     #[arg(long, value_name = "NAME")]
     table: Option<String>,
 

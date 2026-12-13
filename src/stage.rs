@@ -63,6 +63,10 @@ pub enum Slice<'a> {
     Int64(&'a [i64]),
     Int32(&'a [i32]),
     Double(&'a [f64]),
+    /// Decimals as their mantissas, which all have the scale given; see `decimal.rs`.
+    Decimal64(&'a [i64], i64),
+    Decimal32(&'a [i32], i64),
+    Decimal128(&'a [i128], i64),
     /// Any other column, as what gives the value of a row by its place in the batch.
     Other(Box<dyn Fn(usize) -> Value<'a> + 'a>),
 }

@@ -38,9 +38,44 @@ a later Lua. Each change is marked `hawk:` in the source.
   NOTE: `__tonumber` must not raise an error, as `lua_tonumberx()` is also called
   from outside a protected call.
 
+- **A decimal is a kind of number** (`lobject.h`, `lobject.c`, `ltm.c`, `lvm.c`,
+  `ltable.c`, `lapi.c`, `lauxlib.c`, `lbaselib.c`, `lmathlib.c`). Beside integer and
+  float there is the variant `LUA_VNUMDEC`. Its value is held in the integer field as
+  a mantissa of 56 bits above a scale of 8, so `12.50` is the mantissa 1250 and the
+  scale 2, and nothing is allocated for it. The mantissa is at most `DECMAX` either
+  side of zero and the scale at most `LUA_DECSCALE`, which `src/decimal.rs` repeats.
+  - `lua_pushdecimal()`, `lua_todecimal()` and `lua_isdecimal()` are its C API.
+    `type()` gives `number` and `math.type()` gives `decimal`.
+  - Lua itself works out `+`, `-`, `*` and unary minus of two decimals or a decimal
+    and an integer, and orders and compares a decimal with any number.
+  - Anything else goes to the metatable of numbers, which only a decimal has:
+    `luaT_gettmbyobj()` gives no metatable for an integer or a float. That is a
+    division, `//`, `%`, `^`, a float or a value of another type as the other operand,
+    and a result that does not fit. hawk sets that metatable in `numbers()` of
+    `src/script/typed.rs`.
+  - As a table key a decimal loses the zeros that end its fraction, and is an integer
+    key if it has no fraction left, so `12.5` and `12.50` are one key and `3.00` is the
+    key `3`.
+  - `tonumber()` gives an integer for a decimal with no fraction and otherwise a
+    float. `lua_tonumberx()` gives the nearest float, which is what `math.sqrt()`
+    and `string.format("%.2f")` use. `math.abs()` and `math.max()` keep a decimal.
+
 NOTE: `mlua-sys` compiles Lua in its build script, which does not watch these files.
 After changing them, run `cargo clean -p mlua-sys`, and `cargo clean --release -p
 mlua-sys` for a release build.
+
+## mlua
+
+A copy of the `mlua` crate, version 0.12.3: its `src/`, `Cargo.toml`, licence and
+readme. `Cargo.toml` points `mlua` here with `[patch.crates-io]`. `mlua-hawk.patch` is
+the difference in `src/` from the release. Each change is marked `hawk`.
+
+- **`RawLua` is exported** (`lib.rs`). `IntoLua::push_into_stack()` and
+  `FromLua::from_stack()` take one, so a type outside mlua can only write them with
+  this. `Passed` in `src/script/row.rs` uses them to move a decimal to and from the
+  Lua stack.
+- **A decimal read as a `Value` is an `Other`** (`state/raw.rs`), which refers to the
+  Lua value. Stock mlua would read it with `lua_tonumber()` and give a float.
 
 To check a change against Lua's own tests, build a `lua` interpreter from
 `lua-5.4.9/*.c` and the `lua.c` of the Lua 5.4.9 release, and run `all.lua` from

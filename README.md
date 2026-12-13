@@ -482,6 +482,8 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
     before writing.
   - Only the columns a program uses are read from the file, so a query over two
     columns of a wide file costs two columns.
+  - A decimal column is summed, counted and searched for its least and greatest as
+    whole numbers.
   - A select of aggregates with no key column, each of a column as it is, such as
     `{ n = count(), total = sum("qty"), last = max("day") }`, is worked out from the
     columns without rows being built. A key column, a `where` before it, or an
@@ -795,7 +797,9 @@ select { id = "id", size = |{ w = width, h = height }| }
   character, with a warning on standard error.
 - A typed value equals a number, or text, that it can be compared with:
   `decimal("1.50") == 1.5` is true. Where the two cannot be compared, `==` is an
-  error, so a date is compared with a date: `r.day == date("2024-03-01")`.
+  error, so a date is compared with a date: `r.day == date("2024-03-01")`. A decimal
+  of up to 16 digits is a number to Lua, so like any number it is simply not equal to
+  text: `price == "2.50"` is false.
 - A null field of a row reads as `nil`. A null inside an array or object reads as
   `null`, which is not `nil` and counts as true in a condition, so test it with
   `r.tags[2] == null`. Arrays, empty arrays and nulls inside them are written back as
@@ -835,11 +839,18 @@ A number in the data is one of three kinds, by how it is written:
   rounds for display.
 - `//`, `%` and `^` with a whole power are exact. Lua's own functions, such as
   `math.sqrt()`, `math.floor()` and `string.format("%.2f", price)`, take a decimal as
-  the nearest float, and `tonumber(price)` gives that float.
+  the nearest float, and `tonumber(price)` gives that float, or an integer for a
+  decimal with nothing after the point. `math.abs()`, `math.max()` and `math.min()`
+  keep a decimal.
+- `type(price)` is `number` for a decimal of up to 16 digits and `userdata` for a
+  longer one. `math.type(price)` is `decimal` for the first, and `price.kind` is
+  `decimal` for both.
 - Decimals, integers and floats compare and group by value: `7`, `7.0` and `7.00` are
   one group.
-- A decimal is not a key of a Lua table that a plain number finds: use
-  `tonumber(price)` or `tostring(price)` as the key.
+- As a key of a Lua table, a decimal of up to 16 digits is found by any decimal equal
+  to it and by an equal integer: `t[2.50]` is `t[2.5]`, and `t[3.00]` is `t[3]`. A
+  float does not find it, and a longer decimal is a key only as itself: use
+  `tostring(price)` as the key for those.
 - YAML input gives a number as a float before hawk sees it, so `1.10` there is read
   as `1.1`. JSON, CSV and text keep it as written. SQLite `REAL` columns are floats.
 

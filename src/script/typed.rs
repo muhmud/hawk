@@ -3,7 +3,7 @@
 
 use mlua::{Error, Lua, MetaMethod, UserData, UserDataFields, UserDataMethods};
 
-use super::row::{from_lua, to_lua};
+use super::row::{from_lua, pass, received, to_lua, Passed};
 use std::rc::Rc;
 
 use bigdecimal::ToPrimitive;
@@ -25,6 +25,11 @@ fn operand(value: mlua::Value) -> mlua::Result<Value<'static>> {
     from_lua(value, 0).map_err(|error| Error::runtime(error.to_string()))
 }
 
+/// What `operand()` gives, for a value that came as `Passed`.
+fn taken(value: Passed) -> mlua::Result<Value<'static>> {
+    received(value).map_err(|error| Error::runtime(error.to_string()))
+}
+
 fn failed(error: anyhow::Error) -> Error {
     Error::runtime(error.to_string())
 }
@@ -33,7 +38,7 @@ impl UserData for Typed {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_field_method_get("kind", |_, this| Ok(this.0.kind().name()));
         fields.add_field_method_get("amount", |lua, this| match &this.0 {
-            Scalar::Money(amount, ..) => to_lua(lua, Value::Scalar(Scalar::Decimal(amount.clone()))),
+            Scalar::Money(amount, ..) => to_lua(lua, Value::Scalar(Scalar::Decimal(amount.clone().into()))),
             _ => Ok(mlua::Value::Nil),
         });
         fields.add_field_method_get("currency", |_, this| match &this.0 {
@@ -65,9 +70,8 @@ impl UserData for Typed {
             (MetaMethod::Mul, Op::Mul),
             (MetaMethod::Div, Op::Div),
         ] {
-            methods.add_meta_function(meta, move |lua, (a, b): (mlua::Value, mlua::Value)| {
-                let result = scalar::arithmetic(op, &operand(a)?, &operand(b)?).map_err(failed)?;
-                to_lua(lua, result)
+            methods.add_meta_function(meta, move |lua, (a, b): (Passed, Passed)| {
+                pass(lua, scalar::arithmetic(op, &taken(a)?, &taken(b)?).map_err(failed)?)
             });
         }
         for (meta, op) in [
@@ -75,9 +79,8 @@ impl UserData for Typed {
             (MetaMethod::Mod, Whole::Remainder),
             (MetaMethod::Pow, Whole::Power),
         ] {
-            methods.add_meta_function(meta, move |lua, (a, b): (mlua::Value, mlua::Value)| {
-                let result = scalar::whole(op, &operand(a)?, &operand(b)?).map_err(failed)?;
-                to_lua(lua, result)
+            methods.add_meta_function(meta, move |lua, (a, b): (Passed, Passed)| {
+                pass(lua, scalar::whole(op, &taken(a)?, &taken(b)?).map_err(failed)?)
             });
         }
         // What Lua's own functions take this for when they want a number; see
@@ -88,10 +91,13 @@ impl UserData for Typed {
                     Ok(value) => mlua::Value::Integer(value),
                     Err(_) => mlua::Value::Number(*value as f64),
                 },
-                Scalar::Decimal(value) => match value.to_i64().filter(|_| value.is_integer()) {
-                    Some(value) => mlua::Value::Integer(value),
-                    None => value.to_f64().map_or(mlua::Value::Nil, mlua::Value::Number),
-                },
+                Scalar::Decimal(value) => {
+                    let value = value.big();
+                    match value.to_i64().filter(|_| value.is_integer()) {
+                        Some(value) => mlua::Value::Integer(value),
+                        None => value.to_f64().map_or(mlua::Value::Nil, mlua::Value::Number),
+                    }
+                }
                 _ => mlua::Value::Nil,
             })
         });
@@ -102,8 +108,8 @@ impl UserData for Typed {
                 scalar::arithmetic(Op::Mul, &value, &Value::Int(-1)).map_err(failed)?,
             )
         });
-        methods.add_meta_function(MetaMethod::Eq, |_, (a, b): (mlua::Value, mlua::Value)| {
-            let (a, b) = (operand(a)?, operand(b)?);
+        methods.add_meta_function(MetaMethod::Eq, |_, (a, b): (Passed, Passed)| {
+            let (a, b) = (taken(a)?, taken(b)?);
             let typed = matches!(a, Value::Scalar(_)) && matches!(b, Value::Scalar(_));
             match scalar::compare(&a, &b) {
                 Ok(Some(order)) => Ok(order.is_eq()),
@@ -127,7 +133,7 @@ impl UserData for Typed {
             ),
             (MetaMethod::Le, std::cmp::Ordering::is_le),
         ] {
-            methods.add_meta_function(meta, move |_, (a, b): (mlua::Value, mlua::Value)| ordered(a, b, holds));
+            methods.add_meta_function(meta, move |_, (a, b): (Passed, Passed)| ordered(a, b, holds));
         }
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.0.to_string()));
         methods.add_meta_function(MetaMethod::Concat, |_, (a, b): (mlua::Value, mlua::Value)| {
@@ -160,8 +166,8 @@ fn numbers(lua: &Lua) -> mlua::Result<mlua::Table> {
         ("__mul", Op::Mul),
         ("__div", Op::Div),
     ] {
-        let function = lua.create_function(move |lua, (a, b): (mlua::Value, mlua::Value)| {
-            to_lua(lua, scalar::arithmetic(op, &operand(a)?, &operand(b)?).map_err(failed)?)
+        let function = lua.create_function(move |lua, (a, b): (Passed, Passed)| {
+            pass(lua, scalar::arithmetic(op, &taken(a)?, &taken(b)?).map_err(failed)?)
         })?;
         meta.raw_set(name, function)?;
     }
@@ -170,8 +176,8 @@ fn numbers(lua: &Lua) -> mlua::Result<mlua::Table> {
         ("__mod", Whole::Remainder),
         ("__pow", Whole::Power),
     ] {
-        let function = lua.create_function(move |lua, (a, b): (mlua::Value, mlua::Value)| {
-            to_lua(lua, scalar::whole(op, &operand(a)?, &operand(b)?).map_err(failed)?)
+        let function = lua.create_function(move |lua, (a, b): (Passed, Passed)| {
+            pass(lua, scalar::whole(op, &taken(a)?, &taken(b)?).map_err(failed)?)
         })?;
         meta.raw_set(name, function)?;
     }
@@ -186,22 +192,24 @@ fn numbers(lua: &Lua) -> mlua::Result<mlua::Table> {
         ("__lt", std::cmp::Ordering::is_lt as fn(std::cmp::Ordering) -> bool),
         ("__le", std::cmp::Ordering::is_le),
     ] {
-        let function = lua.create_function(move |_, (a, b): (mlua::Value, mlua::Value)| ordered(a, b, holds))?;
+        let function = lua.create_function(move |_, (a, b): (Passed, Passed)| ordered(a, b, holds))?;
         meta.raw_set(name, function)?;
     }
     let field = lua.create_function(|_, (_, name): (mlua::Value, mlua::Value)| {
-        Ok(match name.as_string().map(|name| name.as_bytes() == b"kind".as_slice()) {
-            Some(true) => Some(Kind::Decimal.name()),
-            _ => None,
-        })
+        Ok(
+            match name.as_string().map(|name| name.as_bytes() == b"kind".as_slice()) {
+                Some(true) => Some(Kind::Decimal.name()),
+                _ => None,
+            },
+        )
     })?;
     meta.raw_set("__index", field)?;
     Ok(meta)
 }
 
 /// Whether `holds` is true of the order of two values of which one is a scalar.
-fn ordered(a: mlua::Value, b: mlua::Value, holds: fn(std::cmp::Ordering) -> bool) -> mlua::Result<bool> {
-    let (a, b) = (operand(a)?, operand(b)?);
+fn ordered(a: Passed, b: Passed, holds: fn(std::cmp::Ordering) -> bool) -> mlua::Result<bool> {
+    let (a, b) = (taken(a)?, taken(b)?);
     match scalar::compare(&a, &b).map_err(failed)? {
         Some(order) => Ok(holds(order)),
         None => Err(Error::runtime(format!(
@@ -229,7 +237,7 @@ impl UserData for Type {
                     (mlua::Value::String(text), Kind::Bytes) => Value::Scalar(Scalar::Bytes(text.as_bytes().to_vec())),
                     _ => operand(value)?,
                 };
-                to_lua(lua, this.convert(value, &rest)?)
+                pass(lua, this.convert(value, &rest)?)
             },
         );
     }

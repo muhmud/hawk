@@ -1,7 +1,37 @@
 diff -ru a/lapi.c b/lapi.c
---- a/lapi.c	2026-12-13 00:28:19.194926764 +0300
-+++ b/lapi.c	2026-12-13 00:28:19.198183002 +0300
-@@ -376,10 +376,42 @@
+--- a/lapi.c	2026-12-13 16:07:21.422315057 +0300
++++ b/lapi.c	2026-12-13 16:07:21.427781061 +0300
+@@ -300,6 +300,29 @@
+ }
+ 
+ 
++/* hawk: decimals; see LUA_VNUMDEC */
++LUA_API int lua_isdecimal (lua_State *L, int idx) {
++  const TValue *o = index2value(L, idx);
++  return ttisdecimal(o);
++}
++
++
++LUA_API lua_Integer lua_todecimal (lua_State *L, int idx, int *scale) {
++  const TValue *o = index2value(L, idx);
++  if (!ttisdecimal(o)) { *scale = -1; return 0; }
++  *scale = decscale(o);
++  return decmant(o);
++}
++
++
++LUA_API void lua_pushdecimal (lua_State *L, lua_Integer mantissa, int scale) {
++  lua_lock(L);
++  setdecvalue(s2v(L->top.p), mantissa, scale);
++  api_incr_top(L);
++  lua_unlock(L);
++}
++
++
+ LUA_API int lua_isinteger (lua_State *L, int idx) {
+   const TValue *o = index2value(L, idx);
+   return ttisinteger(o);
+@@ -376,10 +399,42 @@
  }
  
  
@@ -44,7 +74,7 @@ diff -ru a/lapi.c b/lapi.c
    if (pisnum)
      *pisnum = isnum;
    return n;
-@@ -390,6 +422,11 @@
+@@ -390,6 +445,11 @@
    lua_Integer res = 0;
    const TValue *o = index2value(L, idx);
    int isnum = tointeger(o, &res);
@@ -56,10 +86,40 @@ diff -ru a/lapi.c b/lapi.c
    if (pisnum)
      *pisnum = isnum;
    return res;
+diff -ru a/lauxlib.c b/lauxlib.c
+--- a/lauxlib.c	2026-12-13 16:07:21.422529253 +0300
++++ b/lauxlib.c	2026-12-13 16:07:21.427921575 +0300
+@@ -917,7 +917,11 @@
+   else {
+     switch (lua_type(L, idx)) {
+       case LUA_TNUMBER: {
+-        if (lua_isinteger(L, idx))
++        if (lua_isdecimal(L, idx)) {  /* hawk */
++          lua_pushvalue(L, idx);
++          lua_tolstring(L, -1, NULL);
++        }
++        else if (lua_isinteger(L, idx))
+           lua_pushfstring(L, "%I", (LUAI_UACINT)lua_tointeger(L, idx));
+         else
+           lua_pushfstring(L, "%f", (LUAI_UACNUMBER)lua_tonumber(L, idx));
 diff -ru a/lbaselib.c b/lbaselib.c
---- a/lbaselib.c	2026-12-13 00:28:19.195105729 +0300
-+++ b/lbaselib.c	2026-12-13 00:28:19.198360229 +0300
-@@ -91,6 +91,21 @@
+--- a/lbaselib.c	2026-12-13 16:07:21.422705199 +0300
++++ b/lbaselib.c	2026-12-13 16:07:21.428032052 +0300
+@@ -80,6 +80,13 @@
+ 
+ static int luaB_tonumber (lua_State *L) {
+   if (lua_isnoneornil(L, 2)) {  /* standard conversion? */
++    if (lua_isdecimal(L, 1)) {  /* hawk: an integer if whole, or a float */
++      int isnum;
++      lua_Integer i = lua_tointegerx(L, 1, &isnum);
++      if (isnum) lua_pushinteger(L, i);
++      else lua_pushnumber(L, lua_tonumber(L, 1));
++      return 1;
++    }
+     if (lua_type(L, 1) == LUA_TNUMBER) {  /* already a number? */
+       lua_settop(L, 1);  /* yes; return it */
+       return 1;
+@@ -91,6 +98,21 @@
          return 1;  /* successful conversion to number */
        /* else not a number */
        luaL_checkany(L, 1);  /* (but there must be some parameter) */
@@ -82,8 +142,8 @@ diff -ru a/lbaselib.c b/lbaselib.c
    }
    else {
 diff -ru a/llex.c b/llex.c
---- a/llex.c	2026-12-13 00:28:19.195742383 +0300
-+++ b/llex.c	2026-12-13 00:28:19.199006497 +0300
+--- a/llex.c	2026-12-13 16:07:21.423919916 +0300
++++ b/llex.c	2026-12-13 16:07:21.429055011 +0300
 @@ -176,6 +176,8 @@
    ls->lastline = 1;
    ls->source = source;
@@ -94,8 +154,8 @@ diff -ru a/llex.c b/llex.c
  }
  
 diff -ru a/llex.h b/llex.h
---- a/llex.h	2026-12-13 00:28:19.195781938 +0300
-+++ b/llex.h	2026-12-13 00:28:19.199037310 +0300
+--- a/llex.h	2026-12-13 16:07:21.423988251 +0300
++++ b/llex.h	2026-12-13 16:07:21.429102221 +0300
 @@ -75,6 +75,8 @@
    struct Dyndata *dyd;  /* dynamic structures used by the parser */
    TString *source;  /* current source name */
@@ -105,10 +165,160 @@ diff -ru a/llex.h b/llex.h
  } LexState;
  
  
+diff -ru a/lmathlib.c b/lmathlib.c
+--- a/lmathlib.c	2026-12-13 16:07:21.424077231 +0300
++++ b/lmathlib.c	2026-12-13 16:07:21.429194042 +0300
+@@ -32,6 +32,11 @@
+     if (n < 0) n = (lua_Integer)(0u - (lua_Unsigned)n);
+     lua_pushinteger(L, n);
+   }
++  else if (lua_isdecimal(L, 1)) {  /* hawk */
++    int scale;
++    lua_settop(L, 1);
++    if (lua_todecimal(L, 1, &scale) < 0) lua_arith(L, LUA_OPUNM);
++  }
+   else
+     lua_pushnumber(L, l_mathop(fabs)(luaL_checknumber(L, 1)));
+   return 1;
+@@ -233,7 +238,8 @@
+ 
+ static int math_type (lua_State *L) {
+   if (lua_type(L, 1) == LUA_TNUMBER)
+-    lua_pushstring(L, (lua_isinteger(L, 1)) ? "integer" : "float");
++    lua_pushstring(L, lua_isdecimal(L, 1) ? "decimal" :
++                      (lua_isinteger(L, 1)) ? "integer" : "float");
+   else {
+     luaL_checkany(L, 1);
+     luaL_pushfail(L);
+diff -ru a/lobject.c b/lobject.c
+--- a/lobject.c	2026-12-13 16:07:21.424283315 +0300
++++ b/lobject.c	2026-12-13 16:07:21.429371336 +0300
+@@ -352,9 +352,94 @@
+ /*
+ ** Convert a number object to a string, adding it to a buffer
+ */
++static const __int128 dectens[] = {
++  1LL, 10LL, 100LL, 1000LL, 10000LL, 100000LL, 1000000LL, 10000000LL,
++  100000000LL, 1000000000LL, 10000000000LL, 100000000000LL,
++  1000000000000LL, 10000000000000LL, 100000000000000LL,
++  1000000000000000LL, 10000000000000000LL, 100000000000000000LL,
++  1000000000000000000LL };
++
++#define DECMAX	(((lua_Integer)1 << 55) - 1)
++
++/* the mantissa and scale of an integer or a decimal; 0 for anything else */
++static int decparts (const TValue *o, lua_Integer *m, int *s) {
++  if (ttisdecimal(o)) { *m = decmant(o); *s = decscale(o); return 1; }
++  if (ttisinteger(o)) { *m = ivalue(o); *s = 0; return 1; }
++  return 0;
++}
++
++lua_Number luaO_dectonum (const TValue *o) {
++  return cast_num(decmant(o)) / cast_num(dectens[decscale(o)]);
++}
++
++/* orders two numbers of which one is a decimal: -1, 0 or 1 */
++int luaO_deccmp (const TValue *a, const TValue *b) {
++  lua_Integer ma, mb; int sa, sb;
++  if (decparts(a, &ma, &sa) && decparts(b, &mb, &sb)) {
++    __int128 x = ma, y = mb;
++    if (sa < sb) x *= dectens[sb - sa]; else y *= dectens[sa - sb];
++    return (x > y) - (x < y);
++  }
++  else {
++    lua_Number x = nvalue(a), y = nvalue(b);
++    return (x > y) - (x < y);
++  }
++}
++
++/* a decimal as the key of a table: without the zeros that end its fraction,
++   and as an integer when it has no fraction left, so that 12.5 and 12.50 are
++   one key, and 3.00 is the key 3. Gives 'o', or 'aux' filled in. */
++const TValue *luaO_deckey (const TValue *o, TValue *aux) {
++  lua_Integer m = decmant(o); int s = decscale(o);
++  while (s > 0 && m % 10 == 0) { m /= 10; s--; }
++  if (s == 0) { setivalue(aux, m); return aux; }
++  if (s == decscale(o)) return o;
++  setdecvalue(aux, m, s);
++  return aux;
++}
++
++/* arithmetic of two numbers of which one is a decimal. Gives 0, leaving the
++   operation to a metamethod, when the other is a float, the result does not
++   fit, or the operation is not one of these. */
++int luaO_decarith (int op, const TValue *a, const TValue *b, TValue *res) {
++  lua_Integer ma, mb; int sa, sb, s; __int128 r;
++  if (!decparts(a, &ma, &sa) || !decparts(b, &mb, &sb)) return 0;
++  switch (op) {
++    case LUA_OPADD: case LUA_OPSUB: {
++      __int128 x = ma, y = mb;
++      s = (sa > sb) ? sa : sb;
++      x *= dectens[s - sa]; y *= dectens[s - sb];
++      r = (op == LUA_OPADD) ? x + y : x - y;
++      break;
++    }
++    case LUA_OPMUL:
++      s = sa + sb;
++      if (s > LUA_DECSCALE) return 0;
++      r = (__int128)ma * mb;
++      break;
++    case LUA_OPUNM: s = sa; r = -(__int128)ma; break;
++    default: return 0;
++  }
++  if (r > DECMAX || r < -DECMAX) return 0;
++  setdecvalue(res, (lua_Integer)r, s);
++  return 1;
++}
++
++
+ static int tostringbuff (TValue *obj, char *buff) {
+   int len;
+   lua_assert(ttisnumber(obj));
++  if (ttisdecimal(obj)) {
++    lua_Integer m = decmant(obj); int s = decscale(obj);
++    lua_Unsigned u = (m < 0) ? 0u - l_castS2U(m) : l_castS2U(m);
++    lua_Unsigned ten = (lua_Unsigned)dectens[s];
++    len = snprintf(buff, MAXNUMBER2STR, "%s%llu", (m < 0) ? "-" : "",
++                   (unsigned long long)(u / ten));
++    if (s > 0)
++      len += snprintf(buff + len, MAXNUMBER2STR - len, ".%0*llu", s,
++                      (unsigned long long)(u % ten));
++    return len;
++  }
+   if (ttisinteger(obj))
+     len = lua_integer2str(buff, MAXNUMBER2STR, ivalue(obj));
+   else {
 diff -ru a/lobject.h b/lobject.h
---- a/lobject.h	2026-12-13 00:28:19.196007588 +0300
-+++ b/lobject.h	2026-12-13 00:28:19.199270327 +0300
-@@ -702,6 +702,8 @@
+--- a/lobject.h	2026-12-13 16:07:21.424335183 +0300
++++ b/lobject.h	2026-12-13 16:07:21.429423153 +0300
+@@ -327,8 +327,25 @@
+ #define ttisfloat(o)		checktag((o), LUA_VNUMFLT)
+ #define ttisinteger(o)		checktag((o), LUA_VNUMINT)
+ 
++/* hawk: a decimal is a number held in the integer field as a mantissa of 56
++   bits above a scale of 8, e.g. 12.50 is the mantissa 1250 and the scale 2 */
++#define LUA_VNUMDEC	makevariant(LUA_TNUMBER, 2)
++#define LUA_DECSCALE	18
++#define ttisdecimal(o)		checktag((o), LUA_VNUMDEC)
++#define decmant(o)	check_exp(ttisdecimal(o), val_(o).i >> 8)
++#define decscale(o)	check_exp(ttisdecimal(o), cast_int(val_(o).i & 0xff))
++#define setdecvalue(obj,m,s) \
++  { TValue *io=(obj); val_(io).i=l_castU2S((l_castS2U(m) << 8) | cast(lua_Unsigned, s)); \
++    settt_(io, LUA_VNUMDEC); }
++LUAI_FUNC lua_Number luaO_dectonum (const TValue *o);
++LUAI_FUNC int luaO_deccmp (const TValue *a, const TValue *b);
++LUAI_FUNC const TValue *luaO_deckey (const TValue *o, TValue *aux);
++LUAI_FUNC int luaO_decarith (int op, const TValue *a, const TValue *b,
++                             TValue *res);
++
+ #define nvalue(o)	check_exp(ttisnumber(o), \
+-	(ttisinteger(o) ? cast_num(ivalue(o)) : fltvalue(o)))
++	(ttisinteger(o) ? cast_num(ivalue(o)) : \
++	 ttisdecimal(o) ? luaO_dectonum(o) : fltvalue(o)))
+ #define fltvalue(o)	check_exp(ttisfloat(o), val_(o).n)
+ #define ivalue(o)	check_exp(ttisinteger(o), val_(o).i)
+ 
+@@ -702,6 +719,8 @@
      lu_byte key_tt;  /* key type */
      int next;  /* for chaining */
      Value key_val;  /* key value */
@@ -117,7 +327,7 @@ diff -ru a/lobject.h b/lobject.h
    } u;
    TValue i_val;  /* direct access to node's value as a proper 'TValue' */
  } Node;
-@@ -744,6 +746,8 @@
+@@ -744,6 +763,8 @@
    Node *lastfree;  /* any free position is before this position */
    struct Table *metatable;
    GCObject *gclist;
@@ -127,8 +337,8 @@ diff -ru a/lobject.h b/lobject.h
  
  
 diff -ru a/lparser.c b/lparser.c
---- a/lparser.c	2026-12-13 00:28:19.196168633 +0300
-+++ b/lparser.c	2026-12-13 00:28:19.199437140 +0300
+--- a/lparser.c	2026-12-13 16:07:21.424604293 +0300
++++ b/lparser.c	2026-12-13 16:07:21.429639243 +0300
 @@ -201,6 +201,7 @@
                    dyd->actvar.size, Vardesc, SHRT_MAX, "local variables");
    var = &dyd->actvar.arr[dyd->actvar.n++];
@@ -580,8 +790,8 @@ diff -ru a/lparser.c b/lparser.c
    check_readonly(ls, &v);
    luaK_storevar(ls->fs, &v, &b);
 diff -ru a/lparser.h b/lparser.h
---- a/lparser.h	2026-12-13 00:28:19.196213812 +0300
-+++ b/lparser.h	2026-12-13 00:28:19.199484679 +0300
+--- a/lparser.h	2026-12-13 16:07:21.424664371 +0300
++++ b/lparser.h	2026-12-13 16:07:21.429699658 +0300
 @@ -99,6 +99,7 @@
      lu_byte kind;
      lu_byte ridx;  /* register holding the variable */
@@ -591,8 +801,8 @@ diff -ru a/lparser.h b/lparser.h
    } vd;
    TValue k;  /* constant value (if any) */
 diff -ru a/ltable.c b/ltable.c
---- a/ltable.c	2026-12-13 00:28:19.196455348 +0300
-+++ b/ltable.c	2026-12-13 00:28:19.199725804 +0300
+--- a/ltable.c	2026-12-13 16:07:21.425034521 +0300
++++ b/ltable.c	2026-12-13 16:07:21.430053439 +0300
 @@ -92,7 +92,7 @@
  
  static const Node dummynode_ = {
@@ -602,7 +812,25 @@ diff -ru a/ltable.c b/ltable.c
  };
  
  
-@@ -346,19 +346,29 @@
+@@ -154,6 +154,8 @@
+       lua_Integer i = ivalue(key);
+       return hashint(t, i);
+     }
++    case LUA_VNUMDEC:  /* hawk */
++      return hashint(t, val_(key).i);
+     case LUA_VNUMFLT: {
+       lua_Number n = fltvalue(key);
+       return hashmod(t, l_hashfloat(n));
+@@ -222,6 +224,8 @@
+       return 1;
+     case LUA_VNUMINT:
+       return (ivalue(k1) == keyival(n2));
++    case LUA_VNUMDEC:  /* hawk */
++      return (val_(k1).i == keyival(n2));
+     case LUA_VNUMFLT:
+       return luai_numeq(fltvalue(k1), fltvalueraw(keyval(n2)));
+     case LUA_VLIGHTUSERDATA:
+@@ -346,19 +350,29 @@
  }
  
  
@@ -640,7 +868,7 @@ diff -ru a/ltable.c b/ltable.c
        getnodekey(L, s2v(key), n);
        setobj2s(L, key + 1, gval(n));
        return 1;
-@@ -368,6 +378,37 @@
+@@ -368,6 +382,37 @@
  }
  
  
@@ -678,7 +906,7 @@ diff -ru a/ltable.c b/ltable.c
  static void freehash (lua_State *L, Table *t) {
    if (!isdummy(t))
      luaM_freearray(L, t->node, cast_sizet(sizenode(t)));
-@@ -478,6 +519,7 @@
+@@ -478,6 +523,7 @@
  ** overflow.
  */
  static void setnodevector (lua_State *L, Table *t, unsigned int size) {
@@ -686,7 +914,7 @@ diff -ru a/ltable.c b/ltable.c
    if (size == 0) {  /* no elements to hash part? */
      t->node = cast(Node *, dummynode);  /* use common 'dummynode' */
      t->lsizenode = 0;
-@@ -493,6 +535,7 @@
+@@ -493,6 +539,7 @@
      for (i = 0; i < cast_int(size); i++) {
        Node *n = gnode(t, i);
        gnext(n) = 0;
@@ -694,7 +922,7 @@ diff -ru a/ltable.c b/ltable.c
        setnilkey(n);
        setempty(gval(n));
      }
-@@ -506,10 +549,9 @@
+@@ -506,10 +553,9 @@
  ** (Re)insert all elements from the hash part of 'ot' into table 't'.
  */
  static void reinsert (lua_State *L, Table *ot, Table *t) {
@@ -708,7 +936,7 @@ diff -ru a/ltable.c b/ltable.c
      if (!isempty(gval(old))) {
        /* doesn't need barrier/invalidate cache, as entry was
           already present in the table */
-@@ -528,6 +570,12 @@
+@@ -528,6 +574,12 @@
    lu_byte lsizenode = t1->lsizenode;
    Node *node = t1->node;
    Node *lastfree = t1->lastfree;
@@ -721,7 +949,16 @@ diff -ru a/ltable.c b/ltable.c
    t1->lsizenode = t2->lsizenode;
    t1->node = t2->node;
    t1->lastfree = t2->lastfree;
-@@ -702,6 +750,9 @@
+@@ -678,6 +730,8 @@
+     else if (l_unlikely(luai_numisnan(f)))
+       luaG_runerror(L, "table index is NaN");
+   }
++  else if (ttisdecimal(key))  /* hawk */
++    key = luaO_deckey(key, &aux);
+   if (ttisnil(value))
+     return;  /* do not insert nil values */
+   mp = mainpositionTV(t, key);
+@@ -702,6 +756,9 @@
          gnext(f) += cast_int(mp - f);  /* correct 'next' */
          gnext(mp) = 0;  /* now 'mp' is free */
        }
@@ -731,7 +968,7 @@ diff -ru a/ltable.c b/ltable.c
        setempty(gval(mp));
      }
      else {  /* colliding node is in its own main position */
-@@ -713,7 +764,10 @@
+@@ -713,7 +770,10 @@
        mp = f;
      }
    }
@@ -742,10 +979,119 @@ diff -ru a/ltable.c b/ltable.c
    luaC_barrierback(L, obj2gco(t), key);
    lua_assert(isempty(gval(mp)));
    setobj2t(L, gval(mp), value);
+@@ -809,8 +869,14 @@
+       lua_Integer k;
+       if (luaV_flttointeger(fltvalue(key), &k, F2Ieq)) /* integral index? */
+         return luaH_getint(t, k);  /* use specialized version */
+-      /* else... */
+-    }  /* FALLTHROUGH */
++      return getgeneric(t, key, 0);
++    }
++    case LUA_VNUMDEC: {  /* hawk */
++      TValue aux;
++      key = luaO_deckey(key, &aux);
++      if (ttisinteger(key)) return luaH_getint(t, ivalue(key));
++      return getgeneric(t, key, 0);
++    }
+     default:
+       return getgeneric(t, key, 0);
+   }
+diff -ru a/ltm.c b/ltm.c
+--- a/ltm.c	2026-12-13 16:07:21.425204630 +0300
++++ b/ltm.c	2026-12-13 16:07:21.430182749 +0300
+@@ -77,6 +77,9 @@
+     case LUA_TUSERDATA:
+       mt = uvalue(o)->metatable;
+       break;
++    case LUA_TNUMBER:  /* hawk: only a decimal has the metatable of numbers */
++      mt = ttisdecimal(o) ? G(L)->mt[LUA_TNUMBER] : NULL;
++      break;
+     default:
+       mt = G(L)->mt[ttype(o)];
+   }
+@@ -147,6 +150,10 @@
+ 
+ void luaT_trybinTM (lua_State *L, const TValue *p1, const TValue *p2,
+                     StkId res, TMS event) {
++  /* hawk: arithmetic of a decimal; what it leaves goes to a metamethod */
++  if ((ttisdecimal(p1) || ttisdecimal(p2)) && event >= TM_ADD &&
++      luaO_decarith(cast_int(event - TM_ADD) + LUA_OPADD, p1, p2, s2v(res)))
++    return;
+   if (l_unlikely(!callbinTM(L, p1, p2, res, event))) {
+     switch (event) {
+       case TM_BAND: case TM_BOR: case TM_BXOR:
+@@ -200,6 +207,11 @@
+ */
+ int luaT_callorderTM (lua_State *L, const TValue *p1, const TValue *p2,
+                       TMS event) {
++  if (ttisnumber(p1) && ttisnumber(p2) &&
++      (ttisdecimal(p1) || ttisdecimal(p2))) {  /* hawk */
++    int c = luaO_deccmp(p1, p2);
++    return (event == TM_LT) ? c < 0 : c <= 0;
++  }
+   if (callbinTM(L, p1, p2, L->top.p, event))  /* try original event */
+     return !l_isfalse(s2v(L->top.p));
+ #if defined(LUA_COMPAT_LT_LE)
+diff -ru a/lua.h b/lua.h
+--- a/lua.h	2026-12-13 16:07:21.425347176 +0300
++++ b/lua.h	2026-12-13 16:07:21.430254967 +0300
+@@ -194,6 +194,9 @@
+ LUA_API int             (lua_isstring) (lua_State *L, int idx);
+ LUA_API int             (lua_iscfunction) (lua_State *L, int idx);
+ LUA_API int             (lua_isinteger) (lua_State *L, int idx);
++LUA_API int             (lua_isdecimal) (lua_State *L, int idx);
++LUA_API lua_Integer     (lua_todecimal) (lua_State *L, int idx, int *scale);
++LUA_API void            (lua_pushdecimal) (lua_State *L, lua_Integer mantissa, int scale);
+ LUA_API int             (lua_isuserdata) (lua_State *L, int idx);
+ LUA_API int             (lua_type) (lua_State *L, int idx);
+ LUA_API const char     *(lua_typename) (lua_State *L, int tp);
 diff -ru a/lvm.c b/lvm.c
---- a/lvm.c	2026-12-13 00:28:19.196823986 +0300
-+++ b/lvm.c	2026-12-13 00:28:19.200170306 +0300
-@@ -577,6 +577,18 @@
+--- a/lvm.c	2026-12-13 16:07:21.425664400 +0300
++++ b/lvm.c	2026-12-13 16:07:21.430649467 +0300
+@@ -108,6 +108,10 @@
+     *n = cast_num(ivalue(obj));
+     return 1;
+   }
++  else if (ttisdecimal(obj)) {  /* hawk */
++    *n = luaO_dectonum(obj);
++    return 1;
++  }
+   else if (l_strton(obj, &v)) {  /* string coercible to number? */
+     *n = nvalue(&v);  /* convert result of 'luaO_str2num' to a float */
+     return 1;
+@@ -143,6 +147,13 @@
+     *p = ivalue(obj);
+     return 1;
+   }
++  else if (ttisdecimal(obj)) {  /* hawk: a decimal with no fraction */
++    TValue aux;
++    const TValue *whole = luaO_deckey(obj, &aux);
++    if (!ttisinteger(whole)) return 0;
++    *p = ivalue(whole);
++    return 1;
++  }
+   else
+     return 0;
+ }
+@@ -487,6 +498,8 @@
+ */
+ l_sinline int LTnum (const TValue *l, const TValue *r) {
+   lua_assert(ttisnumber(l) && ttisnumber(r));
++  if (ttisdecimal(l) || ttisdecimal(r))  /* hawk */
++    return luaO_deccmp(l, r) < 0;
+   if (ttisinteger(l)) {
+     lua_Integer li = ivalue(l);
+     if (ttisinteger(r))
+@@ -509,6 +522,8 @@
+ */
+ l_sinline int LEnum (const TValue *l, const TValue *r) {
+   lua_assert(ttisnumber(l) && ttisnumber(r));
++  if (ttisdecimal(l) || ttisdecimal(r))  /* hawk */
++    return luaO_deccmp(l, r) <= 0;
+   if (ttisinteger(l)) {
+     lua_Integer li = ivalue(l);
+     if (ttisinteger(r))
+@@ -577,8 +592,22 @@
  int luaV_equalobj (lua_State *L, const TValue *t1, const TValue *t2) {
    const TValue *tm;
    if (ttypetag(t1) != ttypetag(t2)) {  /* not the same variant? */
@@ -763,8 +1109,20 @@ diff -ru a/lvm.c b/lvm.c
 +    }
      if (ttype(t1) != ttype(t2) || ttype(t1) != LUA_TNUMBER)
        return 0;  /* only numbers can be equal with different variants */
++    else if (ttisdecimal(t1) || ttisdecimal(t2))  /* hawk */
++      return luaO_deccmp(t1, t2) == 0;
      else {  /* two numbers with different variants */
-@@ -1628,7 +1640,11 @@
+       /* One of them is an integer. If the other does not have an
+          integer value, they cannot be equal; otherwise, compare their
+@@ -593,6 +622,7 @@
+   switch (ttypetag(t1)) {
+     case LUA_VNIL: case LUA_VFALSE: case LUA_VTRUE: return 1;
+     case LUA_VNUMINT: return (ivalue(t1) == ivalue(t2));
++    case LUA_VNUMDEC: return luaO_deccmp(t1, t2) == 0;  /* hawk */
+     case LUA_VNUMFLT: return luai_numeq(fltvalue(t1), fltvalue(t2));
+     case LUA_VLIGHTUSERDATA: return pvalue(t1) == pvalue(t2);
+     case LUA_VLCF: return fvalue(t1) == fvalue(t2);
+@@ -1628,7 +1658,11 @@
          StkId ra = RA(i);
          TValue *rb = KB(i);
          /* basic types do not use '__eq'; we can use raw equality */
@@ -777,7 +1135,7 @@ diff -ru a/lvm.c b/lvm.c
          docondjump();
          vmbreak;
        }
-@@ -1640,6 +1656,11 @@
+@@ -1640,6 +1674,16 @@
            cond = (ivalue(s2v(ra)) == im);
          else if (ttisfloat(s2v(ra)))
            cond = luai_numeq(fltvalue(s2v(ra)), cast_num(im));
@@ -785,6 +1143,11 @@ diff -ru a/lvm.c b/lvm.c
 +          TValue n;
 +          setivalue(&n, im);
 +          Protect(cond = luaV_equalobj(L, s2v(ra), &n));
++        }
++        else if (ttisdecimal(s2v(ra))) {  /* hawk */
++          TValue n;
++          setivalue(&n, im);
++          cond = luaO_deccmp(s2v(ra), &n) == 0;
 +        }
          else
            cond = 0;  /* other types cannot be equal to a number */

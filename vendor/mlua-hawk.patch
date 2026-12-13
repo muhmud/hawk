@@ -1,0 +1,38 @@
+diff -ru a/lib.rs b/lib.rs
+--- a/lib.rs	2026-12-13 16:07:21.441256928 +0300
++++ b/lib.rs	2026-12-13 16:07:21.447295823 +0300
+@@ -102,6 +102,8 @@
+ 
+ pub use bstr::BString;
+ pub use ffi::{self, lua_CFunction, lua_State};
++#[doc(hidden)]
++pub use crate::state::RawLua; // hawk
+ #[cfg(feature = "macros")]
+ #[doc(hidden)]
+ pub use inventory as __inventory;
+diff -ru a/state/raw.rs b/state/raw.rs
+--- a/state/raw.rs	2026-12-13 16:07:21.442170145 +0300
++++ b/state/raw.rs	2026-12-13 16:07:21.445819193 +0300
+@@ -50,6 +50,11 @@
+     std::task::{Context, Poll, Waker},
+ };
+ 
++// hawk: see `vendor/README.md`
++unsafe extern "C-unwind" {
++    fn lua_isdecimal(state: *mut ffi::lua_State, idx: c_int) -> c_int;
++}
++
+ /// An internal Lua struct which holds a raw Lua state.
+ #[doc(hidden)]
+ pub struct RawLua {
+@@ -921,6 +926,10 @@
+             ffi::LUA_TNUMBER => {
+                 if ffi::lua_isinteger(state, idx) != 0 {
+                     Value::Integer(ffi::lua_tointeger(state, idx))
++                } else if lua_isdecimal(state, idx) != 0 {
++                    // hawk: a decimal is kept as it is, where a float would lose digits
++                    ffi::lua_xpush(state, self.ref_thread(), idx);
++                    Value::Other(self.try_pop_ref_thread()?)
+                 } else {
+                     Value::Number(ffi::lua_tonumber(state, idx))
+                 }

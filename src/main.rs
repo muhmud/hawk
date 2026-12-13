@@ -1,4 +1,5 @@
 mod csv;
+mod decimal;
 mod format;
 mod grid;
 mod group;

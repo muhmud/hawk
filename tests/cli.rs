@@ -3544,3 +3544,57 @@ fn aggregates_over_parquet_columns_match_those_over_rows() {
     );
     assert_eq!(keyed.stdout, "s,t,e\nb,1,2\na,0,0\n,3,6\nc,-4,-8\n", "{}", keyed.stderr);
 }
+
+/// A decimal of up to 16 digits is a number in hawk's Lua, and a longer one is a
+/// userdata. A program must not be able to tell them apart but by `type()`.
+#[test]
+fn a_decimal_is_exact_whichever_way_lua_holds_it() {
+    let csv = "v,w\n7.25,2.50\n";
+    let program = "{ a = |v + w|, one = |w * 1|, m = |v * w|, neg = |-w|, d = |v / w|, f = |w * 1.5|, \
+        over = |decimal('30000000000000000.5') * v|, edge = |decimal('36028797018963967') + 1|, \
+        tiny = |decimal('0.000000000000000001') * decimal('0.1')|, mt = |math.type(v)|, k = |v.kind|, \
+        s = |v .. '!'|, cmp = |v > w and v >= 7.25 and w < 3 and w == 2.5 and w ~= v|, \
+        key = |r => ({ [r.w] = 'hit' })[decimal('2.5')]|, tab = |{ x = v, list = { w, w * 2 } }|, \
+        abs = |math.abs(-v)|, mx = |math.max(v, w, 3)|, num = |tonumber(w)|, i = |int128(5) * w|, \
+        mon = |money(v, 'EUR') * w|, fmt = |string.format('%.1f %d', v, decimal('3.00'))| }";
+    let run = hawk(&["-i", "csv", "-o", "json", program], csv);
+    assert_eq!(
+        run.stdout,
+        "{\"a\":9.75,\"one\":2.50,\"m\":18.1250,\"neg\":-2.50,\"d\":2.9,\"f\":3.750,\
+         \"over\":217500000000000003.625,\"edge\":36028797018963968,\"tiny\":0.0000000000000000001,\
+         \"mt\":\"decimal\",\"k\":\"decimal\",\"s\":\"7.25!\",\"cmp\":true,\"key\":\"hit\",\
+         \"tab\":{\"x\":7.25,\"list\":[2.50,5.00]},\"abs\":7.25,\"mx\":7.25,\"num\":2.5,\"i\":12.50,\
+         \"mon\":\"18.1250 EUR\",\"fmt\":\"7.2 3\"}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(
+        &["-i", "csv", "-o", "csv", "update(function(r) r.w = r.w + r.v end)"],
+        csv,
+    );
+    assert_eq!(run.stdout, "v,w\n7.25,9.75\n", "{}", run.stderr);
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "-o",
+            "csv",
+            "sort { |-v * w| }:select { t = sum(|v * w|), n = sum('w') }",
+        ],
+        "v,w\n7.25,2.50\n1,0.5\n",
+    );
+    assert_eq!(run.stdout, "t,n\n18.6250,3.00\n", "{}", run.stderr);
+    let error = failure(&["-i", "csv", "{ x = |v < 'a'| }"], csv);
+    assert!(
+        error.contains("cannot order \"7.25\" (decimal) and \"a\" (string)"),
+        "{error}"
+    );
+    let error = failure(&["-i", "csv", "{ x = |v + missing| }"], csv);
+    assert!(error.contains("cannot work out 7.25 (decimal) +"), "{error}");
+    // A plain number has no part in this: its errors are Lua's.
+    let error = failure(&["-i", "csv", "{ x = |qty + missing| }"], "qty\n1\n");
+    assert!(
+        error.contains("attempt to perform arithmetic on a nil value"),
+        "{error}"
+    );
+}

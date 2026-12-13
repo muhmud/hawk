@@ -19,6 +19,7 @@ use std::str::FromStr;
 use anyhow::{anyhow, bail, Result};
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive, Zero};
 
+use crate::decimal::Decimal;
 use crate::temporal;
 use crate::value::Value;
 
@@ -76,7 +77,7 @@ impl Kind {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Scalar {
     Int128(i128),
-    Decimal(BigDecimal),
+    Decimal(Decimal),
     /// An amount in one currency. Amounts in different currencies cannot be added or
     /// ordered.
     /// With `Places` the amount is rounded to them when the money is made and after
@@ -198,7 +199,7 @@ impl fmt::Display for Scalar {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Scalar::Int128(value) => write!(formatter, "{value}"),
-            Scalar::Decimal(value) => write!(formatter, "{}", value.to_plain_string()),
+            Scalar::Decimal(value) => write!(formatter, "{value}"),
             Scalar::Money(amount, currency, _) => write!(formatter, "{} {currency}", amount.to_plain_string()),
             Scalar::Uuid(value) => {
                 let hex = format!("{value:032x}");
@@ -250,7 +251,7 @@ impl Scalar {
     /// `1.5` and `1.50`, which `to_string()` keeps apart.
     pub fn canonical(&self) -> String {
         match self {
-            Scalar::Decimal(value) => value.normalized().to_plain_string(),
+            Scalar::Decimal(value) => value.canonical(),
             Scalar::Money(amount, currency, _) => format!("{} {currency}", amount.normalized().to_plain_string()),
             other => other.to_string(),
         }
@@ -297,12 +298,12 @@ pub fn convert(kind: Kind, value: &Value<'_>) -> Result<Value<'static>> {
         (Kind::Int128, Value::Str(text) | Value::Text(text)) => {
             Scalar::Int128(text.trim().parse().map_err(|_| invalid())?)
         }
-        (Kind::Decimal, Value::Int(value)) => Scalar::Decimal(BigDecimal::from(*value)),
-        (Kind::Decimal, Value::Float(value)) => Scalar::Decimal(decimal_of(*value)?),
-        (Kind::Decimal, Value::Scalar(Scalar::Int128(value))) => Scalar::Decimal(BigDecimal::from(*value)),
-        (Kind::Decimal, Value::Scalar(Scalar::Money(amount, ..))) => Scalar::Decimal(amount.clone()),
+        (Kind::Decimal, Value::Int(value)) => Scalar::Decimal(Decimal::from(*value)),
+        (Kind::Decimal, Value::Float(value)) => Scalar::Decimal(decimal_of(*value)?.into()),
+        (Kind::Decimal, Value::Scalar(Scalar::Int128(value))) => Scalar::Decimal(Decimal::fit(*value, 0)),
+        (Kind::Decimal, Value::Scalar(Scalar::Money(amount, ..))) => Scalar::Decimal(amount.clone().into()),
         (Kind::Decimal, Value::Str(text) | Value::Text(text)) => {
-            Scalar::Decimal(BigDecimal::from_str(text.trim()).map_err(|_| invalid())?)
+            Scalar::Decimal(Decimal::from_str(text.trim()).map_err(|_| invalid())?)
         }
         (Kind::Money, Value::Str(text) | Value::Text(text)) => {
             let (amount, currency) = money_of(text).ok_or_else(invalid)?;
@@ -350,7 +351,9 @@ pub fn money(amount: &Value<'_>, currency: &str, places: Option<u8>, mode: Optio
         (None, None) => None,
     };
     match convert(Kind::Decimal, amount)? {
-        Value::Scalar(Scalar::Decimal(amount)) => Ok(Value::Scalar(priced(amount, Currency::new(currency)?, places))),
+        Value::Scalar(Scalar::Decimal(amount)) => {
+            Ok(Value::Scalar(priced(amount.big(), Currency::new(currency)?, places)))
+        }
         _ => Ok(Value::Null),
     }
 }
@@ -465,7 +468,7 @@ impl Number {
             Value::Int(value) => Number::Int(i128::from(*value)),
             Value::Float(value) => Number::Decimal(decimal_of(*value)?),
             Value::Scalar(Scalar::Int128(value)) => Number::Int(*value),
-            Value::Scalar(Scalar::Decimal(value)) => Number::Decimal(value.clone()),
+            Value::Scalar(Scalar::Decimal(value)) => Number::Decimal(value.big()),
             _ => return Ok(None),
         }))
     }
@@ -520,7 +523,7 @@ pub fn whole(op: Whole, a: &Value<'_>, b: &Value<'_>) -> Result<Value<'static>> 
                 .filter(|power| y.is_integer() && (0..=EXACT_POWER).contains(power))
             {
                 Some(power) => Value::Scalar(Scalar::Decimal(
-                    (0..power).fold(BigDecimal::from(1), |result, _| result * &x),
+                    (0..power).fold(BigDecimal::from(1), |result, _| result * &x).into(),
                 )),
                 None => Value::Float(x.to_f64().unwrap_or(f64::NAN).powf(y.to_f64().unwrap_or(f64::NAN))),
             },
@@ -530,10 +533,11 @@ pub fn whole(op: Whole, a: &Value<'_>, b: &Value<'_>) -> Result<Value<'static>> 
         bail!("cannot work out {} {symbol} 0", x.to_plain_string());
     }
     let quotient = (&x / &y).with_scale_round(0, RoundingMode::Floor);
-    Ok(Value::Scalar(Scalar::Decimal(match op {
+    let result = match op {
         Whole::Quotient => quotient,
         _ => x - quotient * y,
-    })))
+    };
+    Ok(Value::Scalar(Scalar::Decimal(result.into())))
 }
 
 fn decimals(op: Op, a: BigDecimal, b: BigDecimal) -> Result<BigDecimal> {
@@ -553,6 +557,25 @@ fn decimals(op: Op, a: BigDecimal, b: BigDecimal) -> Result<BigDecimal> {
     })
 }
 
+/// `a op b` for a small decimal and another or an `Int`, when it is not a division.
+fn small(op: Op, a: &Value<'_>, b: &Value<'_>) -> Option<Decimal> {
+    let part = |value: &Value<'_>| match value {
+        Value::Scalar(Scalar::Decimal(decimal @ Decimal::Small(..))) => Some(decimal.clone()),
+        Value::Int(whole) => Some(Decimal::from(*whole)),
+        _ => None,
+    };
+    if !matches!(a, Value::Scalar(_)) && !matches!(b, Value::Scalar(_)) {
+        return None;
+    }
+    let (a, b) = (part(a)?, part(b)?);
+    match op {
+        Op::Add => a.sum(&b, false),
+        Op::Sub => a.sum(&b, true),
+        Op::Mul => a.product(&b),
+        Op::Div => None,
+    }
+}
+
 /// `a op b`, where at least one is a scalar and both are inferred. Two integers give an
 /// `Int128`, apart from a division, which gives a `Decimal` as any other pair of
 /// numbers does. Money takes `+` and `-` with money of its currency, `*` and `/` with a
@@ -568,6 +591,9 @@ pub fn arithmetic(op: Op, a: &Value<'_>, b: &Value<'_>) -> Result<Value<'static>
             b.kind()
         )
     };
+    if let Some(result) = small(op, a, b) {
+        return Ok(Value::Scalar(Scalar::Decimal(result)));
+    }
     if let Some(result) = temporal::arithmetic(op, a, b)? {
         return Ok(result);
     }
@@ -589,7 +615,7 @@ pub fn arithmetic(op: Op, a: &Value<'_>, b: &Value<'_>) -> Result<Value<'static>
                         (places, _) => *places,
                     },
                 ),
-                Op::Div => Scalar::Decimal(decimals(op, a.clone(), b.clone())?),
+                Op::Div => Scalar::Decimal(decimals(op, a.clone(), b.clone())?.into()),
                 Op::Mul => return Err(invalid()),
             }
         }
@@ -610,7 +636,7 @@ pub fn arithmetic(op: Op, a: &Value<'_>, b: &Value<'_>) -> Result<Value<'static>
                 };
                 Scalar::Int128(result.ok_or_else(|| anyhow!("{a} {} {b} does not fit in 128 bits", op.symbol()))?)
             }
-            (a, b) => Scalar::Decimal(decimals(op, a.decimal(), b.decimal())?),
+            (a, b) => Scalar::Decimal(decimals(op, a.decimal(), b.decimal())?.into()),
         },
     };
     Ok(Value::Scalar(scalar))
@@ -621,6 +647,9 @@ pub fn arithmetic(op: Op, a: &Value<'_>, b: &Value<'_>) -> Result<Value<'static>
 /// is compared as a float.
 pub fn compare(a: &Value<'_>, b: &Value<'_>) -> Result<Option<Ordering>> {
     Ok(match (a, b) {
+        (Value::Scalar(Scalar::Decimal(a)), Value::Scalar(Scalar::Decimal(b))) => Some(a.cmp(b)),
+        (Value::Scalar(Scalar::Decimal(a)), Value::Int(b)) => Some(a.cmp(&Decimal::from(*b))),
+        (Value::Int(a), Value::Scalar(Scalar::Decimal(b))) => Some(Decimal::from(*a).cmp(b)),
         (Value::Scalar(Scalar::Money(a, currency, _)), Value::Scalar(Scalar::Money(b, other, _))) => {
             if currency != other {
                 bail!("cannot order {currency} and {other}: the currencies differ");

@@ -14,7 +14,6 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::rc::Rc;
 
 use anyhow::{bail, Context, Result};
-use bigdecimal::ToPrimitive;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, SerializeStruct, Serializer};
 use serde::Deserialize;
@@ -398,7 +397,7 @@ impl Serialize for Value<'_> {
             // struct of this name, which its `arbitrary_precision` feature reads.
             Value::Scalar(Scalar::Decimal(value)) if std::any::type_name::<S>().contains("serde_json") => {
                 let mut number = serializer.serialize_struct(DIGITS, 1)?;
-                number.serialize_field(DIGITS, &value.to_plain_string())?;
+                number.serialize_field(DIGITS, &value.to_string())?;
                 number.end()
             }
             Value::Scalar(Scalar::Decimal(value)) => match value.to_f64() {

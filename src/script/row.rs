@@ -5,13 +5,13 @@ use std::rc::Rc;
 use std::str::FromStr;
 
 use anyhow::{bail, Result};
-use bigdecimal::{BigDecimal, ToPrimitive};
-use mlua::{AnyUserData, Function, Lua, MetaMethod, Table, UserData, UserDataMethods};
+use mlua::{AnyUserData, FromLua, Function, IntoLua, Lua, MetaMethod, Table, UserData, UserDataMethods};
 
 use super::typed::Typed;
+use crate::decimal::Decimal;
 use crate::record::Row;
-use crate::stage::Acted;
 use crate::scalar::Scalar;
+use crate::stage::Acted;
 use crate::value::Value;
 
 /// A Lua function that is called once per row, with the row it reads from.
@@ -122,7 +122,7 @@ impl RowFunction {
         let at = globals.get::<mlua::Value>("at")?;
         let index = lua.create_function(
             move |lua, (_, key): (Table, mlua::Value)| match slot.field(lua, &key)? {
-                mlua::Value::Nil => globals.get::<mlua::Value>(key),
+                Passed::Value(mlua::Value::Nil) => globals.get::<mlua::Value>(key).map(Passed::Value),
                 value => Ok(value),
             },
         )?;
@@ -141,7 +141,7 @@ impl RowFunction {
         Ok(function)
     }
 
-    pub fn call(&self, row: Row<'_>) -> mlua::Result<mlua::Value> {
+    pub fn call<R: mlua::FromLuaMulti>(&self, row: Row<'_>) -> mlua::Result<R> {
         self.slot.with(row, || match self.takes_row {
             true => {
                 let (state, emit) = self.extras();
@@ -158,7 +158,7 @@ impl RowFunction {
     /// but `nil` and `false` is true.
     pub fn test(&self, row: Row<'_>) -> Result<bool> {
         Ok(!matches!(
-            self.call(row)?,
+            self.call::<mlua::Value>(row)?,
             mlua::Value::Nil | mlua::Value::Boolean(false)
         ))
     }
@@ -167,7 +167,7 @@ impl RowFunction {
     /// in place of the row, the row itself to pass it on unchanged, or nil to drop it.
     /// Rows it gave to `emit` are added to `emitted`.
     pub fn act(&self, row: Row<'_>, emitted: &mut Vec<Value<'static>>) -> Result<Acted> {
-        let result = self.call(row)?;
+        let result = self.call::<mlua::Value>(row)?;
         self.take_emitted(emitted);
         Ok(match result {
             mlua::Value::Nil => Acted::Drop,
@@ -280,7 +280,7 @@ impl RowFunction {
     }
 
     pub fn compute(&self, row: Row<'_>) -> Result<Value<'static>> {
-        from_lua(self.call(row)?, 0)
+        received(self.call(row)?)
     }
 }
 
@@ -319,16 +319,16 @@ impl RowSlot {
     /// The field for a Lua key: a string is a column name and an integer is a 1-based
     /// position, or one counted back from the end, where -1 is the last field. 0 is
     /// the whole row; see `Row::whole()`. Any other key gives nil.
-    fn field(&self, lua: &Lua, key: &mlua::Value) -> mlua::Result<mlua::Value> {
+    fn field(&self, lua: &Lua, key: &mlua::Value) -> mlua::Result<Passed> {
         self.read(|row| match key {
-            mlua::Value::String(name) => to_lua(lua, row.named(&name.to_str()?)),
-            mlua::Value::Integer(position) if *position >= 1 => to_lua(lua, row.at(*position as usize - 1)),
-            mlua::Value::Integer(0) => to_lua(lua, row.whole()),
+            mlua::Value::String(name) => pass(lua, row.named(&name.to_str()?)),
+            mlua::Value::Integer(position) if *position >= 1 => pass(lua, row.at(*position as usize - 1)),
+            mlua::Value::Integer(0) => pass(lua, row.whole()),
             mlua::Value::Integer(back) => match row.record.len().checked_sub(back.unsigned_abs() as usize) {
-                Some(position) => to_lua(lua, row.at(position)),
-                None => Ok(mlua::Value::Nil),
+                Some(position) => pass(lua, row.at(position)),
+                None => Ok(Passed::Value(mlua::Value::Nil)),
             },
-            _ => Ok(mlua::Value::Nil),
+            _ => Ok(Passed::Value(mlua::Value::Nil)),
         })?
     }
 }
@@ -415,7 +415,7 @@ fn scope(lua: &Lua, slot: &Rc<RowSlot>) -> mlua::Result<Table> {
     let slot = slot.clone();
     let index = lua.create_function(
         move |lua, (_, key): (Table, mlua::Value)| match slot.field(lua, &key)? {
-            mlua::Value::Nil => globals.get::<mlua::Value>(key),
+            Passed::Value(mlua::Value::Nil) => globals.get::<mlua::Value>(key).map(Passed::Value),
             value => Ok(value),
         },
     )?;
@@ -523,33 +523,83 @@ fn convert(
             }
             mlua::Value::Table(table)
         }
-        Value::Scalar(Scalar::Decimal(decimal)) => match compact(&decimal) {
-            Some((mantissa, scale)) => unsafe {
-                lua.exec_raw((), |state| lua_pushdecimal(state, mantissa, c_int::from(scale)))?
-            },
-            None => mlua::Value::UserData(lua.create_userdata(Typed(Scalar::Decimal(decimal)))?),
-        },
+        Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => {
+            Passed::Decimal(mantissa, scale).into_lua(lua)?
+        }
         Value::Scalar(scalar) => mlua::Value::UserData(lua.create_userdata(Typed(scalar))?),
     })
 }
 
-extern "C-unwind" {
-    /// Pushes a decimal of hawk's Lua; see `vendor/README.md`.
+unsafe extern "C-unwind" {
+    // The decimals of hawk's Lua; see `vendor/README.md`.
+    fn lua_isdecimal(state: *mut mlua::ffi::lua_State, idx: c_int) -> c_int;
+    fn lua_todecimal(state: *mut mlua::ffi::lua_State, idx: c_int, scale: *mut c_int) -> i64;
     fn lua_pushdecimal(state: *mut mlua::ffi::lua_State, mantissa: i64, scale: c_int);
 }
 
-/// The most digits after the point, and the largest mantissa, of a decimal that Lua
-/// holds as a number. They are `LUA_DECSCALE` and `DECMAX` of hawk's Lua.
-const NATIVE_SCALE: i64 = 18;
-const NATIVE_MANTISSA: i64 = (1 << 55) - 1;
+/// A value on its way to or from Lua, which mlua takes as an argument or a result of a
+/// function. A small decimal goes straight to and from the Lua stack as the mantissa
+/// and scale of a number of hawk's Lua. `pass()` makes one and `received()` reads one.
+///
+/// NOTE: mlua has no value for such a decimal. Where one arrives as a `mlua::Value` it
+/// is an `Other`, which keeps it exact but costs a reference, and `from_lua()` reads it
+/// from its text.
+pub(super) enum Passed {
+    Value(mlua::Value),
+    Decimal(i64, u8),
+}
 
-/// `decimal` as the mantissa and scale of a decimal that Lua holds as a number, e.g.
-/// `12.50` as `(1250, 2)`, if it fits in one. A decimal that does not is a `Typed`.
-fn compact(decimal: &BigDecimal) -> Option<(i64, u8)> {
-    let (mantissa, scale) = decimal.as_bigint_and_exponent();
-    let mantissa = mantissa.to_i64()?;
-    let fits = (0..=NATIVE_SCALE).contains(&scale) && (-NATIVE_MANTISSA..=NATIVE_MANTISSA).contains(&mantissa);
-    fits.then_some((mantissa, scale as u8))
+impl IntoLua for Passed {
+    fn into_lua(self, lua: &Lua) -> mlua::Result<mlua::Value> {
+        match self {
+            Passed::Value(value) => Ok(value),
+            // SAFETY: pushing a number cannot raise an error.
+            Passed::Decimal(mantissa, scale) => unsafe {
+                lua.exec_raw((), |state| lua_pushdecimal(state, mantissa, c_int::from(scale)))
+            },
+        }
+    }
+
+    unsafe fn push_into_stack(self, lua: &mlua::RawLua) -> mlua::Result<()> {
+        match self {
+            Passed::Value(value) => value.push_into_stack(lua),
+            Passed::Decimal(mantissa, scale) => {
+                lua_pushdecimal(lua.state(), mantissa, c_int::from(scale));
+                Ok(())
+            }
+        }
+    }
+}
+
+impl FromLua for Passed {
+    fn from_lua(value: mlua::Value, _: &Lua) -> mlua::Result<Self> {
+        Ok(Passed::Value(value))
+    }
+
+    unsafe fn from_stack(idx: c_int, lua: &mlua::RawLua) -> mlua::Result<Self> {
+        if lua_isdecimal(lua.state(), idx) == 0 {
+            return Ok(Passed::Value(mlua::Value::from_stack(idx, lua)?));
+        }
+        let mut scale = 0;
+        let mantissa = lua_todecimal(lua.state(), idx, &mut scale);
+        Ok(Passed::Decimal(mantissa, scale as u8))
+    }
+}
+
+/// `value` to give to Lua, as `to_lua()` does.
+pub(super) fn pass(lua: &Lua, value: Value<'_>) -> mlua::Result<Passed> {
+    Ok(match value.infer() {
+        Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => Passed::Decimal(mantissa, scale),
+        value => Passed::Value(to_lua(lua, value)?),
+    })
+}
+
+/// What Lua gave, as `from_lua()` reads it.
+pub(super) fn received(passed: Passed) -> Result<Value<'static>> {
+    match passed {
+        Passed::Decimal(mantissa, scale) => Ok(Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale)))),
+        Passed::Value(value) => from_lua(value, 0),
+    }
 }
 
 /// Puts the fields of every object in `updated` in the order they have in `original`,
@@ -642,7 +692,7 @@ pub(super) fn from_lua(value: mlua::Value, depth: usize) -> Result<Value<'static
             Err(_) => bail!("a column cannot hold a value of type userdata"),
         },
         // A decimal that Lua holds as a number, which mlua gives as `Other`.
-        mlua::Value::Other(_) => Value::Scalar(Scalar::Decimal(BigDecimal::from_str(&value.to_string()?)?)),
+        mlua::Value::Other(_) => Value::Scalar(Scalar::Decimal(Decimal::from_str(&value.to_string()?)?)),
         other => bail!("a column cannot hold a value of type {}", other.type_name()),
     })
 }

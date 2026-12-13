@@ -33,6 +33,7 @@ use parquet::file::writer::SerializedFileWriter;
 use parquet::record::Field;
 use parquet::schema::types::{ColumnDescriptor, Type};
 
+use crate::decimal::Decimal;
 use crate::format::{Cursor, Source};
 use crate::io::Input;
 use crate::json::{self, Line};
@@ -74,10 +75,9 @@ fn value(field: &Field) -> Value<'static> {
         Field::Float(value) => Value::Float(value.to_string().parse().unwrap_or(f64::from(*value))),
         Field::Float16(value) => Value::Float(value.to_string().parse().unwrap_or(f64::from(*value))),
         Field::Double(value) => Value::Float(*value),
-        Field::Decimal(decimal) => Value::Scalar(Scalar::Decimal(BigDecimal::new(
-            BigInt::from_signed_bytes_be(decimal.data()),
-            i64::from(decimal.scale()),
-        ))),
+        Field::Decimal(decimal) => Value::Scalar(Scalar::Decimal(
+            BigDecimal::new(BigInt::from_signed_bytes_be(decimal.data()), i64::from(decimal.scale())).into(),
+        )),
         Field::Str(value) => text(value.clone()),
         Field::Bytes(bytes) => Value::Scalar(Scalar::Bytes(bytes.data().to_vec())),
         Field::Date(days) => epoch()
@@ -148,7 +148,7 @@ impl Held {
 
     fn whole(self, number: i64) -> Value<'static> {
         match self {
-            Held::Decimal(scale) => Value::Scalar(Scalar::Decimal(BigDecimal::new(BigInt::from(number), scale))),
+            Held::Decimal(scale) => Value::Scalar(Scalar::Decimal(Decimal::fit(i128::from(number), scale))),
             Held::Date => value(&Field::Date(number as i32)),
             Held::Time(units) => value(&Field::TimeMicros(Held::micros(units, number))),
             Held::Timestamp(units) => value(&Field::TimestampMicros(Held::micros(units, number))),
@@ -160,10 +160,9 @@ impl Held {
     fn bytes(self, bytes: &[u8]) -> Value<'static> {
         match self {
             Held::Text => Value::Str(Cow::Owned(String::from_utf8_lossy(bytes).into_owned())),
-            Held::Decimal(scale) => Value::Scalar(Scalar::Decimal(BigDecimal::new(
-                BigInt::from_signed_bytes_be(bytes),
-                scale,
-            ))),
+            Held::Decimal(scale) => Value::Scalar(Scalar::Decimal(
+                BigDecimal::new(BigInt::from_signed_bytes_be(bytes), scale).into(),
+            )),
             _ => Value::Scalar(Scalar::Bytes(bytes.to_vec())),
         }
     }
@@ -181,6 +180,9 @@ enum Values {
     Double(Vec<f64>),
     Bytes(Vec<ByteArray>, Held),
     Fixed(Vec<FixedLenByteArray>, Held),
+    /// The mantissas of decimals of the scale given, from a fixed-length column of at
+    /// most 16 bytes.
+    Decimal(Vec<i128>, i64),
     /// A field that is a group, a list or a map; see `nested()`.
     Made(Vec<Value<'static>>),
 }
@@ -221,6 +223,9 @@ impl Column {
             Values::Double(values) => values.get(place).map(|value| Value::Float(*value)),
             Values::Bytes(values, held) => values.get(place).map(|value| bytes(held, value.data())),
             Values::Fixed(values, held) => values.get(place).map(|value| bytes(held, value.data())),
+            Values::Decimal(values, scale) => values
+                .get(place)
+                .map(|mantissa| Value::Scalar(Scalar::Decimal(Decimal::fit(*mantissa, *scale)))),
             Values::Made(values) => values.as_slice().get(place).map(Value::borrowed),
         }
         .unwrap_or(Value::Null)
@@ -283,8 +288,24 @@ fn leaf(group: &dyn RowGroupReader, leaf: usize) -> parquet::errors::Result<Colu
         ColumnReader::FloatColumnReader(mut reader) => read!(reader, Values::Float),
         ColumnReader::DoubleColumnReader(mut reader) => read!(reader, Values::Double),
         ColumnReader::ByteArrayColumnReader(mut reader) => read!(reader, |values| Values::Bytes(values, held)),
-        ColumnReader::FixedLenByteArrayColumnReader(mut reader) => read!(reader, |values| Values::Fixed(values, held)),
+        ColumnReader::FixedLenByteArrayColumnReader(mut reader) => {
+            read!(reader, |values: Vec<FixedLenByteArray>| match held {
+                Held::Decimal(scale) if values.iter().all(|value| value.len() <= 16) => {
+                    Values::Decimal(values.iter().map(|value| mantissa(value.data())).collect(), scale)
+                }
+                _ => Values::Fixed(values, held),
+            })
+        }
     })
+}
+
+/// The whole number that at most 16 bytes hold, most significant first and in two's
+/// complement, as Parquet writes the mantissa of a decimal.
+fn mantissa(bytes: &[u8]) -> i128 {
+    let negative = bytes.first().is_some_and(|byte| byte & 0x80 != 0);
+    let mut wide = [if negative { 0xff } else { 0 }; 16];
+    wide[16 - bytes.len()..].copy_from_slice(bytes);
+    i128::from_be_bytes(wide)
 }
 
 /// The values of the field `field` of the file's rows in `group`, a value to a row,
@@ -364,6 +385,9 @@ impl Batch for Whole<'_> {
             Values::Int64(values, Held::Plain) => Slice::Int64(values),
             Values::Int32(values, Held::Plain, false) => Slice::Int32(values),
             Values::Double(values) => Slice::Double(values),
+            Values::Int64(values, Held::Decimal(scale)) => Slice::Decimal64(values, *scale),
+            Values::Int32(values, Held::Decimal(scale), _) => Slice::Decimal32(values, *scale),
+            Values::Decimal(values, scale) => Slice::Decimal128(values, *scale),
             _ => Slice::Other(Box::new(move |row| column.get(row))),
         })
     }
@@ -473,7 +497,7 @@ impl Kind {
                 Value::Int(_) => Kind::Int,
                 Value::Float(_) => Kind::Double,
                 Value::Scalar(Scalar::Decimal(decimal)) => {
-                    Kind::Decimal(decimal.fractional_digit_count().max(0) as u32)
+                    Kind::Decimal(decimal.big().fractional_digit_count().max(0) as u32)
                 }
                 Value::Scalar(Scalar::Date(_)) => Kind::Date,
                 Value::Scalar(Scalar::Timestamp(_)) => Kind::Timestamp,
@@ -700,7 +724,7 @@ impl ParquetSink {
                     let values = held.iter().map(|value| {
                         let decimal = match value {
                             Value::Int(value) => BigDecimal::from(*value),
-                            Value::Scalar(Scalar::Decimal(decimal)) => decimal.clone(),
+                            Value::Scalar(Scalar::Decimal(decimal)) => decimal.big(),
                             other => return Err(unfit(other)),
                         };
                         if decimal.fractional_digit_count() > i64::from(*scale) {

@@ -19,7 +19,6 @@
 use std::cmp::Ordering;
 
 use anyhow::{anyhow, bail, Result};
-use bigdecimal::ToPrimitive;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::fmt::strtime;
 use jiff::tz::{Offset, TimeZone};

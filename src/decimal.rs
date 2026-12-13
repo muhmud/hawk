@@ -1,0 +1,267 @@
+//! A decimal number, kept exactly.
+//!
+//! Glossary:
+//!   mantissa   the digits of a decimal as a whole number, e.g. 1250 for `12.50`
+//!   scale      how many of those digits come after the point, e.g. 2 for `12.50`
+//!   small      a decimal whose mantissa is within `MANTISSA` and whose scale is within
+//!              `SCALE`, which is held without an allocation and which Lua holds as a
+//!              number; see `vendor/README.md`
+//!   big        any other decimal, e.g. one of 30 digits
+
+use std::cmp::Ordering;
+use std::fmt;
+use std::str::FromStr;
+
+use bigdecimal::num_bigint::BigInt;
+use bigdecimal::{BigDecimal, ToPrimitive};
+
+/// The largest mantissa of a small decimal, either side of zero.
+///
+/// NOTE: this is `DECMAX` of hawk's Lua, in `lobject.c`.
+pub const MANTISSA: i64 = (1 << 55) - 1;
+
+/// The largest scale of a small decimal.
+///
+/// NOTE: this is `LUA_DECSCALE` of hawk's Lua, in `lobject.h`.
+pub const SCALE: u8 = 18;
+
+/// NOTE: a decimal that can be small always is, so that two equal decimals of one
+/// scale are the same variant. Make one with `fit()` or `From<BigDecimal>`.
+#[derive(Clone, Debug)]
+pub enum Decimal {
+    /// The mantissa and the scale.
+    Small(i64, u8),
+    Big(BigDecimal),
+}
+
+fn power(scale: u8) -> i128 {
+    10i128.pow(u32::from(scale))
+}
+
+impl Decimal {
+    /// The decimal of a mantissa and a scale, small if it can be.
+    pub fn fit(mantissa: i128, scale: i64) -> Decimal {
+        match i64::try_from(mantissa) {
+            Ok(small) if (-MANTISSA..=MANTISSA).contains(&small) && (0..=i64::from(SCALE)).contains(&scale) => {
+                Decimal::Small(small, scale as u8)
+            }
+            _ => Decimal::Big(BigDecimal::new(BigInt::from(mantissa), scale)),
+        }
+    }
+
+    pub fn big(&self) -> BigDecimal {
+        match self {
+            Decimal::Small(mantissa, scale) => BigDecimal::new(BigInt::from(*mantissa), i64::from(*scale)),
+            Decimal::Big(big) => big.clone(),
+        }
+    }
+
+    pub fn to_f64(&self) -> Option<f64> {
+        match self {
+            Decimal::Small(mantissa, scale) => Some(*mantissa as f64 / power(*scale) as f64),
+            Decimal::Big(big) => big.to_f64(),
+        }
+    }
+
+    /// The text of the decimal without the zeros that end its fraction, which is the
+    /// same for decimals that are equal, e.g. `1.5` for `1.50`.
+    pub fn canonical(&self) -> String {
+        match self {
+            Decimal::Small(mantissa, scale) => {
+                let (mut mantissa, mut scale) = (*mantissa, *scale);
+                while scale > 0 && mantissa % 10 == 0 {
+                    mantissa /= 10;
+                    scale -= 1;
+                }
+                Decimal::Small(mantissa, scale).to_string()
+            }
+            Decimal::Big(big) => big.normalized().to_plain_string(),
+        }
+    }
+
+    /// `self + other`, `self - other` with `negate`, if both are small. `None` leaves
+    /// it to `BigDecimal`.
+    pub fn sum(&self, other: &Decimal, negate: bool) -> Option<Decimal> {
+        let (Decimal::Small(a, scale), Decimal::Small(b, other)) = (self, other) else {
+            return None;
+        };
+        let wider = *scale.max(other);
+        let a = i128::from(*a) * power(wider - scale);
+        let b = i128::from(*b) * power(wider - other);
+        Some(Decimal::fit(if negate { a - b } else { a + b }, i64::from(wider)))
+    }
+
+    /// `self * other`, if both are small.
+    pub fn product(&self, other: &Decimal) -> Option<Decimal> {
+        let (Decimal::Small(a, scale), Decimal::Small(b, other)) = (self, other) else {
+            return None;
+        };
+        Some(Decimal::fit(
+            i128::from(*a) * i128::from(*b),
+            i64::from(*scale) + i64::from(*other),
+        ))
+    }
+}
+
+impl From<BigDecimal> for Decimal {
+    fn from(big: BigDecimal) -> Self {
+        let (mantissa, scale) = big.as_bigint_and_exponent();
+        match mantissa.to_i64() {
+            Some(mantissa) if matches!(Decimal::fit(mantissa.into(), scale), Decimal::Small(..)) => {
+                Decimal::Small(mantissa, scale as u8)
+            }
+            _ => Decimal::Big(big),
+        }
+    }
+}
+
+impl From<i64> for Decimal {
+    fn from(whole: i64) -> Self {
+        Decimal::fit(whole.into(), 0)
+    }
+}
+
+impl FromStr for Decimal {
+    type Err = bigdecimal::ParseBigDecimalError;
+
+    /// Reads digits with at most one point and a sign as a small decimal, and anything
+    /// else as `BigDecimal` reads it.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+        let plain = !whole.is_empty()
+            && whole.len() + fraction.len() <= 16
+            && whole
+                .bytes()
+                .chain(fraction.bytes())
+                .all(|digit| digit.is_ascii_digit());
+        if !plain {
+            return BigDecimal::from_str(text).map(Decimal::from);
+        }
+        let mantissa = whole
+            .bytes()
+            .chain(fraction.bytes())
+            .fold(0i64, |mantissa, digit| mantissa * 10 + i64::from(digit - b'0'));
+        let mantissa = if text.starts_with('-') { -mantissa } else { mantissa };
+        Ok(Decimal::fit(mantissa.into(), fraction.len() as i64))
+    }
+}
+
+impl fmt::Display for Decimal {
+    /// Writes every digit and no exponent, e.g. `12.50`.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Decimal::Small(mantissa, 0) => write!(formatter, "{mantissa}"),
+            Decimal::Small(mantissa, scale) => {
+                let (sign, digits) = (if *mantissa < 0 { "-" } else { "" }, mantissa.unsigned_abs());
+                let power = power(*scale) as u64;
+                write!(
+                    formatter,
+                    "{sign}{}.{:0width$}",
+                    digits / power,
+                    digits % power,
+                    width = usize::from(*scale)
+                )
+            }
+            Decimal::Big(big) => write!(formatter, "{}", big.to_plain_string()),
+        }
+    }
+}
+
+impl PartialEq for Decimal {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Decimal {}
+
+impl PartialOrd for Decimal {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Decimal {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Decimal::Small(a, scale), Decimal::Small(b, other)) => {
+                let wider = *scale.max(other);
+                (i128::from(*a) * power(wider - scale)).cmp(&(i128::from(*b) * power(wider - other)))
+            }
+            _ => self.big().cmp(&other.big()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Everything a small decimal does must be what `BigDecimal` does.
+    #[test]
+    fn a_small_decimal_matches_a_big_one() {
+        let texts = [
+            "0",
+            "-0",
+            "0.0",
+            "1",
+            "-1",
+            "12.50",
+            "-12.50",
+            "0.05",
+            "-0.05",
+            "100",
+            "100.00",
+            "+7.5",
+            "3.",
+            "0.001",
+            "99999999.99999999",
+            "-99999999.99999999",
+            "36028797018963967",
+            "0.000000000000000001",
+            "1234567.1",
+        ];
+        for a in texts {
+            let (small, big) = (Decimal::from_str(a).unwrap(), BigDecimal::from_str(a).unwrap());
+            assert_eq!(small.to_string(), big.to_plain_string(), "{a}");
+            assert_eq!(small.canonical(), big.normalized().to_plain_string(), "{a}");
+            assert_eq!(small.big(), big, "{a}");
+            for b in texts {
+                let (other, large) = (Decimal::from_str(b).unwrap(), BigDecimal::from_str(b).unwrap());
+                assert_eq!(small.cmp(&other), big.cmp(&large), "{a} {b}");
+                // `BigDecimal` drops the zeros that end a fraction when it multiplies by 1.
+                let product = match a == "1" || b == "1" {
+                    true => None,
+                    false => small.product(&other),
+                };
+                for (ours, theirs) in [
+                    (small.sum(&other, false), &big + &large),
+                    (small.sum(&other, true), &big - &large),
+                    (product, &big * &large),
+                ] {
+                    if let Some(ours) = ours {
+                        assert_eq!(ours.to_string(), theirs.to_plain_string(), "{a} {b}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_decimal_is_small_only_when_it_fits() {
+        let small = |text: &str| matches!(Decimal::from_str(text).unwrap(), Decimal::Small(..));
+        assert!(small("12.50") && small("36028797018963967") && small("0.000000000000000001"));
+        assert!(!small("36028797018963968") && !small("0.0000000000000000001") && !small("1e3"));
+        assert!(!small("12345678901234567890.5"));
+        assert!(Decimal::from_str("1.2.3").is_err() && Decimal::from_str("ann").is_err());
+        let large = Decimal::fit(i128::from(MANTISSA), 0)
+            .product(&Decimal::fit(10, 0))
+            .unwrap();
+        assert!(matches!(large, Decimal::Big(_)) && large.to_string() == "360287970189639670");
+        assert!(matches!(
+            Decimal::from(BigDecimal::from_str("2.50").unwrap()),
+            Decimal::Small(250, 2)
+        ));
+    }
+}

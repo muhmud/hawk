@@ -1,8 +1,7 @@
 use std::borrow::Cow;
 use std::str::FromStr;
 
-use bigdecimal::BigDecimal;
-
+use crate::decimal::Decimal;
 use crate::scalar::Scalar;
 
 /// A single field value.
@@ -150,7 +149,7 @@ pub fn number(text: &str) -> Option<Value<'static>> {
     if let Ok(int) = text.parse::<i128>() {
         return Some(Value::Scalar(Scalar::Int128(int)));
     }
-    BigDecimal::from_str(text)
+    Decimal::from_str(text)
         .ok()
         .map(|decimal| Value::Scalar(Scalar::Decimal(decimal)))
 }

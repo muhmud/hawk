@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 
+use crate::decimal::Decimal;
 use crate::record::{Layout, Record, Row};
 use crate::scalar::{self, Op, Scalar};
 use crate::stage::{Batch, Expr, Reader, Slice, Stage};
@@ -650,11 +651,21 @@ impl Accumulator {
             }
             true
         }
+        let column = match column {
+            Slice::Decimal64(values, scale) => {
+                return self.take_decimals(values.iter().map(|value| i128::from(*value)), scale)
+            }
+            Slice::Decimal32(values, scale) => {
+                return self.take_decimals(values.iter().map(|value| i128::from(*value)), scale)
+            }
+            Slice::Decimal128(values, scale) => return self.take_decimals(values.iter().copied(), scale),
+            column => column,
+        };
         let held = match &column {
             Slice::Int64(values) => values.len(),
             Slice::Int32(values) => values.len(),
             Slice::Double(values) => values.len(),
-            Slice::Other(_) => 0,
+            _ => 0,
         };
         match (&mut *self, &column) {
             (Accumulator::Count(count), Slice::Int64(_) | Slice::Int32(_) | Slice::Double(_)) => *count += held as i64,
@@ -709,6 +720,29 @@ impl Accumulator {
                 .iter()
                 .try_for_each(|value| self.step(Some(Value::Float(*value))))?,
             (_, Slice::Other(value)) => (0..rows).try_for_each(|row| self.step(Some(value(row))))?,
+            (_, Slice::Decimal64(..) | Slice::Decimal32(..) | Slice::Decimal128(..)) => unreachable!("taken above"),
+        }
+        Ok(())
+    }
+
+    /// Takes in decimals of one scale, given as their mantissas. A sum takes their total
+    /// as one value, and a least or greatest the one they have.
+    fn take_decimals(&mut self, mut mantissas: impl ExactSizeIterator<Item = i128> + Clone, scale: i64) -> Result<()> {
+        let decimal = |mantissa: i128| Value::Scalar(Scalar::Decimal(Decimal::fit(mantissa, scale)));
+        if mantissas.len() == 0 {
+            return Ok(());
+        }
+        let total = || {
+            mantissas
+                .clone()
+                .try_fold(0i128, |total, mantissa| total.checked_add(mantissa))
+        };
+        match (&mut *self, total()) {
+            (Accumulator::Count(count), _) => *count += mantissas.len() as i64,
+            (Accumulator::Sum(_) | Accumulator::Total(_), Some(total)) => self.step(Some(decimal(total)))?,
+            (Accumulator::Min(_), _) => self.step(Some(decimal(mantissas.min().unwrap_or_default())))?,
+            (Accumulator::Max(_), _) => self.step(Some(decimal(mantissas.max().unwrap_or_default())))?,
+            _ => mantissas.try_for_each(|mantissa| self.step(Some(decimal(mantissa))))?,
         }
         Ok(())
     }

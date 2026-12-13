@@ -95,6 +95,18 @@ impl<C: Cells> Stage for TableSink<C> {
             };
         }
         match &self.fields {
+            // A row whose fields are those of the header, in its order, as most are.
+            Fields::Named(names)
+                if record.len() == names.len()
+                    && names
+                        .iter()
+                        .enumerate()
+                        .all(|(place, name)| record.name(place) == Some(name)) =>
+            {
+                for place in 0..names.len() {
+                    self.cells.cell(&record.get(place).text())?;
+                }
+            }
             Fields::Named(names) => {
                 let found = names.iter().filter(|name| record.field(name).is_some()).count();
                 if found < record.len() {

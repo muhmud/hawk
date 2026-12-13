@@ -240,9 +240,11 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
   orders, people = source("orders.csv"), source("people.csv")
   orders:join(people, "customer"):write()
   orders:join(people, { left = "customer_id", right = "id", kind = "left" }):write()
+  orders:join(people, { "customer", kind = "left" }):write()
   ```
 
-  - `on` names key columns that both streams have, and each is written once. `left`
+  - `on` names key columns that both streams have, and each is written once. They may
+    also be listed before the options, as in `{ "customer", kind = "left" }`. `left`
     and `right` name them when they differ. A key is a name, a position or a function
     of the row. A missing key matches nothing.
   - `kind` is `"inner"` (the default), `"left"`, `"right"` or `"full"`, which keep
@@ -256,7 +258,8 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
     `b` without a pair last.
 - `a:concat(b)` is the rows of `a` and then of `b`. `a:union(b)` is the rows of either,
   once each, `a:intersect(b)` the rows both have, and `a:except(b)` the rows of `a` that
-  `b` does not have. Rows are equal when all their values are.
+  `b` does not have. Rows are equal when all their values are, and rows with column
+  names when they have the same names with the same values, in any order.
 - A join and the set steps hold both streams in memory until they end.
 - More aggregates: `count_distinct`, `median`, `percentile(column, 0.95)`, `stddev` and
   `variance` (of a sample), `collect`, which gives an array, `string_agg(column, ", ")`,
@@ -580,7 +583,8 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
   - An input is read whole before its first row is used.
 - `sort { "customer", desc "total" }` orders rows by the listed columns, where `desc`
   means from high to low. A column may also be a position or a function of the row.
-  Numbers are ordered by value and text by its bytes, a missing value comes last in
+  Numbers are ordered by value, text by its bytes and false before true, a missing
+  value comes last in
   either direction unless the column is given as `nulls_first "total"`, and in a column that holds both numbers and text, the numbers come first: `007, 10, 9` sorts as `9, 10, 007`.
 - `reduce(0, |total, r => total + r[2]|)` works out one value from
   all the rows. The function is given the value so far and a row, and returns the new
@@ -593,8 +597,8 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
   CSV, and `hawk -o table . orders.csv` draws it.
 - `head(5)` passes on the first 5 rows. Once every output of a program has the rows
   it can use, the input is read no further, so `head(1)` on a large file is
-  immediate. A program that also aggregates the same input, or runs a `match`
-  action, still reads all of it. `sort { ... } :head(5)` holds only the rows it will
+  immediate, after `begin` and `match` too. A program that also aggregates the same
+  input, or runs a `match` action or an `update` function, still reads all of it. `sort { ... } :head(5)` holds only the rows it will
   pass on, whatever the size of the input.
 - `distinct()` drops a row that repeats an earlier one. `distinct { "customer" }`
   passes on the first row for each customer.
@@ -685,7 +689,9 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
   in braces stands for the row's value, and a number is a position, as in `"{1}.txt"`. `write |"out/" .. customer:lower() .. ".csv"|`
   works the name out with a function of the row. The columns used stay in the
   output. Each file has the format of its extension and its own header row, and is
-  emptied the first time a run writes to it.
+  emptied the first time a run writes to it. Up to 256 files are held open, and the
+  one used longest ago is closed for another and added to later. A TOML, XML or
+  Parquet file is written whole, so it is held open to the end.
 - `write` takes more options with or without a path: `style` for a table,
   `separator = "\t"` for what goes between the fields of text, and `pretty = true`
   for JSON indented over several lines.

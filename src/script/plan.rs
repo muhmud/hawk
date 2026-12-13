@@ -11,7 +11,7 @@ use crate::format::{self, Cursor, Format, Look, Source};
 use crate::group::{Distinct, Group, GroupColumn, GroupExpr, Kind as GroupKind, Pivot, Sets};
 use crate::io::{Input, Output};
 use crate::pair::{Combine, Join, JoinKind, Pair, Port, SetOp};
-use crate::record::{Kept, Layout, Record, Row};
+use crate::record::{Keeper, Kept, Layout, Record, Row};
 use crate::sort::{Direction, Head, Keep, KeptRows, Sample, Skip, Sort, SortKey};
 use crate::stage::{
     self, Act, Acted, Begin, Column, Drop, Dropped, Expect, Expr, Fanout, Filter, Finish, Mark, Match, Rule, Select,
@@ -242,6 +242,7 @@ pub struct Held {
 struct Snapshot {
     held: Rc<RefCell<Option<Held>>>,
     taken: Held,
+    keeper: Keeper,
     next: Box<dyn Stage>,
 }
 
@@ -252,12 +253,11 @@ impl Stage for Snapshot {
     }
 
     fn push(&mut self, record: &dyn Record) -> Result<()> {
-        let row = Row {
-            layout: &self.taken.layout,
-            record,
-        };
-        self.taken.rows.push(row.kept());
-        self.next.push(record)
+        self.taken.rows.push(self.keeper.keep(record));
+        match self.next.done() {
+            true => Ok(()),
+            false => self.next.push(record),
+        }
     }
 
     fn finish(&mut self) -> Result<()> {
@@ -269,8 +269,10 @@ impl Stage for Snapshot {
         self.next.finish()
     }
 
+    /// Never, as the rows held are given to every later use of the snapshot, so they
+    /// must be all of them, e.g. when the first use is `head(2)`.
     fn done(&self) -> bool {
-        self.next.done()
+        false
     }
 }
 
@@ -416,8 +418,7 @@ impl Session {
         let fallback = match (output, source(node).format()) {
             _ if matches!(**node, Node::Format { .. }) => Format::Text,
             (Output::Stdout, _) if format::on_terminal() && !matches!(**node, Node::Source(_)) => Format::Table,
-            (_, Format::Sqlite | Format::Xlsx | Format::Parquet | Format::Table) => Format::Csv,
-            (_, format) => format,
+            (_, format) => format.unchosen(),
         };
         (fallback, true)
     }
@@ -512,10 +513,7 @@ impl Session {
                         PathPart::Text(text) => format::Part::Text(text.clone()),
                         PathPart::Value(value) => format::Part::Value(expr(value)),
                     };
-                    let unsplit = match source(node).format() {
-                        Format::Sqlite | Format::Xlsx | Format::Parquet | Format::Table => Format::Csv,
-                        format => format,
-                    };
+                    let unsplit = source(node).format().unchosen();
                     Consumer::Split(Box::new(format::Split::new(
                         parts.iter().map(part).collect(),
                         *chosen,
@@ -748,6 +746,7 @@ fn stage_after(
                             layout: Layout::unknown(),
                             rows: Vec::new(),
                         },
+                        keeper: Keeper::default(),
                         next,
                     }),
                     Node::Where { test, .. } => {

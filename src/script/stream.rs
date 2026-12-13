@@ -1,7 +1,6 @@
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-
-use std::cell::RefCell;
 
 use mlua::{Error, Function, Lua, MetaMethod, Table, UserData, UserDataMethods, Value};
 
@@ -59,19 +58,8 @@ impl Stream {
         let input = Input::named(&path);
         let mut source = Source {
             inputs: vec![input],
-            format: None,
             header: session.header,
-            columns: None,
-            separator: None,
-            widths: None,
-            record: None,
-            rows: None,
-            key: None,
-            query: None,
-            table: None,
-            connections: None,
-            documents: Default::default(),
-            threads: Default::default(),
+            ..Default::default()
         };
         for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
             let (key, value) = pair?;
@@ -290,9 +278,7 @@ impl Stream {
     pub fn sort(&self, lua: &Lua, columns: Table) -> mlua::Result<Self> {
         let mut keys = order_keys(lua, "sort", columns)?;
         for (key, _) in &mut keys {
-            if let SelectExpr::Compute(compute) = key {
-                *compute = compute.clone().with_state(self.state.clone());
-            }
+            self.stated(key);
         }
         if keys.is_empty() {
             return Err(Error::runtime("sort: no columns given"));
@@ -314,7 +300,6 @@ impl Stream {
         }))
     }
 
-    /// `head(count)`, which passes on the first `count` rows.
     /// `threads(count)`: how many threads read every source of this stream, which
     /// for now means decoding the row groups of a Parquet file; see `Source::threads`.
     pub fn threads(&self, count: i64) -> mlua::Result<Self> {
@@ -338,6 +323,7 @@ impl Stream {
         })
     }
 
+    /// `head(count)`, which passes on the first `count` rows.
     pub fn head(&self, count: u64) -> Self {
         self.derive(Node::Head {
             parent: self.node.clone(),
@@ -475,8 +461,35 @@ impl Stream {
     fn key(&self, lua: &Lua, function: &str, column: Value) -> mlua::Result<SelectExpr> {
         match computed(lua, column)? {
             SelectExpr::Aggregate(..) => Err(Error::runtime(format!("{function}: an aggregate is not a column"))),
-            SelectExpr::Compute(compute) => Ok(SelectExpr::Compute(compute.with_state(self.state.clone()))),
-            key => Ok(key),
+            mut key => {
+                self.stated(&mut key);
+                Ok(key)
+            }
+        }
+    }
+
+    /// Passes the state of this stream to every function that `expr` calls, including
+    /// those of an aggregate's `where()` and of the `by` and `order` of its window.
+    fn stated(&self, expr: &mut SelectExpr) {
+        let stated = |function: &mut RowFunction| *function = function.clone().with_state(self.state.clone());
+        match expr {
+            SelectExpr::Compute(function) => stated(function),
+            SelectExpr::Filtered(test, of) => {
+                stated(test);
+                if let Some(of) = of {
+                    self.stated(of);
+                }
+            }
+            SelectExpr::Aggregate(_, of, frame) => {
+                if let Some(of) = of {
+                    self.stated(of);
+                }
+                if let Some(frame) = frame {
+                    frame.by.iter_mut().for_each(|key| self.stated(key));
+                    frame.order.iter_mut().for_each(|(key, _)| self.stated(key));
+                }
+            }
+            SelectExpr::Name(_) | SelectExpr::Position(_) | SelectExpr::FromEnd(_) | SelectExpr::Whole => {}
         }
     }
 
@@ -484,13 +497,7 @@ impl Stream {
     fn columns(&self, lua: &Lua, table: Table) -> mlua::Result<Vec<SelectColumn>> {
         let mut columns = columns(lua, table)?;
         for column in &mut columns {
-            let expr = match &mut column.expr {
-                SelectExpr::Aggregate(_, Some(of), _) => &mut **of,
-                expr => expr,
-            };
-            if let SelectExpr::Compute(function) = expr {
-                *function = function.clone().with_state(self.state.clone());
-            }
+            self.stated(&mut column.expr);
         }
         Ok(columns)
     }
@@ -511,19 +518,42 @@ impl Stream {
 
     /// `join(other, on)` or `join(other, options)`; see `pair::Join`. `on` names the key
     /// columns that both streams have, as one column or a list. The options are `on`,
-    /// `left` and `right` for key columns that differ, `kind` and `suffix`.
+    /// `left` and `right` for key columns that differ, `kind` and `suffix`. Options may
+    /// follow listed key columns, e.g. `{ "id", kind = "left" }`.
     pub fn join(&self, lua: &Lua, other: &Stream, options: Value) -> mlua::Result<Self> {
         let (mut on, mut left, mut right) = (None, None, None);
         let (mut kind, mut suffix) = (JoinKind::Inner, "_right".to_string());
         let named = match &options {
-            Value::Table(table) => table.raw_len() == 0 && table.pairs::<Value, Value>().next().is_some(),
+            Value::Table(table) => table
+                .pairs::<Value, Value>()
+                .any(|pair| matches!(pair, Ok((Value::String(_), _)))),
             _ => false,
         };
         match options {
             Value::Table(table) if named => {
-                for pair in table.pairs::<String, Value>() {
-                    let (key, value) = pair?;
+                // The listed entries are the key columns, as in `{ "id", kind = "left" }`.
+                // `keys()` reads only those of the table.
+                let listed = table.raw_len();
+                if listed > 0 {
+                    on = Some(Value::Table(table.clone()));
+                }
+                for pair in table.pairs::<Value, Value>() {
+                    let (key, value) = match pair? {
+                        (Value::Integer(index), _) if index >= 1 && index as usize <= listed => continue,
+                        (Value::String(key), value) => (key.to_str()?.to_string(), value),
+                        (key, _) => {
+                            return Err(Error::runtime(format!(
+                                "join: expected key columns and options, got a key of type {}",
+                                key.type_name()
+                            )))
+                        }
+                    };
                     match key.as_str() {
+                        "on" if on.is_some() => {
+                            return Err(Error::runtime(
+                                "join: give the key columns as a list or as on, not both",
+                            ))
+                        }
                         "on" => on = Some(value),
                         "left" => left = Some(value),
                         "right" => right = Some(value),
@@ -832,9 +862,6 @@ impl Stream {
     }
 }
 
-/// The columns that a table given to `select` or `match` describes, in the order
-/// written. NOTE: this relies on hawk's Lua, whose tables keep that order; see
-/// `vendor/README.md`.
 /// The parts of `text` if it names columns in braces, as `"out/{customer}.csv"` does:
 /// each is text as it stands (`Ok`) or the name of a column (`Err`). A name that is a
 /// whole number from 1 is read by its users as a position. `None` if no column is
@@ -877,6 +904,9 @@ fn ordered(columns: &[SelectColumn], step: &str) -> mlua::Result<()> {
     Ok(())
 }
 
+/// The columns that a table given to `select` or `match` describes, in the order
+/// written. NOTE: this relies on hawk's Lua, whose tables keep that order; see
+/// `vendor/README.md`.
 fn columns(lua: &Lua, table: Table) -> mlua::Result<Vec<SelectColumn>> {
     let mut columns = Vec::new();
     let listed = table.raw_len();

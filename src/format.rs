@@ -156,6 +156,21 @@ impl Format {
         }
     }
 
+    /// The format that rows read in this format are written in when nothing chooses
+    /// one: the same format, or CSV for one that is not text that hawk writes.
+    pub fn unchosen(self) -> Format {
+        match self {
+            Format::Sqlite | Format::Xlsx | Format::Parquet | Format::Table => Format::Csv,
+            format => format,
+        }
+    }
+
+    /// Whether rows written to a file of this format can be followed by more rows in a
+    /// later write that adds to it. TOML, XML, Parquet and a table are written whole.
+    pub fn appends(self) -> bool {
+        !matches!(self, Format::Toml | Format::Xml | Format::Parquet | Format::Table)
+    }
+
     /// A stage that writes the rows pushed into it to `output` in this format. `header`
     /// says whether the source of the rows was said to have a header row, and text is
     /// only written with one if so. `look` is how a table is drawn.
@@ -220,14 +235,16 @@ pub enum Part {
     Value(Expr),
 }
 
-/// The most files a `Split` holds open at once.
-const OPEN_FILES: usize = 64;
+/// The most files a `Split` holds open at once, unless they are in a format that cannot
+/// be added to.
+const OPEN_FILES: usize = 256;
 
 /// Writes each row to the file that the row itself names, for `write "out/{customer}.csv"`.
 /// A file is emptied the first time a run writes to it, and gets a header row of its own.
 ///
-/// NOTE: at most `OPEN_FILES` files are open at once. The one opened longest ago is
-/// closed to make room, and is added to if a later row names it.
+/// NOTE: at most `OPEN_FILES` files are open at once. The one used longest ago is
+/// closed to make room, and is added to if a later row names it. A file whose format
+/// cannot be added to, as `Format::appends()` says, is never closed before the end.
 pub struct Split {
     parts: Vec<Part>,
     readers: Vec<Option<Reader>>,
@@ -238,8 +255,9 @@ pub struct Split {
     header: bool,
     look: Look,
     layout: Layout,
-    /// The open files, oldest first.
-    open: Vec<(String, Box<dyn Stage>)>,
+    /// The open files, each with whether its format can be added to, the one used
+    /// longest ago first.
+    open: Vec<(String, bool, Box<dyn Stage>)>,
     /// Every file written to in this run.
     written: HashSet<String>,
 }
@@ -261,14 +279,18 @@ impl Split {
 
     /// The sink for `path`, opened if it is not open.
     fn sink(&mut self, path: String) -> Result<&mut Box<dyn Stage>> {
-        if let Some(place) = self.open.iter().position(|(open, _)| *open == path) {
-            return Ok(&mut self.open[place].1);
-        }
-        if self.open.len() == OPEN_FILES {
-            self.open.remove(0).1.finish()?;
+        if let Some(place) = self.open.iter().position(|(open, ..)| *open == path) {
+            let used = self.open.remove(place);
+            self.open.push(used);
+            return Ok(&mut self.open.last_mut().expect("a file was just put back").2);
         }
         let file = PathBuf::from(&path);
         let format = self.chosen.or_else(|| Format::of_path(&file)).unwrap_or(self.fallback);
+        if self.open.len() >= OPEN_FILES {
+            if let Some(oldest) = self.open.iter().position(|(_, appends, _)| *appends) {
+                self.open.remove(oldest).2.finish()?;
+            }
+        }
         let resumed = !self.written.insert(path.clone());
         let output = match resumed {
             true => Output::Append(file),
@@ -280,8 +302,8 @@ impl Split {
         };
         let mut sink = format.sink(&output, self.header, look)?;
         sink.start(&self.layout)?;
-        self.open.push((path, sink));
-        Ok(&mut self.open.last_mut().expect("a file was just opened").1)
+        self.open.push((path, format.appends(), sink));
+        Ok(&mut self.open.last_mut().expect("a file was just opened").2)
     }
 }
 
@@ -321,7 +343,7 @@ impl Stage for Split {
     }
 
     fn finish(&mut self) -> Result<()> {
-        for (_, mut sink) in std::mem::take(&mut self.open) {
+        for (_, _, mut sink) in std::mem::take(&mut self.open) {
             sink.finish()?;
         }
         Ok(())
@@ -401,7 +423,7 @@ impl Cursor {
 }
 
 /// One or more inputs that are read as a single stream.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Source {
     pub inputs: Vec<Input>,
     /// The format of every input. When `None`, `format()` works it out.

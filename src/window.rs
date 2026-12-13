@@ -12,11 +12,11 @@
 //!              neighbours are worked out. Without one it is the order rows arrived in.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use anyhow::{bail, Result};
 
-use crate::group::{key, Accumulator, Kind};
+use crate::group::{Accumulator, Keys, Kind};
 use crate::record::{Layout, Record, Row};
 use crate::scalar;
 use crate::sort::{order, Direction, SortKey};
@@ -199,8 +199,11 @@ struct Resolved {
     exclude: Exclude,
     ignore_nulls: bool,
     default: Value<'static>,
-    /// The state of each partition, by its key, when rows are passed on as they arrive.
-    partitions: HashMap<String, Running>,
+    /// The number of each partition, by its `by` values; see `Read::partition`.
+    known: Keys,
+    /// The state of each partition, by its number, when rows are passed on as they
+    /// arrive.
+    partitions: Vec<Running>,
 }
 
 /// What a windowed column keeps for one partition when rows are passed on as they
@@ -225,7 +228,8 @@ struct Held {
 struct Read {
     /// The value of the column the function reads. `None` if it reads none.
     value: Option<Value<'static>>,
-    partition: String,
+    /// The number of the row's partition, from 0 in the order partitions are first met.
+    partition: usize,
     order: Vec<Value<'static>>,
 }
 
@@ -251,13 +255,17 @@ impl Window {
 /// A partition in its order, with what is needed to find the frame of each row.
 struct Ordered<'a> {
     rows: Vec<&'a Read>,
+    /// For each row, its place in the order the rows arrived.
+    arrived: Vec<usize>,
     /// For each row, the number of its group of peers, counted from 0.
     group: Vec<usize>,
     /// For each group of peers, its first and last row.
     groups: Vec<(usize, usize)>,
-    /// For a `Unit::Range` frame, the order value of each row that has one. Rows without
-    /// one are last.
+    /// For a `Unit::Range` frame, the order value of each row that has one, in order.
     numbers: Vec<f64>,
+    /// The place of the first row that has an order value. The rows without one are
+    /// all before it or all after the last, as `nulls_first` says.
+    valued: usize,
 }
 
 impl Ordered<'_> {
@@ -298,7 +306,7 @@ impl Resolved {
         }
         Ok(Read {
             value,
-            partition: key(&by),
+            partition: self.known.number(&by).0,
             order,
         })
     }
@@ -306,14 +314,14 @@ impl Resolved {
     /// The column's value for a row that has just arrived, which is the last row of its
     /// partition so far.
     fn next(&mut self, read: Read) -> Result<Value<'static>> {
-        let running = self
-            .partitions
-            .entry(read.partition.clone())
-            .or_insert_with(|| Running {
+        if self.partitions.len() <= read.partition {
+            self.partitions.resize_with(read.partition + 1, || Running {
                 rows: 0,
                 all: None,
                 recent: VecDeque::new(),
             });
+        }
+        let running = &mut self.partitions[read.partition];
         running.rows += 1;
         // How many rows arrive after a row before it enters the frame.
         let behind = self.end.map_or(0, |end| end.unsigned_abs() as usize);
@@ -354,10 +362,11 @@ impl Resolved {
     }
 
     /// Puts the rows of a partition in the window's order and finds their peers.
-    fn ordered<'a>(&self, mut rows: Vec<&'a Read>) -> Result<Ordered<'a>> {
+    fn ordered<'a>(&self, rows: Vec<&'a Read>) -> Result<Ordered<'a>> {
         let mut failure = None;
-        rows.sort_by(|a, b| {
-            order(self.function.name(), &a.order, &b.order, &self.descending).unwrap_or_else(|error| {
+        let mut arrived: Vec<usize> = (0..rows.len()).collect();
+        arrived.sort_by(|a, b| {
+            order(self.function.name(), &rows[*a].order, &rows[*b].order, &self.descending).unwrap_or_else(|error| {
                 failure.get_or_insert(error);
                 Ordering::Equal
             })
@@ -365,6 +374,7 @@ impl Resolved {
         if let Some(failure) = failure {
             return Err(failure);
         }
+        let rows: Vec<&Read> = arrived.iter().map(|place| rows[*place]).collect();
         let mut group = Vec::with_capacity(rows.len());
         let mut groups: Vec<(usize, usize)> = Vec::new();
         for place in 0..rows.len() {
@@ -378,10 +388,14 @@ impl Resolved {
             group.push(groups.len() - 1);
         }
         let mut numbers = Vec::new();
+        let mut valued = None;
         let measured =
             self.unit == Unit::Range && [self.start, self.end].iter().any(|end| !matches!(end, None | Some(0)));
         if measured {
-            for row in &rows {
+            for (place, row) in rows.iter().enumerate() {
+                if !matches!(row.order.first(), Some(Value::Null)) {
+                    valued.get_or_insert(place);
+                }
                 match row.order.first() {
                     Some(Value::Int(value)) => numbers.push(*value as f64),
                     Some(Value::Float(value)) => numbers.push(*value),
@@ -402,9 +416,11 @@ impl Resolved {
         }
         Ok(Ordered {
             rows,
+            arrived,
             group,
             groups,
             numbers,
+            valued: valued.unwrap_or(0),
         })
     }
 
@@ -432,18 +448,21 @@ impl Resolved {
             }
             Unit::Range => {
                 let peers = ordered.peers(place);
-                let numbers = &ordered.numbers;
+                let (numbers, valued) = (&ordered.numbers, ordered.valued);
                 // The value of the row, and the direction values run in along the rows.
-                let measure = numbers.get(place).map(|value| match self.descending.first() {
-                    Some(direction) if direction.descending => (*value, -1.0),
-                    _ => (*value, 1.0),
-                });
+                let measure = place
+                    .checked_sub(valued)
+                    .and_then(|place| numbers.get(place))
+                    .map(|value| match self.descending.first() {
+                        Some(direction) if direction.descending => (*value, -1.0),
+                        _ => (*value, 1.0),
+                    });
                 let first = match (self.start, measure) {
                     (None, _) => 0,
                     (Some(0), _) | (Some(_), None) => peers.0,
                     (Some(start), Some((value, way))) => {
                         let bound = value + way * start as f64 / RANGE_SCALE;
-                        numbers.partition_point(|other| (bound - other) * way > 0.0)
+                        valued + numbers.partition_point(|other| (bound - other) * way > 0.0)
                     }
                 };
                 let end = match (self.end, measure) {
@@ -451,7 +470,7 @@ impl Resolved {
                     (Some(0), _) | (Some(_), None) => peers.1 as i64,
                     (Some(end), Some((value, way))) => {
                         let bound = value + way * end as f64 / RANGE_SCALE;
-                        numbers.partition_point(|other| (bound - other) * way >= 0.0) as i64 - 1
+                        (valued + numbers.partition_point(|other| (bound - other) * way >= 0.0)) as i64 - 1
                     }
                 };
                 (first as i64, end)
@@ -464,7 +483,6 @@ impl Resolved {
     /// The column's value for every row of one partition. `rows` are the partition's
     /// rows in the order they arrived, and the result is in that order too.
     fn over(&self, rows: Vec<&Read>) -> Result<Vec<Value<'static>>> {
-        let arrived: Vec<*const Read> = rows.iter().map(|read| *read as *const Read).collect();
         let ordered = self.ordered(rows)?;
         let rows = &ordered.rows;
         let last = rows.len() - 1;
@@ -537,12 +555,11 @@ impl Resolved {
             });
         }
         // Puts the values back in the order the rows arrived.
-        let places: HashMap<*const Read, usize> = rows
-            .iter()
-            .enumerate()
-            .map(|(place, read)| (*read as *const Read, place))
-            .collect();
-        Ok(arrived.iter().map(|read| values[places[read]].clone()).collect())
+        let mut arrived = vec![Value::Null; values.len()];
+        for (value, place) in values.into_iter().zip(&ordered.arrived) {
+            arrived[*place] = value;
+        }
+        Ok(arrived)
     }
 }
 
@@ -585,7 +602,8 @@ impl Stage for Window {
                         exclude: over.exclude,
                         ignore_nulls: over.ignore_nulls,
                         default: over.default,
-                        partitions: HashMap::new(),
+                        known: Keys::default(),
+                        partitions: Vec::new(),
                     };
                     self.streaming &= resolved.streams();
                     (Column::Over(Box::new(resolved)), None)
@@ -640,12 +658,11 @@ impl Stage for Window {
         });
         for (column, over) in windowed.enumerate() {
             let mut partitions: Vec<Vec<usize>> = Vec::new();
-            let mut places: HashMap<&str, usize> = HashMap::new();
             for (row, held) in held.iter().enumerate() {
-                let place = *places.entry(&held.over[column].partition).or_insert_with(|| {
-                    partitions.push(Vec::new());
-                    partitions.len() - 1
-                });
+                let place = held.over[column].partition;
+                if partitions.len() <= place {
+                    partitions.resize_with(place + 1, Vec::new);
+                }
                 partitions[place].push(row);
             }
             let mut values = vec![Value::Null; held.len()];

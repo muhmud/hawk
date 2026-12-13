@@ -14,7 +14,7 @@
 use std::borrow::Cow;
 use std::hash::{BuildHasher, Hasher};
 
-use crate::group::{Kind, Part};
+use crate::group::{group_bounds, group_counts, group_sums, Kind, Part};
 use crate::native::{self, Evaluated, Vector};
 use crate::record::Layout;
 use crate::stage::{picked, Batch, Coded, Slice};
@@ -237,39 +237,23 @@ fn column(view: &dyn Batch, position: usize, kind: Kind) -> Option<Input<'_>> {
 /// of each row.
 fn tallied(kind: Kind, input: &Input<'_>, places: &[usize], groups: usize) -> Option<Vec<Tallied>> {
     Some(match (kind, input) {
-        (Kind::Count, Input::Other(nulls)) => {
-            let mut counts = vec![0i64; groups];
-            places
-                .iter()
-                .zip(nulls)
-                .for_each(|(place, null)| counts[*place] += i64::from(!*null));
-            counts.into_iter().map(Tallied::Count).collect()
+        (Kind::Count, Input::Other(nulls) | Input::Whole(_, Some(nulls)) | Input::Decimal(_, _, Some(nulls))) => {
+            group_counts(places, groups, Some(nulls))
+                .into_iter()
+                .map(Tallied::Count)
+                .collect()
         }
-        (Kind::Count, Input::Whole(_, Some(nulls)) | Input::Decimal(_, _, Some(nulls))) => {
-            let mut counts = vec![0i64; groups];
-            places
-                .iter()
-                .zip(nulls)
-                .for_each(|(place, null)| counts[*place] += i64::from(!*null));
-            counts.into_iter().map(Tallied::Count).collect()
-        }
-        (Kind::Count, _) => {
-            let mut counts = vec![0i64; groups];
-            places.iter().for_each(|place| counts[*place] += 1);
-            counts.into_iter().map(Tallied::Count).collect()
-        }
+        (Kind::Count, _) => group_counts(places, groups, None)
+            .into_iter()
+            .map(Tallied::Count)
+            .collect(),
         (Kind::Sum, Input::Whole(values, nulls) | Input::Decimal(values, _, nulls)) => {
-            let mut runs: Vec<Option<i128>> = vec![None; groups];
-            for (row, (place, value)) in places.iter().zip(values.iter()).enumerate() {
-                if !nulls.as_ref().is_some_and(|nulls| nulls[row]) {
-                    *runs[*place].get_or_insert(0) += i128::from(*value);
-                }
-            }
             let scale = match input {
                 Input::Decimal(_, scale, _) => Some(*scale),
                 _ => None,
             };
-            runs.into_iter()
+            group_sums(places, values, groups, nulls.as_deref())
+                .into_iter()
                 .map(|run| match (run, scale) {
                     (None, _) => Tallied::Nothing,
                     (Some(run), None) => Tallied::Whole(run),
@@ -305,22 +289,11 @@ fn tallied(kind: Kind, input: &Input<'_>, places: &[usize], groups: usize) -> Op
                 .collect()
         }
         (Kind::Min | Kind::Max, Input::Whole(values, nulls) | Input::Decimal(values, _, nulls)) => {
-            let least = kind == Kind::Min;
-            let mut bounds: Vec<Option<i64>> = vec![None; groups];
-            for (row, (place, value)) in places.iter().zip(values.iter()).enumerate() {
-                if nulls.as_ref().is_some_and(|nulls| nulls[row]) {
-                    continue;
-                }
-                let bound = &mut bounds[*place];
-                if bound.is_none_or(|bound| if least { *value < bound } else { *value > bound }) {
-                    *bound = Some(*value);
-                }
-            }
             let scale = match input {
                 Input::Decimal(_, scale, _) => Some(*scale),
                 _ => None,
             };
-            bounds
+            group_bounds(places, values, groups, nulls.as_deref(), kind == Kind::Min)
                 .into_iter()
                 .map(|bound| bound.map_or(Tallied::Nothing, |bound| Tallied::Bound(bound, scale)))
                 .collect()

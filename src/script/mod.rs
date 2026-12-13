@@ -172,6 +172,15 @@ fn forgive_nil(lua: &Lua) -> mlua::Result<()> {
     }
 }
 
+/// Sets the global `$name` of `$env` to `$function`, in which `$stream` is a copy of
+/// `$input`, as the stream functions that work on `input` are.
+macro_rules! forward {
+    ($env:expr, $lua:expr, $input:expr, $stream:ident, $name:literal, $function:expr) => {{
+        let $stream = $input.clone();
+        $env.set($name, $lua.create_function($function)?)?;
+    }};
+}
+
 /// Fills the program's environment. NOTE: `select` is defined here and not as a
 /// global, as replacing Lua's own `select()` would break libraries the program loads.
 fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua::Result<()> {
@@ -181,81 +190,6 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
         lua.create_function(move |_, (path, options): (String, Option<Table>)| Stream::open(&opened, path, options))?,
     )?;
     env.set("input", input.clone())?;
-    let stream = input.clone();
-    env.set(
-        "where",
-        lua.create_function(move |lua, condition: Value| stream.filter(lua, condition))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "between",
-        lua.create_function(move |lua, (start, stop): (Value, Value)| stream.between(lua, start, stop))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "expect",
-        lua.create_function(move |_, names: Table| stream.expect(names))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "match",
-        lua.create_function(move |lua, condition: Value| stream.matched(lua, condition, false))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "match_all",
-        lua.create_function(move |lua, condition: Value| stream.matched(lua, condition, true))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "begin",
-        lua.create_function(move |lua, function: Function| stream.begin(lua, function))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "update",
-        lua.create_function(move |lua, change: Value| stream.updated(lua, change))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "drop",
-        lua.create_function(move |_, columns: Table| stream.drop(columns))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "finish",
-        lua.create_function(move |lua, function: Function| stream.finish(lua, function))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "stop",
-        lua.create_function(move |lua, condition: Value| stream.stop(lua, condition))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "distinct",
-        lua.create_function(move |lua, columns: Option<Table>| stream.distinct(lua, columns))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "sort",
-        lua.create_function(move |lua, columns: Table| stream.sort(lua, columns))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "reduce",
-        lua.create_function(move |lua, (start, function): (Value, Function)| stream.reduce(lua, start, function))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "head",
-        lua.create_function(move |_, count: u64| Ok(stream.head(count)))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "threads",
-        lua.create_function(move |_, count: i64| stream.threads(count))?,
-    )?;
     for kind in [
         Kind::Count,
         Kind::Sum,
@@ -403,46 +337,7 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
             Descending::new(lua, "nulls_first", column, |direction| direction.nulls_first = true)
         })?,
     )?;
-    let stream = input.clone();
-    env.set(
-        "skip",
-        lua.create_function(move |_, count: u64| Ok(stream.skip(count)))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "tail",
-        lua.create_function(move |_, count: usize| Ok(stream.tail(count)))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "sample",
-        lua.create_function(move |_, (amount, seed): (Value, Option<u64>)| stream.sample(amount, seed))?,
-    )?;
     text::define(lua, env)?;
-    let stream = input.clone();
-    env.set("snapshot", lua.create_function(move |_, ()| Ok(stream.snapshot()))?)?;
-    let stream = input.clone();
-    env.set(
-        "pivot",
-        lua.create_function(move |lua, options: Table| stream.pivot(lua, options))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "unpivot",
-        lua.create_function(move |_, options: Table| stream.unpivot(options))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "unnest",
-        lua.create_function(move |_, (column, options): (String, Option<Table>)| stream.unnest(column, options))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "join",
-        lua.create_function(move |lua, (other, options): (mlua::UserDataRef<Stream>, Value)| {
-            stream.join(lua, &other, options)
-        })?,
-    )?;
     typed::define(lua, env)?;
     env.set(
         "desc",
@@ -452,16 +347,99 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     )?;
     env.set("at", At(session.cursor.clone()))?;
     env.set("env", Environment)?;
-    let stream = input.clone();
-    env.set(
-        "select",
-        lua.create_function(move |lua, columns: Table| stream.select(lua, columns))?,
-    )?;
-    let stream = input.clone();
-    env.set(
-        "write",
-        lua.create_function(move |lua, (path, options): (Value, Option<Table>)| stream.write(lua, path, options))?,
-    )?;
+    // The stream functions as globals, which work on `input`, e.g. `where |qty > 1|`
+    // for `input:where(|qty > 1|)`. NOTE: each is a method of `Stream` too, which the
+    // test `every_global_stream_function_is_a_method` checks.
+    forward!(env, lua, input, stream, "where", move |lua, condition: Value| stream
+        .filter(lua, condition));
+    forward!(env, lua, input, stream, "between", move |lua,
+                                                       (start, stop): (
+        Value,
+        Value
+    )| stream
+        .between(lua, start, stop));
+    forward!(env, lua, input, stream, "expect", move |_lua, names: Table| stream
+        .expect(names));
+    forward!(env, lua, input, stream, "match", move |lua, condition: Value| stream
+        .matched(lua, condition, false));
+    forward!(env, lua, input, stream, "match_all", move |lua, condition: Value| {
+        stream.matched(lua, condition, true)
+    });
+    forward!(env, lua, input, stream, "begin", move |lua, function: Function| stream
+        .begin(lua, function));
+    forward!(env, lua, input, stream, "update", move |lua, change: Value| stream
+        .updated(lua, change));
+    forward!(env, lua, input, stream, "drop", move |_lua, columns: Table| stream
+        .drop(columns));
+    forward!(env, lua, input, stream, "finish", move |lua, function: Function| stream
+        .finish(lua, function));
+    forward!(env, lua, input, stream, "stop", move |lua, condition: Value| stream
+        .stop(lua, condition));
+    forward!(
+        env,
+        lua,
+        input,
+        stream,
+        "distinct",
+        move |lua, columns: Option<Table>| stream.distinct(lua, columns)
+    );
+    forward!(env, lua, input, stream, "sort", move |lua, columns: Table| stream
+        .sort(lua, columns));
+    forward!(env, lua, input, stream, "reduce", move |lua,
+                                                      (start, function): (
+        Value,
+        Function
+    )| {
+        stream.reduce(lua, start, function)
+    });
+    forward!(env, lua, input, stream, "head", move |_lua, count: u64| Ok(
+        stream.head(count)
+    ));
+    forward!(env, lua, input, stream, "threads", move |_lua, count: i64| stream
+        .threads(count));
+    forward!(env, lua, input, stream, "skip", move |_lua, count: u64| Ok(
+        stream.skip(count)
+    ));
+    forward!(env, lua, input, stream, "tail", move |_lua, count: usize| Ok(
+        stream.tail(count)
+    ));
+    forward!(env, lua, input, stream, "sample", move |_lua,
+                                                      (amount, seed): (
+        Value,
+        Option<u64>
+    )| {
+        stream.sample(amount, seed)
+    });
+    forward!(env, lua, input, stream, "snapshot", move |_lua, (): ()| Ok(
+        stream.snapshot()
+    ));
+    forward!(env, lua, input, stream, "pivot", move |lua, options: Table| stream
+        .pivot(lua, options));
+    forward!(env, lua, input, stream, "unpivot", move |_lua, options: Table| stream
+        .unpivot(options));
+    forward!(env, lua, input, stream, "unnest", move |_lua,
+                                                      (column, options): (
+        String,
+        Option<Table>
+    )| {
+        stream.unnest(column, options)
+    });
+    forward!(env, lua, input, stream, "join", move |lua,
+                                                    (other, options): (
+        mlua::UserDataRef<Stream>,
+        Value
+    )| {
+        stream.join(lua, &other, options)
+    });
+    forward!(env, lua, input, stream, "select", move |lua, columns: Table| stream
+        .select(lua, columns));
+    forward!(env, lua, input, stream, "write", move |lua,
+                                                     (path, options): (
+        Value,
+        Option<Table>
+    )| {
+        stream.write(lua, path, options)
+    });
     let meta = lua.create_table()?;
     meta.set("__index", lua.globals())?;
     env.set_metatable(Some(meta))?;
@@ -499,4 +477,41 @@ fn compile(lua: &Lua, program: &Program, env: &Table) -> mlua::Result<Function> 
             .into_function()
     };
     load(&format!("return {}", program.text)).or_else(|_| load(&program.text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A global made by `forward!` must be a method of `Stream` too, so that
+    /// `where |qty > 1|` and `input:where(|qty > 1|)` both work.
+    #[test]
+    fn every_global_stream_function_is_a_method() {
+        const CALL: &str = "forward!(env, lua, input, stream, \"";
+        let source = include_str!("mod.rs");
+        let names: Vec<&str> = source
+            .match_indices(CALL)
+            .filter_map(|(at, _)| source[at + CALL.len()..].split('"').next())
+            .filter(|name| !name.is_empty() && name.chars().all(|letter| letter.is_ascii_lowercase() || letter == '_'))
+            .collect();
+        assert!(names.len() > 20, "{names:?}");
+        let lua = Lua::new();
+        let env = lua.create_table().unwrap();
+        let session = Rc::new(Session::new(env.clone(), None, None));
+        let input = Stream::source(&session, Source::default());
+        define(&lua, &env, &session, &input).unwrap();
+        for name in names {
+            let global: Value = env.raw_get(name).unwrap();
+            assert!(matches!(global, Value::Function(_)), "{name} is not a global function");
+            let method: Value = lua
+                .load(format!("return input.{name}"))
+                .set_environment(env.clone())
+                .eval()
+                .unwrap();
+            assert!(
+                matches!(method, Value::Function(_)),
+                "{name} is not a method of a stream"
+            );
+        }
+    }
 }

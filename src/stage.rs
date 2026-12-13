@@ -931,6 +931,9 @@ pub enum Acted {
 /// no rule takes is dropped.
 pub struct Match {
     all: bool,
+    /// Whether a rule runs an action, which is run for every row for its effects, so
+    /// that the input is read to its end.
+    acts: bool,
     /// Each rule's test, with the stage that produces its output and ends in a `Relay`.
     rules: Vec<(Option<Test>, Box<dyn Stage>)>,
     layout: Layout,
@@ -985,6 +988,7 @@ impl Match {
                 names: None,
             })
         };
+        let acts = rules.iter().any(|rule| matches!(rule.output, Output::Action(_)));
         let rules = rules
             .into_iter()
             .map(|rule| {
@@ -998,6 +1002,7 @@ impl Match {
             .collect();
         Match {
             all,
+            acts,
             rules,
             layout: Layout::unknown(),
             merge,
@@ -1049,6 +1054,10 @@ impl Stage for Match {
     fn finish(&mut self) -> Result<()> {
         self.merge.next.borrow_mut().finish()
     }
+
+    fn done(&self) -> bool {
+        !self.acts && self.merge.next.borrow().done()
+    }
 }
 
 /// The distinct column names of `layouts` in the order they first appear, with the
@@ -1098,7 +1107,7 @@ impl Stage for Relay {
 
 /// The name of each column of `layout`, if any of them is named. An unnamed column has
 /// its 1-based position as its name.
-fn names(layout: &Layout) -> Option<Vec<String>> {
+pub fn names(layout: &Layout) -> Option<Vec<String>> {
     let name = |(position, name): (usize, &Option<String>)| name.clone().unwrap_or((position + 1).to_string());
     let columns = layout.columns().filter(|columns| columns.iter().any(Option::is_some))?;
     Some(columns.iter().enumerate().map(name).collect())
@@ -1156,9 +1165,9 @@ impl Stage for Act {
 }
 
 /// A positional record with the names of its fields attached.
-struct Named<'a> {
-    names: &'a [String],
-    record: &'a dyn Record,
+pub struct Named<'a> {
+    pub names: &'a [String],
+    pub record: &'a dyn Record,
 }
 
 impl Record for Named<'_> {
@@ -1211,6 +1220,10 @@ impl Stage for Begin {
 
     fn finish(&mut self) -> Result<()> {
         self.next.finish()
+    }
+
+    fn done(&self) -> bool {
+        self.next.done()
     }
 }
 
@@ -1445,5 +1458,11 @@ impl Stage for Fanout {
 
     fn done(&self) -> bool {
         self.stages.iter().all(|stage| stage.done())
+    }
+
+    /// NOTE: a batch is not offered on, as each stage taking it whole in turn would
+    /// change the order in which their rows reach standard output.
+    fn skips(&self, summary: &dyn Summary) -> bool {
+        self.stages.iter().all(|stage| stage.skips(summary))
     }
 }

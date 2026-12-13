@@ -25,10 +25,10 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use crate::decimal::{Decimal, MANTISSA, SCALE};
-use crate::record::{Layout, Record, Row};
+use crate::record::{Layout, Row};
 use crate::scalar::{self, Scalar};
 use crate::simd::{self, Join, Test, Work};
-use crate::stage::{Batch, Bounds, Slice, Stage, Summary, NULL_CODE};
+use crate::stage::{Batch, Bounds, Slice, Summary, NULL_CODE};
 use crate::value::Value;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1093,49 +1093,177 @@ pub fn choose(expr: &Expr, batch: &dyn Batch, layout: &Layout) -> Result<Option<
     Ok(Some(Choice { chosen, unsure }))
 }
 
-/// One row as a batch, for a source that gives rows one at a time, such as CSV.
-struct One<'a>(&'a dyn Record);
+/// The value of `expr` for `row`, or `None` to leave the row to Lua. It gives what
+/// `evaluate()` gives for a batch of that one row, without making one.
+pub fn value(expr: &Expr, row: Row<'_>) -> Option<Value<'static>> {
+    Some(match single(expr, row)? {
+        One::Nil => Value::Null,
+        One::Int(value) => Value::Int(value),
+        One::Float(value) => Value::Float(value),
+        One::Decimal(mantissa, scale) => Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))),
+        One::Text(text) => Value::Str(Cow::Owned(text.into_owned())),
+        One::Bool(value) => Value::Bool(value),
+    })
+}
 
-impl Batch for One<'_> {
-    fn rows(&self) -> usize {
-        1
-    }
+/// The value of an expression for one row, as `Vector` holds those of many.
+#[derive(Debug, PartialEq)]
+enum One<'a> {
+    /// A null column. In a batch of one row it is an integer column with that row null,
+    /// so it is ordered and compared as an integer would be before the null is applied.
+    Nil,
+    Int(i64),
+    Float(f64),
+    Decimal(i64, u8),
+    Text(Cow<'a, str>),
+    Bool(bool),
+}
 
-    /// A column of no values for a null.
-    fn column(&self, position: usize) -> Result<Slice<'_>> {
-        Ok(match self.0.get(position).infer() {
-            Value::Null => Slice::Int64(Cow::Owned(Vec::new())),
-            Value::Int(value) => Slice::Int64(Cow::Owned(vec![value])),
-            Value::Float(value) => Slice::Double(Cow::Owned(vec![value])),
-            Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => {
-                Slice::Decimal64(Cow::Owned(vec![mantissa]), i64::from(scale))
+/// `value()` before it is made a `Value`.
+fn single<'r>(expr: &Expr, row: Row<'r>) -> Option<One<'r>> {
+    Some(match expr {
+        Expr::Column(name) => {
+            let position = row.layout.position(name)?;
+            match row.record.get(position).infer() {
+                Value::Null => One::Nil,
+                Value::Int(value) => One::Int(value),
+                Value::Float(value) => One::Float(value),
+                Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) if scale <= SCALE => {
+                    One::Decimal(mantissa, scale)
+                }
+                Value::Str(text) => One::Text(text),
+                _ => return None,
             }
-            _ => Slice::Other(Box::new(move |row| self.value(position, row).infer())),
-        })
-    }
+        }
+        Expr::Int(value) => One::Int(*value),
+        Expr::Float(value) => One::Float(*value),
+        Expr::Text(text) => One::Text(Cow::Owned(text.clone())),
+        Expr::Not(inner) => match single(inner, row)? {
+            One::Bool(value) => One::Bool(!value),
+            _ => return None,
+        },
+        Expr::Negate(inner) => match single(inner, row)? {
+            One::Int(value) => One::Int(value.wrapping_neg()),
+            One::Float(value) => One::Float(-value),
+            One::Decimal(mantissa, scale) => One::Decimal(-mantissa, scale),
+            _ => return None,
+        },
+        Expr::Binary(op @ (Op::And | Op::Or), left, right) => match (single(left, row)?, single(right, row)?) {
+            (One::Bool(a), One::Bool(b)) => One::Bool(if *op == Op::And { a && b } else { a || b }),
+            _ => return None,
+        },
+        Expr::Binary(op @ (Op::Add | Op::Sub | Op::Mul | Op::Div), left, right) => {
+            let (mut a, mut b) = (single(left, row)?, single(right, row)?);
+            // A float meets a decimal only as a number written in the program.
+            match (&a, &b, &**left, &**right) {
+                (One::Float(_), One::Decimal(..), Expr::Float(float), _) => {
+                    let (mantissa, scale) = printed(*float)?;
+                    a = One::Decimal(mantissa, scale);
+                }
+                (One::Decimal(..), One::Float(_), _, Expr::Float(float)) => {
+                    let (mantissa, scale) = printed(*float)?;
+                    b = One::Decimal(mantissa, scale);
+                }
+                _ => {}
+            }
+            single_arithmetic(*op, a, b)?
+        }
+        Expr::Binary(op, left, right) => {
+            let (a, b) = (single(left, row)?, single(right, row)?);
+            let (a_nil, b_nil) = (a == One::Nil, b == One::Nil);
+            let holds = single_compare(*op, &a, &b)?;
+            One::Bool(match (a_nil || b_nil, op) {
+                (false, _) => holds,
+                (true, Op::Eq) => a_nil && b_nil,
+                (true, Op::Ne) => !(a_nil && b_nil),
+                (true, _) => false,
+            })
+        }
+    })
+}
 
-    fn value(&self, position: usize, _row: usize) -> Value<'_> {
-        self.0.get(position)
-    }
-
-    fn is_null(&self, position: usize, _row: usize) -> bool {
-        self.0.get(position).infer() == Value::Null
-    }
-
-    fn push(&self, _row: usize, stage: &mut dyn Stage) -> Result<()> {
-        stage.push(self.0)
-    }
-
-    fn visit(&self, _row: usize, f: &mut dyn FnMut(&dyn Record) -> Result<()>) -> Result<()> {
-        f(self.0)
+/// `a op b` for an arithmetic `op`, as `arithmetic()` works it out. A nil fails in
+/// Lua, and a decimal that is not small is left to Lua, so both give up.
+fn single_arithmetic<'r>(op: Op, a: One<'r>, b: One<'r>) -> Option<One<'r>> {
+    let decimal = |a: i64, scale: u8, b: i64, other: u8| -> Option<One<'r>> {
+        let (a, b) = (i128::from(a), i128::from(b));
+        match op {
+            Op::Add | Op::Sub => {
+                let wider = scale.max(other);
+                let (a, b) = (a * power(wider - scale), b * power(wider - other));
+                Some(One::Decimal(small(if op == Op::Add { a + b } else { a - b })?, wider))
+            }
+            Op::Mul if scale + other <= SCALE => Some(One::Decimal(small(a * b)?, scale + other)),
+            _ => None,
+        }
+    };
+    let float = |value: &One<'_>| match value {
+        One::Int(value) => Some(*value as f64),
+        One::Float(value) => Some(*value),
+        _ => None,
+    };
+    match (&a, &b) {
+        (One::Nil, _) | (_, One::Nil) => None,
+        (One::Int(a), One::Int(b)) if op != Op::Div => Some(One::Int(match op {
+            Op::Add => a.wrapping_add(*b),
+            Op::Sub => a.wrapping_sub(*b),
+            _ => a.wrapping_mul(*b),
+        })),
+        (One::Decimal(a, scale), One::Decimal(b, other)) => decimal(*a, *scale, *b, *other),
+        (One::Decimal(a, scale), One::Int(b)) => decimal(*a, *scale, *b, 0),
+        (One::Int(a), One::Decimal(b, scale)) => decimal(*a, 0, *b, *scale),
+        _ => {
+            let (a, b) = (float(&a)?, float(&b)?);
+            Some(One::Float(match op {
+                Op::Add => a + b,
+                Op::Sub => a - b,
+                Op::Mul => a * b,
+                _ => a / b,
+            }))
+        }
     }
 }
 
-/// The value of `expr` for `row`, or `None` to leave the row to Lua.
-pub fn value(expr: &Expr, row: Row<'_>) -> Option<Value<'static>> {
-    let one = One(row.record);
-    let evaluated = evaluate(expr, &one, row.layout).ok()??;
-    (!evaluated.is_unsure(0)).then(|| evaluated.value(0))
+/// Whether `a op b` holds for a comparison `op`, as `compare()` works it out, before a
+/// nil is applied. A nil is compared as the integer column it is in a batch.
+fn single_compare(op: Op, a: &One<'_>, b: &One<'_>) -> Option<bool> {
+    fn as_int<'s>(value: &'s One<'_>) -> One<'s> {
+        match value {
+            One::Nil => One::Int(0),
+            One::Int(value) => One::Int(*value),
+            One::Float(value) => One::Float(*value),
+            One::Decimal(mantissa, scale) => One::Decimal(*mantissa, *scale),
+            One::Text(text) => One::Text(Cow::Borrowed(text)),
+            One::Bool(value) => One::Bool(*value),
+        }
+    }
+    let order = match (as_int(a), as_int(b)) {
+        (One::Int(a), One::Int(b)) => Some(a.cmp(&b)),
+        (One::Float(a), One::Float(b)) => a.partial_cmp(&b),
+        (One::Int(a), One::Float(b)) => int_float(a, b),
+        (One::Float(a), One::Int(b)) => int_float(b, a).map(Ordering::reverse),
+        (One::Decimal(a, scale), One::Decimal(b, other)) => Some(aligned(a, scale, b, other)),
+        (One::Decimal(a, scale), One::Int(b)) => Some(aligned(a, scale, b, 0)),
+        (One::Int(a), One::Decimal(b, scale)) => Some(aligned(a, 0, b, scale)),
+        (One::Decimal(a, scale), One::Float(b)) => decimal_float(a, scale, b),
+        (One::Float(a), One::Decimal(b, scale)) => decimal_float(b, scale, a).map(Ordering::reverse),
+        (One::Text(a), One::Text(b)) => Some(a.as_bytes().cmp(b.as_bytes())),
+        (One::Bool(a), One::Bool(b)) if matches!(op, Op::Eq | Op::Ne) => return Some((a == b) == (op == Op::Eq)),
+        (One::Text(_), One::Int(_) | One::Float(_) | One::Decimal(..))
+        | (One::Int(_) | One::Float(_) | One::Decimal(..), One::Text(_))
+            if matches!(op, Op::Eq | Op::Ne) =>
+        {
+            return Some(op == Op::Ne)
+        }
+        _ => return None,
+    };
+    Some(holds(op, order))
+}
+
+/// Orders two decimal mantissas of these scales by value.
+fn aligned(a: i64, scale: u8, b: i64, other: u8) -> Ordering {
+    let wider = scale.max(other);
+    (i128::from(a) * power(wider - scale)).cmp(&(i128::from(b) * power(wider - other)))
 }
 
 /// What `expr` can be for the rows that `excludes()` looks at.
@@ -1468,7 +1596,46 @@ pub fn excludes(expr: &Expr, summary: &dyn Summary, layout: &Layout) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stage::Known;
+    use crate::record::Record;
+    use crate::stage::{Known, Stage};
+
+    /// One row as a batch, against which the tests check `value()`.
+    struct OneRow<'a>(&'a dyn Record);
+
+    impl Batch for OneRow<'_> {
+        fn rows(&self) -> usize {
+            1
+        }
+
+        /// A column of no values for a null.
+        fn column(&self, position: usize) -> Result<Slice<'_>> {
+            Ok(match self.0.get(position).infer() {
+                Value::Null => Slice::Int64(Cow::Owned(Vec::new())),
+                Value::Int(value) => Slice::Int64(Cow::Owned(vec![value])),
+                Value::Float(value) => Slice::Double(Cow::Owned(vec![value])),
+                Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => {
+                    Slice::Decimal64(Cow::Owned(vec![mantissa]), i64::from(scale))
+                }
+                _ => Slice::Other(Box::new(move |row| self.value(position, row).infer())),
+            })
+        }
+
+        fn value(&self, position: usize, _row: usize) -> Value<'_> {
+            self.0.get(position)
+        }
+
+        fn is_null(&self, position: usize, _row: usize) -> bool {
+            self.0.get(position).infer() == Value::Null
+        }
+
+        fn push(&self, _row: usize, stage: &mut dyn Stage) -> Result<()> {
+            stage.push(self.0)
+        }
+
+        fn visit(&self, _row: usize, f: &mut dyn FnMut(&dyn Record) -> Result<()>) -> Result<()> {
+            f(self.0)
+        }
+    }
 
     #[test]
     fn reads_what_it_can_work_out_and_nothing_else() {
@@ -1646,6 +1813,86 @@ mod tests {
             "not (m <= 5 or m > 0)",
         ] {
             assert!(!excludes(body), "{body}");
+        }
+    }
+
+    /// `value()` gives what `evaluate()` gives for a batch of the same one row.
+    #[test]
+    fn one_row_is_worked_out_as_a_batch_of_one() {
+        let layout = Layout::named(["a", "b"].map(String::from));
+        let values = [
+            "",
+            "7",
+            "-3",
+            "0",
+            "2.50",
+            "0.1",
+            "1e3",
+            "-1.5e-2",
+            "ann",
+            "007",
+            "9223372036854775807",
+            "99999999999999999999",
+            "123456789012345678.5",
+        ];
+        let bodies = [
+            "a",
+            "-a",
+            "not a",
+            "a + b",
+            "a - b",
+            "a * b",
+            "a / b",
+            "a * 1.5",
+            "1.25 + a",
+            "a + 0.1",
+            "a == b",
+            "a ~= b",
+            "a < b",
+            "a <= b",
+            "a > b",
+            "a >= b",
+            "a == 'ann'",
+            "a < 'b'",
+            "a ~= 7",
+            "a > 2 and b < 3",
+            "a > 2 or b < 3",
+            "not (a == b)",
+            "a * 3 > b - 1",
+            "(a + b) * 2",
+            "a .. b",
+        ];
+        for body in bodies {
+            let Some(expr) = parse(body, None, &[]) else {
+                continue;
+            };
+            for a in values {
+                for b in values {
+                    let record = vec![Value::Text(Cow::Borrowed(a)), Value::Text(Cow::Borrowed(b))];
+                    let record: Vec<Value<'_>> = record
+                        .into_iter()
+                        .map(|value| {
+                            if value == Value::Text(Cow::Borrowed("")) {
+                                Value::Null
+                            } else {
+                                value
+                            }
+                        })
+                        .collect();
+                    let row = Row {
+                        layout: &layout,
+                        record: &record,
+                    };
+                    let batch = evaluate(&expr, &OneRow(&record), &layout)
+                        .ok()
+                        .flatten()
+                        .filter(|evaluated| !evaluated.is_unsure(0))
+                        .map(|evaluated| evaluated.value(0));
+                    // As text, so that a float that is not a number equals itself.
+                    let (single, batch) = (format!("{:?}", value(&expr, row)), format!("{batch:?}"));
+                    assert_eq!(single, batch, "{body} with a = {a:?}, b = {b:?}");
+                }
+            }
         }
     }
 }

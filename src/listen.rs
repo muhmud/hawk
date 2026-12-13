@@ -155,6 +155,28 @@ impl Drop for Lines {
     }
 }
 
+/// Passes each connection that `accept` gives to `serve` while `wanted` allows another,
+/// given how many were taken.
+///
+/// NOTE: after a failure to accept, such as running out of file descriptors, it waits
+/// 100 ms before trying again.
+fn accept_each(
+    mut accept: impl FnMut() -> io::Result<Box<dyn Read + Send>>,
+    wanted: impl Fn(u64) -> bool,
+    mut serve: impl FnMut(Box<dyn Read + Send>),
+) {
+    let mut accepted = 0;
+    while wanted(accepted) {
+        match accept() {
+            Ok(connection) => {
+                serve(connection);
+                accepted += 1;
+            }
+            Err(_) => thread::sleep(std::time::Duration::from_millis(100)),
+        }
+    }
+}
+
 /// Starts listening at `address` and returns what its connections send. `header` says
 /// whether each connection starts with a header row. The input ends once `connections`
 /// of them have closed, and without a limit only at Ctrl-C.
@@ -174,13 +196,11 @@ pub fn open(address: &Address, header: bool, connections: Option<u64>) -> Result
             let bound = listener.local_addr().with_context(failed)?;
             eprintln!("hawk: listening on tcp://{bound}");
             thread::spawn(move || {
-                let mut accepted = 0;
-                while wanted(accepted) {
-                    if let Ok((connection, _)) = listener.accept() {
-                        serve(Box::new(connection), &accepting);
-                        accepted += 1;
-                    }
-                }
+                accept_each(
+                    || Ok(Box::new(listener.accept()?.0) as Box<dyn Read + Send>),
+                    wanted,
+                    |connection| serve(connection, &accepting),
+                )
             });
             None
         }
@@ -188,13 +208,11 @@ pub fn open(address: &Address, header: bool, connections: Option<u64>) -> Result
             let listener = UnixListener::bind(path).with_context(failed)?;
             eprintln!("hawk: listening on {address}");
             thread::spawn(move || {
-                let mut accepted = 0;
-                while wanted(accepted) {
-                    if let Ok((connection, _)) = listener.accept() {
-                        serve(Box::new(connection), &accepting);
-                        accepted += 1;
-                    }
-                }
+                accept_each(
+                    || Ok(Box::new(listener.accept()?.0) as Box<dyn Read + Send>),
+                    wanted,
+                    |connection| serve(connection, &accepting),
+                )
             });
             Some(path.clone())
         }

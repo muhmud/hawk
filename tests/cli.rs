@@ -3812,6 +3812,39 @@ fn threads_change_nothing_but_speed() {
     assert!(!zero.stderr.is_empty());
 }
 
+/// Row groups that a `where` passes over between two that it reads do not stop the
+/// threads that decode ahead, however many there are.
+#[test]
+fn threads_decode_past_a_run_of_skipped_row_groups() {
+    let dir = dir("threads_skipped");
+    let out = dir.join("t.parquet").to_str().unwrap().to_string();
+    let mut csv = String::from("id\n");
+    for id in 0..7 * 65_536i64 {
+        csv.push_str(&format!("{id}\n"));
+    }
+    let run = hawk(&["-i", "csv", &format!("write('{out}')")], &csv);
+    assert_eq!(run.stderr, "");
+    let program = "where(|id < 2 or id > 458750|):select { 'id', r = |at.row| }";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hawk"))
+        .args(["-j", "2", "-o", "csv", program, &out])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("hawk did not finish");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "id,r\n0,1\n1,2\n458751,458752\n"
+    );
+}
+
 /// A `where` passes over a row group of a Parquet file whose statistics show that no
 /// row passes, and gives what the same rows as CSV give, row numbers and errors too.
 #[test]
@@ -4039,5 +4072,143 @@ fn coded_text_matches_rows() {
             );
             assert_eq!(columns.stderr, rows.stderr, "{program}");
         }
+    }
+}
+
+/// Rows that are objects are the same row only when they have the same names with the
+/// same values, in any order.
+#[test]
+fn set_operations_compare_objects_by_name_and_value() {
+    let dir = dir("set_names");
+    let right = file(&dir, "r.json", "{\"b\":1}\n{\"y\":2,\"x\":1}\n");
+    let left = "{\"a\":1}\n{\"x\":1,\"y\":2}\n";
+    let union = hawk(&["-o", "json", &format!("input:union(source('{right}'))")], left);
+    assert_eq!(
+        union.stdout, "{\"a\":1}\n{\"x\":1,\"y\":2}\n{\"b\":1}\n",
+        "{}",
+        union.stderr
+    );
+    let except = hawk(&["-o", "json", &format!("input:except(source('{right}'))")], left);
+    assert_eq!(except.stdout, "{\"a\":1}\n", "{}", except.stderr);
+    let intersect = hawk(&["-o", "json", &format!("input:intersect(source('{right}'))")], left);
+    assert_eq!(intersect.stdout, "{\"x\":1,\"y\":2}\n", "{}", intersect.stderr);
+}
+
+#[test]
+fn join_options_may_follow_listed_key_columns() {
+    let dir = dir("join_listed");
+    let right = file(&dir, "r.csv", "id,y\n1,z\n");
+    let left = "id,x\n1,a\n2,b\n";
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "-o",
+            "csv",
+            &format!("input:join(source('{right}'), {{ 'id', kind = 'left' }})"),
+        ],
+        left,
+    );
+    assert_eq!(run.stdout, "id,x,y\n1,a,z\n2,b,\n", "{}", run.stderr);
+    let error = failure(
+        &[
+            "-i",
+            "csv",
+            &format!("input:join(source('{right}'), {{ 'id', on = 'id' }})"),
+        ],
+        left,
+    );
+    assert!(
+        error.contains("join: give the key columns as a list or as on, not both"),
+        "{error}"
+    );
+}
+
+/// A range frame finds the rows within its distance among those with an order value,
+/// wherever the rows without one are put.
+#[test]
+fn a_range_frame_holds_whether_nulls_come_first_or_last() {
+    let input = "t,v\n,1\n1,2\n2,3\n3,4\n";
+    for order in ["'t'", "nulls_first 't'", "desc 't'", "nulls_first(desc 't')"] {
+        let program =
+            format!("update {{ s = sum('v'):window {{ order = {{ {order} }}, unit = 'range', preceding = 1 }} }}");
+        let run = hawk(&["-i", "csv", "-o", "csv", &program], input);
+        let expected = match order.contains("desc") {
+            false => "t,v,s\n,1,1\n1,2,2\n2,3,5\n3,4,7\n",
+            true => "t,v,s\n,1,1\n1,2,5\n2,3,7\n3,4,4\n",
+        };
+        assert_eq!(run.stdout, expected, "{order}\n{}", run.stderr);
+    }
+}
+
+#[test]
+fn a_snapshot_holds_every_row_whatever_its_first_use_reads() {
+    let run = repl(
+        "repl_snapshot_head",
+        "s = input:snapshot()\n.format csv\ns:head(1) { 'id' }\ns { n = count() }\n",
+    );
+    assert_eq!(run.stdout, "id\n1\nn\n4\n", "{}", run.stderr);
+}
+
+/// The state that `begin` returns reaches every function of a later column: those of
+/// an aggregate, of its `where()`, and of the `by` and `order` of its window.
+#[test]
+fn begin_state_reaches_functions_inside_aggregates() {
+    let begin = "begin(function() return 3 end)";
+    let output = orders(&format!(
+        "{begin}:select {{ n = count():where(function(r, s) return r.qty >= s end), t = sum(function(r, s) return s end) }}"
+    ));
+    assert_eq!(output, "n,t\n1,12\n");
+    let output = orders(&format!(
+        "{begin}:update {{ p = row_number():window {{ order = {{ function(r, s) return r.id % s end }} }} }} {{ 'id', 'p' }}"
+    ));
+    assert_eq!(output, "id,p\n1,2\n2,4\n3,1\n4,3\n");
+}
+
+#[test]
+fn booleans_are_ordered_false_first() {
+    let input = "{\"b\":true}\n{\"b\":false}\n{\"b\":null}\n";
+    let run = hawk(&["-o", "json", "sort { 'b' }"], input);
+    assert_eq!(
+        run.stdout, "{\"b\":false}\n{\"b\":true}\n{\"b\":null}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["-o", "json", "select { lo = min('b'), hi = max('b') }"], input);
+    assert_eq!(run.stdout, "{\"lo\":false,\"hi\":true}\n", "{}", run.stderr);
+}
+
+#[test]
+fn an_array_with_too_many_empty_places_fails() {
+    let error = failure(
+        &[
+            "-o",
+            "json",
+            "update(function(r) local a = array(); a[1e9] = 1; r.a = a end)",
+        ],
+        "{}",
+    );
+    assert!(
+        error.contains("an array has an item at 1000000000 but only 1 items"),
+        "{error}"
+    );
+}
+
+/// Files of formats that are written whole stay open until the end, however many
+/// there are, so that each holds every row it was given.
+#[test]
+fn split_outputs_keep_every_row_past_the_open_file_limit() {
+    let dir = dir("split_many");
+    let mut csv = String::from("k,v\n");
+    for row in 0..600 {
+        csv.push_str(&format!("{},{row}\n", row % 300));
+    }
+    let out = dir.to_str().unwrap();
+    for extension in ["parquet", "csv"] {
+        let run = hawk(&["-i", "csv", &format!("write('{out}/{{k}}.{extension}')")], &csv);
+        assert_eq!(run.stderr, "", "{extension}");
+        let file = format!("{out}/299.{extension}");
+        let back = hawk(&["-o", "csv", ".", &file], "");
+        assert_eq!(back.stdout, "k,v\n299,299\n299,599\n", "{extension}\n{}", back.stderr);
     }
 }

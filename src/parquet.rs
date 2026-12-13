@@ -920,10 +920,21 @@ impl Ahead {
                 Err(_) => break ((0..self.width).map(|_| OnceCell::new()).collect(), None),
             }
         };
-        let (queue, wake) = &*self.shared;
-        queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).taken = number + 1;
-        wake.notify_all();
+        self.passed(number);
         held
+    }
+
+    /// Notes that the reader is past row group `number`, so that the threads may decode
+    /// further ahead.
+    ///
+    /// NOTE: the reader calls this for a skipped row group too, as the threads send
+    /// nothing for one and wait for the reader to pass it.
+    fn passed(&self, number: usize) {
+        let (queue, wake) = &*self.shared;
+        let mut queue = queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.taken = queue.taken.max(number + 1);
+        drop(queue);
+        wake.notify_all();
     }
 }
 
@@ -988,6 +999,9 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
             for number in 0..groups {
                 if skipped[number] {
                     cursor.skip(reader.metadata().row_group(number).num_rows());
+                    if let Some(ahead) = &ahead {
+                        ahead.passed(number);
+                    }
                     continue;
                 }
                 let group = reader.get_row_group(number).map_err(failed)?;

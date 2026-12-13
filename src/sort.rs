@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use anyhow::Result;
 
 use crate::group::compare;
-use crate::record::{Kept, Layout, Record, Row};
+use crate::record::{Keeper, Kept, Layout, Record, Row};
 use crate::stage::{Expr, Reader, Stage};
 use crate::value::Value;
 
@@ -37,7 +37,8 @@ pub struct Sort {
     /// Whether each key is descending.
     descending: Vec<Direction>,
     layout: Layout,
-    rows: Vec<(Vec<Value<'static>>, Kept)>,
+    rows: Vec<(Box<[Value<'static>]>, Kept)>,
+    keeper: Keeper,
     next: Box<dyn Stage>,
 }
 
@@ -50,6 +51,7 @@ impl Sort {
             descending: Vec::new(),
             layout: Layout::unknown(),
             rows: Vec::new(),
+            keeper: Keeper::default(),
             next,
         }
     }
@@ -74,7 +76,7 @@ impl Stage for Sort {
         for reader in &mut self.readers {
             values.push(reader.read(row)?.infer().owned());
         }
-        self.rows.push((values, row.kept()));
+        self.rows.push((values.into(), self.keeper.keep(record)));
         match self.limit {
             Some(limit) if self.rows.len() >= limit.max(LIMIT_FLOOR).saturating_mul(LIMIT_SLACK) => self.order(),
             _ => Ok(()),
@@ -181,9 +183,9 @@ pub struct Keep {
     rows: KeptRows,
     /// The rows held, each with the count of rows that had arrived when it did.
     held: std::collections::VecDeque<(u64, Kept)>,
+    keeper: Keeper,
     seen: u64,
     random: Random,
-    layout: Layout,
     next: Box<dyn Stage>,
 }
 
@@ -192,9 +194,9 @@ impl Keep {
         Keep {
             rows,
             held: Default::default(),
+            keeper: Keeper::default(),
             seen: 0,
             random: Random::new(seed),
-            layout: Layout::unknown(),
             next,
         }
     }
@@ -202,19 +204,12 @@ impl Keep {
 
 impl Stage for Keep {
     fn start(&mut self, layout: &Layout) -> Result<()> {
-        self.layout = layout.clone();
         self.next.start(layout)
     }
 
     fn push(&mut self, record: &dyn Record) -> Result<()> {
         self.seen += 1;
-        let kept = || {
-            Row {
-                layout: &self.layout,
-                record,
-            }
-            .kept()
-        };
+        let mut kept = || self.keeper.keep(record);
         match self.rows {
             KeptRows::Tail(0) | KeptRows::Sample(0) => {}
             KeptRows::Tail(count) => {

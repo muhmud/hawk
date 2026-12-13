@@ -258,17 +258,13 @@ fn run(args: Args) -> Result<()> {
         inputs,
         format: args.input_format,
         header,
-        columns: None,
         separator: args.separator,
         widths: args.widths,
         record: args.record_separator,
-        rows: None,
-        key: None,
         query: args.query,
         table: args.table,
         connections: args.connections,
-        documents: Default::default(),
-        threads: Default::default(),
+        ..Default::default()
     };
     match (args.repl, &program) {
         (true, first) => script::repl::run(first.as_ref(), source, header, args.output_format, &args.vars),

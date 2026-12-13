@@ -176,6 +176,8 @@ pub struct Lossy<R> {
     start: usize,
     /// The bytes of a character that the last read ended in the middle of.
     partial: Vec<u8>,
+    /// What was read last, kept to read into again.
+    buffer: Vec<u8>,
     warned: bool,
 }
 
@@ -187,6 +189,7 @@ impl<R: Read> Lossy<R> {
             ready: Vec::new(),
             start: 0,
             partial: Vec::new(),
+            buffer: Vec::new(),
             warned: false,
         }
     }
@@ -204,19 +207,28 @@ impl<R: Read> Lossy<R> {
 
     /// Reads more from `reader` into `ready`. Returns false at the end of the input.
     fn fill(&mut self) -> io::Result<bool> {
-        let mut bytes = std::mem::take(&mut self.partial);
+        let mut bytes = std::mem::take(&mut self.buffer);
+        bytes.clear();
+        bytes.append(&mut self.partial);
         let held = bytes.len();
         bytes.resize(held + 64 * 1024, 0);
         let count = self.reader.read(&mut bytes[held..])?;
         bytes.truncate(held + count);
-        self.ready.clear();
         self.start = 0;
         if count == 0 {
+            self.ready.clear();
+            self.buffer = bytes;
             if held > 0 {
                 self.replace();
             }
             return Ok(held > 0);
         }
+        // Valid text, as nearly all is, is passed on as it was read.
+        if std::str::from_utf8(&bytes).is_ok() {
+            self.buffer = std::mem::replace(&mut self.ready, bytes);
+            return Ok(true);
+        }
+        self.ready.clear();
         let mut rest = &bytes[..];
         loop {
             match std::str::from_utf8(rest) {
@@ -240,6 +252,7 @@ impl<R: Read> Lossy<R> {
                 }
             }
         }
+        self.buffer = bytes;
         Ok(true)
     }
 }

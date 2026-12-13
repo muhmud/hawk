@@ -36,6 +36,9 @@ pub struct RowFunction {
     /// The metatables of `copy_meta()`, for a row that is an object and one that is an
     /// array, made when first needed.
     copy_metas: Rc<RefCell<[Option<Table>; 2]>>,
+    /// The names of the last row an `update` was given whose layout names its columns,
+    /// which the rows after it share; see `Nulls::Every`.
+    names: Rc<RefCell<Option<Rc<[String]>>>>,
     /// For a lambda written without parameters, such as `|qty > 1|`, the table it is
     /// called with in place of the row; see `scope()`.
     scope: Option<Table>,
@@ -82,6 +85,7 @@ impl RowFunction {
             state: None,
             emitter: None,
             copy_metas: Default::default(),
+            names: Default::default(),
             scope,
             text: None,
         })
@@ -197,24 +201,22 @@ impl RowFunction {
     /// column, and the field is passed on as null.
     pub fn update(&self, row: Row<'_>, emitted: &mut Vec<Value<'static>>) -> Result<Acted> {
         let fields = row.fields();
-        let order: Vec<String> = match &fields {
-            Value::Object(fields) => fields.iter().map(|(name, _)| name.clone()).collect(),
-            _ => Vec::new(),
-        };
         let width = match &fields {
             Value::Array(items) => items.len(),
             _ => 0,
         };
-        let nulls: Vec<String> = match &fields {
-            Value::Object(_) if !row.layout.names_in_records() => order.clone(),
-            Value::Object(fields) => fields
-                .iter()
-                .filter(|(_, value)| matches!(value.borrowed().infer(), Value::Null))
-                .map(|(name, _)| name.clone())
-                .collect(),
-            _ => Vec::new(),
+        let nulls = match &fields {
+            Value::Object(fields) if !row.layout.names_in_records() => Nulls::Every(self.names(fields)),
+            Value::Object(fields) => Nulls::Some(
+                fields
+                    .iter()
+                    .filter(|(_, value)| matches!(value.borrowed().infer(), Value::Null))
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+            ),
+            _ => Nulls::Some(Vec::new()),
         };
-        let mlua::Value::Table(copy) = row_to_lua(&self.lua, fields.clone())? else {
+        let mlua::Value::Table(copy) = row_to_lua(&self.lua, fields.borrowed())? else {
             bail!("update: the row is not an object or an array");
         };
         copy.set_metatable(Some(self.copy_meta(matches!(fields, Value::Array(_)))?))?;
@@ -238,10 +240,22 @@ impl RowFunction {
         let kept = table == copy;
         let mut updated = from_table(table, 0)?;
         if kept {
-            updated = restored(updated, &order, &nulls, width);
+            updated = restored(updated, matches!(fields, Value::Object(_)), &nulls, width);
         }
         arrange(&mut updated, &fields);
         Ok(Acted::Row(updated))
+    }
+
+    /// The names of `fields`, shared with the last row that had the same names.
+    fn names(&self, fields: &[(String, Value<'static>)]) -> Rc<[String]> {
+        let mut known = self.names.borrow_mut();
+        let same = known.as_ref().is_some_and(|names| {
+            names.len() == fields.len() && names.iter().zip(fields).all(|(name, (field, _))| name == field)
+        });
+        if !same {
+            *known = Some(fields.iter().map(|(name, _)| name.clone()).collect());
+        }
+        known.clone().expect("set above")
     }
 
     /// The metatable of the table an `update` is given, which makes `r[0]` the whole
@@ -471,8 +485,27 @@ fn scope(lua: &Lua, slot: &Rc<RowSlot>) -> mlua::Result<Table> {
 
 thread_local! {
     /// The table that the `update` now running was given, as a pointer, and the fields
-    /// of its row that are null and so have no entry in it. `has()` reads this.
-    static UPDATING: RefCell<Option<(usize, Vec<String>)>> = const { RefCell::new(None) };
+    /// of its row that may be null and so have no entry in it. `has()` reads this.
+    static UPDATING: RefCell<Option<(usize, Nulls)>> = const { RefCell::new(None) };
+}
+
+/// The fields of a row given to an `update` that may be null, and so have no entry in
+/// the table it is given.
+enum Nulls {
+    /// Every field of the row, as for a CSV row. The layout names the columns, so every
+    /// row has every one of them, null or not.
+    Every(Rc<[String]>),
+    /// These fields, which are null in a row that names its own fields.
+    Some(Vec<String>),
+}
+
+impl Nulls {
+    fn names(&self) -> &[String] {
+        match self {
+            Nulls::Every(names) => names,
+            Nulls::Some(names) => names,
+        }
+    }
 }
 
 /// `has(row, key)`: whether a row or a table has the field `key`, even if it holds a
@@ -497,7 +530,7 @@ pub(super) fn has(row: mlua::Value, key: mlua::Value) -> mlua::Result<bool> {
             let name = name.to_str()?;
             Ok(UPDATING.with_borrow(|updating| {
                 updating.as_ref().is_some_and(|(copy, nulls)| {
-                    *copy == table.to_pointer() as usize && nulls.iter().any(|null| **null == *name)
+                    *copy == table.to_pointer() as usize && nulls.names().iter().any(|null| **null == *name)
                 })
             }))
         }
@@ -653,13 +686,28 @@ pub(super) fn received(passed: Passed) -> Result<Value<'static>> {
 fn arrange(updated: &mut Value<'static>, original: &Value<'_>) {
     match (updated, original) {
         (Value::Object(fields), Value::Object(known)) => {
-            let place = |name: &str| known.iter().position(|(known, _)| known == name);
+            // A field is looked for first just after the one before it, where it is
+            // when the order has not changed.
+            let mut next = 0;
+            let mut place = |name: &str| {
+                let found = match known.get(next) {
+                    Some((known, _)) if known == name => Some(next),
+                    _ => known.iter().position(|(known, _)| known == name),
+                };
+                next = found.map_or(next, |found| found + 1);
+                found.unwrap_or(known.len())
+            };
             let fields = fields.to_mut();
-            fields.sort_by_key(|(name, _)| place(name).unwrap_or(known.len()));
-            for (name, value) in fields {
-                if let Some(position) = place(name) {
-                    arrange(value, &known[position].1);
+            let mut placed: Vec<(usize, (String, Value<'static>))> =
+                fields.drain(..).map(|field| (place(&field.0), field)).collect();
+            if !placed.is_sorted_by_key(|(place, _)| *place) {
+                placed.sort_by_key(|(place, _)| *place);
+            }
+            for (place, (name, mut value)) in placed {
+                if let Some((_, known)) = known.get(place) {
+                    arrange(&mut value, known);
                 }
+                fields.push((name, value));
             }
         }
         (Value::Array(items), Value::Array(known)) => {
@@ -672,18 +720,27 @@ fn arrange(updated: &mut Value<'static>, original: &Value<'_>) {
 }
 
 /// Gives `updated`, the copy of a row that an `update` changed, the fields that it
-/// has no entry for because they were null in the row. `names` are the fields of a row
-/// that was an object, of which `nulls` were null, and `width` is the length of one
-/// that was an array.
-fn restored(updated: Value<'static>, names: &[String], nulls: &[String], width: usize) -> Value<'static> {
+/// has no entry for because they were null in the row. `named` says whether the row
+/// was an object, and `width` is the length of one that was an array.
+fn restored(updated: Value<'static>, named: bool, nulls: &Nulls, width: usize) -> Value<'static> {
     match updated {
-        Value::Object(fields) if !names.is_empty() => {
+        Value::Object(fields) if named => {
             let mut fields = fields.into_owned();
-            for name in nulls {
-                if !fields.iter().any(|(known, _)| known == name) {
-                    fields.push((name.clone(), Value::Null));
+            // A name is looked for first just after the field found before it, where it
+            // is when the fields keep the order of the row.
+            let mut next = 0;
+            let mut missing = Vec::new();
+            for name in nulls.names() {
+                let found = match fields.get(next) {
+                    Some((field, _)) if field == name => Some(next),
+                    _ => fields.iter().position(|(field, _)| field == name),
+                };
+                match found {
+                    Some(found) => next = found + 1,
+                    None => missing.push((name.clone(), Value::Null)),
                 }
             }
+            fields.extend(missing);
             Value::Object(Cow::Owned(fields))
         }
         Value::Array(items) if items.len() < width => {
@@ -696,10 +753,13 @@ fn restored(updated: Value<'static>, names: &[String], nulls: &[String], width: 
                 .iter()
                 .map(|(name, _)| name.parse().ok().filter(|place| *place >= 1))
                 .collect();
-            let Some(places) = places else {
+            let size = places
+                .as_ref()
+                .map_or(0, |places| places.iter().copied().max().unwrap_or(0).max(width));
+            let Some(places) = places.filter(|places| size - places.len() <= MAX_GAPS) else {
                 return Value::Object(fields);
             };
-            let mut items = vec![Value::Null; places.iter().copied().max().unwrap_or(0).max(width)];
+            let mut items = vec![Value::Null; size];
             for (place, (_, value)) in places.into_iter().zip(fields.into_owned()) {
                 items[place - 1] = value;
             }
@@ -742,6 +802,10 @@ pub(super) fn from_lua(value: mlua::Value, depth: usize) -> Result<Value<'static
     })
 }
 
+/// The most places with no entry that an array read by `from_table()` may have, each
+/// of which becomes a null, e.g. `a[1e9] = 1` on an empty array is refused.
+const MAX_GAPS: usize = 1 << 20;
+
 /// A table made from an array, or by `array()`, is an array as long as its keys are
 /// positive integers, and a place with no entry is null. So is any other table whose
 /// keys are exactly `1..n`. Any other table, including an empty one, is an object with
@@ -768,7 +832,14 @@ fn from_table(table: Table, depth: usize) -> Result<Value<'static>> {
     }
     match places {
         Some(places) if marked || (length > 0 && places.len() == length) => {
-            let mut items = vec![Value::Null; places.iter().copied().max().unwrap_or(0)];
+            let size = places.iter().copied().max().unwrap_or(0);
+            if size - places.len() > MAX_GAPS {
+                bail!(
+                    "an array has an item at {size} but only {} items; fill it in order",
+                    places.len()
+                );
+            }
+            let mut items = vec![Value::Null; size];
             for (place, (_, value)) in places.into_iter().zip(fields) {
                 items[place - 1] = value;
             }

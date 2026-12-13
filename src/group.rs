@@ -9,7 +9,6 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 
 use anyhow::{anyhow, bail, Result};
@@ -116,14 +115,9 @@ pub struct Group {
     columns: Vec<GroupColumn>,
     readers: Vec<Column>,
     layout: Layout,
-    /// The place in `groups` of the group with each key; see `key()`.
-    places: HashMap<String, usize>,
+    /// The keys met with each set, and the place in `groups` of the group of each.
+    keys: Vec<(Keys, Vec<usize>)>,
     groups: Vec<Members>,
-    /// The place in `groups` of each key met with one set, by its parts. It is
-    /// in front of `places`, which still decides each new key, so `7` and `7.0` are
-    /// two entries here and one group.
-    parts: hashbrown::HashTable<(Box<[Part]>, usize)>,
-    hasher: foldhash::fast::FixedState,
     sets: Sets,
     /// For each set, whether it has each key column, in column order.
     masks: Vec<Vec<bool>>,
@@ -153,63 +147,32 @@ impl Group {
             columns,
             readers: Vec::new(),
             layout: Layout::unknown(),
-            places: HashMap::new(),
+            keys: Vec::new(),
             groups: Vec::new(),
-            parts: hashbrown::HashTable::new(),
-            hasher: foldhash::fast::FixedState::default(),
             next,
         }
     }
 
-    /// `place()` for set 0, through `parts`, for a grouping with one set.
-    fn find(&mut self, key: &[Value<'_>]) -> usize {
-        let mut hasher = self.hasher.build_hasher();
-        if !key.iter().all(|value| Part::feed(value, &mut hasher)) {
-            return self.place(0, key);
-        }
-        let hash = hasher.finish();
-        let same = |(parts, _): &(Box<[Part]>, usize)| parts.iter().zip(key).all(|(part, value)| part.is(value));
-        if let Some((_, place)) = self.parts.find(hash, same) {
-            return *place;
-        }
-        let place = self.place(0, key);
-        let parts = key.iter().map(Part::of).collect();
-        let hasher = &self.hasher;
-        self.parts
-            .insert_unique(hash, (parts, place), |(parts, _)| Part::hashed(parts, hasher));
-        place
-    }
-
     /// The place in `groups` of the group of set `set` with these values for the key
     /// columns, which is made if there is none.
-    fn place(&mut self, set: usize, keys: &[Value<'_>]) -> usize {
-        place(&mut self.places, &mut self.groups, &self.readers, set, keys)
+    fn place(&mut self, set: usize, values: &[Value<'_>]) -> usize {
+        let (keys, places) = &mut self.keys[set];
+        let (number, new) = keys.number(values);
+        if !new {
+            return places[number];
+        }
+        let accumulator = |column: &Column| match column {
+            Column::Key(_) => None,
+            Column::Aggregate(kind, _) => Some(Accumulator::new(*kind)),
+        };
+        self.groups.push(Members {
+            set,
+            keys: values.iter().map(Value::owned).collect(),
+            accumulators: self.readers.iter().filter_map(accumulator).collect(),
+        });
+        places.push(self.groups.len() - 1);
+        self.groups.len() - 1
     }
-}
-
-/// `Group::place()`, for a caller that has lent out another field of the group.
-fn place(
-    places: &mut HashMap<String, usize>,
-    groups: &mut Vec<Members>,
-    readers: &[Column],
-    set: usize,
-    keys: &[Value<'_>],
-) -> usize {
-    let key = format!("{set}:{}", key(keys));
-    if let Some(place) = places.get(&key) {
-        return *place;
-    }
-    let accumulator = |column: &Column| match column {
-        Column::Key(_) => None,
-        Column::Aggregate(kind, _) => Some(Accumulator::new(*kind)),
-    };
-    groups.push(Members {
-        set,
-        keys: keys.iter().map(Value::owned).collect(),
-        accumulators: readers.iter().filter_map(accumulator).collect(),
-    });
-    places.insert(key, groups.len() - 1);
-    groups.len() - 1
 }
 
 impl Stage for Group {
@@ -265,6 +228,7 @@ impl Stage for Group {
                 masks
             }
         };
+        self.keys = self.masks.iter().map(|_| Default::default()).collect();
         self.layout = layout.clone();
         self.next.start(&Layout::new(names))
     }
@@ -332,10 +296,8 @@ impl Stage for Group {
             .collect();
         for (parts, tallied) in &tally.groups {
             let values: Vec<Value<'_>> = parts.iter().map(Part::value).collect();
-            let members = self
-                .places
-                .get(&format!("0:{}", key(&values)))
-                .map(|place| &self.groups[*place]);
+            let (keys, places) = &self.keys[0];
+            let members = keys.find(&values).map(|number| &self.groups[places[number]]);
             for (aggregate, tallied) in tallied.iter().enumerate() {
                 let takes = match members {
                     Some(members) => members.accumulators[aggregate].takes(tallied),
@@ -348,7 +310,7 @@ impl Stage for Group {
         }
         for (parts, tallied) in &tally.groups {
             let key: Vec<Value<'_>> = parts.iter().map(Part::value).collect();
-            let place = self.find(&key);
+            let place = self.place(0, &key);
             for (accumulator, tallied) in self.groups[place].accumulators.iter_mut().zip(tallied) {
                 match tallied {
                     Tallied::Count(count) => accumulator.take(*count as usize, None)?,
@@ -392,10 +354,7 @@ impl Group {
                 .zip(&self.masks[set])
                 .map(|(key, kept)| if *kept { key.borrowed() } else { Value::Null })
                 .collect();
-            let place = match self.masks.len() {
-                1 => self.find(&masked),
-                _ => place(&mut self.places, &mut self.groups, &self.readers, set, &masked),
-            };
+            let place = self.place(set, &masked);
             for (accumulator, value) in self.groups[place].accumulators.iter_mut().zip(&values) {
                 accumulator.step(value.as_ref().map(Value::borrowed))?;
             }
@@ -525,8 +484,8 @@ impl Group {
                 let slot = (*code as usize).min(words.len());
                 if found[slot] == usize::MAX {
                     found[slot] = match words.get(slot) {
-                        Some(word) => self.find(&[Value::Str(Cow::Borrowed(word))]),
-                        None => self.find(&[Value::Null]),
+                        Some(word) => self.place(0, &[Value::Str(Cow::Borrowed(word))]),
+                        None => self.place(0, &[Value::Null]),
                     };
                 }
                 places.push(found[slot]);
@@ -536,7 +495,7 @@ impl Group {
         for row in (0..rows).filter(|_| !keys.is_empty() && coded.is_none()) {
             key.clear();
             key.extend(keys.iter().map(|position| batch.value(*position, row)));
-            places.push(self.find(&key));
+            places.push(self.place(0, &key));
         }
         for (aggregate, (slice, position)) in slices.into_iter().zip(&columns).enumerate() {
             let held = match &slice {
@@ -557,10 +516,7 @@ impl Group {
             // could pass 64 bits on the way, and then takes its values row by row.
             let runs = match &slice {
                 Some(Slice::Int64(values)) if sums && held == rows => {
-                    let mut runs: Vec<Option<i128>> = vec![None; self.groups.len()];
-                    for (place, value) in places.iter().zip(values.iter()) {
-                        *runs[*place].get_or_insert(0) += i128::from(*value);
-                    }
+                    let runs = group_sums(&places, values, self.groups.len(), None);
                     let fit = self
                         .groups
                         .iter()
@@ -585,22 +541,16 @@ impl Group {
                 }
                 continue;
             }
+            // Every row has a value, so a count is a count of rows.
+            if slice.is_none() || (counts && held == rows) {
+                let tally = group_counts(&places, self.groups.len(), None);
+                for (members, count) in self.groups.iter_mut().zip(tally) {
+                    members.accumulators[aggregate].take(count as usize, None)?;
+                }
+                continue;
+            }
             match slice {
-                // Every row has a value, so a count is a count of rows.
-                None => {
-                    let mut tally = vec![0i64; self.groups.len()];
-                    places.iter().for_each(|place| tally[*place] += 1);
-                    for (members, count) in self.groups.iter_mut().zip(tally) {
-                        members.accumulators[aggregate].take(count as usize, None)?;
-                    }
-                }
-                Some(_) if counts && held == rows => {
-                    let mut tally = vec![0i64; self.groups.len()];
-                    places.iter().for_each(|place| tally[*place] += 1);
-                    for (members, count) in self.groups.iter_mut().zip(tally) {
-                        members.accumulators[aggregate].take(count as usize, None)?;
-                    }
-                }
+                None => unreachable!("counted above"),
                 Some(Slice::Int64(_)) if runs.is_some() => {
                     let runs = runs.expect("checked by the guard");
                     for (members, run) in self.groups.iter_mut().zip(runs) {
@@ -611,13 +561,7 @@ impl Group {
                 }
                 Some(Slice::Int64(ref values) | Slice::Decimal64(ref values, _)) if bounds && held == rows => {
                     let least = matches!(self.groups[places[0]].accumulators[aggregate], Accumulator::Min(_));
-                    let mut tally: Vec<Option<i64>> = vec![None; self.groups.len()];
-                    for (place, value) in places.iter().zip(values.iter()) {
-                        let best = &mut tally[*place];
-                        if best.is_none_or(|best| if least { *value < best } else { *value > best }) {
-                            *best = Some(*value);
-                        }
-                    }
+                    let tally = group_bounds(&places, values, self.groups.len(), None, least);
                     let scale = match slice {
                         Some(Slice::Decimal64(_, scale)) => Some(scale),
                         _ => None,
@@ -634,12 +578,9 @@ impl Group {
                     }
                 }
                 Some(Slice::Decimal64(values, scale)) if sums && held == rows => {
-                    let mut tally = vec![(0i128, false); self.groups.len()];
-                    for (place, value) in places.iter().zip(values.iter()) {
-                        tally[*place] = (tally[*place].0 + i128::from(*value), true);
-                    }
-                    for (members, (total, any)) in self.groups.iter_mut().zip(tally) {
-                        if any {
+                    let tally = group_sums(&places, &values, self.groups.len(), None);
+                    for (members, total) in self.groups.iter_mut().zip(tally) {
+                        if let Some(total) = total {
                             let total = Value::Scalar(Scalar::Decimal(Decimal::fit(total, scale)));
                             members.accumulators[aggregate].step(Some(total))?;
                         }
@@ -686,6 +627,52 @@ impl Group {
     }
 }
 
+/// How many rows each of `groups` groups has, where `places` gives the group of each
+/// row, leaving out the rows that `nulls` says are null.
+pub fn group_counts(places: &[usize], groups: usize, nulls: Option<&[bool]>) -> Vec<i64> {
+    let mut counts = vec![0i64; groups];
+    for (row, place) in places.iter().enumerate() {
+        if !nulls.is_some_and(|nulls| nulls[row]) {
+            counts[*place] += 1;
+        }
+    }
+    counts
+}
+
+/// The sum of the `values` of each group, as `group_counts()` finds the groups, or
+/// `None` for a group with no value.
+pub fn group_sums(places: &[usize], values: &[i64], groups: usize, nulls: Option<&[bool]>) -> Vec<Option<i128>> {
+    let mut sums = vec![None; groups];
+    for (row, (place, value)) in places.iter().zip(values).enumerate() {
+        if !nulls.is_some_and(|nulls| nulls[row]) {
+            *sums[*place].get_or_insert(0) += i128::from(*value);
+        }
+    }
+    sums
+}
+
+/// The least of the `values` of each group, or with `least` false the greatest, as
+/// `group_counts()` finds the groups, or `None` for a group with no value.
+pub fn group_bounds(
+    places: &[usize],
+    values: &[i64],
+    groups: usize,
+    nulls: Option<&[bool]>,
+    least: bool,
+) -> Vec<Option<i64>> {
+    let mut bounds: Vec<Option<i64>> = vec![None; groups];
+    for (row, (place, value)) in places.iter().zip(values).enumerate() {
+        if nulls.is_some_and(|nulls| nulls[row]) {
+            continue;
+        }
+        let bound = &mut bounds[*place];
+        if bound.is_none_or(|bound| if least { *value < bound } else { *value > bound }) {
+            *bound = Some(*value);
+        }
+    }
+    bounds
+}
+
 /// Gathers rows into groups by key columns, as `Group` does, and gives each group a
 /// column for each value of the `on` column, holding an aggregate of the rows with that
 /// value, e.g. a column per quarter with the sum of the amounts in it.
@@ -707,10 +694,13 @@ pub struct Pivot {
     on_reader: Option<Reader>,
     of_reader: Option<Reader>,
     layout: Layout,
-    places: HashMap<String, usize>,
-    /// Each group: its key values, and the accumulator of each value of `on` it has.
-    groups: Vec<(Vec<Value<'static>>, HashMap<String, Accumulator>)>,
+    known: Keys,
+    /// Each group: its key values, and the accumulator of each value of `on` it has, by
+    /// the place of that value in `seen`.
+    groups: Vec<(Vec<Value<'static>>, Vec<Option<Accumulator>>)>,
+    /// Each value of `on`, as text, in the order first seen, and the place of each.
     seen: Vec<String>,
+    places: hashbrown::HashMap<String, usize, foldhash::fast::RandomState>,
     next: Box<dyn Stage>,
 }
 
@@ -734,9 +724,10 @@ impl Pivot {
             on_reader: None,
             of_reader: None,
             layout: Layout::unknown(),
-            places: HashMap::new(),
+            known: Keys::default(),
             groups: Vec::new(),
             seen: Vec::new(),
+            places: Default::default(),
             next,
         }
     }
@@ -784,43 +775,51 @@ impl Stage for Pivot {
         if on == Value::Null {
             return Ok(());
         }
-        let on = on.text().into_owned();
+        let on = on.text();
+        let column = match self.places.get(&*on) {
+            Some(column) => *column,
+            None => {
+                self.seen.push(on.to_string());
+                self.places.insert(on.into_owned(), self.seen.len() - 1);
+                self.seen.len() - 1
+            }
+        };
         let value = match &mut self.of_reader {
             Some(reader) => Some(reader.read(row)?),
             None => None,
         };
-        let key = key(&keys);
-        let place = match self.places.get(&key) {
-            Some(place) => *place,
-            None => {
-                self.groups
-                    .push((keys.iter().map(Value::owned).collect(), HashMap::new()));
-                self.places.insert(key, self.groups.len() - 1);
+        let place = match self.known.number(&keys) {
+            (_, true) => {
+                self.groups.push((keys.iter().map(Value::owned).collect(), Vec::new()));
                 self.groups.len() - 1
             }
+            (number, false) => number,
         };
-        if !self.seen.contains(&on) {
-            self.seen.push(on.clone());
+        let accumulators = &mut self.groups[place].1;
+        if accumulators.len() <= column {
+            accumulators.resize_with(column + 1, || None);
         }
         let kind = self.kind;
-        let accumulator = self.groups[place].1.entry(on).or_insert_with(|| Accumulator::new(kind));
-        accumulator.step(value)
+        accumulators[column]
+            .get_or_insert_with(|| Accumulator::new(kind))
+            .step(value)
     }
 
     fn finish(&mut self) -> Result<()> {
-        let columns = self.columns.take().unwrap_or_else(|| std::mem::take(&mut self.seen));
+        let columns = self.columns.take().unwrap_or_else(|| self.seen.clone());
         let names = self.names.iter().cloned().chain(columns.iter().cloned().map(Some));
         self.next.start(&Layout::new(names.collect()))?;
         if self.groups.is_empty() && self.readers.is_empty() {
-            self.groups.push((Vec::new(), HashMap::new()));
+            self.groups.push((Vec::new(), Vec::new()));
         }
         for (mut values, accumulators) in std::mem::take(&mut self.groups) {
             for column in &columns {
-                values.push(match accumulators.get(column) {
-                    Some(accumulator) => accumulator.value(),
-                    None if matches!(self.kind, Kind::Count | Kind::CountDistinct) => Value::Int(0),
-                    None => Value::Null,
-                });
+                let place = self.places.get(column.as_str()).copied();
+                match place.and_then(|place| accumulators.get(place)).and_then(Option::as_ref) {
+                    Some(accumulator) => values.push(accumulator.value()),
+                    None if matches!(self.kind, Kind::Count | Kind::CountDistinct) => values.push(Value::Int(0)),
+                    None => values.push(Value::Null),
+                }
             }
             self.next.push(&values)?;
         }
@@ -828,29 +827,98 @@ impl Stage for Pivot {
     }
 }
 
-/// Text that is the same for two lists of values exactly when the values are equal as a
-/// program sees them, so `7` and `007` from a CSV file give the same text and `7` and
-/// `"7"` from a JSON file do not.
-pub fn key(values: &[Value<'_>]) -> String {
-    let mut key = String::new();
-    for value in values {
-        let value = value.borrowed().infer();
-        let text = match &value {
-            Value::Scalar(scalar) => scalar.canonical().into(),
-            value => value.text(),
+/// One value of a key in a form that is equal for values that are equal as a program
+/// sees them: `7`, `7.0`, `7.00` and the CSV text `7` are one, and `007` and the JSON
+/// string `"7"` are text.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Canon<'a> {
+    Null,
+    Bool(bool),
+    Int(i64),
+    /// A number that is not a whole number of 64 bits, as its text without the zeros
+    /// that end its fraction, e.g. `1.5` for `1.50`.
+    Number(Cow<'a, str>),
+    Str(Cow<'a, str>),
+    /// Any other value, by its kind and its canonical text, e.g. a date.
+    Other(&'static str, Cow<'a, str>),
+}
+
+impl<'v> Canon<'v> {
+    fn of(value: &'v Value<'_>) -> Canon<'v> {
+        // The text of a number that is not an `i64`, which may still be a whole one.
+        let number = |text: String| match text.parse::<i64>() {
+            Ok(whole) => Canon::Int(whole),
+            Err(_) => Canon::Number(text.into()),
         };
-        // Numbers of every kind share a key, so that `7` and `7.0` are one group.
-        let kind = match &value {
-            Value::Scalar(Scalar::Int128(_) | Scalar::Decimal(_)) => "number",
-            value => value.kind(),
-        };
-        key.push_str(&format!("{kind}:{}:{text}", text.len()));
+        match value.borrowed().infer() {
+            Value::Null => Canon::Null,
+            Value::Bool(value) => Canon::Bool(value),
+            Value::Int(value) => Canon::Int(value),
+            Value::Float(value) if value.fract() == 0.0 && (-9.2e18..9.2e18).contains(&value) => {
+                Canon::Int(value as i64)
+            }
+            Value::Float(value) => number(value.to_string()),
+            Value::Str(text) | Value::Text(text) => Canon::Str(text),
+            Value::Scalar(Scalar::Decimal(decimal)) => number(decimal.canonical()),
+            Value::Scalar(Scalar::Int128(value)) => number(value.to_string()),
+            Value::Scalar(scalar) => Canon::Other(scalar.kind().name(), scalar.canonical().into()),
+            other => Canon::Other(other.kind(), other.text().into_owned().into()),
+        }
     }
-    key
+
+    fn owned(&self) -> Canon<'static> {
+        match self {
+            Canon::Null => Canon::Null,
+            Canon::Bool(value) => Canon::Bool(*value),
+            Canon::Int(value) => Canon::Int(*value),
+            Canon::Number(text) => Canon::Number(text.to_string().into()),
+            Canon::Str(text) => Canon::Str(text.to_string().into()),
+            Canon::Other(kind, text) => Canon::Other(kind, text.to_string().into()),
+        }
+    }
+}
+
+/// Gives each distinct key, a list of values, a number from 0 in the order the keys are
+/// first met. Two keys are the same when their values are equal as `Canon` has them.
+#[derive(Default)]
+pub struct Keys {
+    table: hashbrown::HashTable<(Box<[Canon<'static>]>, usize)>,
+    hasher: foldhash::fast::FixedState,
+}
+
+impl Keys {
+    /// The number of `key`, and whether it is the first time the key is met.
+    pub fn number(&mut self, key: &[Value<'_>]) -> (usize, bool) {
+        let canon: Vec<Canon<'_>> = key.iter().map(Canon::of).collect();
+        let hash = self.hasher.hash_one(&canon[..]);
+        if let Some((_, number)) = self.table.find(hash, |(known, _)| **known == canon[..]) {
+            return (*number, false);
+        }
+        let number = self.table.len();
+        let owned = canon.iter().map(Canon::owned).collect();
+        let hasher = &self.hasher;
+        self.table
+            .insert_unique(hash, (owned, number), |(known, _)| hasher.hash_one(&known[..]));
+        (number, true)
+    }
+
+    /// The number of `key` if it has been met.
+    pub fn find(&self, key: &[Value<'_>]) -> Option<usize> {
+        let canon: Vec<Canon<'_>> = key.iter().map(Canon::of).collect();
+        let hash = self.hasher.hash_one(&canon[..]);
+        self.table
+            .find(hash, |(known, _)| **known == canon[..])
+            .map(|(_, number)| *number)
+    }
+
+    /// How many keys have been met.
+    pub fn len(&self) -> usize {
+        self.table.len()
+    }
 }
 
 /// A value of a key exactly as it is, for the kinds of value `Group::batch()`
-/// remembers. Two values with equal parts have the same `key()`.
+/// remembers. Two values with equal parts have the same number in `Keys`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Part {
     Null,
@@ -962,7 +1030,7 @@ pub enum Accumulator {
         exact: Option<Value<'static>>,
         count: u64,
     },
-    Distinct(HashSet<String>),
+    Distinct(Box<Keys>),
     /// The values, for the aggregates that need them all: `Kind::Percentile`,
     /// `Kind::Collect` and `Kind::StringAgg`.
     Values(Kind, Vec<Value<'static>>),
@@ -1011,7 +1079,7 @@ impl Accumulator {
             Kind::Max => Accumulator::Max(None),
             Kind::First => Accumulator::First(None),
             Kind::Last => Accumulator::Last(None),
-            Kind::CountDistinct => Accumulator::Distinct(HashSet::new()),
+            Kind::CountDistinct => Accumulator::Distinct(Box::default()),
             Kind::Percentile(_) | Kind::Collect | Kind::StringAgg(_) => Accumulator::Values(kind, Vec::new()),
             Kind::Stddev | Kind::Variance => Accumulator::Spread {
                 count: 0,
@@ -1083,7 +1151,7 @@ impl Accumulator {
             }
             Accumulator::Last(last) => *last = Some(value.owned()),
             Accumulator::Distinct(seen) => {
-                seen.insert(key(std::slice::from_ref(&value)));
+                seen.number(std::slice::from_ref(&value));
             }
             Accumulator::Values(kind, values) => {
                 if matches!(kind, Kind::Percentile(_)) {
@@ -1378,7 +1446,8 @@ fn number(aggregate: &str, value: &Value<'_>) -> Result<Number> {
 }
 
 /// Orders two inferred values, for the stage or aggregate called `user`. Numbers are
-/// ordered by value, text by its bytes, and scalars as `scalar::compare()` orders them.
+/// ordered by value, text by its bytes, false before true, and scalars as
+/// `scalar::compare()` orders them.
 /// A number comes before text, so a column such as `007, 10, 9` sorts as `9, 10, 007`.
 /// Nothing else can be ordered.
 pub fn compare(user: &str, a: &Value<'_>, b: &Value<'_>) -> Result<Ordering> {
@@ -1393,6 +1462,7 @@ pub fn compare(user: &str, a: &Value<'_>, b: &Value<'_>) -> Result<Ordering> {
             float(a).total_cmp(&float(b))
         }
         (Value::Str(a), Value::Str(b)) => a.cmp(b),
+        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
         (Value::Int(_) | Value::Float(_), Value::Str(_)) => Ordering::Less,
         (Value::Str(_), Value::Int(_) | Value::Float(_)) => Ordering::Greater,
         (Value::Scalar(Scalar::Int128(_) | Scalar::Decimal(_)), Value::Str(_)) => Ordering::Less,
@@ -1418,7 +1488,7 @@ pub struct Distinct {
     columns: Vec<Expr>,
     readers: Vec<Reader>,
     layout: Layout,
-    seen: HashSet<String>,
+    seen: Keys,
     next: Box<dyn Stage>,
 }
 
@@ -1428,7 +1498,7 @@ impl Distinct {
             columns,
             readers: Vec::new(),
             layout: Layout::unknown(),
-            seen: HashSet::new(),
+            seen: Keys::default(),
             next,
         }
     }
@@ -1455,9 +1525,9 @@ impl Stage for Distinct {
         if self.readers.is_empty() {
             values.push(row.fields());
         }
-        match self.seen.insert(key(&values)) {
-            true => self.next.push(record),
-            false => Ok(()),
+        match self.seen.number(&values) {
+            (_, true) => self.next.push(record),
+            (_, false) => Ok(()),
         }
     }
 

@@ -1,5 +1,8 @@
 use std::borrow::Cow;
+use std::rc::Rc;
 
+use crate::decimal::Decimal;
+use crate::scalar::Scalar;
 use crate::value::Value;
 
 /// One row of a stream. Fields are addressed by 0-based position. Their names live in
@@ -79,11 +82,49 @@ impl Record for Value<'_> {
 }
 
 /// A row that a stage holds on to after the call that pushed it. It reads as the record
-/// it was copied from.
+/// it was copied from. Make one with a `Keeper`.
+///
+/// NOTE: a held row is kept small, as a sort or a join holds millions of them. Its
+/// text is one allocation, its fields point into it, and its names are shared with the
+/// rows kept before it that have the same names.
 pub struct Kept {
-    /// An object if the record named its own fields, and otherwise an array.
-    fields: Value<'static>,
-    line: Option<String>,
+    /// The line the record was read as, if any, then the text of every field that is
+    /// not part of that line.
+    text: Box<str>,
+    fields: Box<[Packed]>,
+    /// The names of the fields, if the record names its own.
+    names: Option<Rc<[String]>>,
+    /// Where the line is in `text`.
+    line: Option<Span>,
+}
+
+/// A place in the text of a `Kept`: its start and its length.
+type Span = (u32, u32);
+
+/// One field of a `Kept`, in 16 bytes.
+enum Packed {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(Span),
+    Str(Span),
+    /// A small decimal: its mantissa and scale.
+    Decimal(i64, u8),
+    /// Any other value, such as an array, an object or a scalar.
+    Other(Box<Value<'static>>),
+}
+
+impl Kept {
+    /// The names of the fields, if the record names its own. Rows kept one after
+    /// another with the same names share them.
+    pub fn names(&self) -> Option<&Rc<[String]>> {
+        self.names.as_ref()
+    }
+
+    fn text(&self, (start, length): Span) -> &str {
+        &self.text[start as usize..(start + length) as usize]
+    }
 }
 
 impl Record for Kept {
@@ -92,23 +133,101 @@ impl Record for Kept {
     }
 
     fn get(&self, position: usize) -> Value<'_> {
-        self.fields.get(position)
+        match self.fields.get(position) {
+            None | Some(Packed::Null) => Value::Null,
+            Some(Packed::Bool(value)) => Value::Bool(*value),
+            Some(Packed::Int(value)) => Value::Int(*value),
+            Some(Packed::Float(value)) => Value::Float(*value),
+            Some(Packed::Text(span)) => Value::Text(Cow::Borrowed(self.text(*span))),
+            Some(Packed::Str(span)) => Value::Str(Cow::Borrowed(self.text(*span))),
+            Some(Packed::Decimal(mantissa, scale)) => Value::Scalar(Scalar::Decimal(Decimal::Small(*mantissa, *scale))),
+            Some(Packed::Other(value)) => value.borrowed(),
+        }
     }
 
     fn named(&self) -> bool {
-        self.fields.named()
+        self.names.is_some()
     }
 
     fn name(&self, position: usize) -> Option<&str> {
-        self.fields.name(position)
+        self.names.as_ref()?.get(position).map(String::as_str)
     }
 
     fn field(&self, name: &str) -> Option<Value<'_>> {
-        Record::field(&self.fields, name)
+        let position = self.names.as_ref()?.iter().position(|field| field == name)?;
+        Some(self.get(position))
     }
 
     fn line(&self) -> Option<&str> {
-        self.line.as_deref()
+        self.line.map(|span| self.text(span))
+    }
+}
+
+/// Makes `Kept` rows, sharing the names of each with the row kept before it when they
+/// are the same, as they are for every row of most sources.
+#[derive(Default)]
+pub struct Keeper {
+    names: Option<Rc<[String]>>,
+}
+
+impl Keeper {
+    /// A copy of `record` that borrows nothing.
+    pub fn keep(&mut self, record: &dyn Record) -> Kept {
+        let mut text = String::new();
+        let line = record.line();
+        if let Some(line) = line {
+            text.push_str(line);
+        }
+        // Where the line is in memory, so that a field cut from it is not copied.
+        let within = line.map(|line| line.as_ptr() as usize..line.as_ptr() as usize + line.len());
+        let mut place = |field: &str| -> Option<Span> {
+            let address = field.as_ptr() as usize;
+            let start = match &within {
+                Some(within) if within.start <= address && address + field.len() <= within.end => {
+                    address - within.start
+                }
+                _ => {
+                    text.push_str(field);
+                    text.len() - field.len()
+                }
+            };
+            Some((u32::try_from(start).ok()?, u32::try_from(field.len()).ok()?))
+        };
+        let other = |value: Value<'_>| Packed::Other(Box::new(value.owned()));
+        let fields = (0..record.len())
+            .map(|position| match record.get(position) {
+                Value::Null => Packed::Null,
+                Value::Bool(value) => Packed::Bool(value),
+                Value::Int(value) => Packed::Int(value),
+                Value::Float(value) => Packed::Float(value),
+                Value::Text(field) => place(&field).map_or_else(|| other(Value::Text(field)), Packed::Text),
+                Value::Str(field) => place(&field).map_or_else(|| other(Value::Str(field)), Packed::Str),
+                Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => Packed::Decimal(mantissa, scale),
+                value => other(value),
+            })
+            .collect();
+        let names = record.named().then(|| {
+            let same = self.names.as_ref().is_some_and(|names| {
+                names.len() == record.len()
+                    && names
+                        .iter()
+                        .enumerate()
+                        .all(|(position, name)| record.name(position) == Some(name))
+            });
+            if !same {
+                let names: Vec<String> = (0..record.len())
+                    .map(|position| record.name(position).unwrap_or_default().to_string())
+                    .collect();
+                self.names = Some(names.into());
+            }
+            self.names.clone().expect("set above")
+        });
+        Kept {
+            line: line.and_then(|line| Some((0, u32::try_from(line.len()).ok()?))),
+            text: text.into_boxed_str(),
+            fields,
+            names,
+        }
     }
 }
 
@@ -245,23 +364,6 @@ impl<'a> Row<'a> {
             (name, self.at(position).owned())
         };
         Value::Object(Cow::Owned((0..count).map(field).collect()))
-    }
-
-    /// A copy of the row that borrows nothing.
-    pub fn kept(&self) -> Kept {
-        let count = self.record.len();
-        let values = (0..count).map(|position| self.at(position).owned());
-        let fields = match self.record.named() {
-            true => {
-                let names = (0..count).map(|position| self.record.name(position).unwrap_or_default().to_string());
-                Value::Object(Cow::Owned(names.zip(values).collect()))
-            }
-            false => Value::Array(Cow::Owned(values.collect())),
-        };
-        Kept {
-            fields,
-            line: self.record.line().map(str::to_string),
-        }
     }
 
     /// The whole row: the line for an unchanged row of a text source, and `fields()` for

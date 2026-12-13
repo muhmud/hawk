@@ -10,40 +10,43 @@
 //! NOTE: both sides are held in memory until the last of them ends.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use anyhow::Result;
 
-use crate::group::key;
-use crate::record::{Layout, Record, Row};
-use crate::stage::{Expr, Reader, Stage};
+use crate::group::Keys;
+use crate::record::{Keeper, Kept, Layout, Record, Row};
+use crate::stage::{self, Expr, Named, Reader, Stage};
 use crate::value::Value;
 
-/// The rows of one side, each as `Row::fields()` gives it.
+/// The rows of one side, as they arrived.
 #[derive(Default)]
 pub struct Side {
     pub layout: Layout,
-    pub rows: Vec<Value<'static>>,
+    pub rows: Vec<Kept>,
+    keeper: Keeper,
 }
 
 impl Side {
     /// The names of the columns if the side is named, in the order they are first seen.
     fn names(&self) -> Option<Vec<String>> {
-        let mut names: Vec<String> = self.layout.columns().into_iter().flatten().flatten().cloned().collect();
-        if self
-            .layout
-            .columns()
-            .is_some_and(|columns| columns.len() != names.len())
-        {
+        if let Some(columns) = self.layout.columns() {
+            return columns.iter().cloned().collect();
+        }
+        if !self.layout.names_in_records() {
             return None;
         }
+        let (mut names, mut seen) = (Vec::new(), HashSet::new());
+        let mut last: Option<&Rc<[String]>> = None;
         for row in &self.rows {
-            let Value::Object(fields) = row else {
-                return None;
-            };
-            for (name, _) in fields.iter() {
-                if !names.contains(name) {
+            let found = row.names()?;
+            if last.is_some_and(|last| Rc::ptr_eq(last, found)) {
+                continue;
+            }
+            last = Some(found);
+            for name in found.iter() {
+                if seen.insert(name.as_str()) {
                     names.push(name.clone());
                 }
             }
@@ -55,8 +58,9 @@ impl Side {
         self.rows.iter().map(Record::len).max().unwrap_or(0)
     }
 
-    /// The key of each row by `columns`, or `None` for a row where one of them is null.
-    fn keys(&self, columns: Vec<Expr>) -> Result<Vec<Option<String>>> {
+    /// The number in `known` of the key of each row by `columns`, or `None` for a row
+    /// where one of them is null.
+    fn keys(&self, columns: Vec<Expr>, known: &mut Keys) -> Result<Vec<Option<usize>>> {
         let mut readers = Vec::new();
         for column in columns {
             readers.push(Reader::new(column, &self.layout)?.0);
@@ -71,15 +75,131 @@ impl Side {
             for reader in &mut readers {
                 values.push(reader.read(row)?.infer());
             }
-            keys.push((!values.contains(&Value::Null)).then(|| key(&values)));
+            keys.push((!values.contains(&Value::Null)).then(|| known.number(&values).0));
         }
         Ok(keys)
     }
 
-    /// The key of each row by all of its values.
-    fn whole_keys(&self) -> Vec<String> {
-        let whole = |row: &Value<'static>| key(&(0..row.len()).map(|position| row.get(position)).collect::<Vec<_>>());
-        self.rows.iter().map(whole).collect()
+    /// The number in `known` of the key of each row by all of its values, and for a row
+    /// with names by those too, in any order, so that `{"a":1}` and `{"b":1}` differ and
+    /// `{"a":1,"b":2}` and `{"b":2,"a":1}` do not.
+    ///
+    /// `names` numbers the lists of names, which a row's key holds by their number.
+    fn whole_keys(&self, known: &mut Keys, names: &mut Keys) -> Vec<usize> {
+        // The places of `listed` in the order that sorts them, and the number of the
+        // names in that order.
+        let mut sorted = |listed: &[String]| {
+            let mut order: Vec<usize> = (0..listed.len()).collect();
+            order.sort_by(|a, b| listed[*a].cmp(&listed[*b]));
+            let ordered: Vec<Value<'_>> = order
+                .iter()
+                .map(|place| Value::Str(listed[*place].as_str().into()))
+                .collect();
+            (order, names.number(&ordered).0)
+        };
+        // The names of a row that does not name its own fields, from the layout.
+        let given = stage::names(&self.layout).map(|listed| {
+            let (order, number) = sorted(&listed);
+            (listed, order, number)
+        });
+        // The names of the last row that named its own, their order and their number.
+        let mut last: Option<(Rc<[String]>, Vec<usize>, usize)> = None;
+        let mut whole = |row: &Kept| {
+            let named = match row.names() {
+                Some(listed) => {
+                    if !last.as_ref().is_some_and(|(last, ..)| Rc::ptr_eq(last, listed)) {
+                        let (order, number) = sorted(listed);
+                        last = Some((listed.clone(), order, number));
+                    }
+                    last.as_ref()
+                        .map(|(listed, order, number)| (listed.len(), &order[..], *number))
+                }
+                None => given
+                    .as_ref()
+                    .map(|(listed, order, number)| (listed.len(), &order[..], *number)),
+            };
+            match named.filter(|(width, ..)| *width == row.len()) {
+                Some((_, order, number)) => {
+                    // The mark keeps a row with names apart from one without and the
+                    // same values.
+                    let mut parts = Vec::with_capacity(2 + order.len());
+                    parts.push(Value::Str(NAMED.into()));
+                    parts.push(Value::Int(number as i64));
+                    parts.extend(order.iter().map(|place| row.get(*place)));
+                    known.number(&parts).0
+                }
+                None => {
+                    known
+                        .number(&(0..row.len()).map(|place| row.get(place)).collect::<Vec<_>>())
+                        .0
+                }
+            }
+        };
+        self.rows.iter().map(&mut whole).collect()
+    }
+}
+
+/// The first part of the key of a row with names; see `Side::whole_keys()`.
+const NAMED: &str = "\u{0}named";
+
+/// Pushes the rows of one side on, each with names if the side's layout gives them.
+struct Emitter {
+    /// The names a row that does not name its own fields is given; see `stage::names()`.
+    names: Option<Vec<String>>,
+}
+
+impl Emitter {
+    fn new(side: &Side) -> Self {
+        Emitter {
+            names: stage::names(&side.layout),
+        }
+    }
+
+    fn push(&self, row: &Kept, next: &mut dyn Stage) -> Result<()> {
+        match (&self.names, row.named()) {
+            (Some(names), false) => next.push(&Named { names, record: row }),
+            _ => next.push(row),
+        }
+    }
+}
+
+/// The place of each of some names in a row, if it has it.
+type Places = Vec<Option<usize>>;
+
+/// Finds the fields that have the names `wanted` in the rows of one side. The places
+/// are found once for a side whose layout names its columns, and once for each run of
+/// rows that share their names.
+struct Finder {
+    wanted: Vec<String>,
+    /// The place of each wanted name in a row that does not name its own fields.
+    fixed: Vec<Option<usize>>,
+    /// The places for the names of the last row that named its own, and those names.
+    last: Option<(Rc<[String]>, Places)>,
+}
+
+impl Finder {
+    fn new(side: &Side, wanted: Vec<String>) -> Self {
+        Finder {
+            fixed: wanted.iter().map(|name| side.layout.position(name)).collect(),
+            wanted,
+            last: None,
+        }
+    }
+
+    /// The place in `row` of each wanted name, if it has it.
+    fn places(&mut self, row: &Kept) -> &[Option<usize>] {
+        let Some(names) = row.names() else {
+            return &self.fixed;
+        };
+        if !self.last.as_ref().is_some_and(|(last, _)| Rc::ptr_eq(last, names)) {
+            let places = self
+                .wanted
+                .iter()
+                .map(|name| names.iter().position(|field| field == name))
+                .collect();
+            self.last = Some((names.clone(), places));
+        }
+        &self.last.as_ref().expect("set above").1
     }
 }
 
@@ -137,11 +257,8 @@ impl Stage for Port {
 
     fn push(&mut self, record: &dyn Record) -> Result<()> {
         let side = &mut self.pair.borrow_mut().sides[self.side];
-        let row = Row {
-            layout: &side.layout,
-            record,
-        };
-        side.rows.push(row.fields());
+        let kept = side.keeper.keep(record);
+        side.rows.push(kept);
         Ok(())
     }
 
@@ -193,69 +310,136 @@ pub struct Join {
 
 impl Combine for Join {
     fn combine(&mut self, left: Side, right: Side, next: &mut dyn Stage) -> Result<()> {
-        let left_keys = left.keys(std::mem::take(&mut self.left))?;
-        let right_keys = right.keys(std::mem::take(&mut self.right))?;
-        let mut matches: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut known = Keys::default();
+        let right_keys = right.keys(std::mem::take(&mut self.right), &mut known)?;
+        let left_keys = left.keys(std::mem::take(&mut self.left), &mut known)?;
+        // The places of the right rows with each key, by its number.
+        let mut matches: Vec<Vec<usize>> = vec![Vec::new(); known.len()];
         for (place, key) in right_keys.iter().enumerate() {
             if let Some(key) = key {
-                matches.entry(key).or_default().push(place);
+                matches[*key].push(place);
             }
         }
         let everything: Vec<usize> = (0..right.rows.len()).collect();
-        let named = left.names().zip(right.names());
-        let widths = (left.width(), right.width());
-        let field = |row: Option<&Value<'static>>, name: &str| {
-            row.and_then(|row| row.borrowed().field(name))
-                .map(|value| value.owned())
-        };
-        let joined = |l: Option<&Value<'static>>, r: Option<&Value<'static>>| -> Value<'static> {
-            let Some((left_names, right_names)) = &named else {
-                let mut values = Vec::with_capacity(widths.0 + widths.1);
-                for (row, width) in [(l, widths.0), (r, widths.1)] {
-                    values.extend((0..width).map(|position| row.map_or(Value::Null, |row| row.get(position).owned())));
-                }
-                return Value::Array(values.into());
-            };
-            let mut fields = Vec::with_capacity(left_names.len() + right_names.len());
-            for name in left_names {
-                let value = field(l, name).or_else(|| self.shared.contains(name).then(|| field(r, name)).flatten());
-                fields.push((name.clone(), value.unwrap_or(Value::Null)));
-            }
-            for name in right_names.iter().filter(|name| !self.shared.contains(name)) {
-                let shown = match left_names.contains(name) {
-                    true => format!("{name}{}", self.suffix),
-                    false => name.clone(),
-                };
-                fields.push((shown, field(r, name).unwrap_or(Value::Null)));
-            }
-            Value::Object(fields.into())
-        };
+        let mut joiner = Joiner::new(self, &left, &right);
         let mut paired = vec![false; right.rows.len()];
+        let left_rows = Emitter::new(&left);
         for (row, key) in left.rows.iter().zip(&left_keys) {
             let pairs: &[usize] = match (self.kind, key) {
                 (JoinKind::Cross, _) => &everything,
-                (_, Some(key)) => matches.get(key.as_str()).map_or(&[], Vec::as_slice),
+                (_, Some(key)) => matches.get(*key).map_or(&[], Vec::as_slice),
                 (_, None) => &[],
             };
             match self.kind {
-                JoinKind::Semi if !pairs.is_empty() => next.push(row)?,
-                JoinKind::Anti if pairs.is_empty() => next.push(row)?,
+                JoinKind::Semi if !pairs.is_empty() => left_rows.push(row, next)?,
+                JoinKind::Anti if pairs.is_empty() => left_rows.push(row, next)?,
                 JoinKind::Semi | JoinKind::Anti => {}
-                JoinKind::Left | JoinKind::Full if pairs.is_empty() => next.push(&joined(Some(row), None))?,
+                JoinKind::Left | JoinKind::Full if pairs.is_empty() => joiner.push(Some(row), None, next)?,
                 _ => {
                     for place in pairs {
                         paired[*place] = true;
-                        next.push(&joined(Some(row), Some(&right.rows[*place])))?;
+                        joiner.push(Some(row), Some(&right.rows[*place]), next)?;
                     }
                 }
             }
         }
         if matches!(self.kind, JoinKind::Right | JoinKind::Full) {
             for (row, _) in right.rows.iter().zip(&paired).filter(|(_, paired)| !**paired) {
-                next.push(&joined(None, Some(row)))?;
+                joiner.push(None, Some(row), next)?;
             }
         }
         Ok(())
+    }
+}
+
+/// Where the value of a column of a joined row is found: the place among the left
+/// side's names, and among the right side's.
+type Sources = (Option<usize>, Option<usize>);
+
+/// Makes the row of a pair of rows, either of which may be missing. A join of two
+/// named sides gives the left's columns and then the right's, and any other join the
+/// left row's values and then the right's.
+struct Joiner {
+    /// The names of the output columns and, for each, where its value is found.
+    named: Option<(Vec<String>, Vec<Sources>)>,
+    left: Option<Finder>,
+    right: Option<Finder>,
+    widths: (usize, usize),
+}
+
+impl Joiner {
+    fn new(join: &Join, left: &Side, right: &Side) -> Self {
+        let widths = (left.width(), right.width());
+        let Some((left_names, right_names)) = left.names().zip(right.names()) else {
+            return Joiner {
+                named: None,
+                left: None,
+                right: None,
+                widths,
+            };
+        };
+        let mut columns = Vec::new();
+        let mut sources = Vec::new();
+        for (place, name) in left_names.iter().enumerate() {
+            columns.push(name.clone());
+            let shared = join.shared.contains(name);
+            let other = shared
+                .then(|| right_names.iter().position(|other| other == name))
+                .flatten();
+            sources.push((Some(place), other));
+        }
+        for (place, name) in right_names.iter().enumerate() {
+            if join.shared.contains(name) {
+                continue;
+            }
+            columns.push(match left_names.contains(name) {
+                true => format!("{name}{}", join.suffix),
+                false => name.clone(),
+            });
+            sources.push((None, Some(place)));
+        }
+        Joiner {
+            named: Some((columns, sources)),
+            left: Some(Finder::new(left, left_names)),
+            right: Some(Finder::new(right, right_names)),
+            widths,
+        }
+    }
+
+    fn push(&mut self, l: Option<&Kept>, r: Option<&Kept>, next: &mut dyn Stage) -> Result<()> {
+        let Some((columns, sources)) = &self.named else {
+            let mut values = Vec::with_capacity(self.widths.0 + self.widths.1);
+            for (row, width) in [(l, self.widths.0), (r, self.widths.1)] {
+                values.extend((0..width).map(|position| row.map_or(Value::Null, |row| row.get(position))));
+            }
+            return next.push(&values);
+        };
+        let (finders, rows) = ((self.left.as_mut(), self.right.as_mut()), (l, r));
+        let lefts = match (finders.0, rows.0) {
+            (Some(finder), Some(row)) => finder.places(row),
+            _ => &[],
+        };
+        let rights = match (finders.1, rows.1) {
+            (Some(finder), Some(row)) => finder.places(row),
+            _ => &[],
+        };
+        // A shared key column takes the right row's value where the left row has none.
+        fn value<'r>(row: Option<&'r Kept>, places: &[Option<usize>], place: Option<usize>) -> Option<Value<'r>> {
+            let found = places.get(place?).copied().flatten()?;
+            Some(row?.get(found))
+        }
+        let values: Vec<Value<'_>> = sources
+            .iter()
+            .map(|(left, right)| {
+                value(l, lefts, *left)
+                    .or_else(|| value(r, rights, *right))
+                    .unwrap_or(Value::Null)
+            })
+            .collect();
+        next.push(&Named {
+            names: columns,
+            record: &values,
+        })
     }
 }
 
@@ -274,28 +458,41 @@ pub enum SetOp {
 
 impl Combine for SetOp {
     fn combine(&mut self, left: Side, right: Side, next: &mut dyn Stage) -> Result<()> {
-        let right_keys = right.whole_keys();
-        let theirs: HashSet<&str> = right_keys.iter().map(String::as_str).collect();
-        let mut seen = HashSet::new();
-        for (row, key) in left.rows.iter().zip(left.whole_keys()) {
+        if *self == SetOp::Concat {
+            for (side, rows) in [(&left, Emitter::new(&left)), (&right, Emitter::new(&right))] {
+                for row in &side.rows {
+                    rows.push(row, next)?;
+                }
+            }
+            return Ok(());
+        }
+        let (mut known, mut names) = (Keys::default(), Keys::default());
+        let right_keys = right.whole_keys(&mut known, &mut names);
+        let left_keys = left.whole_keys(&mut known, &mut names);
+        // Whether the right side has each key, and whether a row with it was passed on.
+        let mut theirs = vec![false; known.len()];
+        right_keys.iter().for_each(|key| theirs[*key] = true);
+        let mut seen = vec![false; known.len()];
+        let mut first = |key: usize| !std::mem::replace(&mut seen[key], true);
+        let emitter = Emitter::new(&left);
+        for (row, key) in left.rows.iter().zip(left_keys) {
             let passes = match self {
-                SetOp::Concat => true,
-                SetOp::Union => seen.insert(key),
-                SetOp::Intersect => theirs.contains(key.as_str()) && seen.insert(key),
-                SetOp::Except => !theirs.contains(key.as_str()) && seen.insert(key),
+                SetOp::Concat | SetOp::Union => first(key),
+                SetOp::Intersect => theirs[key] && first(key),
+                SetOp::Except => !theirs[key] && first(key),
             };
             if passes {
-                next.push(row)?;
+                emitter.push(row, next)?;
             }
         }
-        for (row, key) in right.rows.iter().zip(&right_keys) {
+        let emitter = Emitter::new(&right);
+        for (row, key) in right.rows.iter().zip(right_keys) {
             let passes = match self {
-                SetOp::Concat => true,
-                SetOp::Union => seen.insert(key.clone()),
+                SetOp::Concat | SetOp::Union => first(key),
                 SetOp::Intersect | SetOp::Except => false,
             };
             if passes {
-                next.push(row)?;
+                emitter.push(row, next)?;
             }
         }
         Ok(())

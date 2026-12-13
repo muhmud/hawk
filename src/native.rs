@@ -23,10 +23,10 @@ use std::cmp::Ordering;
 use anyhow::Result;
 
 use crate::decimal::{Decimal, MANTISSA, SCALE};
-use crate::record::Layout;
-use crate::scalar;
+use crate::record::{Layout, Record, Row};
+use crate::scalar::{self, Scalar};
 use crate::simd::{self, Join, Test, Work};
-use crate::stage::{Batch, Bounds, Slice, Summary};
+use crate::stage::{Batch, Bounds, Slice, Stage, Summary};
 use crate::value::Value;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -605,6 +605,49 @@ pub fn evaluate<'a>(expr: &Expr, batch: &'a dyn Batch, layout: &Layout) -> Resul
             }
         }
     }))
+}
+
+/// One row as a batch, for a source that gives rows one at a time, such as CSV.
+struct One<'a>(&'a dyn Record);
+
+impl Batch for One<'_> {
+    fn rows(&self) -> usize {
+        1
+    }
+
+    /// A column of no values for a null, which `column()` gives up on.
+    fn column(&self, position: usize) -> Result<Slice<'_>> {
+        Ok(match self.0.get(position).infer() {
+            Value::Null => Slice::Int64(Cow::Owned(Vec::new())),
+            Value::Int(value) => Slice::Int64(Cow::Owned(vec![value])),
+            Value::Float(value) => Slice::Double(Cow::Owned(vec![value])),
+            Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => {
+                Slice::Decimal64(Cow::Owned(vec![mantissa]), i64::from(scale))
+            }
+            _ => Slice::Other(Box::new(move |row| self.value(position, row).infer())),
+        })
+    }
+
+    fn value(&self, position: usize, _row: usize) -> Value<'_> {
+        self.0.get(position)
+    }
+
+    fn push(&self, _row: usize, stage: &mut dyn Stage) -> Result<()> {
+        stage.push(self.0)
+    }
+}
+
+/// The value of `expr` for `row`, or `None` to leave the row to Lua.
+pub fn value(expr: &Expr, row: Row<'_>) -> Option<Value<'static>> {
+    let one = One(row.record);
+    let vector = evaluate(expr, &one, row.layout).ok()??;
+    Some(match vector {
+        Vector::Int(values) => Value::Int(values[0]),
+        Vector::Float(values) => Value::Float(values[0]),
+        Vector::Decimal(values, scale) => Value::Scalar(Scalar::Decimal(Decimal::Small(values[0], scale))),
+        Vector::Text(mut values) => Value::Str(Cow::Owned(values.swap_remove(0).into_owned())),
+        Vector::Bool(values) => Value::Bool(values[0]),
+    })
 }
 
 /// What `expr` can be for the rows that `excludes()` looks at.

@@ -3695,7 +3695,35 @@ fn native_expressions_match_lua() {
         "-d < 0",
         "i > 2 or i < 0",
     ];
+    // A function that is not a lambda is always run by Lua, so it gives what the
+    // expression gives in Lua for each row of the CSV.
+    let column = regex::Regex::new(r"\b([ifdsn])\b").unwrap();
+    let lua = |native: &str, function: &str| {
+        let (by_native, by_lua) = (
+            hawk(&["-i", "csv", "-o", "json", native], csv),
+            hawk(&["-i", "csv", "-o", "json", function], csv),
+        );
+        assert_eq!(
+            by_native.stdout, by_lua.stdout,
+            "{function}\n{}{}",
+            by_native.stderr, by_lua.stderr
+        );
+        assert_eq!(by_native.stderr.is_empty(), by_lua.stderr.is_empty(), "{function}");
+    };
     for expression in numbers.iter().chain(&tests) {
+        let function = format!("function(r) return {} end", column.replace_all(expression, "r.$1"));
+        lua(
+            &format!("select {{ x = |{expression}| }}"),
+            &format!("select {{ x = {function} }}"),
+        );
+        lua(
+            &format!("where(|{expression}|):select {{ 's', n = count(), t = sum('d') }}"),
+            &format!("where({function}):select {{ 's', n = count(), t = sum('d') }}"),
+        );
+        lua(
+            &format!("select {{ 's', t = sum(|{expression}|), n = count(|{expression}|) }}"),
+            &format!("select {{ 's', t = sum({function}), n = count({function}) }}"),
+        );
         both(&format!("select {{ x = |{expression}| }}"));
         both(&format!(
             "select {{ x = |r => {}| }}",

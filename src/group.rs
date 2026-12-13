@@ -118,7 +118,7 @@ pub struct Group {
     /// The place in `groups` of the group with each key; see `key()`.
     places: HashMap<String, usize>,
     groups: Vec<Members>,
-    /// The place in `groups` of each key that `batch()` has met, by its parts. It is
+    /// The place in `groups` of each key met with one set, by its parts. It is
     /// in front of `places`, which still decides each new key, so `7` and `7.0` are
     /// two entries here and one group.
     parts: hashbrown::HashTable<(Box<[Part]>, usize)>,
@@ -160,7 +160,7 @@ impl Group {
         }
     }
 
-    /// `place()` for set 0, through `parts`.
+    /// `place()` for set 0, through `parts`, for a grouping with one set.
     fn find(&mut self, key: &[Value<'_>]) -> usize {
         let mut hasher = self.hasher.build_hasher();
         if !key.iter().all(|value| Part::feed(value, &mut hasher)) {
@@ -272,10 +272,27 @@ impl Stage for Group {
     }
 
     fn push(&mut self, record: &dyn Record) -> Result<()> {
-        let row = Row {
-            layout: &self.layout,
-            record,
-        };
+        // The layout is lent out while the row is read, so that the values read can
+        // borrow from it while `find()` changes the groups.
+        let layout = std::mem::replace(&mut self.layout, Layout::unknown());
+        let pushed = self.push_row(&layout, record);
+        self.layout = layout;
+        pushed
+    }
+
+    fn batch(&mut self, batch: &dyn Batch) -> Result<bool> {
+        self.take_batch(batch)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.finish_groups()
+    }
+}
+
+impl Group {
+    /// The row path of `Group::push()`, with the layout of the input lent out.
+    fn push_row(&mut self, layout: &Layout, record: &dyn Record) -> Result<()> {
+        let row = Row { layout, record };
         let mut keys = Vec::new();
         let mut values = Vec::new();
         for column in &mut self.readers {
@@ -291,7 +308,10 @@ impl Stage for Group {
                 .zip(&self.masks[set])
                 .map(|(key, kept)| if *kept { key.borrowed() } else { Value::Null })
                 .collect();
-            let place = place(&mut self.places, &mut self.groups, &self.readers, set, &masked);
+            let place = match self.masks.len() {
+                1 => self.find(&masked),
+                _ => place(&mut self.places, &mut self.groups, &self.readers, set, &masked),
+            };
             for (accumulator, value) in self.groups[place].accumulators.iter_mut().zip(&values) {
                 accumulator.step(value.as_ref().map(Value::borrowed))?;
             }
@@ -302,7 +322,7 @@ impl Stage for Group {
     /// Takes a batch when every key is a column as it is, and every aggregate is of a
     /// column as it is, of a native expression, or of none. Nothing is changed before
     /// it is known that the batch is taken.
-    fn batch(&mut self, batch: &dyn Batch) -> Result<bool> {
+    fn take_batch(&mut self, batch: &dyn Batch) -> Result<bool> {
         if self.masks.len() != 1 {
             return Ok(false);
         }
@@ -462,7 +482,7 @@ impl Stage for Group {
         Ok(true)
     }
 
-    fn finish(&mut self) -> Result<()> {
+    fn finish_groups(&mut self) -> Result<()> {
         let keyed = self.readers.iter().any(|column| matches!(column, Column::Key(_)));
         if self.groups.is_empty() && !keyed {
             self.place(0, &[]);

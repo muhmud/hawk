@@ -184,10 +184,15 @@ impl Stage for Filter {
     }
 
     fn push(&mut self, record: &dyn Record) -> Result<()> {
-        if (self.test)(Row {
+        let row = Row {
             layout: &self.layout,
             record,
-        })? {
+        };
+        let passed = match self.native.as_ref().and_then(|native| native::value(native, row)) {
+            Some(value) => value != Value::Bool(false),
+            None => (self.test)(row)?,
+        };
+        if passed {
             self.next.push(record)?;
         }
         Ok(())
@@ -422,7 +427,11 @@ impl Reader {
                 (true, Some(reader)) => reader.read(row)?,
             },
             Source::Path(path) => path.read(row.record),
-            Source::Compute(compute) | Source::Native(_, compute) => compute(row)?,
+            Source::Native(native, compute) => match native::value(native, row) {
+                Some(value) => value,
+                None => compute(row)?,
+            },
+            Source::Compute(compute) => compute(row)?,
         })
     }
 }

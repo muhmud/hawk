@@ -25,8 +25,8 @@ use crate::scalar::Scalar;
 use crate::stage::Stage;
 use crate::value::Value;
 
-/// Pushes every row of every input of `source` into `stage`. Only one row is held in
-/// memory at a time.
+/// Pushes every row of every input of `source` into `stage`. Only one document is held
+/// in memory at a time.
 pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<()> {
     let path = source.hops()?;
     stage.start(&Layout::in_records())?;
@@ -40,29 +40,66 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
     };
     for input in &source.inputs {
         cursor.enter(input);
-        let unread = Rc::new(Cell::new(true));
-        let reader = Marked {
-            reader: BufReader::new(source.open(input, false)?),
-            unread: unread.clone(),
-        };
-        let mut documents = serde_json::Deserializer::from_reader(reader);
-        let mut count = 0;
         emit.found = false;
+        let mut documents = Documents::new(source.open(input, false)?);
+        let mut fields = Vec::new();
+        let mut count = 0;
         loop {
-            unread.set(true);
+            // A document that is an object is a row, which is read from its text as its
+            // fields are used, when it is valid JSON. It is found and checked in one
+            // scan from where it starts.
+            let Some(start) = documents.blank().with_context(|| format!("cannot read {input}"))? else {
+                break;
+            };
+            if path.is_empty() && documents.buffer[start] == b'{' {
+                match Indexed::scan(&documents.buffer[start..], &mut fields) {
+                    Scanned::Row(end) => {
+                        let row = Indexed::of(&documents.buffer[start..start + end], &fields);
+                        if let Some(row) = row {
+                            count += 1;
+                            emit.cursor.advance();
+                            emit.stage.push(&row)?;
+                            if emit.stage.done() {
+                                return emit.stage.finish();
+                            }
+                            documents.consumed(start + end);
+                            continue;
+                        }
+                    }
+                    Scanned::Short if !documents.ended && documents.buffer.len() - start <= WHOLE => {
+                        documents.fill().with_context(|| format!("cannot read {input}"))?;
+                        continue;
+                    }
+                    Scanned::Short | Scanned::Other => {}
+                }
+            }
+            let Some(next) = documents.next().with_context(|| format!("cannot read {input}"))? else {
+                break;
+            };
+            let (start, end) = match next {
+                Next::Document(start, end) => (start, end),
+                Next::Rest(rest) => {
+                    count += stream(rest, &path, &mut emit, input)?;
+                    break;
+                }
+            };
+            let mut parsed = serde_json::Deserializer::from_slice(&documents.buffer[start..end]);
             let rows = Rows {
                 path: &path,
                 emit: &mut emit,
             };
-            match rows.deserialize(&mut documents) {
+            match rows.deserialize(&mut parsed).and_then(|()| parsed.end()) {
                 Ok(()) => count += 1,
                 Err(error) => match emit.failure.take() {
                     Some(failure) => return Err(failure),
                     None if emit.done => return emit.stage.finish(),
-                    None if error.is_eof() && unread.get() => break,
-                    None => return Err(error).with_context(|| format!("cannot read {input}")),
+                    None => bail!("cannot read {input}: {}", documents.located(&error)),
                 },
             }
+            if emit.done {
+                return emit.stage.finish();
+            }
+            documents.consumed(end);
         }
         // A path that no document has is taken for a mistake. One that only some
         // have is not, as the documents of an input need not be alike.
@@ -76,8 +113,493 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
     emit.stage.finish()
 }
 
+/// The size of a read into `Documents::buffer`.
+const READ: usize = 1 << 20;
+
+/// How large a document `Documents` holds whole. One that is larger, such as a top-level
+/// array of many rows, is read by `stream()` from where it starts.
+const WHOLE: usize = 64 << 20;
+
+/// The documents of an input, found in a buffer so that `serde_json` parses each from a
+/// slice.
+struct Documents {
+    reader: Box<dyn Read>,
+    buffer: Vec<u8>,
+    /// Where the next document, or the whitespace before it, starts in `buffer`.
+    start: usize,
+    ended: bool,
+    /// The line and column at `start`, counted from 1, for error messages.
+    line: usize,
+    column: usize,
+}
+
+/// What `Documents::next()` found.
+enum Next {
+    /// A whole document, as its start and end in `Documents::buffer`.
+    Document(usize, usize),
+    /// A document larger than `WHOLE`, and the rest of the input, from its start.
+    Rest(Box<dyn Read>),
+}
+
+impl Documents {
+    fn new(reader: Box<dyn Read>) -> Self {
+        Documents {
+            reader,
+            buffer: Vec::new(),
+            start: 0,
+            ended: false,
+            line: 1,
+            column: 1,
+        }
+    }
+
+    /// The next document, if there is one. A document that the input ends in the middle
+    /// of is given as it is, for `serde_json` to report.
+    fn next(&mut self) -> std::io::Result<Option<Next>> {
+        loop {
+            let blank = self.buffer[self.start..]
+                .iter()
+                .position(|byte| !byte.is_ascii_whitespace())
+                .unwrap_or(self.buffer.len() - self.start);
+            self.moved(self.start + blank);
+            if self.start == self.buffer.len() {
+                if self.ended {
+                    return Ok(None);
+                }
+                self.fill()?;
+                continue;
+            }
+            match document_end(&self.buffer[self.start..], self.ended) {
+                Some(end) => return Ok(Some(Next::Document(self.start, self.start + end))),
+                None if self.ended => return Ok(Some(Next::Document(self.start, self.buffer.len()))),
+                None if self.buffer.len() - self.start > WHOLE => {
+                    let held = std::io::Cursor::new(self.buffer.split_off(self.start));
+                    let reader = std::mem::replace(&mut self.reader, Box::new(std::io::empty()));
+                    return Ok(Some(Next::Rest(Box::new(held.chain(reader)))));
+                }
+                None => self.fill()?,
+            }
+        }
+    }
+
+    /// Where the next document starts in `buffer`, past any whitespace, reading more of the
+    /// input until one does. `None` at the end of the input.
+    fn blank(&mut self) -> std::io::Result<Option<usize>> {
+        loop {
+            let blank = self.buffer[self.start..]
+                .iter()
+                .position(|byte| !byte.is_ascii_whitespace())
+                .unwrap_or(self.buffer.len() - self.start);
+            self.moved(self.start + blank);
+            if self.start < self.buffer.len() {
+                return Ok(Some(self.start));
+            }
+            if self.ended {
+                return Ok(None);
+            }
+            self.fill()?;
+        }
+    }
+
+    /// Notes that the document that ends at `end` has been read.
+    fn consumed(&mut self, end: usize) {
+        self.moved(end);
+    }
+
+    /// Moves `start` to `to`, counting the lines and columns passed.
+    fn moved(&mut self, to: usize) {
+        let passed = &self.buffer[self.start..to];
+        match memchr::memrchr(b'\n', passed) {
+            Some(last) => {
+                self.line += memchr::memchr_iter(b'\n', passed).count();
+                self.column = passed.len() - last;
+            }
+            None => self.column += passed.len(),
+        }
+        self.start = to;
+    }
+
+    /// Reads more of the input, keeping what is not yet read.
+    fn fill(&mut self) -> std::io::Result<()> {
+        self.buffer.drain(..self.start);
+        self.start = 0;
+        let count = (&mut self.reader).take(READ as u64).read_to_end(&mut self.buffer)?;
+        self.ended = count == 0;
+        Ok(())
+    }
+
+    /// `error`, which `serde_json` gave for the document at `start`, with its line and
+    /// column counted from the start of the input.
+    fn located(&self, error: &serde_json::Error) -> String {
+        let message = error.to_string();
+        let message = message.split(" at line ").next().unwrap_or(&message);
+        let column = match error.line() {
+            1 => self.column + error.column() - 1,
+            _ => error.column(),
+        };
+        format!("{message} at line {} column {column}", self.line + error.line() - 1)
+    }
+}
+
+/// The length of the document at the start of `bytes`, which starts with something
+/// other than whitespace, or `None` if `bytes` ends before it does. A plain value such
+/// as `3` ends at whitespace, or at the end of the input if it has `ended`.
+fn document_end(bytes: &[u8], ended: bool) -> Option<usize> {
+    /// The place after the quote that ends the string whose text starts at `at`.
+    fn string_end(bytes: &[u8], mut at: usize) -> Option<usize> {
+        loop {
+            at += memchr::memchr2(b'"', b'\\', bytes.get(at..)?)?;
+            match bytes[at] {
+                b'\\' => at += 2,
+                _ => return Some(at + 1),
+            }
+        }
+    }
+    match bytes[0] {
+        b'{' | b'[' => {}
+        b'"' => return string_end(bytes, 1),
+        _ => {
+            let end = bytes
+                .iter()
+                .position(|byte| byte.is_ascii_whitespace() || matches!(byte, b'{' | b'[' | b'"' | b']' | b'}' | b','));
+            return end.map(|end| end.max(1)).or(ended.then_some(bytes.len()));
+        }
+    }
+    let (mut depth, mut at) = (0usize, 0);
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => at = string_end(bytes, at + 1)?,
+            b'{' | b'[' => {
+                depth += 1;
+                at += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                at += 1;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+/// What `Indexed::scan()` found.
+enum Scanned {
+    /// A whole object, as where it ends.
+    Row(usize),
+    /// The start of an object that the bytes end in the middle of.
+    Short,
+    /// Anything else, which `serde_json` reads.
+    Other,
+}
+
+/// Where one field of an `Indexed` row is in its text.
+#[derive(Clone, Copy)]
+struct Field {
+    /// The text of the name, between its quotes.
+    name: (u32, u32),
+    /// The text of the value, with the quotes of a string.
+    value: (u32, u32),
+    /// Whether the value has an escape, and so must be unescaped to read.
+    escaped: bool,
+}
+
+/// A document that is an object, as a row read from its text: a field's value is
+/// parsed when it is used, as `Parsed` would have parsed it, and a nested object or
+/// array is parsed by `serde_json` then.
+struct Indexed<'a> {
+    text: &'a str,
+    fields: &'a [Field],
+}
+
+impl<'a> Indexed<'a> {
+    /// Finds the fields of the object that `bytes` starts with, and where it ends. It
+    /// is `Scanned::Other` for an object that is not valid JSON, or that has an escape in
+    /// a name, which `Record::name()` could not lend unescaped. `fields` is kept between
+    /// rows so that it is allocated once.
+    fn scan(bytes: &[u8], fields: &mut Vec<Field>) -> Scanned {
+        fields.clear();
+        let mut scan = Scan { bytes, at: 1 };
+        let found = (|| {
+            scan.blank();
+            if scan.peek()? == b'}' {
+                scan.at += 1;
+                return Some(());
+            }
+            loop {
+                scan.blank();
+                let (name, false) = scan.string()? else {
+                    return None;
+                };
+                scan.blank();
+                scan.expect(b':')?;
+                scan.blank();
+                let start = scan.at;
+                let escaped = scan.value(0)?;
+                fields.push(Field {
+                    name,
+                    value: (start as u32, scan.at as u32),
+                    escaped,
+                });
+                scan.blank();
+                match scan.next()? {
+                    b',' => continue,
+                    b'}' => return Some(()),
+                    _ => return None,
+                }
+            }
+        })();
+        match found {
+            Some(()) if scan.at <= u32::MAX as usize => Scanned::Row(scan.at),
+            None if scan.at >= bytes.len() => Scanned::Short,
+            _ => Scanned::Other,
+        }
+    }
+
+    /// The row of `bytes`, a whole object whose fields `scan()` found.
+    fn of(bytes: &'a [u8], fields: &'a [Field]) -> Option<Indexed<'a>> {
+        Some(Indexed {
+            text: std::str::from_utf8(bytes).ok()?,
+            fields,
+        })
+    }
+
+    fn slice(&self, (start, end): (u32, u32)) -> &'a str {
+        &self.text[start as usize..end as usize]
+    }
+}
+
+impl Record for Indexed<'_> {
+    fn len(&self) -> usize {
+        self.fields.len()
+    }
+
+    fn get(&self, position: usize) -> Value<'_> {
+        let Some(field) = self.fields.get(position) else {
+            return Value::Null;
+        };
+        let text = self.slice(field.value);
+        match text.as_bytes()[0] {
+            b'"' => {
+                let inner = &text[1..text.len() - 1];
+                match field.escaped && inner.contains('\\') {
+                    true => Value::Str(Cow::Owned(serde_json::from_str::<String>(text).unwrap_or_default())),
+                    false => Value::Str(Cow::Borrowed(inner)),
+                }
+            }
+            b't' => Value::Bool(true),
+            b'f' => Value::Bool(false),
+            b'n' => Value::Null,
+            b'{' | b'[' => serde_json::from_str::<Value>(text).expect("the scan took it as JSON"),
+            _ => crate::value::number(text).unwrap_or_else(|| text.parse().map_or(Value::Null, Value::Float)),
+        }
+    }
+
+    fn named(&self) -> bool {
+        true
+    }
+
+    fn name(&self, position: usize) -> Option<&str> {
+        Some(self.slice(self.fields.get(position)?.name))
+    }
+
+    fn field(&self, name: &str) -> Option<Value<'_>> {
+        let position = self.fields.iter().position(|field| self.slice(field.name) == name)?;
+        Some(self.get(position))
+    }
+}
+
+/// A scan over the bytes of a document that checks that they are JSON, as RFC 8259 has
+/// it, without making values.
+struct Scan<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+/// How deep `Scan::value()` follows nested arrays and objects. It is below the limit of
+/// `serde_json`, which parses a nested value when it is used, so that whatever the scan
+/// takes `serde_json` takes too. A deeper document is left to `serde_json` whole.
+const DEPTH: usize = 100;
+
+impl Scan<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.at).copied()
+    }
+
+    fn next(&mut self) -> Option<u8> {
+        let byte = self.peek()?;
+        self.at += 1;
+        Some(byte)
+    }
+
+    fn expect(&mut self, byte: u8) -> Option<()> {
+        (self.next()? == byte).then_some(())
+    }
+
+    fn blank(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.at += 1;
+        }
+    }
+
+    /// A string, as the place of its text between the quotes, and whether it has an
+    /// escape.
+    fn string(&mut self) -> Option<((u32, u32), bool)> {
+        self.expect(b'"')?;
+        let start = self.at;
+        let mut escaped = false;
+        loop {
+            match self.next()? {
+                b'"' => break,
+                byte if byte < 0x20 => return None,
+                b'\\' => {
+                    escaped = true;
+                    match self.next()? {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                        b'u' => {
+                            let digits = self.bytes.get(self.at..self.at + 4)?;
+                            if !digits.iter().all(u8::is_ascii_hexdigit) {
+                                return None;
+                            }
+                            self.at += 4;
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(((start as u32, (self.at - 1) as u32), escaped))
+    }
+
+    /// Any value, and whether it holds an escape.
+    fn value(&mut self, depth: usize) -> Option<bool> {
+        match self.peek()? {
+            b'"' => Some(self.string()?.1),
+            b'{' | b'[' if depth >= DEPTH => None,
+            b'{' => {
+                self.at += 1;
+                self.blank();
+                if self.peek() == Some(b'}') {
+                    self.at += 1;
+                    return Some(false);
+                }
+                let mut escaped = false;
+                loop {
+                    self.blank();
+                    escaped |= self.string()?.1;
+                    self.blank();
+                    self.expect(b':')?;
+                    self.blank();
+                    escaped |= self.value(depth + 1)?;
+                    self.blank();
+                    match self.next()? {
+                        b',' => {}
+                        b'}' => return Some(escaped),
+                        _ => return None,
+                    }
+                }
+            }
+            b'[' => {
+                self.at += 1;
+                self.blank();
+                if self.peek() == Some(b']') {
+                    self.at += 1;
+                    return Some(false);
+                }
+                let mut escaped = false;
+                loop {
+                    self.blank();
+                    escaped |= self.value(depth + 1)?;
+                    self.blank();
+                    match self.next()? {
+                        b',' => {}
+                        b']' => return Some(escaped),
+                        _ => return None,
+                    }
+                }
+            }
+            b't' => self.word(b"true"),
+            b'f' => self.word(b"false"),
+            b'n' => self.word(b"null"),
+            _ => self.number(),
+        }
+    }
+
+    fn word(&mut self, word: &[u8]) -> Option<bool> {
+        let found = self.bytes.get(self.at..self.at + word.len())? == word;
+        self.at += word.len();
+        found.then_some(false)
+    }
+
+    /// A number: `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`.
+    fn number(&mut self) -> Option<bool> {
+        let digits = |scan: &mut Scan<'_>| {
+            let start = scan.at;
+            while scan.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                scan.at += 1;
+            }
+            scan.at > start
+        };
+        if self.peek() == Some(b'-') {
+            self.at += 1;
+        }
+        match self.peek()? {
+            b'0' => self.at += 1,
+            b'1'..=b'9' => {
+                digits(self);
+            }
+            _ => return None,
+        }
+        if self.peek() == Some(b'.') {
+            self.at += 1;
+            if !digits(self) {
+                return None;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.at += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.at += 1;
+            }
+            if !digits(self) {
+                return None;
+            }
+        }
+        Some(false)
+    }
+}
+
+/// Reads the rest of an input from `reader`, as `serde_json` streams it, for a document
+/// too large to hold whole. Returns how many documents it read.
+fn stream(reader: Box<dyn Read>, path: &[Hop], emit: &mut Emit<'_>, input: &crate::io::Input) -> Result<usize> {
+    let unread = Rc::new(Cell::new(true));
+    let reader = Marked {
+        reader: BufReader::new(reader),
+        unread: unread.clone(),
+    };
+    let mut documents = serde_json::Deserializer::from_reader(reader);
+    let mut count = 0;
+    loop {
+        unread.set(true);
+        let rows = Rows { path, emit: &mut *emit };
+        match rows.deserialize(&mut documents) {
+            Ok(()) => count += 1,
+            Err(error) => match emit.failure.take() {
+                Some(failure) => return Err(failure),
+                None if emit.done => return Ok(count),
+                None if error.is_eof() && unread.get() => return Ok(count),
+                None => return Err(error).with_context(|| format!("cannot read {input}")),
+            },
+        }
+    }
+}
+
 /// Sets `unread` to false once anything but whitespace has been read, which is how
-/// `read()` tells the end of the input from a document that is cut short.
+/// `stream()` tells the end of the input from a document that is cut short.
 struct Marked<R> {
     reader: R,
     unread: Rc<Cell<bool>>,
@@ -399,6 +921,12 @@ impl Serialize for Value<'_> {
                 let mut number = serializer.serialize_struct(DIGITS, 1)?;
                 number.serialize_field(DIGITS, &value.to_string())?;
                 number.end()
+            }
+            // NOTE: `serde_saphyr` writes a float as its shortest text, which drops the
+            // zeros that end a decimal's fraction, so it is given the digits behind a
+            // mark that `yaml::to_string()` takes out.
+            Value::Scalar(Scalar::Decimal(value)) if std::any::type_name::<S>().contains("serde_saphyr") => {
+                serializer.serialize_str(&format!("{}{value}", crate::yaml::DECIMAL))
             }
             Value::Scalar(Scalar::Decimal(value)) => match value.to_f64() {
                 Some(float) if float.is_finite() => serializer.serialize_f64(float),

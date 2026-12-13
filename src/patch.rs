@@ -130,7 +130,7 @@ pub fn holds(before: &Value, after: &Value, read: &Value, aliased: bool) -> bool
 
 /// `value` as YAML, without the line break that ends it.
 fn written(value: &Value) -> Option<String> {
-    let text = serde_saphyr::to_string(value).ok()?;
+    let text = crate::yaml::to_string(value).ok()?;
     Some(text.strip_suffix('\n').unwrap_or(&text).to_string())
 }
 

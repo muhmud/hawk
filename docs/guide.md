@@ -521,6 +521,11 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
     can be worked out without Lua, those threads also work it out for their row
     groups, and the results are merged in the order of the file. Anything else
     runs on one thread, and the rows keep their order.
+  - CSV and TSV larger than a few MB are read the same way: the file is cut into
+    chunks where rows end, threads parse them, work out such a select or the `where`s
+    a stream starts with, and the rows reach the program in the order of the file.
+    A quote inside a field that does not start with one, as in `ab"c`, may mean a
+    chunk was cut inside a row, so from there the file is read on one thread.
   - A file is read from a path, not from standard input. With no `-o`, the result
     of a program that reads Parquet is written as CSV when it is not shown as a table.
 - Spreadsheets are read: Excel (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`) and OpenDocument

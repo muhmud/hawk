@@ -614,6 +614,10 @@ impl Stage for Root<'_> {
         self.stage.partial()
     }
 
+    fn tests(&self) -> Vec<crate::native::Expr> {
+        self.stage.tests()
+    }
+
     fn merge(&mut self, tally: &crate::partial::Tally) -> Result<bool> {
         self.stage.merge(tally)
     }

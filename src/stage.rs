@@ -64,6 +64,13 @@ pub trait Stage {
         None
     }
 
+    /// The native tests that every row must pass to reach anything after this stage, as
+    /// the `where`s a stream starts with, so that a reader may leave out a row that fails
+    /// one. A test has no effects, so a row left out changes nothing else.
+    fn tests(&self) -> Vec<native::Expr> {
+        Vec::new()
+    }
+
     /// Takes in what another thread worked out of a batch for `partial()`, as if the
     /// batch had been offered to `batch()`, and gives whether it did.
     ///
@@ -317,6 +324,15 @@ impl Stage for Filter {
         let mut partial = self.next.partial()?;
         partial.tests.insert(0, self.native.clone()?);
         Some(partial)
+    }
+
+    fn tests(&self) -> Vec<native::Expr> {
+        let Some(native) = &self.native else {
+            return Vec::new();
+        };
+        let mut tests = vec![native.clone()];
+        tests.extend(self.next.tests());
+        tests
     }
 
     fn merge(&mut self, tally: &Tally) -> Result<bool> {

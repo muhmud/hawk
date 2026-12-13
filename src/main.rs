@@ -97,7 +97,7 @@ struct Args {
     #[arg(long, value_name = "COUNT")]
     connections: Option<u64>,
 
-    /// How many threads decode a Parquet file (default: one for each processor)
+    /// How many threads read a CSV, TSV or Parquet file (default: one for each processor)
     #[arg(short = 'j', long, value_name = "COUNT", value_parser = clap::value_parser!(u32).range(1..))]
     threads: Option<u32>,
 

@@ -301,7 +301,8 @@ impl Stream {
     }
 
     /// `threads(count)`: how many threads read every source of this stream, which
-    /// for now means decoding the row groups of a Parquet file; see `Source::threads`.
+    /// parse the chunks of a CSV file or decode the row groups of a Parquet file; see
+    /// `Source::threads`.
     pub fn threads(&self, count: i64) -> mlua::Result<Self> {
         let count = usize::try_from(count)
             .ok()

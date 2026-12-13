@@ -458,8 +458,8 @@ pub struct Source {
     /// as in a file of Kubernetes manifests. `YamlSink` then writes each row as a
     /// document.
     pub documents: Rc<Cell<bool>>,
-    /// Parquet: how many threads decode row groups, as `threads()` of a stream sets
-    /// it. When `None`, `THREADS` decides.
+    /// CSV and Parquet: how many threads parse chunks or decode row groups, as
+    /// `threads()` of a stream sets it. When `None`, `THREADS` decides.
     pub threads: Rc<Cell<Option<usize>>>,
 }
 

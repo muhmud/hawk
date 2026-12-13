@@ -46,9 +46,119 @@ fn options() -> Options {
     options
 }
 
-/// The documents of `text`.
+/// The documents of `text`. A number written with a point and no exponent is a decimal
+/// with the digits it was written with, e.g. `577.10`, as it is when read from JSON.
 fn documents(text: &str) -> Result<Vec<Value<'static>>, serde_saphyr::Error> {
-    serde_saphyr::from_multiple_with_options(text, options())
+    READING.set(text.to_string());
+    let documents = serde_saphyr::from_multiple_with_options::<Written>(text, options());
+    READING.take();
+    Ok(documents?.into_iter().map(|written| written.0).collect())
+}
+
+thread_local! {
+    /// The text that `documents()` is reading, from which `Written` takes the digits of
+    /// a number.
+    static READING: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// A YAML value whose numbers keep the digits they were written with. `serde_saphyr`
+/// gives a number as a float, so each item and field is read with its place in the
+/// text, and a float's digits are read again from there.
+struct Written(Value<'static>);
+
+impl<'de> serde::Deserialize<'de> for Written {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(WrittenVisitor)
+    }
+}
+
+/// The value of `spanned`, with a float that its text writes as a decimal made one.
+fn literal(spanned: serde_saphyr::Spanned<Written>) -> Value<'static> {
+    let Value::Float(_) = spanned.value.0 else {
+        return spanned.value.0;
+    };
+    let span = spanned.defined.span();
+    let digits = span.byte_offset().zip(span.byte_len()).and_then(|(offset, length)| {
+        READING.with_borrow(|text| {
+            text.get(offset as usize..(offset + length) as usize)
+                .map(str::to_string)
+        })
+    });
+    digits
+        .and_then(|digits| crate::value::number(digits.trim()))
+        .unwrap_or(spanned.value.0)
+}
+
+struct WrittenVisitor;
+
+impl<'de> serde::de::Visitor<'de> for WrittenVisitor {
+    type Value = Written;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "a YAML value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Written, E> {
+        Ok(Written(Value::Null))
+    }
+
+    fn visit_none<E>(self) -> Result<Written, E> {
+        Ok(Written(Value::Null))
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Written, D::Error> {
+        serde::Deserialize::deserialize(deserializer)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Written, E> {
+        Ok(Written(Value::Bool(value)))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Written, E> {
+        Ok(Written(Value::Int(value)))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Written, E> {
+        Ok(Written(match i64::try_from(value) {
+            Ok(value) => Value::Int(value),
+            Err(_) => Value::Scalar(crate::scalar::Scalar::Int128(i128::from(value))),
+        }))
+    }
+
+    fn visit_i128<E>(self, value: i128) -> Result<Written, E> {
+        Ok(Written(match i64::try_from(value) {
+            Ok(value) => Value::Int(value),
+            Err(_) => Value::Scalar(crate::scalar::Scalar::Int128(value)),
+        }))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Written, E> {
+        Ok(Written(Value::Float(value)))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Written, E> {
+        Ok(Written(Value::Str(value.to_string().into())))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Written, E> {
+        Ok(Written(Value::Str(value.into())))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Written, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element::<serde_saphyr::Spanned<Written>>()? {
+            items.push(literal(item));
+        }
+        Ok(Written(Value::Array(items.into())))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Written, A::Error> {
+        let mut fields = Vec::new();
+        while let Some(name) = map.next_key::<String>()? {
+            fields.push((name, literal(map.next_value::<serde_saphyr::Spanned<Written>>()?)));
+        }
+        Ok(Written(Value::Object(fields.into())))
+    }
 }
 
 /// Pushes every row of every input of `source` into `stage`.
@@ -207,6 +317,18 @@ pub fn found(value: Value<'static>, path: &[Hop], key: &str, rows: &mut Vec<Valu
     Ok(any)
 }
 
+/// The mark that a decimal is written behind for `serde_saphyr`, which writes text that
+/// starts with it plain, as it starts with no character that YAML gives a meaning.
+///
+/// NOTE: text of a row that holds these two private-use characters loses them.
+pub const DECIMAL: &str = "\u{E000}\u{E001}";
+
+/// `value` as YAML, with each decimal written with every digit it has, e.g. `577.10`.
+/// Every YAML that hawk writes is made here.
+pub fn to_string<T: serde::Serialize>(value: &T) -> Result<String> {
+    Ok(serde_saphyr::to_string(value)?.replace(DECIMAL, ""))
+}
+
 /// Writes the rows pushed into it as one YAML sequence, a row to an item. If
 /// `documents` is set, each row is written as a document, with `---` between them.
 pub struct YamlSink {
@@ -252,9 +374,9 @@ impl Stage for YamlSink {
             crate::json::sort_keys(&mut value);
         }
         let item = match (self.documents(), self.written) {
-            (true, false) => serde_saphyr::to_string(&value)?,
-            (true, true) => format!("---\n{}", serde_saphyr::to_string(&value)?),
-            (false, _) => serde_saphyr::to_string(&[value])?,
+            (true, false) => to_string(&value)?,
+            (true, true) => format!("---\n{}", to_string(&value)?),
+            (false, _) => to_string(&[value])?,
         };
         match self.colour {
             true => self.writer.write_all(paint(&item).as_bytes())?,
@@ -418,7 +540,7 @@ impl Stage for Editor {
                         "hawk: warning: {name} could not be edited in place and was written again without its comments"
                     );
                 }
-                let documents: Vec<String> = after.iter().map(serde_saphyr::to_string).collect::<Result<_, _>>()?;
+                let documents: Vec<String> = after.iter().map(to_string).collect::<Result<_>>()?;
                 documents.join("---\n")
             }
         };

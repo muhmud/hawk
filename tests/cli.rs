@@ -2946,7 +2946,7 @@ fn numbers_with_a_point_are_decimals() {
         run.stderr
     );
     let run = hawk(&["-o", "yaml", "{ s = |a + b| }"], json);
-    assert_eq!(run.stdout, "- s: 1.2\n", "{}", run.stderr);
+    assert_eq!(run.stdout, "- s: 1.20\n", "{}", run.stderr);
 }
 
 #[test]
@@ -4256,4 +4256,172 @@ fn held_rows_keep_their_values_names_and_lines() {
     assert_eq!(run.stdout, "b  2\na   1\n", "{}", run.stderr);
     let run = hawk(&["-i", "csv", "-o", "csv", "sort { 'n' }:head(2)"], "n\n3\n007\n1\n2\n");
     assert_eq!(run.stdout, "n\n1\n2\n", "{}", run.stderr);
+}
+
+/// A decimal keeps the digits it was written with when YAML and TOML are read and
+/// written, as it does for JSON, and when one is edited in place.
+#[test]
+fn yaml_and_toml_keep_the_digits_of_decimals() {
+    let run = hawk(
+        &["-i", "csv", "-o", "yaml", "--color", "never", "."],
+        "id,amount\n1,577.10\n2,0.00\n",
+    );
+    assert_eq!(
+        run.stdout, "- id: 1\n  amount: 577.10\n- id: 2\n  amount: 0.00\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(
+        &["-i", "yaml", "-o", "json", "."],
+        "- amount: 577.10\n  more: {x: 1.50, y: [2.50, 1e3]}\n",
+    );
+    assert_eq!(
+        run.stdout, "{\"amount\":577.10,\"more\":{\"x\":1.50,\"y\":[2.50,1000.0]}}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(
+        &["-i", "toml", "-o", "json", "."],
+        "amount = 577.10\n[a]\nb = [0.10, 1e3]\n",
+    );
+    assert_eq!(
+        run.stdout, "{\"amount\":577.10,\"a\":{\"b\":[0.10,1000.0]}}\n",
+        "{}",
+        run.stderr
+    );
+    let dir = dir("edit_decimals");
+    let path = file(&dir, "p.yaml", "# prices\n- amount: 577.10 # kept\n");
+    let run = hawk(
+        &[
+            &format!("update(function(r) r.amount = r.amount * 2 end):write('{path}')"),
+            &path,
+        ],
+        "",
+    );
+    assert_eq!(run.stderr, "");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "# prices\n- amount: 1154.20 # kept\n"
+    );
+}
+
+/// An object read from its text as its fields are used gives what `serde_json` gives
+/// for the same object read whole, as an item of an array, and fails where it fails.
+#[test]
+fn json_objects_read_lazily_match_those_read_whole() {
+    let documents = [
+        r#"{}"#,
+        r#"{ "a" : 1 , "b":[1,2,{"c":null}] }"#,
+        r#"{"s":"x\"y\\z\/\b\f\n\r\té😀","plain":"café ok"}"#,
+        r#"{"n":[0,-0,1.50,1e3,1E-2,-12.5e+2,12345678901234567890,123456789012345678901234567890.25]}"#,
+        r#"{"t":true,"f":false,"z":null,"e":"","o":{},"l":[]}"#,
+        r#"{"dup":1,"dup":2}"#,
+        r#"{"a\"b":1}"#,
+        r#"{"deep":[[[[[[[[[[1]]]]]]]]]]}"#,
+        "{\"multi\":\n  [1,\n   2]\n}",
+        r#"{"a":1,}"#,
+        r#"{"a":01}"#,
+        r#"{"a":"\x"}"#,
+        r#"{"a":tru}"#,
+        r#"{"a" 1}"#,
+        r#"{"a":1.}"#,
+        "{\"a\":\"tab\there\"}",
+        r#"{"a":1} x"#,
+    ];
+    for document in documents {
+        let lazy = hawk(
+            &["-i", "json", "-o", "json", "--compact", "."],
+            &format!("{document}\n"),
+        );
+        let whole = hawk(
+            &["-i", "json", "-o", "json", "--compact", "."],
+            &format!("[{document}]\n"),
+        );
+        assert_eq!(lazy.stdout, whole.stdout, "{document}\n{}{}", lazy.stderr, whole.stderr);
+        assert_eq!(
+            lazy.success, whole.success,
+            "{document}\n{}{}",
+            lazy.stderr, whole.stderr
+        );
+        let named = hawk(&["-i", "json", "-o", "csv", "{ 'a', 'n' }"], &format!("{document}\n"));
+        let read = hawk(&["-i", "json", "-o", "csv", "{ 'a', 'n' }"], &format!("[{document}]\n"));
+        assert_eq!(named.stdout, read.stdout, "{document}");
+    }
+}
+
+/// A CSV input larger than a chunk is read by several threads, and gives what one
+/// thread gives: rows, their order and numbers, and the answers of every kind of stage,
+/// whatever its quoting, line ends and widths.
+#[test]
+fn csv_read_by_threads_matches_one_thread() {
+    let dir = dir("csv_threads");
+    let mut csv = String::from("id,name,qty,amount,note\n");
+    for id in 0..120_000u64 {
+        let note = match id % 9 {
+            0 => "\"a, quoted\nnote\"".to_string(),
+            1 => "\"say \"\"hi\"\"\"".to_string(),
+            2 => String::new(),
+            3 => "plain".to_string(),
+            _ => format!("n{}", id % 97),
+        };
+        let qty = if id % 13 == 0 {
+            String::new()
+        } else {
+            (id % 100).to_string()
+        };
+        let end = if id % 5 == 0 { "\r\n" } else { "\n" };
+        let extra = match id {
+            77_777 => ",w".repeat(200),
+            id if id % 1001 == 0 => ",extra".to_string(),
+            _ => String::new(),
+        };
+        csv.push_str(&format!(
+            "{id},c{},{qty},{}.{:02},{note}{extra}{end}",
+            id % 31,
+            id % 997,
+            id % 100
+        ));
+    }
+    csv.push_str("120000,last,1,1.00,end");
+    let path = file(&dir, "t.csv", &csv);
+    let headerless = file(&dir, "h.csv", &csv[csv.find('\n').unwrap() + 1..]);
+    let tsv = file(&dir, "t.tsv", &csv.replace(',', "\t"));
+    let stray = file(&dir, "s.csv", &format!("{csv}\n120001,ab\"c,1,1.00,x\n"));
+    let programs = [
+        "select { n = count() }",
+        "where |qty > 50| { 'id', 'note', r = |at.row| }",
+        "where |qty > 50| { s = sum('amount'), n = count() }",
+        "select { 'name', n = count(), s = sum('amount'), m = max('qty') }:sort { 'name' }",
+        "where |note == 'plain'|:head(3)",
+        "where(function(r) return r.id % 7 == 0 end) { 'id', r = |at.row| }",
+        "where |qty > 98 and amount < 10| { 'id', 'qty', 'amount' }",
+    ];
+    for program in programs {
+        for (args, file) in [
+            (vec![], &path),
+            (vec!["--no-header"], &headerless),
+            (vec![], &tsv),
+            (vec![], &stray),
+        ] {
+            if args.contains(&"--no-header") && program.contains('\'') {
+                continue;
+            }
+            let run = |threads: &str| {
+                let mut all = vec!["-j", threads, "-o", "csv"];
+                all.extend(&args);
+                all.extend([program, file.as_str()]);
+                hawk(&all, "")
+            };
+            let (one, many) = (run("1"), run("8"));
+            assert_eq!(one.stderr, "", "{program} {file}");
+            assert_eq!(many.stdout, one.stdout, "{program} {file}\n{}", many.stderr);
+        }
+        let both = |threads: &str| hawk(&["-j", threads, "-o", "csv", program, &path, &path], "").stdout;
+        assert_eq!(both("8"), both("1"), "{program} twice");
+    }
+    let rows = hawk(
+        &["-j", "8", "--no-header", "-o", "csv", "{ n = count() }", &headerless],
+        "",
+    );
+    assert_eq!(rows.stdout, "n\n120001\n", "{}", rows.stderr);
 }

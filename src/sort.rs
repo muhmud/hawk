@@ -110,19 +110,28 @@ impl Sort {
         for row in keyed.iter() {
             values.extend((0..width).map(|position| row.value(position)));
         }
-        let keys = |place: usize| &values[place * width..(place + 1) * width];
-        let mut failure = None;
-        let mut places: Vec<usize> = (0..keyed.len()).collect();
-        places.sort_by(|a, b| {
-            order("sort", keys(*a), keys(*b), &self.descending).unwrap_or_else(|error| {
-                failure.get_or_insert(error);
-                Ordering::Equal
-            })
-        });
+        let mut places = match bytes::ordered(&values, &self.descending) {
+            Some(places) => places,
+            None => {
+                let keys = |place: usize| &values[place * width..(place + 1) * width];
+                let mut failure = None;
+                let mut places: Vec<usize> = (0..keyed.len()).collect();
+                places.sort_by(|a, b| {
+                    order("sort", keys(*a), keys(*b), &self.descending).unwrap_or_else(|error| {
+                        failure.get_or_insert(error);
+                        Ordering::Equal
+                    })
+                });
+                if let Some(failure) = failure {
+                    return Err(failure);
+                }
+                places
+            }
+        };
         if let Some(limit) = self.limit {
             places.truncate(limit);
         }
-        failure.map_or(Ok(places), Err)
+        Ok(places)
     }
 
     /// Keeps only the first `limit` rows in order, for a sort that has a limit.
@@ -352,5 +361,298 @@ impl Stage for Head {
 
     fn done(&self) -> bool {
         self.count == 0 || self.next.done()
+    }
+}
+
+/// Sort keys as bytes that compare as `order()` orders their values, so that a sort
+/// compares bytes rather than values.
+///
+/// Glossary:
+///   class    what the values of one key column are, which decides how each is written,
+///            e.g. `Class::Whole` for a column of whole numbers
+///   key      the bytes of one row: each of its key columns, then its place
+///
+/// NOTE: a column that holds anything a class does not cover, such as a date or a big
+/// decimal, gives `None`, and the sort compares values, which also reports a column it
+/// cannot order. Each class must order as `group::compare()` does.
+mod bytes {
+    use crate::decimal::Decimal;
+    use crate::scalar::Scalar;
+    use crate::value::Value;
+
+    use super::Direction;
+
+    /// The values of one key column that are not null, as they are written.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Number {
+        /// None yet, or none at all.
+        Nothing,
+        /// Whole numbers, as 8 bytes.
+        Whole,
+        /// Whole numbers and small decimals, as 16-byte mantissas of this scale.
+        Decimal(u8),
+        /// Floats, and whole numbers that a float holds exactly, as the 8 bytes of a float.
+        Float,
+    }
+
+    /// The largest whole number that a float holds exactly, either side of zero.
+    const EXACT: i64 = 1 << 53;
+
+    #[derive(Clone, Copy)]
+    struct Class {
+        number: Number,
+        text: bool,
+        truth: bool,
+    }
+
+    /// The class of each column of `values`, which holds `width` values a row, or `None`
+    /// if a column holds a value no class covers, or values `order()` cannot compare.
+    fn classes(values: &[Value<'_>], width: usize) -> Option<Vec<Class>> {
+        let mut classes = vec![
+            Class {
+                number: Number::Nothing,
+                text: false,
+                truth: false,
+            };
+            width
+        ];
+        for (place, value) in values.iter().enumerate() {
+            let class = &mut classes[place % width];
+            let number = match value {
+                Value::Null => continue,
+                Value::Str(_) => {
+                    class.text = true;
+                    continue;
+                }
+                Value::Bool(_) => {
+                    class.truth = true;
+                    continue;
+                }
+                Value::Int(value) => match class.number {
+                    Number::Float if value.unsigned_abs() > EXACT as u64 => return None,
+                    Number::Nothing => Number::Whole,
+                    number => number,
+                },
+                Value::Scalar(Scalar::Decimal(Decimal::Small(_, scale))) => match class.number {
+                    Number::Nothing | Number::Whole => Number::Decimal(*scale),
+                    Number::Decimal(other) => Number::Decimal(other.max(*scale)),
+                    Number::Float => return None,
+                },
+                Value::Float(_) => match class.number {
+                    Number::Nothing | Number::Float => Number::Float,
+                    Number::Whole => Number::Float,
+                    Number::Decimal(_) => return None,
+                },
+                _ => return None,
+            };
+            class.number = number;
+        }
+        // Whole numbers seen before the first float must also be exact as floats.
+        for (place, value) in values.iter().enumerate() {
+            if let (Number::Float, Value::Int(value)) = (classes[place % width].number, value) {
+                if value.unsigned_abs() > EXACT as u64 {
+                    return None;
+                }
+            }
+        }
+        let mixed = |class: &Class| class.truth && (class.text || class.number != Number::Nothing);
+        (!classes.iter().any(mixed)).then_some(classes)
+    }
+
+    /// Writes `value`, which is not null, as `class` has it.
+    fn write(value: &Value<'_>, class: Class, key: &mut Vec<u8>) {
+        match (value, class.number) {
+            (Value::Str(text), _) => {
+                key.push(2);
+                for byte in text.bytes() {
+                    match byte {
+                        0 | 1 => key.extend_from_slice(&[1, byte + 1]),
+                        byte => key.push(byte),
+                    }
+                }
+                key.push(0);
+            }
+            (Value::Bool(truth), _) => key.extend_from_slice(&[3, u8::from(*truth)]),
+            (Value::Int(value), Number::Whole) => {
+                key.push(1);
+                key.extend_from_slice(&((*value as u64) ^ (1 << 63)).to_be_bytes());
+            }
+            (Value::Int(value), Number::Float) => float(*value as f64, key),
+            (Value::Float(value), _) => float(*value, key),
+            (value, Number::Decimal(scale)) => {
+                let mantissa = match value {
+                    Value::Int(value) => i128::from(*value) * 10i128.pow(u32::from(scale)),
+                    Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, own))) => {
+                        i128::from(*mantissa) * 10i128.pow(u32::from(scale - own))
+                    }
+                    _ => unreachable!("classes() admits only whole numbers and small decimals here"),
+                };
+                key.push(1);
+                key.extend_from_slice(&((mantissa as u128) ^ (1 << 127)).to_be_bytes());
+            }
+            _ => unreachable!("classes() admits no other value"),
+        }
+    }
+
+    /// Writes a float so that its bytes order as `f64::total_cmp()` orders floats.
+    fn float(value: f64, key: &mut Vec<u8>) {
+        let bits = value.to_bits();
+        let ordered = match bits >> 63 {
+            1 => !bits,
+            _ => bits ^ (1 << 63),
+        };
+        key.push(1);
+        key.extend_from_slice(&ordered.to_be_bytes());
+    }
+
+    /// The places of the rows in order, where `values` holds each row's key values, one
+    /// for each of `directions`, or `None` if they cannot be written as bytes.
+    pub fn ordered(values: &[Value<'_>], directions: &[Direction]) -> Option<Vec<usize>> {
+        let width = directions.len();
+        let rows = values.len() / width.max(1);
+        if width == 0 || rows > u32::MAX as usize {
+            return None;
+        }
+        let classes = classes(values, width)?;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut ends: Vec<usize> = Vec::with_capacity(rows);
+        for (row, keys) in values.chunks(width).enumerate() {
+            for ((value, class), direction) in keys.iter().zip(&classes).zip(directions) {
+                // A null is after every other value, in either direction, unless it is to
+                // come first.
+                if *value == Value::Null {
+                    bytes.push(if direction.nulls_first { 0 } else { 2 });
+                    continue;
+                }
+                bytes.push(1);
+                let start = bytes.len();
+                write(value, *class, &mut bytes);
+                if direction.descending {
+                    bytes[start..].iter_mut().for_each(|byte| *byte = !*byte);
+                }
+            }
+            // The place of the row makes every key differ, and keeps rows that are
+            // equal in every key in the order they came.
+            bytes.extend_from_slice(&(row as u32).to_be_bytes());
+            ends.push(bytes.len());
+        }
+        let key = |row: usize| &bytes[if row == 0 { 0 } else { ends[row - 1] }..ends[row]];
+        // A key that is no longer than 16 or 32 bytes is sorted as one or two whole
+        // numbers, padded with zeros. Keys differ before either ends, as each ends with
+        // the place of its row, so the padding does not change their order.
+        let longest = (0..rows).map(|row| key(row).len()).max().unwrap_or(0);
+        let wide = |row: usize, from: usize| {
+            let mut padded = [0u8; 16];
+            let key = key(row).get(from..).unwrap_or_default();
+            let length = key.len().min(16);
+            padded[..length].copy_from_slice(&key[..length]);
+            u128::from_be_bytes(padded)
+        };
+        let places = |sorted: Vec<u32>| Some(sorted.into_iter().map(|row| row as usize).collect());
+        if longest <= 16 {
+            let mut sorted: Vec<(u128, u32)> = (0..rows).map(|row| (wide(row, 0), row as u32)).collect();
+            sorted.sort_unstable_by_key(|(key, _)| *key);
+            return places(sorted.into_iter().map(|(_, row)| row).collect());
+        }
+        if longest <= 32 {
+            let mut sorted: Vec<(u128, u128, u32)> =
+                (0..rows).map(|row| (wide(row, 0), wide(row, 16), row as u32)).collect();
+            sorted.sort_unstable_by_key(|(high, low, _)| (*high, *low));
+            return places(sorted.into_iter().map(|(.., row)| row).collect());
+        }
+        // A longer key is compared by its first 16 bytes, and by the rest where they tie.
+        let mut sorted: Vec<(u128, u32)> = (0..rows).map(|row| (wide(row, 0), row as u32)).collect();
+        sorted.sort_unstable_by(|(a, a_row), (b, b_row)| {
+            a.cmp(b).then_with(|| key(*a_row as usize).cmp(key(*b_row as usize)))
+        });
+        places(sorted.into_iter().map(|(_, row)| row).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decimal::Decimal;
+    use crate::scalar::Scalar;
+
+    /// Sorting by keys written as bytes gives the order that comparing values gives, for
+    /// every mix of values the bytes cover, in every direction.
+    #[test]
+    fn keys_as_bytes_order_as_values_do() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let texts = ["", "a", "ab", "a\0", "a\u{1}", "a\u{1}b", "b", "é", "Z", "a b"];
+        let columns: [&dyn Fn(u64) -> Value<'static>; 5] = [
+            &|n| Value::Int((n % 7) as i64 - 3),
+            &|n| match n % 3 {
+                0 => Value::Int((n % 5) as i64 - 2),
+                1 => Value::Scalar(Scalar::Decimal(Decimal::Small((n % 400) as i64 - 200, 2))),
+                _ => Value::Scalar(Scalar::Decimal(Decimal::Small((n % 40) as i64 - 20, 1))),
+            },
+            &|n| match n % 2 {
+                0 => Value::Int((n % 5) as i64 - 2),
+                _ => Value::Float((n % 9) as f64 / 4.0 - 1.0),
+            },
+            &move |n| match n % 3 {
+                0 => Value::Int((n % 4) as i64),
+                _ => Value::Str(texts[(n % texts.len() as u64) as usize].into()),
+            },
+            &|n| Value::Bool(n % 2 == 0),
+        ];
+        for first in 0..columns.len() {
+            for second in 0..columns.len() {
+                for direction in 0..8u8 {
+                    let directions = [
+                        Direction {
+                            descending: direction & 1 != 0,
+                            nulls_first: direction & 2 != 0,
+                        },
+                        Direction {
+                            descending: direction & 4 != 0,
+                            nulls_first: false,
+                        },
+                    ];
+                    let mut values = Vec::new();
+                    for _ in 0..500 {
+                        for column in [first, second] {
+                            let n = random();
+                            values.push(match n % 11 {
+                                0 => Value::Null,
+                                _ => columns[column](n / 11),
+                            });
+                        }
+                    }
+                    let mut expected: Vec<usize> = (0..500).collect();
+                    expected.sort_by(|a, b| {
+                        order(
+                            "test",
+                            &values[a * 2..a * 2 + 2],
+                            &values[b * 2..b * 2 + 2],
+                            &directions,
+                        )
+                        .unwrap()
+                    });
+                    let found = bytes::ordered(&values, &directions).expect("these values are written as bytes");
+                    assert_eq!(found, expected, "columns {first} and {second}, directions {direction}");
+                }
+            }
+        }
+    }
+
+    /// A column that bytes do not cover is left to the comparison of values.
+    #[test]
+    fn keys_that_bytes_do_not_cover_are_left_to_values() {
+        let direction = [Direction::default()];
+        let mixed = [Value::Bool(true), Value::Int(1)];
+        assert!(bytes::ordered(&mixed, &direction).is_none());
+        let wide = [Value::Int(i64::MAX), Value::Float(1.5)];
+        assert!(bytes::ordered(&wide, &direction).is_none());
+        let date = [Value::Scalar(Scalar::Date(jiff::civil::date(2024, 3, 1)))];
+        assert!(bytes::ordered(&date, &direction).is_none());
     }
 }

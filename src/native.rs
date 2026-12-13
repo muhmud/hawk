@@ -1123,8 +1123,13 @@ enum One<'a> {
 fn single<'r>(expr: &Expr, row: Row<'r>) -> Option<One<'r>> {
     Some(match expr {
         Expr::Column(name) => {
-            let position = row.layout.position(name)?;
-            match row.record.get(position).infer() {
+            // A field that a row naming its own fields lacks is left to Lua, which reads a
+            // global of that name in its place, e.g. `min` of `-v min=5`.
+            let field = match row.layout.names_in_records() {
+                true => row.record.field(name)?,
+                false => row.record.get(row.layout.position(name)?),
+            };
+            match field.infer() {
                 Value::Null => One::Nil,
                 Value::Int(value) => One::Int(value),
                 Value::Float(value) => One::Float(value),

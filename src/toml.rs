@@ -25,29 +25,42 @@ use crate::yaml;
 
 type Field = (String, Value<'static>);
 
-/// The key of the table that the `toml` crate gives a date or time as, when the
-/// reader of values is not its own.
-const DATETIME: &str = "$__toml_private_datetime";
-
-/// The table that `text` holds. A date or time is a string, as in YAML.
-fn document(text: &str) -> Result<Value<'static>, ::toml::de::Error> {
-    fn dated(value: Value<'static>) -> Value<'static> {
-        match value {
-            Value::Object(fields) => match &fields[..] {
-                [(key, Value::Str(text))] if key == DATETIME => Value::Str(text.clone()),
-                _ => Value::Object(
-                    fields
-                        .into_owned()
-                        .into_iter()
-                        .map(|(key, value)| (key, dated(value)))
-                        .collect(),
-                ),
-            },
-            Value::Array(items) => Value::Array(items.into_owned().into_iter().map(dated).collect()),
-            other => other,
+/// The table that `text` holds. A date or time is a string, as in YAML, and a float
+/// written with a point and no exponent is a decimal with the digits it was written
+/// with, e.g. `577.10`, as it is when read from JSON.
+fn document(text: &str) -> Result<Value<'static>, toml_edit::TomlError> {
+    fn of_table(table: &dyn TableLike) -> Value<'static> {
+        Value::Object(
+            table
+                .iter()
+                .map(|(key, item)| (key.to_string(), of_item(item)))
+                .collect(),
+        )
+    }
+    fn of_item(item: &Item) -> Value<'static> {
+        match item {
+            Item::None => Value::Null,
+            Item::Value(value) => of_value(value),
+            Item::Table(found) => of_table(found),
+            Item::ArrayOfTables(tables) => Value::Array(tables.iter().map(|found| of_table(found)).collect()),
         }
     }
-    Ok(dated(::toml::from_str(text)?))
+    fn of_value(value: &toml_edit::Value) -> Value<'static> {
+        match value {
+            toml_edit::Value::String(text) => Value::Str(text.value().clone().into()),
+            toml_edit::Value::Integer(number) => Value::Int(*number.value()),
+            toml_edit::Value::Float(number) => number
+                .as_repr()
+                .and_then(|written| written.as_raw().as_str())
+                .and_then(|written| crate::value::number(written.trim()))
+                .unwrap_or(Value::Float(*number.value())),
+            toml_edit::Value::Boolean(truth) => Value::Bool(*truth.value()),
+            toml_edit::Value::Datetime(time) => Value::Str(time.value().to_string().into()),
+            toml_edit::Value::Array(items) => Value::Array(items.iter().map(of_value).collect()),
+            toml_edit::Value::InlineTable(found) => of_table(found),
+        }
+    }
+    Ok(of_table(text.parse::<DocumentMut>()?.as_table()))
 }
 
 /// Pushes every row of every input of `source` into `stage`.

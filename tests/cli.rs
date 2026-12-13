@@ -490,7 +490,7 @@ fn a_plain_value_is_a_row_of_one_field() {
 
 #[test]
 fn unknown_format_fails() {
-    assert!(failure(&["-i", "csv", "write(nil, { format = 'xml' })"], ORDERS).contains("unknown format \"xml\""));
+    assert!(failure(&["-i", "csv", "write(nil, { format = 'avro' })"], ORDERS).contains("unknown format \"avro\""));
 }
 
 #[test]
@@ -3461,4 +3461,59 @@ fn parquet_is_written_and_read_back_with_its_types() {
     assert_eq!(run.stdout, "total,year\n21.625,2024\n", "{}", run.stderr);
     let error = failure(&["-i", "parquet", "."], "");
     assert!(error.contains("read from a file"), "{error}");
+}
+
+const ORDERS_XML: &str = "<?xml version=\"1.0\"?>
+<!-- orders -->
+<orders region=\"eu\">
+  <order id=\"7\">
+    <customer>ann &amp; co</customer>
+    <item sku=\"a1\">2</item>
+    <item sku=\"b2\">1</item>
+    <note><![CDATA[a < b]]></note>
+    <empty/>
+  </order>
+  <order id=\"8\">
+    <customer>bob</customer>
+    <item sku=\"c3\">5</item>
+  </order>
+</orders>
+";
+
+#[test]
+fn xml_is_read_with_attributes_text_and_repeated_elements() {
+    let run = hawk(&["-i", "xml", "-o", "json", "."], ORDERS_XML);
+    assert_eq!(
+        run.stdout,
+        "{\"orders\":{\"@region\":\"eu\",\"order\":[{\"@id\":7,\"customer\":\"ann & co\",\
+         \"item\":[{\"@sku\":\"a1\",\"#text\":2},{\"@sku\":\"b2\",\"#text\":1}],\"note\":\"a < b\",\"empty\":null},\
+         {\"@id\":8,\"customer\":\"bob\",\"item\":{\"@sku\":\"c3\",\"#text\":5}}]}}\n",
+        "{}",
+        run.stderr
+    );
+    let program = "source('-', { format = 'xml', rows = 'orders.order' }):select({ id = '@id', 'customer' })";
+    let run = hawk(&["-o", "csv", program], ORDERS_XML);
+    assert_eq!(run.stdout, "id,customer\n7,ann & co\n8,bob\n", "{}", run.stderr);
+    let error = failure(&["-i", "xml", "."], "<a><b></a>");
+    assert!(error.contains("cannot read"), "{error}");
+}
+
+#[test]
+fn xml_is_written_as_it_is_read() {
+    // A document read and written is the same but for the declaration and comments.
+    let run = hawk(&["-i", "xml", "-o", "xml", "."], ORDERS_XML);
+    let expected = ORDERS_XML
+        .replace("<?xml version=\"1.0\"?>\n<!-- orders -->\n", "")
+        .replace("<![CDATA[a < b]]>", "a &lt; b");
+    assert_eq!(run.stdout, expected, "{}", run.stderr);
+    // Rows that are not one document are held in `rows`.
+    let run = hawk(&["-i", "csv", "-o", "xml", "."], "a,b\n1,x\n2,\n");
+    assert_eq!(
+        run.stdout,
+        "<rows>\n  <row>\n    <a>1</a>\n    <b>x</b>\n  </row>\n  <row>\n    <a>2</a>\n    <b/>\n  </row>\n</rows>\n",
+        "{}",
+        run.stderr
+    );
+    let error = failure(&["-i", "csv", "-o", "xml", "."], "a,b c\n1,x\n");
+    assert!(error.contains("cannot be the name of an XML element"), "{error}");
 }

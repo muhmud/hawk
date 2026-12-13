@@ -24,6 +24,7 @@ use crate::text;
 use crate::toml::{self, TomlSink};
 use crate::value::Value;
 use crate::xlsx;
+use crate::xml::{self, XmlSink};
 use crate::yaml::{self, Editor, YamlSink};
 
 /// How one output is written, beyond its format. A `None` leaves the choice to the
@@ -89,6 +90,7 @@ pub enum Format {
     Json,
     Yaml,
     Toml,
+    Xml,
     /// A row to a line of `key=value` fields; see `keyed`.
     Logfmt,
     /// A file of `NAME=value` lines, as a shell reads.
@@ -115,6 +117,7 @@ impl Format {
             "json" => Some(Format::Json),
             "yaml" => Some(Format::Yaml),
             "toml" => Some(Format::Toml),
+            "xml" => Some(Format::Xml),
             "logfmt" => Some(Format::Logfmt),
             "env" => Some(Format::Env),
             "properties" => Some(Format::Properties),
@@ -140,6 +143,7 @@ impl Format {
             "json" | "jsonl" | "ndjson" => Some(Format::Json),
             "yaml" | "yml" => Some(Format::Yaml),
             "toml" => Some(Format::Toml),
+            "xml" => Some(Format::Xml),
             "logfmt" => Some(Format::Logfmt),
             "env" => Some(Format::Env),
             "properties" => Some(Format::Properties),
@@ -187,6 +191,7 @@ impl Format {
             },
             Format::Toml => Box::new(TomlSink::new(writer, edited())),
             Format::Logfmt => Box::new(LogfmtSink::new(writer)),
+            Format::Xml => Box::new(XmlSink::new(writer)),
             Format::Parquet if matches!(output, Output::Stdout) && on_terminal() => {
                 bail!("Parquet is not text, so it is not written to a terminal; write it to a file or a pipe")
             }
@@ -517,9 +522,10 @@ impl Source {
             bail!("there is no input; give hawk files to read, or use source()");
         }
         let format = self.format();
-        if (self.rows.is_some() || self.key.is_some()) && !matches!(format, Format::Json | Format::Yaml | Format::Toml)
+        if (self.rows.is_some() || self.key.is_some())
+            && !matches!(format, Format::Json | Format::Yaml | Format::Toml | Format::Xml)
         {
-            bail!("source: \"rows\" and \"key\" apply to JSON, YAML and TOML only");
+            bail!("source: \"rows\" and \"key\" apply to JSON, YAML, TOML and XML only");
         }
         if self.columns.is_some() && matches!(format, Format::Json | Format::Yaml | Format::Toml) {
             bail!("source: \"columns\" applies to CSV and text only");
@@ -549,6 +555,7 @@ impl Source {
             Format::Json => json::read(self, cursor, stage),
             Format::Yaml => yaml::read(self, cursor, stage),
             Format::Toml => toml::read(self, cursor, stage),
+            Format::Xml => xml::read(self, cursor, stage),
             Format::Logfmt => keyed::read_logfmt(self, cursor, stage),
             Format::Env => keyed::read(self, cursor, stage, Dialect::Env),
             Format::Properties => keyed::read(self, cursor, stage, Dialect::Properties),

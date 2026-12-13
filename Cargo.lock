@@ -666,6 +666,7 @@ dependencies = [
  "jiff",
  "mlua",
  "parquet",
+ "quick-xml",
  "regex",
  "rusqlite",
  "rustyline",

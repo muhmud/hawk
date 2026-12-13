@@ -441,6 +441,27 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
       edit takes about 60 times the size of the file in memory.
     - A file read with a `rows` path is not edited. Written back, it holds only the
       rows.
+- XML is read and written. Files ending `.xml` are read as XML, as is any input with
+  `-i xml`, and `-o xml` writes it:
+
+  ```sh
+  hawk -o csv 'source("orders.xml", { rows = "orders.order" }):select({ id = "@id", "customer" })'
+  hawk -i csv -o xml . orders.csv
+  ```
+
+  - An element that holds only text is that text, and an empty one is null. An
+    element with attributes or elements inside is an object: an attribute `id` is
+    the key `@id`, and text beside them is the key `#text`.
+  - Elements of one name inside the same parent are a list. An element that may
+    repeat is a list only when it does, so one `<item>` is an object and two are a
+    list. A `rows` path gives a row for each either way.
+  - A document is one row, with the root element as its only key. `rows` takes the
+    rows from inside it, as for JSON.
+  - Text is a number where it looks like one, as for CSV, and the space around it is
+    dropped. Comments, processing instructions and the `<?xml ?>` line are not kept,
+    so a file written back to itself loses them.
+  - Written, one row with one key is that element, which is how a document is read.
+    Anything else is a `<rows>` element with a `<row>` for each row.
 - Parquet is read and written. Files ending `.parquet` or `.pq` are read as Parquet,
   and `-o parquet` or `write("out.parquet")` writes it:
 

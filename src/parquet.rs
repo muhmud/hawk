@@ -227,13 +227,16 @@ impl Column {
     }
 }
 
+/// The values of a column, and `Column::places` for them.
+type Read<T> = (Vec<T>, Option<Vec<u32>>);
+
 /// Every value of the column that `reader` reads, and the place of each row's value
 /// if the column has nulls.
 fn all<T: DataType>(
     reader: &mut ColumnReaderImpl<T>,
     rows: usize,
     nullable: i16,
-) -> parquet::errors::Result<(Vec<T::T>, Option<Vec<u32>>)> {
+) -> parquet::errors::Result<Read<T::T>> {
     let (mut values, mut levels) = (Vec::new(), Vec::new());
     let mut read = 0;
     while read < rows {

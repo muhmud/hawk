@@ -397,7 +397,13 @@ impl Batch for Whole<'_> {
     fn column(&self, position: usize) -> Result<Slice<'_>> {
         let cell = self.columns.get(position).context("the row group has no such column")?;
         if cell.get().is_none() {
-            let _ = cell.set((self.load)(position)?);
+            match (self.load)(position) {
+                Ok(column) => drop(cell.set(column)),
+                Err(error) => {
+                    self.failure.borrow_mut().get_or_insert(error);
+                    bail!("a column could not be read");
+                }
+            }
         }
         let column = cell.get().expect("set above");
         Ok(match &column.values {
@@ -423,9 +429,24 @@ impl Batch for Whole<'_> {
         cell.get().map_or(Value::Null, |column| column.get(row))
     }
 
+    fn is_null(&self, position: usize, row: usize) -> bool {
+        match self.columns.get(position).and_then(OnceCell::get) {
+            Some(Column {
+                places: Some(places), ..
+            }) => places.get(row).is_none_or(|place| *place == NONE),
+            Some(_) => false,
+            None => self.value(position, row) == Value::Null,
+        }
+    }
+
     fn push(&self, row: usize, stage: &mut dyn Stage) -> Result<()> {
         self.cursor.skip(row as i64 - self.current.replace(row as i64));
         stage.push(&self.record(row))
+    }
+
+    fn visit(&self, row: usize, f: &mut dyn FnMut(&dyn Record) -> Result<()>) -> Result<()> {
+        self.cursor.skip(row as i64 - self.current.replace(row as i64));
+        f(&self.record(row))
     }
 }
 
@@ -449,12 +470,11 @@ fn run(
         cursor,
         current: Cell::new(-1),
     };
-    let taken = stage
-        .batch(&whole)
-        .map_err(|error| error.context(format!("cannot read {input}")))?;
+    let taken = stage.batch(&whole);
     if let Some(error) = failure.borrow_mut().take() {
         return Err(failed(error));
     }
+    let taken = taken?;
     if taken {
         cursor.skip(rows as i64 - 1 - whole.current.get());
         return Ok(stage.done());

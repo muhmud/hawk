@@ -357,11 +357,65 @@ impl Group {
         for (position, vector) in columns.iter().zip(&vectors) {
             slices.push(match (position, vector) {
                 (Some(position), _) => Some(batch.column(*position)?),
-                (None, Some(vector)) => Some(vector.slice()),
+                (None, Some(evaluated)) => Some(evaluated.vector.slice()),
                 (None, None) => None,
             });
         }
-        if keys.is_empty() {
+        // The rows of each aggregate that Lua works out, and its values for them in
+        // order, found row by row as on the row path, before any group changes.
+        let unsure: Vec<Option<&[bool]>> = vectors
+            .iter()
+            .map(|evaluated| evaluated.as_ref().and_then(|evaluated| evaluated.unsure.as_deref()))
+            .collect();
+        let doubtful = unsure.iter().any(Option::is_some);
+        let mut worked: Vec<std::vec::IntoIter<Value<'static>>> = Vec::new();
+        if doubtful {
+            // A value that is not a number may fail in `step()` of an aggregate that
+            // works on values, which the row path would reach in another order.
+            let kinds = self.readers.iter().filter_map(|column| match column {
+                Column::Key(_) => None,
+                Column::Aggregate(kind, _) => Some(*kind),
+            });
+            let fails = |(kind, slice): (Kind, &Option<Slice<'_>>)| {
+                let safe = matches!(
+                    kind,
+                    Kind::Count
+                        | Kind::CountDistinct
+                        | Kind::First
+                        | Kind::Last
+                        | Kind::Collect
+                        | Kind::All
+                        | Kind::Any
+                );
+                !safe && matches!(slice, Some(Slice::Other(_)))
+            };
+            if kinds.zip(&slices).any(fails) {
+                return Ok(false);
+            }
+            let mut found: Vec<Vec<Value<'static>>> = vec![Vec::new(); unsure.len()];
+            let (readers, layout) = (&mut self.readers, &self.layout);
+            for row in 0..rows {
+                if !unsure.iter().any(|unsure| unsure.is_some_and(|unsure| unsure[row])) {
+                    continue;
+                }
+                batch.visit(row, &mut |record| {
+                    let aggregates = readers.iter_mut().filter_map(|column| match column {
+                        Column::Key(_) => None,
+                        Column::Aggregate(_, reader) => Some(reader),
+                    });
+                    for (aggregate, reader) in aggregates.enumerate() {
+                        if let (Some(reader), Some(unsure)) = (reader, unsure[aggregate]) {
+                            if unsure[row] {
+                                found[aggregate].push(reader.read(Row { layout, record })?.owned());
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            worked = found.into_iter().map(Vec::into_iter).collect();
+        }
+        if keys.is_empty() && !doubtful {
             let place = self.place(0, &[]);
             for (accumulator, slice) in self.groups[place].accumulators.iter_mut().zip(slices) {
                 accumulator.take(rows, slice)?;
@@ -372,8 +426,11 @@ impl Group {
             return Ok(true);
         }
         let mut places = Vec::with_capacity(rows);
+        if keys.is_empty() {
+            places = vec![self.place(0, &[]); rows];
+        }
         let mut key = Vec::with_capacity(keys.len());
-        for row in 0..rows {
+        for row in (0..rows).filter(|_| !keys.is_empty()) {
             key.clear();
             key.extend(keys.iter().map(|position| batch.value(*position, row)));
             places.push(self.find(&key));
@@ -399,6 +456,17 @@ impl Group {
                 .groups
                 .iter()
                 .all(|members| matches!(members.accumulators[aggregate], Accumulator::Sum(Number::Int(_))));
+            if let (Some(unsure), Some(Some(evaluated))) = (unsure[aggregate], vectors.get(aggregate)) {
+                let mut found = std::mem::take(&mut worked[aggregate]);
+                for (row, place) in places.iter().enumerate() {
+                    let value = match unsure[row] {
+                        true => found.next().unwrap_or(Value::Null),
+                        false => evaluated.vector.value(row),
+                    };
+                    self.groups[*place].accumulators[aggregate].step(Some(value))?;
+                }
+                continue;
+            }
             match slice {
                 // Every row has a value, so a count is a count of rows.
                 None => {

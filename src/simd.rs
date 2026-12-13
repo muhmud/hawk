@@ -189,6 +189,8 @@ pub fn scaled(values: &[i64], by: i64) -> Vec<i64> {
 pub enum Join {
     And,
     Or,
+    /// The first and not the second.
+    AndNot,
 }
 
 #[simd]
@@ -197,6 +199,7 @@ fn join_kernel<S: Simd>(_: S, join: Join, a: &[bool], b: &[bool], out: &mut [boo
     match join {
         Join::And => each.for_each(|((out, a), b)| *out = *a & *b),
         Join::Or => each.for_each(|((out, a), b)| *out = *a | *b),
+        Join::AndNot => each.for_each(|((out, a), b)| *out = *a & !*b),
     }
 }
 

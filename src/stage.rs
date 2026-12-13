@@ -89,8 +89,16 @@ pub trait Batch {
     /// The value of one row in the column at `position`.
     fn value(&self, position: usize, row: usize) -> Value<'_>;
 
+    /// Whether one row is null in the column at `position`.
+    fn is_null(&self, position: usize, row: usize) -> bool {
+        self.value(position, row) == Value::Null
+    }
+
     /// Pushes one row into `stage`, as the reader would have.
     fn push(&self, row: usize, stage: &mut dyn Stage) -> Result<()>;
+
+    /// Calls `f` with one row as a record, for Lua to work out something of it.
+    fn visit(&self, row: usize, f: &mut dyn FnMut(&dyn Record) -> Result<()>) -> Result<()>;
 }
 
 /// The values of one column of a `Batch`.
@@ -127,21 +135,45 @@ impl Batch for Chosen<'_> {
             rows.iter().map(|row| values[*row as usize]).collect()
         }
         let all = self.batch.rows();
-        let by_row = || Slice::Other(Box::new(move |row| self.value(position, row)));
-        Ok(match self.batch.column(position)? {
-            Slice::Int64(values) if values.len() == all => Slice::Int64(taken(&values, self.rows)),
-            Slice::Int32(values) if values.len() == all => Slice::Int32(taken(&values, self.rows)),
-            Slice::Double(values) if values.len() == all => Slice::Double(taken(&values, self.rows)),
-            Slice::Decimal64(values, scale) if values.len() == all => {
-                Slice::Decimal64(taken(&values, self.rows), scale)
-            }
-            Slice::Decimal32(values, scale) if values.len() == all => {
-                Slice::Decimal32(taken(&values, self.rows), scale)
-            }
-            Slice::Decimal128(values, scale) if values.len() == all => {
-                Slice::Decimal128(taken(&values, self.rows), scale)
-            }
-            _ => by_row(),
+        let column = self.batch.column(position)?;
+        let held = match &column {
+            Slice::Int64(values) | Slice::Decimal64(values, _) => values.len(),
+            Slice::Int32(values) | Slice::Decimal32(values, _) => values.len(),
+            Slice::Double(values) => values.len(),
+            Slice::Decimal128(values, _) => values.len(),
+            Slice::Other(_) => return Ok(Slice::Other(Box::new(move |row| self.value(position, row)))),
+        };
+        // Where the column has nulls, the place of each row's value among its values,
+        // so that the chosen rows keep theirs and leave out the nulls.
+        let places: Option<Vec<u32>> = (held < all).then(|| {
+            let mut next = 0;
+            (0..all)
+                .map(|row| match self.batch.is_null(position, row) {
+                    true => u32::MAX,
+                    false => {
+                        next += 1;
+                        next - 1
+                    }
+                })
+                .collect()
+        });
+        let rows: Cow<'_, [u32]> = match &places {
+            None => Cow::Borrowed(self.rows),
+            Some(places) => self
+                .rows
+                .iter()
+                .map(|row| places[*row as usize])
+                .filter(|place| *place != u32::MAX)
+                .collect(),
+        };
+        Ok(match column {
+            Slice::Int64(values) => Slice::Int64(taken(&values, &rows)),
+            Slice::Int32(values) => Slice::Int32(taken(&values, &rows)),
+            Slice::Double(values) => Slice::Double(taken(&values, &rows)),
+            Slice::Decimal64(values, scale) => Slice::Decimal64(taken(&values, &rows), scale),
+            Slice::Decimal32(values, scale) => Slice::Decimal32(taken(&values, &rows), scale),
+            Slice::Decimal128(values, scale) => Slice::Decimal128(taken(&values, &rows), scale),
+            Slice::Other(_) => unreachable!("returned above"),
         })
     }
 
@@ -149,8 +181,16 @@ impl Batch for Chosen<'_> {
         self.batch.value(position, self.rows[row] as usize)
     }
 
+    fn is_null(&self, position: usize, row: usize) -> bool {
+        self.batch.is_null(position, self.rows[row] as usize)
+    }
+
     fn push(&self, row: usize, stage: &mut dyn Stage) -> Result<()> {
         self.batch.push(self.rows[row] as usize, stage)
+    }
+
+    fn visit(&self, row: usize, f: &mut dyn FnMut(&dyn Record) -> Result<()>) -> Result<()> {
+        self.batch.visit(self.rows[row] as usize, f)
     }
 }
 
@@ -214,16 +254,53 @@ impl Stage for Filter {
         excluded || self.next.skips(summary)
     }
 
-    /// Takes a batch when the test is native. The rows that pass go on as a batch, or
-    /// one by one if the next stage does not take it.
+    /// Takes a batch when the test is native, and has Lua test the rows it is unsure
+    /// of, in order. The rows that pass go on as a batch, or one by one if the next
+    /// stage does not take it.
+    ///
+    /// NOTE: when Lua fails on a row, the rows before it that pass are pushed one by
+    /// one, and the failure is given only if the next stage is not done by then, as
+    /// on the row path.
     fn batch(&mut self, batch: &dyn Batch) -> Result<bool> {
         let Some(native) = &self.native else {
             return Ok(false);
         };
-        let Some(tested) = native::evaluate(native, batch, &self.layout)? else {
+        let Some(choice) = native::choose(native, batch, &self.layout)? else {
             return Ok(false);
         };
-        let rows = tested.chosen(batch.rows());
+        let mut rows = choice.chosen;
+        if !choice.unsure.is_empty() {
+            let (test, layout) = (&mut self.test, &self.layout);
+            let mut failure = None;
+            for row in choice.unsure {
+                let mut passed = false;
+                let tested = batch.visit(row as usize, &mut |record| {
+                    passed = test(Row { layout, record })?;
+                    Ok(())
+                });
+                match tested {
+                    Ok(()) if passed => rows.push(row),
+                    Ok(()) => {}
+                    Err(error) => {
+                        failure = Some((row, error));
+                        break;
+                    }
+                }
+            }
+            rows.sort_unstable();
+            if let Some((failed, error)) = failure {
+                for row in rows.iter().filter(|row| **row < failed) {
+                    if self.next.done() {
+                        return Ok(true);
+                    }
+                    batch.push(*row as usize, &mut *self.next)?;
+                }
+                return match self.next.done() {
+                    true => Ok(true),
+                    false => Err(error),
+                };
+            }
+        }
         let chosen = Chosen { batch, rows: &rows };
         if !self.next.batch(&chosen)? {
             for row in 0..rows.len() {

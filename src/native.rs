@@ -19,6 +19,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::ops::Range as Span;
 
 use anyhow::Result;
 
@@ -291,7 +292,7 @@ pub fn parse(body: &str, row: Option<&str>, reserved: &[&str]) -> Option<Expr> {
     (parser.at == parser.tokens.len()).then_some(expr)
 }
 
-/// The values of an expression for every row of a batch.
+/// The values of an expression for some rows of a batch.
 #[derive(Debug)]
 pub enum Vector<'a> {
     Int(Cow<'a, [i64]>),
@@ -299,7 +300,7 @@ pub enum Vector<'a> {
     /// Small decimals as their mantissas, with the scale they share.
     Decimal(Cow<'a, [i64]>, u8),
     Text(Vec<Cow<'a, str>>),
-    Bool(Vec<bool>),
+    Bool(Cow<'a, [bool]>),
 }
 
 impl Vector<'_> {
@@ -314,13 +315,106 @@ impl Vector<'_> {
         }
     }
 
-    /// The rows for which the vector is true as Lua has it. Only `false` is not, as
-    /// no value here is nil.
-    pub fn chosen(&self, rows: usize) -> Vec<u32> {
+    /// The value of one row.
+    pub fn value(&self, row: usize) -> Value<'static> {
         match self {
-            Vector::Bool(values) => simd::chosen(values),
-            _ => (0..rows as u32).collect(),
+            Vector::Int(values) => Value::Int(values[row]),
+            Vector::Float(values) => Value::Float(values[row]),
+            Vector::Decimal(values, scale) => Value::Scalar(Scalar::Decimal(Decimal::Small(values[row], *scale))),
+            Vector::Text(values) => Value::Str(Cow::Owned(values[row].to_string())),
+            Vector::Bool(values) => Value::Bool(values[row]),
         }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Vector::Int(values) | Vector::Decimal(values, _) => values.len(),
+            Vector::Float(values) => values.len(),
+            Vector::Text(values) => values.len(),
+            Vector::Bool(values) => values.len(),
+        }
+    }
+
+    /// The rows in `range`, borrowed.
+    fn part(&self, range: Span<usize>) -> Vector<'_> {
+        match self {
+            Vector::Int(values) => Vector::Int(Cow::Borrowed(&values[range])),
+            Vector::Float(values) => Vector::Float(Cow::Borrowed(&values[range])),
+            Vector::Decimal(values, scale) => Vector::Decimal(Cow::Borrowed(&values[range]), *scale),
+            Vector::Text(values) => Vector::Text(values[range].to_vec()),
+            Vector::Bool(values) => Vector::Bool(Cow::Borrowed(&values[range])),
+        }
+    }
+
+    fn into_owned(self) -> Vector<'static> {
+        match self {
+            Vector::Int(values) => Vector::Int(Cow::Owned(values.into_owned())),
+            Vector::Float(values) => Vector::Float(Cow::Owned(values.into_owned())),
+            Vector::Decimal(values, scale) => Vector::Decimal(Cow::Owned(values.into_owned()), scale),
+            Vector::Text(values) => {
+                Vector::Text(values.into_iter().map(|text| Cow::Owned(text.into_owned())).collect())
+            }
+            Vector::Bool(values) => Vector::Bool(Cow::Owned(values.into_owned())),
+        }
+    }
+
+    /// `self` followed by `more`, if they are of one kind.
+    fn extend(self, more: Vector<'_>) -> Option<Vector<'static>> {
+        fn joined<T: Clone>(a: Cow<'_, [T]>, b: &[T]) -> Cow<'static, [T]> {
+            let mut a = a.into_owned();
+            a.extend_from_slice(b);
+            Cow::Owned(a)
+        }
+        Some(match (self, more) {
+            (Vector::Int(a), Vector::Int(b)) => Vector::Int(joined(a, &b)),
+            (Vector::Float(a), Vector::Float(b)) => Vector::Float(joined(a, &b)),
+            (Vector::Decimal(a, scale), Vector::Decimal(b, other)) if scale == other => {
+                Vector::Decimal(joined(a, &b), scale)
+            }
+            (Vector::Bool(a), Vector::Bool(b)) => Vector::Bool(joined(a, &b)),
+            (Vector::Text(a), Vector::Text(b)) => Vector::Text(
+                a.into_iter()
+                    .chain(b)
+                    .map(|text| Cow::Owned(text.into_owned()))
+                    .collect(),
+            ),
+            _ => return None,
+        })
+    }
+}
+
+/// The values of an expression for the rows of a batch, and which rows Lua must work
+/// out. Those rows hold a stand-in value, such as 0.
+#[derive(Debug)]
+pub struct Evaluated<'a> {
+    pub vector: Vector<'a>,
+    pub unsure: Option<Vec<bool>>,
+}
+
+impl Evaluated<'_> {
+    fn sure(vector: Vector<'_>) -> Evaluated<'_> {
+        Evaluated { vector, unsure: None }
+    }
+
+    /// Whether Lua must work out `row`.
+    pub fn is_unsure(&self, row: usize) -> bool {
+        self.unsure.as_ref().is_some_and(|unsure| unsure[row])
+    }
+
+    fn into_owned(self) -> Evaluated<'static> {
+        Evaluated {
+            vector: self.vector.into_owned(),
+            unsure: self.unsure,
+        }
+    }
+}
+
+/// The rows unsure in either `a` or `b`.
+fn either(a: Option<&[bool]>, b: Option<&[bool]>) -> Option<Vec<bool>> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(only), None) | (None, Some(only)) => Some(only.to_vec()),
+        (Some(a), Some(b)) => Some(simd::joined(Join::Or, a, b)),
     }
 }
 
@@ -343,49 +437,137 @@ fn small(mantissa: i128) -> Option<i64> {
         .filter(|mantissa| (-MANTISSA..=MANTISSA).contains(mantissa))
 }
 
-/// The column called `name` as a vector, if every row has a value in it of a kind this
-/// module works with.
-fn column<'a>(name: &str, batch: &'a dyn Batch, layout: &Layout) -> Result<Option<Vector<'a>>> {
+/// Puts each of `values`, the values of the rows of a column that have one, in its
+/// row, with `T::default()` in a null row, which is unsure.
+fn spread<T: Copy + Default>(values: &[T], batch: &dyn Batch, position: usize) -> (Vec<T>, Vec<bool>) {
+    let rows = batch.rows();
+    let (mut spread, mut unsure) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
+    let mut next = values.iter();
+    for row in 0..rows {
+        let null = batch.is_null(position, row);
+        spread.push(match null {
+            true => T::default(),
+            false => next.next().copied().unwrap_or_default(),
+        });
+        unsure.push(null);
+    }
+    (spread, unsure)
+}
+
+/// Each of `values` that is a small decimal, and in the place of any other a 0 that
+/// is unsure.
+fn smalls(values: impl Iterator<Item = i128>, unsure: &mut Option<Vec<bool>>, rows: usize) -> Vec<i64> {
+    values
+        .enumerate()
+        .map(|(row, value)| match small(value) {
+            Some(mantissa) => mantissa,
+            None => {
+                unsure.get_or_insert_with(|| vec![false; rows])[row] = true;
+                0
+            }
+        })
+        .collect()
+}
+
+/// The column called `name` as a vector, if its values are of a kind this module
+/// works with. A null row is unsure, and so is a decimal that is not small.
+fn column<'a>(name: &str, batch: &'a dyn Batch, layout: &Layout) -> Result<Option<Evaluated<'a>>> {
     let Some(position) = layout.position(name) else {
         return Ok(None);
     };
     let rows = batch.rows();
     let scaled = |scale: i64| u8::try_from(scale).ok().filter(|scale| *scale <= SCALE);
-    let fits = |values: &[i64]| values.iter().all(|value| (-MANTISSA..=MANTISSA).contains(value));
-    let vector = match batch.column(position)? {
-        Slice::Int64(values) if values.len() == rows => Vector::Int(values),
-        Slice::Int32(values) if values.len() == rows => {
-            Vector::Int(values.iter().map(|value| i64::from(*value)).collect())
+    let slice = batch.column(position)?;
+    // A column with nulls is spread out to a value for every row.
+    fn full<'a, T: Copy + Default>(
+        values: Cow<'a, [T]>,
+        batch: &dyn Batch,
+        position: usize,
+    ) -> (Cow<'a, [T]>, Option<Vec<bool>>) {
+        match values.len() == batch.rows() {
+            true => (values, None),
+            false => {
+                let (values, unsure) = spread(&values, batch, position);
+                (Cow::Owned(values), Some(unsure))
+            }
         }
-        Slice::Double(values) if values.len() == rows => Vector::Float(values),
-        Slice::Decimal64(values, scale) if values.len() == rows && fits(&values) => match scaled(scale) {
-            Some(scale) => Vector::Decimal(values, scale),
-            None => return Ok(None),
-        },
-        Slice::Decimal32(values, scale) if values.len() == rows => match scaled(scale) {
-            Some(scale) => Vector::Decimal(values.iter().map(|value| i64::from(*value)).collect(), scale),
-            None => return Ok(None),
-        },
-        Slice::Decimal128(values, scale) if values.len() == rows => {
-            let mantissas: Option<Vec<i64>> = values.iter().map(|value| small(*value)).collect();
-            match (mantissas, scaled(scale)) {
-                (Some(mantissas), Some(scale)) => Vector::Decimal(mantissas.into(), scale),
-                _ => return Ok(None),
+    }
+    Ok(Some(match slice {
+        Slice::Int64(values) => {
+            let (values, unsure) = full(values, batch, position);
+            Evaluated {
+                vector: Vector::Int(values),
+                unsure,
+            }
+        }
+        Slice::Int32(values) => {
+            let (values, unsure) = full(values, batch, position);
+            Evaluated {
+                vector: Vector::Int(values.iter().map(|value| i64::from(*value)).collect()),
+                unsure,
+            }
+        }
+        Slice::Double(values) => {
+            let (values, unsure) = full(values, batch, position);
+            Evaluated {
+                vector: Vector::Float(values),
+                unsure,
+            }
+        }
+        Slice::Decimal64(values, scale) => {
+            let Some(scale) = scaled(scale) else {
+                return Ok(None);
+            };
+            let (values, mut unsure) = full(values, batch, position);
+            let values = match values.iter().all(|value| (-MANTISSA..=MANTISSA).contains(value)) {
+                true => values,
+                false => Cow::Owned(smalls(values.iter().map(|value| i128::from(*value)), &mut unsure, rows)),
+            };
+            Evaluated {
+                vector: Vector::Decimal(values, scale),
+                unsure,
+            }
+        }
+        Slice::Decimal32(values, scale) => {
+            let Some(scale) = scaled(scale) else {
+                return Ok(None);
+            };
+            let (values, unsure) = full(values, batch, position);
+            Evaluated {
+                vector: Vector::Decimal(values.iter().map(|value| i64::from(*value)).collect(), scale),
+                unsure,
+            }
+        }
+        Slice::Decimal128(values, scale) => {
+            let Some(scale) = scaled(scale) else {
+                return Ok(None);
+            };
+            let (values, mut unsure) = full(values, batch, position);
+            let mantissas = smalls(values.iter().copied(), &mut unsure, rows);
+            Evaluated {
+                vector: Vector::Decimal(Cow::Owned(mantissas), scale),
+                unsure,
             }
         }
         Slice::Other(value) => {
             let mut texts = Vec::with_capacity(rows);
+            let mut unsure = None;
             for row in 0..rows {
                 match value(row) {
                     Value::Str(text) => texts.push(text),
+                    Value::Null => {
+                        unsure.get_or_insert_with(|| vec![false; rows])[row] = true;
+                        texts.push(Cow::Borrowed(""));
+                    }
                     _ => return Ok(None),
                 }
             }
-            Vector::Text(texts)
+            Evaluated {
+                vector: Vector::Text(texts),
+                unsure,
+            }
         }
-        _ => return Ok(None),
-    };
-    Ok(Some(vector))
+    }))
 }
 
 /// Orders an integer and a float by value, as Lua does, where converting the integer
@@ -451,7 +633,7 @@ fn compare(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'stat
         // neither can pass the largest integer on the way.
         let fits = |values: &[i64], by: i128| i128::from(simd::reach(values)) * by <= i128::from(i64::MAX);
         if fits(a, up) && fits(b, down) {
-            return Vector::Bool(simd::wholes(test, &wide(a, up), &wide(b, down)));
+            return Vector::Bool(simd::wholes(test, &wide(a, up), &wide(b, down)).into());
         }
         zipped(
             &|row| Some((i128::from(a[row]) * up).cmp(&(i128::from(b[row]) * down))),
@@ -460,8 +642,8 @@ fn compare(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'stat
     };
     let flipped = |order: Option<Ordering>| order.map(Ordering::reverse);
     Some(match (left, right) {
-        (Vector::Int(a), Vector::Int(b)) => Vector::Bool(simd::wholes(test, a, b)),
-        (Vector::Float(a), Vector::Float(b)) => Vector::Bool(simd::floats(test, a, b)),
+        (Vector::Int(a), Vector::Int(b)) => Vector::Bool(simd::wholes(test, a, b).into()),
+        (Vector::Float(a), Vector::Float(b)) => Vector::Bool(simd::floats(test, a, b).into()),
         (Vector::Int(a), Vector::Float(b)) => zipped(&|row| int_float(a[row], b[row]), a.len()),
         (Vector::Float(a), Vector::Int(b)) => zipped(&|row| flipped(int_float(b[row], a[row])), a.len()),
         (Vector::Decimal(a, scale), Vector::Decimal(b, other)) => aligned(a, *scale, b, *other),
@@ -472,21 +654,26 @@ fn compare(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'stat
             zipped(&|row| flipped(decimal_float(b[row], *scale, a[row])), a.len())
         }
         (Vector::Text(a), Vector::Text(b)) => zipped(&|row| Some(a[row].as_bytes().cmp(b[row].as_bytes())), a.len()),
-        (Vector::Bool(a), Vector::Bool(b)) if matches!(op, Op::Eq | Op::Ne) => {
-            Vector::Bool(a.iter().zip(b).map(|(a, b)| (a == b) == (op == Op::Eq)).collect())
-        }
+        (Vector::Bool(a), Vector::Bool(b)) if matches!(op, Op::Eq | Op::Ne) => Vector::Bool(
+            a.iter()
+                .zip(b.iter())
+                .map(|(a, b)| (a == b) == (op == Op::Eq))
+                .collect(),
+        ),
         // A number is never equal to text, and Lua refuses to order them.
         (Vector::Text(values), Vector::Int(_) | Vector::Float(_) | Vector::Decimal(..))
         | (Vector::Int(_) | Vector::Float(_) | Vector::Decimal(..), Vector::Text(values))
             if matches!(op, Op::Eq | Op::Ne) =>
         {
-            Vector::Bool(vec![op == Op::Ne; values.len()])
+            Vector::Bool(vec![op == Op::Ne; values.len()].into())
         }
         _ => return None,
     })
 }
 
-fn arithmetic(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'static>> {
+/// `left op right` for an arithmetic `op`. A decimal result that is not small is
+/// unsure.
+fn arithmetic(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Evaluated<'static>> {
     let work = match op {
         Op::Add => Work::Add,
         Op::Sub => Work::Sub,
@@ -500,44 +687,47 @@ fn arithmetic(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'s
             _ => None,
         }
     };
-    let decimals = |a: &[i64], scale: u8, b: &[i64], other: u8| -> Option<Vector<'static>> {
+    let decimals = |a: &[i64], scale: u8, b: &[i64], other: u8| -> Option<Evaluated<'static>> {
+        let rows = a.len();
         let pairs = a.iter().zip(b).map(|(a, b)| (i128::from(*a), i128::from(*b)));
         let (far, further) = (i128::from(simd::reach(a)), i128::from(simd::reach(b)));
         let limit = i128::from(MANTISSA);
-        match op {
+        let mut unsure = None;
+        let vector = match op {
             Op::Add | Op::Sub => {
                 let wider = scale.max(other);
                 let (up, down) = (power(wider - scale), power(wider - other));
                 // Whole numbers do when no result can pass the largest mantissa.
                 if far * up + further * down <= limit {
                     let work = if op == Op::Add { Work::Add } else { Work::Sub };
-                    return Some(Vector::Decimal(
-                        simd::worked(work, &wide(a, up), &wide(b, down)).into(),
-                        wider,
-                    ));
+                    Vector::Decimal(simd::worked(work, &wide(a, up), &wide(b, down)).into(), wider)
+                } else {
+                    let sign = if op == Op::Add { 1 } else { -1 };
+                    let mantissas = smalls(pairs.map(|(a, b)| a * up + sign * b * down), &mut unsure, rows);
+                    Vector::Decimal(mantissas.into(), wider)
                 }
-                let sign = if op == Op::Add { 1 } else { -1 };
-                let mantissas: Option<Vec<i64>> = pairs.map(|(a, b)| small(a * up + sign * b * down)).collect();
-                Some(Vector::Decimal(mantissas?.into(), wider))
             }
             Op::Mul if scale + other <= SCALE && far * further <= limit => {
-                Some(Vector::Decimal(simd::worked(Work::Mul, a, b).into(), scale + other))
+                Vector::Decimal(simd::worked(Work::Mul, a, b).into(), scale + other)
             }
-            Op::Mul if scale + other <= SCALE => {
-                let mantissas: Option<Vec<i64>> = pairs.map(|(a, b)| small(a * b)).collect();
-                Some(Vector::Decimal(mantissas?.into(), scale + other))
-            }
-            _ => None,
-        }
+            Op::Mul if scale + other <= SCALE => Vector::Decimal(
+                smalls(pairs.map(|(a, b)| a * b), &mut unsure, rows).into(),
+                scale + other,
+            ),
+            _ => return None,
+        };
+        Some(Evaluated { vector, unsure })
     };
     match (left, right) {
-        (Vector::Int(a), Vector::Int(b)) if op != Op::Div => Some(Vector::Int(simd::worked(work, a, b).into())),
+        (Vector::Int(a), Vector::Int(b)) if op != Op::Div => {
+            Some(Evaluated::sure(Vector::Int(simd::worked(work, a, b).into())))
+        }
         (Vector::Decimal(a, scale), Vector::Decimal(b, other)) => decimals(a, *scale, b, *other),
         (Vector::Decimal(a, scale), Vector::Int(b)) => decimals(a, *scale, b, 0),
         (Vector::Int(a), Vector::Decimal(b, scale)) => decimals(a, 0, b, *scale),
         (a, b) => {
             let (a, b) = (floats(a)?, floats(b)?);
-            Some(Vector::Float(simd::worked_floats(work, &a, &b).into()))
+            Some(Evaluated::sure(Vector::Float(simd::worked_floats(work, &a, &b).into())))
         }
     }
 }
@@ -551,36 +741,78 @@ fn printed(float: f64) -> Option<(i64, u8)> {
     }
 }
 
-/// The values of `expr` for the rows of `batch`, whose columns `layout` names. `None`
-/// gives up.
-pub fn evaluate<'a>(expr: &Expr, batch: &'a dyn Batch, layout: &Layout) -> Result<Option<Vector<'a>>> {
-    let rows = batch.rows();
-    Ok(Some(match expr {
-        Expr::Column(name) => return column(name, batch, layout),
-        Expr::Int(value) => Vector::Int(vec![*value; rows].into()),
-        Expr::Float(value) => Vector::Float(vec![*value; rows].into()),
-        Expr::Text(text) => Vector::Text(vec![Cow::Owned(text.clone()); rows]),
-        Expr::Not(inner) => match evaluate(inner, batch, layout)? {
-            Some(Vector::Bool(values)) => Vector::Bool(values.into_iter().map(|value| !value).collect()),
-            _ => return Ok(None),
+/// How many rows are worked out at a time, so that the vectors of the parts of an
+/// expression stay in the processor's cache.
+const CHUNK: usize = 4096;
+
+/// The columns an expression reads, each for every row of a batch.
+type Leaves<'e, 'a> = Vec<(&'e str, Evaluated<'a>)>;
+
+/// Reads into `leaves` each column that `expr` reads, and gives whether every one is of
+/// a kind this module works with.
+fn gather<'e, 'a>(expr: &'e Expr, batch: &'a dyn Batch, layout: &Layout, leaves: &mut Leaves<'e, 'a>) -> Result<bool> {
+    Ok(match expr {
+        Expr::Column(name) => {
+            if !leaves.iter().any(|(known, _)| known == name) {
+                match column(name, batch, layout)? {
+                    Some(column) => leaves.push((name.as_str(), column)),
+                    None => return Ok(false),
+                }
+            }
+            true
+        }
+        Expr::Int(_) | Expr::Float(_) | Expr::Text(_) => true,
+        Expr::Not(inner) | Expr::Negate(inner) => gather(inner, batch, layout, leaves)?,
+        Expr::Binary(_, left, right) => gather(left, batch, layout, leaves)? && gather(right, batch, layout, leaves)?,
+    })
+}
+
+/// The values of `expr` for the rows `range` of the batch that `leaves` were read
+/// from. `None` gives up.
+fn chunk<'s>(expr: &Expr, leaves: &'s Leaves<'_, '_>, range: Span<usize>) -> Option<Evaluated<'s>> {
+    let rows = range.len();
+    Some(match expr {
+        Expr::Column(name) => {
+            let (_, leaf) = leaves.iter().find(|(known, _)| known == name)?;
+            Evaluated {
+                vector: leaf.vector.part(range.clone()),
+                unsure: leaf.unsure.as_ref().map(|unsure| unsure[range].to_vec()),
+            }
+        }
+        Expr::Int(value) => Evaluated::sure(Vector::Int(vec![*value; rows].into())),
+        Expr::Float(value) => Evaluated::sure(Vector::Float(vec![*value; rows].into())),
+        Expr::Text(text) => Evaluated::sure(Vector::Text(vec![Cow::Owned(text.clone()); rows])),
+        Expr::Not(inner) => match chunk(inner, leaves, range)? {
+            Evaluated {
+                vector: Vector::Bool(values),
+                unsure,
+            } => Evaluated {
+                vector: Vector::Bool(values.iter().map(|value| !value).collect()),
+                unsure,
+            },
+            _ => return None,
         },
-        Expr::Negate(inner) => match evaluate(inner, batch, layout)? {
-            Some(Vector::Int(values)) => Vector::Int(values.iter().map(|value| value.wrapping_neg()).collect()),
-            Some(Vector::Float(values)) => Vector::Float(values.iter().map(|value| -value).collect()),
-            Some(Vector::Decimal(values, scale)) => Vector::Decimal(values.iter().map(|value| -value).collect(), scale),
-            _ => return Ok(None),
-        },
-        Expr::Binary(op, left, right) => {
-            let (Some(mut a), Some(mut b)) = (evaluate(left, batch, layout)?, evaluate(right, batch, layout)?) else {
-                return Ok(None);
+        Expr::Negate(inner) => {
+            let Evaluated { vector, unsure } = chunk(inner, leaves, range)?;
+            let vector = match vector {
+                Vector::Int(values) => Vector::Int(values.iter().map(|value| value.wrapping_neg()).collect()),
+                Vector::Float(values) => Vector::Float(values.iter().map(|value| -value).collect()),
+                Vector::Decimal(values, scale) => Vector::Decimal(values.iter().map(|value| -value).collect(), scale),
+                _ => return None,
             };
+            Evaluated { vector, unsure }
+        }
+        Expr::Binary(op, left, right) => {
+            let (a, b) = (chunk(left, leaves, range.clone())?, chunk(right, leaves, range)?);
+            let unsure = either(a.unsure.as_deref(), b.unsure.as_deref());
+            let (mut a, mut b) = (a.vector, b.vector);
             let result = match op {
                 Op::And | Op::Or => match (&a, &b) {
                     (Vector::Bool(a), Vector::Bool(b)) => {
                         let join = if *op == Op::And { Join::And } else { Join::Or };
-                        Some(Vector::Bool(simd::joined(join, a, b)))
+                        Evaluated::sure(Vector::Bool(simd::joined(join, a, b).into()))
                     }
-                    _ => None,
+                    _ => return None,
                 },
                 Op::Add | Op::Sub | Op::Mul | Op::Div => {
                     // A float meets a decimal only as a number written in the program.
@@ -590,21 +822,109 @@ pub fn evaluate<'a>(expr: &Expr, batch: &'a dyn Batch, layout: &Layout) -> Resul
                     };
                     let decimal = |(mantissa, scale)| Vector::Decimal(vec![mantissa; rows].into(), scale);
                     match (written(&a, &b, left), written(&b, &a, right)) {
-                        (Some(None), _) | (_, Some(None)) => return Ok(None),
+                        (Some(None), _) | (_, Some(None)) => return None,
                         (Some(Some(parts)), _) => a = decimal(parts),
                         (_, Some(Some(parts))) => b = decimal(parts),
                         _ => {}
                     }
-                    arithmetic(*op, &a, &b)
+                    arithmetic(*op, &a, &b)?
                 }
-                _ => compare(*op, &a, &b),
+                _ => Evaluated::sure(compare(*op, &a, &b)?),
             };
-            match result {
-                Some(result) => result,
-                None => return Ok(None),
+            Evaluated {
+                unsure: either(unsure.as_deref(), result.unsure.as_deref()),
+                vector: result.vector,
             }
         }
-    }))
+    })
+}
+
+/// Works out `work` for each `CHUNK` of `rows` rows, in order.
+fn chunks<T>(rows: usize, work: impl Fn(Span<usize>) -> Option<T>) -> Option<Vec<T>> {
+    (0..rows.div_ceil(CHUNK))
+        .map(|chunk| work(chunk * CHUNK..rows.min((chunk + 1) * CHUNK)))
+        .collect()
+}
+
+/// The values of `expr` for the rows of `batch`, whose columns `layout` names. `None`
+/// gives up.
+pub fn evaluate<'a>(expr: &Expr, batch: &'a dyn Batch, layout: &Layout) -> Result<Option<Evaluated<'a>>> {
+    if let Expr::Column(name) = expr {
+        return column(name, batch, layout);
+    }
+    let mut leaves = Vec::new();
+    if !gather(expr, batch, layout, &mut leaves)? {
+        return Ok(None);
+    }
+    let rows = batch.rows();
+    let Some(parts) = chunks(rows, |range| chunk(expr, &leaves, range).map(Evaluated::into_owned)) else {
+        return Ok(None);
+    };
+    let mut parts = parts.into_iter();
+    let Some(first) = parts.next() else {
+        return Ok(Some(Evaluated::sure(Vector::Int(Cow::Owned(Vec::new())))));
+    };
+    let (mut vector, mut unsure) = (first.vector, first.unsure);
+    let mut done = vector.len();
+    for part in parts {
+        if part.unsure.is_some() || unsure.is_some() {
+            let all = unsure.get_or_insert_with(|| vec![false; done]);
+            match part.unsure {
+                Some(more) => all.extend(more),
+                None => all.extend(std::iter::repeat_n(false, part.vector.len())),
+            }
+        }
+        done += part.vector.len();
+        let Some(longer) = vector.extend(part.vector) else {
+            return Ok(None);
+        };
+        vector = longer;
+    }
+    Ok(Some(Evaluated { vector, unsure }))
+}
+
+/// The rows of a batch that a test passes, and those whose test Lua must work out.
+pub struct Choice {
+    pub chosen: Vec<u32>,
+    pub unsure: Vec<u32>,
+}
+
+/// The rows of `batch` for which `expr` is true as Lua has it, where only `false`
+/// is not, as no value here is nil. `None` gives up.
+pub fn choose(expr: &Expr, batch: &dyn Batch, layout: &Layout) -> Result<Option<Choice>> {
+    let mut leaves = Vec::new();
+    if !gather(expr, batch, layout, &mut leaves)? {
+        return Ok(None);
+    }
+    let parts = chunks(batch.rows(), |range| {
+        let start = range.start as u32;
+        let rows = range.len();
+        let Evaluated { vector, unsure } = chunk(expr, &leaves, range)?;
+        let truths: Cow<'_, [bool]> = match vector {
+            Vector::Bool(values) => values,
+            _ => Cow::Owned(vec![true; rows]),
+        };
+        let offset = |places: Vec<u32>| places.into_iter().map(|place| place + start).collect::<Vec<_>>();
+        Some(match unsure {
+            None => (offset(simd::chosen(&truths)), Vec::new()),
+            Some(unsure) => (
+                offset(simd::chosen(&simd::joined(Join::AndNot, &truths, &unsure))),
+                offset(simd::chosen(&unsure)),
+            ),
+        })
+    });
+    let Some(parts) = parts else {
+        return Ok(None);
+    };
+    let (chosen, unsure) =
+        parts
+            .into_iter()
+            .fold((Vec::new(), Vec::new()), |(mut chosen, mut unsure), (more, less)| {
+                chosen.extend(more);
+                unsure.extend(less);
+                (chosen, unsure)
+            });
+    Ok(Some(Choice { chosen, unsure }))
 }
 
 /// One row as a batch, for a source that gives rows one at a time, such as CSV.
@@ -615,7 +935,7 @@ impl Batch for One<'_> {
         1
     }
 
-    /// A column of no values for a null, which `column()` gives up on.
+    /// A column of no values for a null.
     fn column(&self, position: usize) -> Result<Slice<'_>> {
         Ok(match self.0.get(position).infer() {
             Value::Null => Slice::Int64(Cow::Owned(Vec::new())),
@@ -632,22 +952,24 @@ impl Batch for One<'_> {
         self.0.get(position)
     }
 
+    fn is_null(&self, position: usize, _row: usize) -> bool {
+        self.0.get(position).infer() == Value::Null
+    }
+
     fn push(&self, _row: usize, stage: &mut dyn Stage) -> Result<()> {
         stage.push(self.0)
+    }
+
+    fn visit(&self, _row: usize, f: &mut dyn FnMut(&dyn Record) -> Result<()>) -> Result<()> {
+        f(self.0)
     }
 }
 
 /// The value of `expr` for `row`, or `None` to leave the row to Lua.
 pub fn value(expr: &Expr, row: Row<'_>) -> Option<Value<'static>> {
     let one = One(row.record);
-    let vector = evaluate(expr, &one, row.layout).ok()??;
-    Some(match vector {
-        Vector::Int(values) => Value::Int(values[0]),
-        Vector::Float(values) => Value::Float(values[0]),
-        Vector::Decimal(values, scale) => Value::Scalar(Scalar::Decimal(Decimal::Small(values[0], scale))),
-        Vector::Text(mut values) => Value::Str(Cow::Owned(values.swap_remove(0).into_owned())),
-        Vector::Bool(values) => Value::Bool(values[0]),
-    })
+    let evaluated = evaluate(expr, &one, row.layout).ok()??;
+    (!evaluated.is_unsure(0)).then(|| evaluated.vector.value(0))
 }
 
 /// What `expr` can be for the rows that `excludes()` looks at.

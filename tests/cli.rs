@@ -3868,3 +3868,66 @@ fn row_groups_are_passed_over_only_when_no_row_can_pass() {
         assert_eq!(columns.stdout, rows.stdout, "{test}\n{}{}", columns.stderr, rows.stderr);
     }
 }
+
+/// In a batch with nulls, Lua works out only the rows a native expression is unsure
+/// of, and the results, failures and rows written before a failure are those of the
+/// row path.
+#[test]
+fn nulls_are_left_to_lua_row_by_row() {
+    let dir = dir("nulls");
+    let out = dir.join("t.parquet").to_str().unwrap().to_string();
+    let mut csv = String::from("id,n,d,s\n");
+    for id in 0..140_000i64 {
+        let n = if id % 9_000 == 4 {
+            String::new()
+        } else {
+            (id % 11).to_string()
+        };
+        let d = if id % 70_001 == 5 {
+            String::new()
+        } else {
+            format!("{}.{:02}", id % 97, id % 100)
+        };
+        let s = if id % 50_000 == 7 {
+            String::new()
+        } else {
+            format!("k{}", id % 5)
+        };
+        csv.push_str(&format!("{id},{n},{d},{s}\n"));
+    }
+    let run = hawk(&["-i", "csv", &format!("write('{out}')")], &csv);
+    assert_eq!(run.stderr, "");
+    let column = regex::Regex::new(r"\b(id|n|d|s)\b").unwrap();
+    let lambda = regex::Regex::new(r"\|([^|]*)\|").unwrap();
+    let programs = [
+        "where(|n == 3|):select { c = count(), t = sum('id') }",
+        "where(|n ~= 3 and s == 'k2'|):select { 's', c = count() }",
+        "where(|n > 9|):select { c = count() }",
+        "where(|n > 9|):select { 'id' }:head(3)",
+        "where(|id > 9000 and n > 9|):select { 'id' }:head(3)",
+        "where(|d * 2 > 190|):select { 'id', x = |d * n| }:head(5)",
+        "select { 's', t = sum(|id * 2|), c = count(|n == 1|), m = max(|d + 1|) }",
+        "select { t = sum(|n * 2|) }",
+        "select { 's', c = count(|s == 'k1'|) }",
+        "where(|s < 'k3'|):select { 's', c = count(), t = sum(|d|) }",
+        "where(|n + 1 > 10|):select { 'id' }:head(3)",
+        "where(|id > 8900 and n + 1 > 10|):select { 'id' }:head(2)",
+        "where(|id > 8900 and n + 1 > 10|):select { 'id' }:head(20)",
+    ];
+    for program in programs {
+        let columns = hawk(&["-o", "json", program, &out], "");
+        let rows = hawk(&["-i", "csv", "-o", "json", program], &csv);
+        assert_eq!(
+            columns.stdout, rows.stdout,
+            "{program}\n{}{}",
+            columns.stderr, rows.stderr
+        );
+        assert_eq!(columns.stderr, rows.stderr, "{program}");
+        let functions = lambda.replace_all(program, |found: &regex::Captures| {
+            format!("function(r) return {} end", column.replace_all(&found[1], "r.$1"))
+        });
+        let lua = hawk(&["-i", "csv", "-o", "json", &functions], &csv);
+        assert_eq!(rows.stdout, lua.stdout, "{functions}\n{}", lua.stderr);
+        assert_eq!(rows.stderr.is_empty(), lua.stderr.is_empty(), "{functions}");
+    }
+}

@@ -459,6 +459,8 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
   - The first 65,536 rows decide the columns and their types. A later row with a new
     column, or with a value its column cannot hold, is an error; `cast` the column
     before writing.
+  - Only the columns a program uses are read from the file, so a query over two
+    columns of a wide file costs two columns.
   - A file is read from a path, not from standard input. With no `-o`, the result
     of a program that reads Parquet is written as CSV when it is not shown as a table.
 - Spreadsheets are read: Excel (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`) and OpenDocument

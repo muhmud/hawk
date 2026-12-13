@@ -4,7 +4,8 @@
 //! batch       the rows of one row group. The first batch decides the kind of every
 //!             column, as a Parquet file states its columns before its rows.
 //!
-//! Reading gives every column its own type: a decimal is a decimal, a date a date,
+//! Reading takes from the file only the columns that a program uses; see `Lazy`. It
+//! gives every column its own type: a decimal is a decimal, a date a date,
 //! and a timestamp a timestamp. A group is an object, and a list or a map is a list
 //! or an object.
 //!
@@ -12,6 +13,7 @@
 //! read first.
 
 use std::borrow::Cow;
+use std::cell::{OnceCell, RefCell};
 use std::fs::File;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -19,15 +21,17 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, bail, Context, Result};
 use bigdecimal::num_bigint::BigInt;
 use bigdecimal::BigDecimal;
-use parquet::basic::{Compression, LogicalType, Repetition, TimeUnit, Type as Physical};
+use parquet::basic::{Compression, ConvertedType, LogicalType, Repetition, TimeUnit, Type as Physical};
+use parquet::column::reader::{ColumnReader, ColumnReaderImpl};
 use parquet::data_type::{
-    BoolType, ByteArray, ByteArrayType, DoubleType, FixedLenByteArray, FixedLenByteArrayType, Int32Type, Int64Type,
+    BoolType, ByteArray, ByteArrayType, DataType, DoubleType, FixedLenByteArray, FixedLenByteArrayType, Int32Type,
+    Int64Type,
 };
 use parquet::file::properties::WriterProperties;
-use parquet::file::reader::{FileReader, SerializedFileReader};
+use parquet::file::reader::{FileReader, RowGroupReader, SerializedFileReader};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::record::Field;
-use parquet::schema::types::Type;
+use parquet::schema::types::{ColumnDescriptor, Type};
 
 use crate::format::{Cursor, Source};
 use crate::io::Input;
@@ -98,6 +102,179 @@ fn value(field: &Field) -> Value<'static> {
     }
 }
 
+/// A leaf column's values as `leaf()` turns them into `Value`s; see `leaf()`.
+#[derive(Clone, Copy)]
+enum Held {
+    Plain,
+    /// An unsigned 64-bit integer, which a signed one holds the bits of.
+    Unsigned,
+    Text,
+    Decimal(i64),
+    Date,
+    /// A time of day or a timestamp, counted in units of this many microseconds, or
+    /// for nanoseconds this many to a microsecond as a negative number.
+    Time(i64),
+    Timestamp(i64),
+}
+
+impl Held {
+    fn of(column: &ColumnDescriptor) -> Held {
+        let unit = |unit: &TimeUnit| match unit {
+            TimeUnit::MILLIS => 1000,
+            TimeUnit::MICROS => 1,
+            TimeUnit::NANOS => -1000,
+        };
+        match (column.logical_type_ref(), column.converted_type()) {
+            (Some(LogicalType::Timestamp(stamp)), _) => Held::Timestamp(unit(&stamp.unit)),
+            (Some(LogicalType::Time(time)), _) => Held::Time(unit(&time.unit)),
+            (_, ConvertedType::TIMESTAMP_MILLIS) => Held::Timestamp(1000),
+            (_, ConvertedType::TIMESTAMP_MICROS) => Held::Timestamp(1),
+            (_, ConvertedType::TIME_MILLIS) => Held::Time(1000),
+            (_, ConvertedType::TIME_MICROS) => Held::Time(1),
+            (_, ConvertedType::DATE) => Held::Date,
+            (_, ConvertedType::DECIMAL) => Held::Decimal(i64::from(column.type_scale())),
+            (_, ConvertedType::UTF8 | ConvertedType::ENUM | ConvertedType::JSON) => Held::Text,
+            (_, ConvertedType::UINT_64) => Held::Unsigned,
+            _ => Held::Plain,
+        }
+    }
+
+    fn micros(units: i64, count: i64) -> i64 {
+        match units < 0 {
+            true => count / -units,
+            false => count.saturating_mul(units),
+        }
+    }
+
+    fn whole(self, number: i64) -> Value<'static> {
+        match self {
+            Held::Decimal(scale) => Value::Scalar(Scalar::Decimal(BigDecimal::new(BigInt::from(number), scale))),
+            Held::Date => value(&Field::Date(number as i32)),
+            Held::Time(units) => value(&Field::TimeMicros(Held::micros(units, number))),
+            Held::Timestamp(units) => value(&Field::TimestampMicros(Held::micros(units, number))),
+            Held::Unsigned => value(&Field::ULong(number as u64)),
+            _ => Value::Int(number),
+        }
+    }
+
+    fn bytes(self, bytes: &[u8]) -> Value<'static> {
+        match self {
+            Held::Text => Value::Str(Cow::Owned(String::from_utf8_lossy(bytes).into_owned())),
+            Held::Decimal(scale) => Value::Scalar(Scalar::Decimal(BigDecimal::new(
+                BigInt::from_signed_bytes_be(bytes),
+                scale,
+            ))),
+            _ => Value::Scalar(Scalar::Bytes(bytes.to_vec())),
+        }
+    }
+}
+
+/// The values of the leaf column `leaf` of `group`, a value to a row.
+fn leaf(group: &dyn RowGroupReader, leaf: usize) -> parquet::errors::Result<Vec<Value<'static>>> {
+    /// Reads every value of the column, and gives `make` of each where a row has one
+    /// and null where it does not.
+    fn all<T: DataType>(
+        reader: &mut ColumnReaderImpl<T>,
+        rows: usize,
+        nullable: i16,
+        make: impl Fn(&T::T) -> Value<'static>,
+    ) -> parquet::errors::Result<Vec<Value<'static>>> {
+        let (mut values, mut levels) = (Vec::new(), Vec::new());
+        let mut read = 0;
+        while read < rows {
+            let (records, _, _) = reader.read_records(rows - read, Some(&mut levels), None, &mut values)?;
+            if records == 0 {
+                break;
+            }
+            read += records;
+        }
+        if nullable == 0 {
+            return Ok(values.iter().map(make).collect());
+        }
+        let mut values = values.iter();
+        Ok(levels
+            .iter()
+            .map(|level| match *level == nullable {
+                true => values.next().map_or(Value::Null, &make),
+                false => Value::Null,
+            })
+            .collect())
+    }
+    let metadata = group.metadata();
+    let column = metadata.column(leaf).column_descr_ptr();
+    let (rows, nullable, held) = (metadata.num_rows() as usize, column.max_def_level(), Held::of(&column));
+    match group.get_column_reader(leaf)? {
+        ColumnReader::BoolColumnReader(mut reader) => all(&mut reader, rows, nullable, |value| Value::Bool(*value)),
+        ColumnReader::Int32ColumnReader(mut reader) => match column.converted_type() {
+            ConvertedType::UINT_32 => all(&mut reader, rows, nullable, |value| {
+                Value::Int(i64::from(*value as u32))
+            }),
+            _ => all(&mut reader, rows, nullable, |value| held.whole(i64::from(*value))),
+        },
+        ColumnReader::Int64ColumnReader(mut reader) => all(&mut reader, rows, nullable, |value| held.whole(*value)),
+        ColumnReader::Int96ColumnReader(mut reader) => all(&mut reader, rows, nullable, |value| {
+            Held::Timestamp(1).whole(value.to_micros())
+        }),
+        ColumnReader::FloatColumnReader(mut reader) => {
+            all(&mut reader, rows, nullable, |number| value(&Field::Float(*number)))
+        }
+        ColumnReader::DoubleColumnReader(mut reader) => all(&mut reader, rows, nullable, |value| Value::Float(*value)),
+        ColumnReader::ByteArrayColumnReader(mut reader) => {
+            all(&mut reader, rows, nullable, |value| held.bytes(value.data()))
+        }
+        ColumnReader::FixedLenByteArrayColumnReader(mut reader) => {
+            all(&mut reader, rows, nullable, |value| held.bytes(value.data()))
+        }
+    }
+}
+
+/// The values of the field `field` of the file's rows in `group`, a value to a row,
+/// for a field that is a group, a list or a map.
+fn nested(group: &dyn RowGroupReader, schema: &Type, field: usize) -> parquet::errors::Result<Vec<Value<'static>>> {
+    let only = Type::group_type_builder(schema.name())
+        .with_fields(vec![schema.get_fields()[field].clone()])
+        .build()?;
+    group
+        .get_row_iter(Some(only))?
+        .map(|row| {
+            Ok(row?
+                .get_column_iter()
+                .next()
+                .map_or(Value::Null, |(_, field)| value(field)))
+        })
+        .collect()
+}
+
+/// One row of a row group, which reads a column when a field of it is first asked
+/// for. A program that uses two columns of twenty has only those two read.
+struct Lazy<'a> {
+    columns: &'a [OnceCell<Vec<Value<'static>>>],
+    row: usize,
+    /// Reads the column at a position. A failure is kept in `failure`, and the column
+    /// is then all nulls.
+    load: &'a dyn Fn(usize) -> parquet::errors::Result<Vec<Value<'static>>>,
+    failure: &'a RefCell<Option<parquet::errors::ParquetError>>,
+}
+
+impl Record for Lazy<'_> {
+    fn len(&self) -> usize {
+        self.columns.len()
+    }
+
+    fn get(&self, position: usize) -> Value<'_> {
+        let Some(column) = self.columns.get(position) else {
+            return Value::Null;
+        };
+        let values = column.get_or_init(|| {
+            (self.load)(position).unwrap_or_else(|error| {
+                self.failure.borrow_mut().get_or_insert(error);
+                Vec::new()
+            })
+        });
+        values.as_slice().get(self.row).map_or(Value::Null, Value::borrowed)
+    }
+}
+
 /// Pushes every row of every input of `source` into `stage`. The inputs must have the
 /// same columns.
 pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<()> {
@@ -106,13 +283,24 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
         let Input::File(path) = input else {
             bail!("a Parquet file is read from a file, not from {input}");
         };
+        let failed = |error: parquet::errors::ParquetError| anyhow!("cannot read {input}: {error}");
         let file = File::open(path).with_context(|| format!("cannot open {input}"))?;
-        let reader = SerializedFileReader::new(file).map_err(|error| anyhow!("cannot read {input}: {error}"))?;
-        let schema = reader.metadata().file_metadata().schema();
+        let reader = SerializedFileReader::new(file).map_err(failed)?;
+        let described = reader.metadata().file_metadata().schema_descr_ptr();
+        let schema = described.root_schema();
         let names: Vec<String> = schema
             .get_fields()
             .iter()
             .map(|field| field.name().to_string())
+            .collect();
+        // The leaf column of each field that is a single value, and `None` for a
+        // field that is a group, a list or a map.
+        let leaves: Vec<Option<usize>> = (0..names.len())
+            .map(|field| {
+                let leaf = (0..described.num_columns()).find(|leaf| described.get_column_root_idx(*leaf) == field)?;
+                (schema.get_fields()[field].is_primitive() && described.column(leaf).max_rep_level() == 0)
+                    .then_some(leaf)
+            })
             .collect();
         match &columns {
             Some(first) if *first != names => bail!("{input} has different columns from {}", source.inputs[0]),
@@ -123,15 +311,28 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
             }
         }
         cursor.enter(input);
-        let rows = reader
-            .get_row_iter(None)
-            .map_err(|error| anyhow!("cannot read {input}: {error}"))?;
-        for row in rows {
-            let row = row.map_err(|error| anyhow!("cannot read {input}: {error}"))?;
-            cursor.advance();
-            stage.push(&row.get_column_iter().map(|(_, field)| value(field)).collect::<Vec<_>>())?;
-            if stage.done() {
-                return stage.finish();
+        for group in 0..reader.num_row_groups() {
+            let group = reader.get_row_group(group).map_err(failed)?;
+            let held: Vec<OnceCell<Vec<Value<'static>>>> = leaves.iter().map(|_| OnceCell::new()).collect();
+            let failure = RefCell::new(None);
+            let load = |field: usize| match leaves[field] {
+                Some(column) => leaf(group.as_ref(), column),
+                None => nested(group.as_ref(), schema, field),
+            };
+            for row in 0..group.metadata().num_rows() as usize {
+                cursor.advance();
+                stage.push(&Lazy {
+                    columns: &held,
+                    row,
+                    load: &load,
+                    failure: &failure,
+                })?;
+                if let Some(error) = failure.borrow_mut().take() {
+                    return Err(failed(error));
+                }
+                if stage.done() {
+                    return stage.finish();
+                }
             }
         }
     }

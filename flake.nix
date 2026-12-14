@@ -15,6 +15,9 @@
           version = (pkgs.lib.importTOML ./Cargo.toml).package.version;
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
+          # zstd-sys and libsqlite3-sys link the system libraries, found through pkg-config.
+          nativeBuildInputs = [ pkgs.pkg-config ];
+          buildInputs = [ pkgs.sqlite pkgs.zstd ];
           meta = {
             description = "Process data with a short Lua program";
             license = pkgs.lib.licenses.asl20;

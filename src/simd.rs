@@ -9,6 +9,10 @@
 //! NOTE: a kernel must give what the plain loop it stands for gives. Integer kernels
 //! wrap, so a caller that needs an exact answer checks with `range()` that nothing
 //! can overflow, and floats are never added in another order.
+//!
+//! An integer kernel that folds values keeps `CHAINS` accumulators and combines them at
+//! the end, so that each step need not wait for the one before. Integers give the same
+//! answer in any order.
 
 use std::sync::OnceLock;
 
@@ -17,6 +21,26 @@ use fearless_simd::{dispatch, prelude::*, Level};
 use crate::bits::{packed, Bits};
 use fearless_simd_macros::simd;
 
+/// How many accumulators a kernel that folds values keeps.
+const CHAINS: usize = 4;
+
+/// The lane masks for the rows that `word`, a word of `Bits`, sets in a run of
+/// `S::i64s::LEN` rows starting at `row`: all ones for a set row and zero otherwise.
+#[inline(always)]
+fn chosen<S: Simd>(simd: S, word: u64, row: usize, places: S::i64s) -> <S::i64s as SimdBase<S>>::Mask {
+    (S::i64s::splat(simd, (word >> row) as i64) & places).simd_ne(S::i64s::splat(simd, 0))
+}
+
+/// The vector whose lane `n` is `1 << n`, for `chosen()`.
+#[inline(always)]
+fn places<S: Simd>(simd: S) -> S::i64s {
+    let mut places = [0i64; 64];
+    for (lane, place) in places.iter_mut().enumerate().take(S::i64s::LEN) {
+        *place = 1 << lane;
+    }
+    S::i64s::from_slice(simd, &places[..S::i64s::LEN])
+}
+
 fn level() -> Level {
     static LEVEL: OnceLock<Level> = OnceLock::new();
     *LEVEL.get_or_init(Level::new)
@@ -24,9 +48,20 @@ fn level() -> Level {
 
 #[simd]
 fn range_kernel<S: Simd>(simd: S, values: &[i64]) -> (i64, i64) {
-    let mut chunks = values.chunks_exact(S::i64s::LEN);
-    let mut least = S::i64s::splat(simd, i64::MAX);
-    let mut most = S::i64s::splat(simd, i64::MIN);
+    let width = S::i64s::LEN;
+    let mut blocks = values.chunks_exact(CHAINS * width);
+    let mut least = [S::i64s::splat(simd, i64::MAX); CHAINS];
+    let mut most = [S::i64s::splat(simd, i64::MIN); CHAINS];
+    for block in &mut blocks {
+        for chain in 0..CHAINS {
+            let lanes = S::i64s::from_slice(simd, &block[chain * width..(chain + 1) * width]);
+            least[chain] = least[chain].min(lanes);
+            most[chain] = most[chain].max(lanes);
+        }
+    }
+    let mut least = least.into_iter().reduce(|a, b| a.min(b)).expect("there are chains");
+    let mut most = most.into_iter().reduce(|a, b| a.max(b)).expect("there are chains");
+    let mut chunks = blocks.remainder().chunks_exact(width);
     for chunk in &mut chunks {
         let lanes = S::i64s::from_slice(simd, chunk);
         least = least.min(lanes);
@@ -78,20 +113,44 @@ pub fn total(values: &[i64]) -> i128 {
     i128::from(dispatch!(level, simd => total_kernel(simd, values)))
 }
 
+/// NOTE: a word covers 64 rows, which `CHAINS` runs of `S::i64s::LEN` lanes divide
+/// for every level. The rows of a last word that covers fewer are added one at a time.
 #[simd]
-fn masked_total_kernel<S: Simd>(_: S, values: &[i64], words: &[u64], absolute: bool) -> i64 {
-    let mut total = 0i64;
+fn masked_total_kernel<S: Simd>(simd: S, values: &[i64], words: &[u64], absolute: bool) -> i64 {
+    let width = S::i64s::LEN;
+    let (places, zero) = (places(simd), S::i64s::splat(simd, 0));
+    let mut totals = [zero; CHAINS];
+    let mut rest = 0i64;
     for (word, chunk) in words.iter().zip(values.chunks(64)) {
-        let value = |value: &i64| if absolute { value.wrapping_abs() } else { *value };
-        total = match *word {
-            0 => total,
-            u64::MAX => chunk.iter().fold(total, |total, each| total.wrapping_add(value(each))),
-            word => chunk.iter().enumerate().fold(total, |total, (row, each)| {
-                total.wrapping_add(value(each) & ((word >> row) & 1).wrapping_neg() as i64)
-            }),
-        };
+        let word = *word;
+        if word == 0 {
+            continue;
+        }
+        if chunk.len() < 64 {
+            for (row, value) in chunk.iter().enumerate() {
+                let value = if absolute { value.wrapping_abs() } else { *value };
+                rest = rest.wrapping_add(value & ((word >> row) & 1).wrapping_neg() as i64);
+            }
+            continue;
+        }
+        for (block, values) in chunk.chunks_exact(CHAINS * width).enumerate() {
+            for chain in 0..CHAINS {
+                let mut lanes = S::i64s::from_slice(simd, &values[chain * width..(chain + 1) * width]);
+                if absolute {
+                    lanes = lanes.simd_lt(zero).select(zero - lanes, lanes);
+                }
+                totals[chain] += match word {
+                    u64::MAX => lanes,
+                    _ => chosen(simd, word, (block * CHAINS + chain) * width, places).select(lanes, zero),
+                };
+            }
+        }
     }
-    total
+    let totals = totals.into_iter().reduce(|a, b| a + b).expect("there are chains");
+    totals
+        .as_slice()
+        .iter()
+        .fold(rest, |total, lane| total.wrapping_add(*lane))
 }
 
 /// The sum of the `values` whose rows `mask` sets, exactly, or with `absolute` the sum
@@ -111,24 +170,41 @@ pub fn masked_total(values: &[i64], mask: &Bits, absolute: bool) -> i128 {
     i128::from(dispatch!(level, simd => masked_total_kernel(simd, values, mask.words(), absolute)))
 }
 
+/// NOTE: words are taken as `masked_total_kernel()` takes them.
 #[simd]
-fn masked_bound_kernel<S: Simd>(_: S, values: &[i64], words: &[u64], least: bool) -> i64 {
+fn masked_bound_kernel<S: Simd>(simd: S, values: &[i64], words: &[u64], least: bool) -> i64 {
+    let width = S::i64s::LEN;
     let none = if least { i64::MAX } else { i64::MIN };
-    let mut bound = none;
+    let (places, nones) = (places(simd), S::i64s::splat(simd, none));
+    let bound = |a: S::i64s, b: S::i64s| if least { a.min(b) } else { a.max(b) };
+    let mut bounds = [nones; CHAINS];
+    let mut rest = none;
     for (word, chunk) in words.iter().zip(values.chunks(64)) {
-        if *word == 0 {
+        let word = *word;
+        if word == 0 {
             continue;
         }
-        bound = chunk.iter().enumerate().fold(bound, |bound, (row, value)| {
-            let value = if (word >> row) & 1 == 1 { *value } else { none };
-            if least {
-                bound.min(value)
-            } else {
-                bound.max(value)
+        if chunk.len() < 64 {
+            for (row, value) in chunk.iter().enumerate() {
+                if (word >> row) & 1 == 1 {
+                    rest = if least { rest.min(*value) } else { rest.max(*value) };
+                }
             }
-        });
+            continue;
+        }
+        for (block, values) in chunk.chunks_exact(CHAINS * width).enumerate() {
+            for chain in 0..CHAINS {
+                let lanes = S::i64s::from_slice(simd, &values[chain * width..(chain + 1) * width]);
+                let chosen = chosen(simd, word, (block * CHAINS + chain) * width, places).select(lanes, nones);
+                bounds[chain] = bound(bounds[chain], chosen);
+            }
+        }
     }
-    bound
+    let bounds = bounds.into_iter().reduce(bound).expect("there are chains");
+    match least {
+        true => rest.min(bounds.reduce_min()),
+        false => rest.max(bounds.reduce_max()),
+    }
 }
 
 /// The least of the `values` whose rows `mask` sets, or with `least` false the
@@ -272,6 +348,72 @@ mod tests {
                 (seed as i64) >> (seed % 60)
             })
             .collect()
+    }
+
+    /// The levels this processor has: the one it chose, and SSE4.2 and the baseline
+    /// below it, which have narrower vectors.
+    fn levels() -> Vec<Level> {
+        let mut levels = vec![level(), Level::baseline()];
+        if let Some(sse) = level().as_sse4_2() {
+            levels.push(Level::Sse4_2(sse));
+        }
+        levels
+    }
+
+    /// The masked kernels against plain loops at every level, over lengths either side
+    /// of a word, with masks that choose no row, every row and some rows.
+    #[test]
+    fn masked_kernels_give_what_plain_loops_give() {
+        for count in [0, 1, 63, 64, 65, 127, 128, 1000, 4096 + 37] {
+            let mut values = numbers(count);
+            if count > 3 {
+                values[3] = i64::MIN;
+            }
+            for (index, mask) in [
+                Bits::of(count, |_| false),
+                Bits::of(count, |_| true),
+                Bits::of(count, |row| row % 3 != 1),
+                Bits::of(count, |row| values[row] % 5 == 0),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let chosen = || (0..count).filter(|row| mask.get(*row)).map(|row| values[row]);
+                let total = chosen().fold(0i64, |total, value| total.wrapping_add(value));
+                let reach = chosen().fold(0i64, |total, value| total.wrapping_add(value.wrapping_abs()));
+                let least = chosen().min().unwrap_or(i64::MAX);
+                let most = chosen().max().unwrap_or(i64::MIN);
+                for level in levels() {
+                    let words = mask.words();
+                    let case = format!("{count} rows, mask {index}, {level:?}");
+                    assert_eq!(
+                        dispatch!(level, simd => masked_total_kernel(simd, &values, words, false)),
+                        total,
+                        "{case}"
+                    );
+                    assert_eq!(
+                        dispatch!(level, simd => masked_total_kernel(simd, &values, words, true)),
+                        reach,
+                        "{case}"
+                    );
+                    assert_eq!(
+                        dispatch!(level, simd => masked_bound_kernel(simd, &values, words, true)),
+                        least,
+                        "{case}"
+                    );
+                    assert_eq!(
+                        dispatch!(level, simd => masked_bound_kernel(simd, &values, words, false)),
+                        most,
+                        "{case}"
+                    );
+                    if count > 0 {
+                        let range = dispatch!(level, simd => range_kernel(simd, &values));
+                        let plain = (*values.iter().min().unwrap(), *values.iter().max().unwrap());
+                        assert_eq!(range, plain, "{case}");
+                    }
+                }
+            }
+        }
     }
 
     /// Every kernel against the plain loop it stands for, at lengths either side of a

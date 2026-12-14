@@ -6,6 +6,7 @@ use std::rc::Rc;
 use anyhow::{bail, Context, Result};
 
 use crate::bits::Bits;
+use crate::blocks::Blocks;
 use crate::format::Cursor;
 use crate::matching::{expand, Expanding, Matcher};
 use crate::native;
@@ -65,6 +66,17 @@ pub trait Stage {
     /// Takes rows that a thread worked out and wrote as `compiled()` gave.
     fn write(&mut self, _written: Written) -> Result<()> {
         bail!("rows written by a thread were given to a stage that cannot take them")
+    }
+
+    /// Whether this stage holds every row it is given in blocks, so that a thread that
+    /// reads a chunk may build them and give them to `hold()`. `Snapshot` does.
+    fn holds(&self) -> bool {
+        false
+    }
+
+    /// Takes rows that a thread held in blocks, as `holds()` asked.
+    fn hold(&mut self, _blocks: Blocks) -> Result<()> {
+        bail!("rows held by a thread were given to a stage that cannot take them")
     }
 
     /// Whether no row of a run of rows that `summary` describes can change what this

@@ -4,7 +4,7 @@
 use mlua::{Error, Lua, MetaMethod, UserData, UserDataFields, UserDataMethods};
 
 use super::row::{from_lua, pass, received, to_lua, Passed};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use bigdecimal::ToPrimitive;
 
@@ -302,7 +302,7 @@ impl Type {
 
 /// The type that `enum { labels }` gives. Called, it converts a value as
 /// `scalar::enumerate()` does.
-pub struct EnumType(Rc<Vec<String>>);
+pub struct EnumType(Arc<Vec<String>>);
 
 impl UserData for EnumType {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
@@ -321,7 +321,7 @@ fn enumeration(_: &Lua, labels: Vec<String>) -> mlua::Result<EnumType> {
     known.dedup();
     match labels.is_empty() || known.len() != labels.len() {
         true => Err(Error::runtime("enum: expected a list of labels, each given once")),
-        false => Ok(EnumType(Rc::new(labels))),
+        false => Ok(EnumType(Arc::new(labels))),
     }
 }
 

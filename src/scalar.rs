@@ -13,8 +13,8 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::net::IpAddr;
-use std::rc::Rc;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive, Zero};
@@ -95,7 +95,7 @@ pub enum Scalar {
     /// One of a list of labels, by its place in the list, e.g. `medium` of `low`,
     /// `medium`, `high`. It orders by that place, against another of the same list or
     /// against the text of a label.
-    Enum(Rc<Vec<String>>, usize),
+    Enum(Arc<Vec<String>>, usize),
 }
 
 /// How many decimal places money keeps, and how an amount between two of them is
@@ -261,11 +261,11 @@ impl Scalar {
 /// The label lists of the enum values a `rows::Rows` holds, which a held enum names by
 /// its place here. A list is found by its address, as every value of one enum shares it.
 #[derive(Clone, Default)]
-pub struct Labels(Vec<Rc<Vec<String>>>);
+pub struct Labels(Vec<Arc<Vec<String>>>);
 
 impl Labels {
-    fn number(&mut self, labels: &Rc<Vec<String>>) -> u32 {
-        let place = match self.0.iter().position(|known| Rc::ptr_eq(known, labels)) {
+    fn number(&mut self, labels: &Arc<Vec<String>>) -> u32 {
+        let place = match self.0.iter().position(|known| Arc::ptr_eq(known, labels)) {
             Some(place) => place,
             None => {
                 self.0.push(labels.clone());
@@ -554,7 +554,7 @@ pub fn convert(kind: Kind, value: &Value<'_>) -> Result<Value<'static>> {
 
 /// Converts `value` to the enum of `labels`: the text of a label, or a value of that
 /// enum already.
-pub fn enumerate(labels: &Rc<Vec<String>>, value: &Value<'_>) -> Result<Value<'static>> {
+pub fn enumerate(labels: &Arc<Vec<String>>, value: &Value<'_>) -> Result<Value<'static>> {
     let place = match value {
         Value::Null => return Ok(Value::Null),
         Value::Scalar(Scalar::Enum(others, place)) if others == labels => Some(*place),

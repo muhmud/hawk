@@ -1,17 +1,16 @@
 //! Blocks written to Parquet files, so that the cache can let their columns go.
 //!
 //! A block's file is one row group, in a directory for the process under the directory
-//! `set_directory()` gave. Column `cN` holds the dense values of column N of the block,
-//! and a null where its row is null. The lines of the rows, when they have them, are
-//! the last column.
+//! `Cache::set_directory()` gave. Column `cN` holds the dense values of column N of the
+//! block, and a null where its row is null. The lines of the rows, when they have them,
+//! are the last column.
 //!
 //! NOTE: the file is removed when its block is dropped. A run that is killed leaves its
 //! directory behind.
 
-use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -26,16 +25,8 @@ use parquet::schema::types::Type;
 use super::{Column, Texts, Typing, Values, Words, NONE};
 use crate::bits::Bits;
 
-thread_local! {
-    static DIRECTORY: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-    /// The number of the next file.
-    static NEXT: Cell<u64> = const { Cell::new(0) };
-}
-
-/// Sets the directory that blocks are written under, which is `--temp-dir`.
-pub fn set_directory(directory: PathBuf) {
-    DIRECTORY.set(Some(directory));
-}
+/// The number of the next file.
+static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// How a column of a block holds its values, which its file does not say.
 #[derive(Clone, Copy)]
@@ -50,16 +41,13 @@ pub(super) enum Kept {
     Encoded,
 }
 
-/// Writes the columns of a block of `rows` rows to a file of its own, and gives its path.
-pub(super) fn write(columns: &[Rc<Column>], rows: usize) -> Result<PathBuf> {
-    let directory = DIRECTORY
-        .with_borrow(Clone::clone)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(format!("hawk-{}", std::process::id()));
+/// Writes the columns of a block of `rows` rows to a file of its own under `directory`,
+/// and gives its path.
+pub(super) fn write(directory: &Path, columns: &[Arc<Column>], rows: usize) -> Result<PathBuf> {
+    let directory = directory.join(format!("hawk-{}", std::process::id()));
     std::fs::create_dir_all(&directory)
         .with_context(|| format!("cannot make {} for a snapshot past --memory", directory.display()))?;
-    let number = NEXT.get();
-    NEXT.set(number + 1);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = directory.join(format!("block-{number}.parquet"));
     let written = (|| {
         let file = File::create(&path)?;

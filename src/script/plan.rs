@@ -289,6 +289,18 @@ impl Stage for Snapshot {
     fn done(&self) -> bool {
         false
     }
+
+    fn holds(&self) -> bool {
+        true
+    }
+
+    /// Passes the rows of `blocks` on, on this thread, and then holds the blocks.
+    fn hold(&mut self, blocks: Blocks) -> Result<()> {
+        if !self.next.done() {
+            blocks.replay_on(&mut *self.next, &self.taken.layout, 1)?;
+        }
+        self.taken.rows.append(blocks)
+    }
 }
 
 /// One rule of a `match`: a condition and what to do with the rows it takes. Without a
@@ -592,8 +604,7 @@ impl Session {
                     let held = held.borrow();
                     let held = held.as_ref().expect("a snapshot without rows has a parent");
                     stage.start(&held.layout)?;
-                    let width = held.layout.columns().map(<[_]>::len);
-                    held.rows.replay(&mut *stage, width)?;
+                    held.rows.replay(&mut *stage, &held.layout)?;
                     stage.finish()?;
                 }
                 _ => unreachable!("only a source or a filled snapshot has no parent"),
@@ -657,6 +668,14 @@ impl Stage for Root<'_> {
 
     fn batch(&mut self, batch: &dyn crate::stage::Batch) -> Result<bool> {
         self.stage.batch(batch)
+    }
+
+    fn holds(&self) -> bool {
+        self.stage.holds()
+    }
+
+    fn hold(&mut self, blocks: Blocks) -> Result<()> {
+        self.stage.hold(blocks)
     }
 }
 

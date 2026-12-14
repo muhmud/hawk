@@ -19,25 +19,27 @@
 //! treats a block as it treats a chunk of CSV.
 
 use std::borrow::Cow;
-use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::bits::Bits;
+use crate::chunks::{self, Outcome};
 use crate::decimal::{Decimal, MANTISSA};
-use crate::record::Record;
+use crate::native;
+use crate::partial::{self, Of, Partial};
+use crate::record::{Layout, Record};
 use crate::rows::{self, Rows};
 use crate::scalar::{Labels, Scalar};
-use crate::stage::{Batch, Bounds, Coded, Known, Slice, Stage, Summary, NULL_CODE};
+use crate::stage::{Batch, Bounds, Coded, Compiled, Known, Slice, Stage, Summary, NULL_CODE};
 use crate::value::Value;
 
 mod cache;
 mod spill;
 
-pub use cache::set_budget;
-pub use spill::set_directory;
+use cache::Cache;
+pub use cache::{set_budget, set_directory};
 
 /// The most rows a block holds.
 pub const BLOCK: usize = 65_536;
@@ -51,14 +53,24 @@ const SMALL: usize = 256;
 const NONE: u32 = u32::MAX;
 
 /// Rows held in blocks, in the order they arrived.
-#[derive(Default)]
 pub struct Blocks {
     blocks: Vec<Block>,
     building: Option<Building>,
+    cache: &'static Cache,
+}
+
+impl Default for Blocks {
+    fn default() -> Blocks {
+        Blocks {
+            blocks: Vec::new(),
+            building: None,
+            cache: cache::global(),
+        }
+    }
 }
 
 pub enum Block {
-    Columns(Rc<Stored>),
+    Columns(Arc<Stored>),
     Rows(Rows),
 }
 
@@ -75,7 +87,7 @@ impl Blocks {
                 match rows < SMALL {
                     // The rows so far are copied into `Rows`, and the new one follows them.
                     true => {
-                        let columns = building.finish().view();
+                        let columns = building.finish().view(self.cache);
                         let mut held = Rows::default();
                         for row in 0..columns.block.rows {
                             held.push(&columns.row(row));
@@ -123,9 +135,38 @@ impl Blocks {
 
     /// Gives the columns of `built` to the cache, which may write them to a file.
     fn keep(&mut self, built: Built) -> Result<()> {
-        let (stored, columns) = built.store();
-        cache::insert(&stored, columns)?;
+        let (stored, columns) = built.store(self.cache);
+        self.cache.insert(&stored, columns)?;
         self.blocks.push(Block::Columns(stored));
+        Ok(())
+    }
+
+    /// The rows of a chunk that a thread parsed, held in blocks.
+    pub fn of(rows: &impl chunks::Rows) -> Result<Blocks> {
+        struct Holding(Blocks);
+        impl Stage for Holding {
+            fn start(&mut self, _layout: &Layout) -> Result<()> {
+                Ok(())
+            }
+            fn push(&mut self, record: &dyn Record) -> Result<()> {
+                self.0.push(record)
+            }
+            fn finish(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let mut holding = Holding(Blocks::default());
+        for row in 0..rows.len() {
+            rows.push(row, 0, &mut holding)?;
+        }
+        holding.0.finish()?;
+        Ok(holding.0)
+    }
+
+    /// Adds the blocks of `other` after the rows held so far.
+    pub fn append(&mut self, other: Blocks) -> Result<()> {
+        self.end_block()?;
+        self.blocks.extend(other.blocks);
         Ok(())
     }
 
@@ -134,38 +175,277 @@ impl Blocks {
         &self.blocks
     }
 
-    /// Gives every row to `stage`. A block of columns is offered to `skips()` and then
-    /// to `batch()` when its rows have `width` fields by position, as the columns a
-    /// stage knows of then are those of the block. A block's columns are fetched only
-    /// if `skips()` does not pass over it, and only those that are asked for.
-    pub fn replay(&self, stage: &mut dyn Stage, width: Option<usize>) -> Result<()> {
-        for block in &self.blocks {
-            match block {
-                Block::Columns(stored) => {
-                    let whole = stored.shape.names.is_none() && Some(stored.shape.width) == width;
-                    if !(whole && stage.skips(&**stored)) {
-                        let columns = Columns::of(stored);
-                        replay(&columns, whole, stage)?;
-                        if let Some(error) = columns.failure.take() {
+    /// Gives every row to `stage`, the rows having `layout`. A block of columns is
+    /// offered to `skips()` and then to `batch()` when its rows have the fields of
+    /// `layout` by position, as the columns a stage knows of then are those of the
+    /// block. A block's columns are fetched only if `skips()` does not pass over it, and
+    /// only those that are asked for.
+    ///
+    /// When the stages say what a thread may work out (`partial()`, `compiled()` or
+    /// `tests()`), threads work it out of such blocks, and the blocks are given to the
+    /// stages in order, as `chunks::read()` gives chunks.
+    pub fn replay(&self, stage: &mut dyn Stage, layout: &Layout) -> Result<()> {
+        self.replay_on(stage, layout, crate::format::threads())
+    }
+
+    /// `replay()` with at most `threads` threads.
+    pub fn replay_on(&self, stage: &mut dyn Stage, layout: &Layout, threads: usize) -> Result<()> {
+        let width = layout.columns().map(<[_]>::len);
+        let whole = |stored: &Stored| stored.shape.names.is_none() && Some(stored.shape.width) == width;
+        let named = layout.names_in_records();
+        let compiled = stage.compiled();
+        let tests = match (&compiled, named) {
+            (Some(compiled), true) => compiled.tests.clone(),
+            _ => stage.tests(),
+        };
+        let partial = stage.partial().filter(|partial| partial.by_name == named);
+        let names = named.then(|| match &partial {
+            Some(partial) => partial.names.clone(),
+            None => {
+                let mut names = Vec::new();
+                for name in tests.iter().flat_map(native::columns) {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+                names
+            }
+        });
+        let work = Work {
+            partial,
+            compiled,
+            tests,
+            layout,
+            names: names.map(|names| (Layout::named(names.clone()), names)),
+        };
+        if threads < 2 || (work.partial.is_none() && work.compiled.is_none() && work.tests.is_empty()) {
+            for block in &self.blocks {
+                match block {
+                    Block::Columns(stored) => {
+                        let whole = whole(stored);
+                        if !(whole && stage.skips(&**stored)) {
+                            replay(&Columns::of(stored), whole, stage)?;
+                        }
+                    }
+                    Block::Rows(rows) => push(rows, stage)?,
+                }
+                if stage.done() {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        let stopped = || "a thread that replays a snapshot stopped";
+        std::thread::scope(|scope| -> Result<()> {
+            let (jobs, taken) = mpsc::sync_channel::<(usize, Arc<Stored>)>(threads);
+            let taken = Arc::new(Mutex::new(taken));
+            let (results, finished) = mpsc::channel::<(usize, Columns, Outcome)>();
+            for _ in 0..threads {
+                let (taken, results, work) = (taken.clone(), results.clone(), &work);
+                scope.spawn(move || loop {
+                    let job = taken.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).recv();
+                    let Ok((number, stored)) = job else {
+                        return;
+                    };
+                    let columns = Columns::of(&stored);
+                    // NOTE: a thread that panicked would leave the replay waiting for its
+                    // block, so a panic leaves the block to the stages.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.outcome(&columns)))
+                        .unwrap_or(Outcome::All);
+                    if results.send((number, columns, outcome)).is_err() {
+                        return;
+                    }
+                });
+            }
+            drop(results);
+            // What becomes of each block: `None` to skip it, `Some(true)` when a thread
+            // works on it, and `Some(false)` when the stages take it here.
+            let mut kinds: Vec<Option<bool>> = Vec::with_capacity(self.blocks.len());
+            let mut early = HashMap::new();
+            for next in 0..self.blocks.len() {
+                while kinds.len() < self.blocks.len() && kinds.len() - next < threads + 1 {
+                    let number = kinds.len();
+                    kinds.push(match &self.blocks[number] {
+                        Block::Columns(stored) if named && stored.shape.names.is_some() => {
+                            jobs.send((number, stored.clone())).context(stopped())?;
+                            Some(true)
+                        }
+                        Block::Columns(stored) if !named && whole(stored) => match stage.skips(&**stored) {
+                            true => None,
+                            false => {
+                                jobs.send((number, stored.clone())).context(stopped())?;
+                                Some(true)
+                            }
+                        },
+                        _ => Some(false),
+                    });
+                }
+                match (kinds[next], &self.blocks[next]) {
+                    (None, _) => {}
+                    (Some(false), Block::Columns(stored)) => replay(&Columns::of(stored), false, stage)?,
+                    (Some(false), Block::Rows(rows)) => push(rows, stage)?,
+                    (Some(true), _) => {
+                        let (columns, outcome) = loop {
+                            if let Some(done) = early.remove(&next) {
+                                break done;
+                            }
+                            let (number, columns, outcome) = finished.recv().context(stopped())?;
+                            early.insert(number, (columns, outcome));
+                        };
+                        take(&columns, outcome, !named, stage)?;
+                        if let Some(error) = columns.failure() {
                             return Err(error);
                         }
                     }
                 }
-                Block::Rows(rows) => {
-                    for row in rows.iter() {
-                        stage.push(&row)?;
-                        if stage.done() {
-                            break;
-                        }
-                    }
+                if stage.done() {
+                    break;
                 }
             }
-            if stage.done() {
-                break;
+            Ok(())
+        })
+    }
+}
+
+/// What the stages say a thread may work out of a block.
+struct Work<'a> {
+    partial: Option<Partial>,
+    compiled: Option<Compiled>,
+    tests: Vec<native::Expr>,
+    layout: &'a Layout,
+    /// For rows that name their own fields, the fields that `partial` and `tests` read
+    /// by position, as `json::lines::Ndjson` has them, and a layout of them.
+    names: Option<(Layout, Vec<String>)>,
+}
+
+impl Work<'_> {
+    fn outcome(&self, columns: &Columns) -> Outcome {
+        let Some((tests, names)) = &self.names else {
+            return self.positional(columns);
+        };
+        let Some(named) = Named::of(columns, names) else {
+            return Outcome::All;
+        };
+        if let Some(tally) = self
+            .partial
+            .as_ref()
+            .and_then(|partial| partial::tally(partial, &named))
+        {
+            return Outcome::Tally(tally);
+        }
+        match &self.compiled {
+            Some(compiled) => chunks::written(&named, compiled, tests, self.layout),
+            None => chunks::chosen(&named, &self.tests, tests),
+        }
+    }
+
+    fn positional(&self, columns: &Columns) -> Outcome {
+        if let Some(partial) = &self.partial {
+            // A grouping by keys takes a block's coded columns faster in `batch()` than
+            // threads tally it, so a thread only fetches the columns it reads.
+            if !partial.keys.is_empty() {
+                let read = partial.aggregates.iter().filter_map(|(_, of)| match of {
+                    Of::Column(position) => Some(*position),
+                    _ => None,
+                });
+                for position in partial.keys.iter().copied().chain(read) {
+                    columns.held(position);
+                }
+                return Outcome::All;
+            }
+            if let Some(tally) = partial::tally(partial, columns) {
+                return Outcome::Tally(tally);
             }
         }
-        Ok(())
+        match &self.compiled {
+            Some(compiled) => chunks::written(columns, compiled, self.layout, self.layout),
+            None => chunks::chosen(columns, &self.tests, self.layout),
+        }
     }
+}
+
+/// Gives `stage` what a thread worked out of `columns`, or else the block's rows, as a
+/// batch if `whole`.
+fn take(columns: &Columns, outcome: Outcome, whole: bool, stage: &mut dyn Stage) -> Result<()> {
+    match outcome {
+        Outcome::Tally(tally) if stage.merge(&tally)? => Ok(()),
+        Outcome::Written(written) => stage.write(written),
+        Outcome::Chosen(chosen) => {
+            for (row, passed) in chosen {
+                stage.push_passed(&columns.row(row as usize), passed)?;
+                if stage.done() {
+                    break;
+                }
+            }
+            Ok(())
+        }
+        Outcome::Tally(_) | Outcome::All | Outcome::Again | Outcome::Held(_) => replay(columns, whole, stage),
+    }
+}
+
+/// A block of rows that name their own fields as a batch, whose column at a position is
+/// the field called by the name at that position of the names it was made with.
+struct Named<'a> {
+    columns: &'a Columns,
+    /// The block's column of each name.
+    places: Vec<usize>,
+}
+
+impl<'a> Named<'a> {
+    /// `None` when a name is not a field of the block's rows.
+    fn of(columns: &'a Columns, names: &[String]) -> Option<Named<'a>> {
+        let fields = columns.block.shape.names.as_ref()?;
+        let places = names
+            .iter()
+            .map(|name| fields.iter().position(|field| field == name))
+            .collect::<Option<_>>()?;
+        Some(Named { columns, places })
+    }
+}
+
+impl Batch for Named<'_> {
+    fn rows(&self) -> usize {
+        self.columns.block.rows
+    }
+
+    fn column(&self, position: usize) -> Result<Slice<'_>> {
+        Batch::column(self.columns, self.places[position])
+    }
+
+    fn value(&self, position: usize, row: usize) -> Value<'_> {
+        self.columns.get(self.places[position], row)
+    }
+
+    fn is_null(&self, position: usize, row: usize) -> bool {
+        self.columns.is_null(self.places[position], row)
+    }
+
+    fn nulls(&self, position: usize) -> Option<Bits> {
+        self.columns.nulls(self.places[position])
+    }
+
+    fn push(&self, row: usize, stage: &mut dyn Stage) -> Result<()> {
+        stage.push(&self.columns.row(row))
+    }
+
+    fn visit(&self, row: usize, f: &mut dyn FnMut(&dyn Record) -> Result<()>) -> Result<()> {
+        f(&self.columns.row(row))
+    }
+
+    fn codes(&self, position: usize) -> Option<Coded<'_>> {
+        self.columns.codes(self.places[position])
+    }
+}
+
+/// Pushes rows held as rows.
+fn push(rows: &Rows, stage: &mut dyn Stage) -> Result<()> {
+    for row in rows.iter() {
+        stage.push(&row)?;
+        if stage.done() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Gives the rows of `columns` to `stage`, as a batch if `whole` and the stage takes it.
@@ -191,7 +471,7 @@ enum Building {
 #[derive(Clone, PartialEq)]
 struct Shape {
     width: usize,
-    names: Option<Rc<[String]>>,
+    names: Option<Arc<[String]>>,
     lined: bool,
 }
 
@@ -270,28 +550,29 @@ struct Built {
 
 impl Built {
     /// The block, and its columns by position for the cache.
-    fn store(self) -> (Rc<Stored>, Vec<(usize, Rc<Column>)>) {
-        let stored = Rc::new(Stored {
+    fn store(self, cache: &'static Cache) -> (Arc<Stored>, Vec<(usize, Arc<Column>)>) {
+        let stored = Arc::new(Stored {
             id: cache::number(),
+            cache,
             known: self.columns[..self.shape.width].iter().map(known).collect(),
             kept: self.columns.iter().map(|column| spill::kept(&column.values)).collect(),
             shape: self.shape,
             rows: self.rows,
             labels: self.labels,
-            path: RefCell::new(None),
+            path: OnceLock::new(),
         });
-        let columns = self.columns.into_iter().map(Rc::new).enumerate().collect();
+        let columns = self.columns.into_iter().map(Arc::new).enumerate().collect();
         (stored, columns)
     }
 
     /// A view of the block that holds every column, for a block that is not kept.
-    fn view(self) -> Columns {
-        let (stored, columns) = self.store();
+    fn view(self, cache: &'static Cache) -> Columns {
+        let (stored, columns) = self.store(cache);
         Columns {
-            held: columns.into_iter().map(|(_, column)| OnceCell::from(column)).collect(),
+            held: columns.into_iter().map(|(_, column)| OnceLock::from(column)).collect(),
             block: stored,
-            opened: OnceCell::new(),
-            failure: RefCell::new(None),
+            opened: OnceLock::new(),
+            failure: Mutex::new(None),
         }
     }
 }
@@ -301,6 +582,7 @@ impl Built {
 /// writes the block's file before it lets the first of its columns go.
 pub struct Stored {
     id: u64,
+    cache: &'static Cache,
     shape: Shape,
     rows: usize,
     labels: Labels,
@@ -309,7 +591,7 @@ pub struct Stored {
     /// How each column holds its values, which its file does not say.
     kept: Vec<spill::Kept>,
     /// The block's file, once it is written.
-    path: RefCell<Option<std::path::PathBuf>>,
+    path: OnceLock<std::path::PathBuf>,
 }
 
 impl Summary for Stored {
@@ -320,9 +602,9 @@ impl Summary for Stored {
 
 impl Drop for Stored {
     fn drop(&mut self) {
-        cache::forget(self.id, self.kept.len());
-        if let Some(path) = self.path.get_mut().take() {
-            spill::remove(&path);
+        self.cache.forget(self.id, self.kept.len());
+        if let Some(path) = self.path.get() {
+            spill::remove(path);
         }
     }
 }
@@ -721,12 +1003,12 @@ impl Column {
 /// block's file, when it is first asked for, and keeps it until the view is dropped,
 /// so that the cache can let it go while the view still reads it.
 pub struct Columns {
-    block: Rc<Stored>,
-    held: Vec<OnceCell<Rc<Column>>>,
-    opened: OnceCell<Option<spill::Opened>>,
+    block: Arc<Stored>,
+    held: Vec<OnceLock<Arc<Column>>>,
+    opened: OnceLock<Option<spill::Opened>>,
     /// The first failure to read a column from the file. The column then reads as
     /// nulls, and `replay()` gives the failure once the block is done.
-    failure: RefCell<Option<anyhow::Error>>,
+    failure: Mutex<Option<anyhow::Error>>,
 }
 
 /// About the bytes `column` takes in memory.
@@ -747,13 +1029,29 @@ fn bytes(column: &Column) -> usize {
 }
 
 impl Columns {
-    fn of(block: &Rc<Stored>) -> Columns {
+    fn of(block: &Arc<Stored>) -> Columns {
         Columns {
             block: block.clone(),
-            held: block.kept.iter().map(|_| OnceCell::new()).collect(),
-            opened: OnceCell::new(),
-            failure: RefCell::new(None),
+            held: block.kept.iter().map(|_| OnceLock::new()).collect(),
+            opened: OnceLock::new(),
+            failure: Mutex::new(None),
         }
+    }
+
+    /// Keeps the first failure to read a column.
+    fn fail(&self, error: anyhow::Error) {
+        self.failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_or_insert(error);
+    }
+
+    /// The first failure to read a column, which `replay()` gives once the block is done.
+    fn failure(&self) -> Option<anyhow::Error> {
+        self.failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     /// The column at `position`, fetched on first use.
@@ -762,37 +1060,37 @@ impl Columns {
         Some(cell.get_or_init(|| self.fetch(position)))
     }
 
-    fn fetch(&self, position: usize) -> Rc<Column> {
-        if let Some(column) = cache::get(self.block.id, position) {
+    fn fetch(&self, position: usize) -> Arc<Column> {
+        if let Some(column) = self.block.cache.get(self.block.id, position) {
             return column;
         }
         let fail = |error: anyhow::Error| {
-            self.failure.borrow_mut().get_or_insert(error);
-            Rc::new(Column::nulls(self.block.rows))
+            self.fail(error);
+            Arc::new(Column::nulls(self.block.rows))
         };
         let opened = self.opened.get_or_init(|| {
             let path = self
                 .block
                 .path
-                .borrow()
-                .clone()
+                .get()
+                .cloned()
                 .expect("a column the cache lets go is in the file");
             match spill::Opened::open(path, self.block.kept.clone(), self.block.rows) {
                 Ok(opened) => Some(opened),
                 Err(error) => {
-                    self.failure.borrow_mut().get_or_insert(error);
+                    self.fail(error);
                     None
                 }
             }
         });
         let Some(opened) = opened else {
-            return Rc::new(Column::nulls(self.block.rows));
+            return Arc::new(Column::nulls(self.block.rows));
         };
         match opened.column(position) {
             Ok(column) => {
-                let column = Rc::new(column);
-                if let Err(error) = cache::insert(&self.block, vec![(position, column.clone())]) {
-                    self.failure.borrow_mut().get_or_insert(error);
+                let column = Arc::new(column);
+                if let Err(error) = self.block.cache.insert(&self.block, vec![(position, column.clone())]) {
+                    self.fail(error);
                 }
                 column
             }
@@ -1024,7 +1322,7 @@ mod tests {
                 Block::Columns(stored) => {
                     let held = Columns::of(stored);
                     out.extend((0..stored.rows).map(|row| values(&held.row(row))));
-                    assert!(held.failure.take().is_none());
+                    assert!(held.failure().is_none());
                 }
                 Block::Rows(held) => out.extend(held.iter().map(|row| values(&row))),
             }
@@ -1068,9 +1366,12 @@ mod tests {
     #[test]
     fn evicted_columns_read_back_as_they_were() {
         let directory = std::env::temp_dir().join(format!("hawk-test-spill-{}", std::process::id()));
-        set_budget(0);
-        set_directory(directory.clone());
-        let mut blocks = Blocks::default();
+        let cache: &'static Cache = Box::leak(Box::new(Cache::new(0)));
+        cache.set_directory(directory.clone());
+        let mut blocks = Blocks {
+            cache,
+            ..Blocks::default()
+        };
         for row in &input() {
             blocks.push(row).unwrap();
         }
@@ -1078,12 +1379,12 @@ mod tests {
         let Block::Columns(stored) = &blocks.blocks()[0] else {
             panic!("expected columns");
         };
-        assert!(stored.path.borrow().is_some());
-        assert!(!cache::held(stored.id, 0));
+        assert!(stored.path.get().is_some());
+        assert!(!cache.held(stored.id, 0));
         assert_eq!(rows(&blocks), input());
-        set_budget(usize::MAX);
+        cache.set_budget(usize::MAX);
         assert_eq!(rows(&blocks), input());
-        assert!(cache::held(stored.id, 0));
+        assert!(cache.held(stored.id, 0));
         drop(blocks);
         assert!(!directory.join(format!("hawk-{}", std::process::id())).exists());
         std::fs::remove_dir(&directory).unwrap();

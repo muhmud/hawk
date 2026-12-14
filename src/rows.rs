@@ -23,7 +23,7 @@
 //! into an owned value each time it is read.
 
 use std::borrow::Cow;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::decimal::Decimal;
 use crate::record::Record;
@@ -203,7 +203,7 @@ pub struct Rows {
     places: Vec<u64>,
     /// The lists of names that rows which name their own fields have, which a row
     /// names by its place here.
-    names: Vec<Rc<[String]>>,
+    names: Vec<Arc<[String]>>,
     labels: Labels,
     /// The row being written, before it is copied into a chunk.
     scratch: Vec<u8>,
@@ -370,7 +370,7 @@ mod tests {
     /// names.
     #[test]
     fn rows_read_back_as_they_were_written() {
-        let labels = Rc::new(vec!["low".to_string(), "high".to_string()]);
+        let labels = std::sync::Arc::new(vec!["low".to_string(), "high".to_string()]);
         let scalars = [
             "int128 170141183460469231731687303715884105727",
             "decimal 12.50",

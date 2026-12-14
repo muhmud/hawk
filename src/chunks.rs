@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 
+use crate::blocks::Blocks;
 use crate::decimal::Decimal;
 use crate::format::Cursor;
 use crate::json::Line;
@@ -50,6 +51,8 @@ pub enum Outcome {
     Again,
     /// The rows that pass the tests, worked out and written as `Stage::compiled()` gave.
     Written(Written),
+    /// Every row, held in blocks for a stage that `Stage::holds()`.
+    Held(Blocks),
 }
 
 /// The rows of a chunk, as a thread parsed them.
@@ -258,6 +261,15 @@ fn project<'a>(columns: &'a [Projection], record: &'a dyn Record, layout: &'a La
         .collect()
 }
 
+/// The size of a chunk whose rows a thread holds in blocks: about the bytes of
+/// `blocks::BLOCK` rows, as the rows of `start`, the start of an input, have them, so
+/// that a chunk makes one block. A block of fewer rows makes a grouping slower.
+fn held_chunk(start: &[u8]) -> usize {
+    let rows = memchr::memchr_iter(b'\n', start).count().max(1);
+    let bytes = start.len() / rows * crate::blocks::BLOCK;
+    (bytes - bytes / 16).clamp(CHUNK, 64 * CHUNK)
+}
+
 struct Parsed<R> {
     number: usize,
     bytes: Vec<u8>,
@@ -287,6 +299,11 @@ pub fn read<F: Format>(
         _ => held.push(probe[0]),
     }
     let stopped = || "a thread that reads the input stopped";
+    let holds = stage.holds();
+    let size = match holds {
+        true => held_chunk(&held),
+        false => CHUNK,
+    };
     let (mut ended, mut lines) = (false, 0);
     std::thread::scope(|scope| -> Result<bool> {
         let (jobs, taken) = mpsc::sync_channel::<(usize, Vec<u8>)>(threads);
@@ -302,7 +319,12 @@ pub fn read<F: Format>(
                 // NOTE: a thread that panicked would leave the reading thread waiting for
                 // its chunk, so a panic reads the chunk again.
                 let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| format.parse(&bytes)));
-                let (rows, outcome) = parsed.unwrap_or_else(|_| (F::Rows::default(), Outcome::Again));
+                let (rows, mut outcome) = parsed.unwrap_or_else(|_| (F::Rows::default(), Outcome::Again));
+                if holds && matches!(outcome, Outcome::All) {
+                    if let Ok(blocks) = Blocks::of(&rows) {
+                        outcome = Outcome::Held(blocks);
+                    }
+                }
                 if results
                     .send(Parsed {
                         number,
@@ -323,7 +345,7 @@ pub fn read<F: Format>(
             // One chunk more than there are threads is kept out, so that a thread has the
             // next as soon as it is done.
             while !ended && sent - next < threads + 1 {
-                let read = reader.by_ref().take(CHUNK as u64).read_to_end(&mut held)?;
+                let read = reader.by_ref().take(size as u64).read_to_end(&mut held)?;
                 ended = read == 0;
                 let end = match ended {
                     true => held.len(),
@@ -368,6 +390,14 @@ pub fn read<F: Format>(
                 Outcome::Written(written) => {
                     cursor.skip(rows as i64);
                     stage.write(written)?;
+                    if stage.done() {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                Outcome::Held(blocks) => {
+                    cursor.skip(rows as i64);
+                    stage.hold(blocks)?;
                     if stage.done() {
                         return Ok(true);
                     }

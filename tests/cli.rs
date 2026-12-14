@@ -2193,6 +2193,9 @@ fn a_replayed_snapshot_gives_what_a_read_gives() {
             "where(|d > 2|):select { n = count() }",
             "sort({ 'k', 'id' }):head(5)",
             "distinct { 'k' }",
+            "where 'a > 90':select { 'id', 'k', 't' }",
+            "sort { 'd', 'id' }",
+            "where 'id > 65000':sort({ 'a', 'id' }):select { 'id', 'a' }",
         ],
     );
     let mut json = String::new();

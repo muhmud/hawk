@@ -13,9 +13,10 @@
 //! NOTE: an evicted column stays in memory while a `Columns` view still holds it, so
 //! memory can pass the budget by the columns of the blocks being replayed.
 
-use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
-use std::rc::{Rc, Weak};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 
 use anyhow::Result;
 
@@ -23,9 +24,15 @@ use super::{bytes, spill, Column, Stored};
 
 type Key = (u64, usize);
 
+/// The columns held in memory, and where blocks are written when they are let go.
+pub struct Cache {
+    budget: AtomicUsize,
+    directory: Mutex<Option<PathBuf>>,
+    state: Mutex<State>,
+}
+
 #[derive(Default)]
-struct Cache {
-    budget: Option<usize>,
+struct State {
     resident: usize,
     /// The count of uses, which orders entries by when they were last used.
     tick: u64,
@@ -37,115 +44,139 @@ struct Cache {
 }
 
 struct Entry {
-    column: Rc<Column>,
+    column: Arc<Column>,
     bytes: usize,
     used: u64,
 }
 
-thread_local! {
-    static CACHE: RefCell<Cache> = RefCell::default();
-    /// The number of the next block.
-    static NEXT: Cell<u64> = const { Cell::new(0) };
+/// The cache of the run, which `--memory` and `--temp-dir` set up.
+static GLOBAL: LazyLock<Cache> = LazyLock::new(|| Cache::new(usize::MAX));
+
+/// The number of the next block.
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// The cache of the run.
+pub(super) fn global() -> &'static Cache {
+    &GLOBAL
 }
 
-/// Sets the budget for the rest of the run.
+/// Sets the budget of the run's cache.
 pub fn set_budget(bytes: usize) {
-    CACHE.with_borrow_mut(|cache| cache.budget = Some(bytes));
+    GLOBAL.set_budget(bytes);
+}
+
+/// Sets the directory that the run's cache writes blocks under, which is `--temp-dir`.
+pub fn set_directory(directory: PathBuf) {
+    GLOBAL.set_directory(directory);
 }
 
 /// A number for a new block, which no other block of the run has.
 pub(super) fn number() -> u64 {
-    let number = NEXT.get();
-    NEXT.set(number + 1);
-    number
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// The column at `position` of block `block`, if it is held, which counts as a use.
-pub(super) fn get(block: u64, position: usize) -> Option<Rc<Column>> {
-    CACHE.with_borrow_mut(|cache| {
-        cache.tick += 1;
-        let tick = cache.tick;
-        let entry = cache.entries.get_mut(&(block, position))?;
-        cache.order.remove(&entry.used);
-        entry.used = tick;
-        cache.order.insert(tick, (block, position));
-        Some(entry.column.clone())
-    })
-}
-
-/// Holds `columns` of `block`, and then evicts until the columns held fit the budget.
-///
-/// NOTE: a block whose file is not written must have every column held, as evicting
-/// one of them writes the file from them. A new block gives all its columns at once.
-pub(super) fn insert(block: &Rc<Stored>, columns: Vec<(usize, Rc<Column>)>) -> Result<()> {
-    CACHE.with_borrow_mut(|cache| {
-        cache.blocks.insert(block.id, Rc::downgrade(block));
-        for (position, column) in columns {
-            cache.tick += 1;
-            let entry = Entry {
-                bytes: bytes(&column),
-                column,
-                used: cache.tick,
-            };
-            cache.resident += entry.bytes;
-            cache.order.insert(entry.used, (block.id, position));
-            if let Some(old) = cache.entries.insert((block.id, position), entry) {
-                cache.order.remove(&old.used);
-                cache.resident -= old.bytes;
-            }
-        }
-        cache.evict()
-    })
-}
-
-/// Lets go of the columns of a block that is dropped, which has `width` columns.
-pub(super) fn forget(block: u64, width: usize) {
-    // A block is dropped by its snapshot, never while the cache is in use.
-    let _ = CACHE.try_with(|cache| {
-        let Ok(mut cache) = cache.try_borrow_mut() else {
-            return;
-        };
-        for position in 0..width {
-            if let Some(entry) = cache.entries.remove(&(block, position)) {
-                cache.order.remove(&entry.used);
-                cache.resident -= entry.bytes;
-            }
-        }
-        cache.blocks.remove(&block);
-    });
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Cache {
-    fn evict(&mut self) -> Result<()> {
-        let budget = self.budget.unwrap_or(usize::MAX);
-        while self.resident > budget {
-            let Some((_, &key)) = self.order.first_key_value() else {
+    pub(super) fn new(budget: usize) -> Cache {
+        Cache {
+            budget: AtomicUsize::new(budget),
+            directory: Mutex::new(None),
+            state: Mutex::default(),
+        }
+    }
+
+    pub(super) fn set_budget(&self, bytes: usize) {
+        self.budget.store(bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn set_directory(&self, directory: PathBuf) {
+        *lock(&self.directory) = Some(directory);
+    }
+
+    /// The column at `position` of block `block`, if it is held, which counts as a use.
+    pub(super) fn get(&self, block: u64, position: usize) -> Option<Arc<Column>> {
+        let mut state = lock(&self.state);
+        state.tick += 1;
+        let tick = state.tick;
+        let entry = state.entries.get_mut(&(block, position))?;
+        let used = std::mem::replace(&mut entry.used, tick);
+        let column = entry.column.clone();
+        state.order.remove(&used);
+        state.order.insert(tick, (block, position));
+        Some(column)
+    }
+
+    /// Holds `columns` of `block`, and then evicts until the columns held fit the
+    /// budget.
+    ///
+    /// NOTE: a block whose file is not written must have every column held, as evicting
+    /// one of them writes the file from them. A new block gives all its columns at once.
+    pub(super) fn insert(&self, block: &Arc<Stored>, columns: Vec<(usize, Arc<Column>)>) -> Result<()> {
+        let mut state = lock(&self.state);
+        state.blocks.insert(block.id, Arc::downgrade(block));
+        for (position, column) in columns {
+            state.tick += 1;
+            let entry = Entry {
+                bytes: bytes(&column),
+                column,
+                used: state.tick,
+            };
+            state.resident += entry.bytes;
+            state.order.insert(entry.used, (block.id, position));
+            if let Some(old) = state.entries.insert((block.id, position), entry) {
+                state.order.remove(&old.used);
+                state.resident -= old.bytes;
+            }
+        }
+        self.evict(&mut state)
+    }
+
+    /// Lets go of the columns of a block that is dropped, which has `width` columns.
+    pub(super) fn forget(&self, block: u64, width: usize) {
+        let mut state = lock(&self.state);
+        for position in 0..width {
+            if let Some(entry) = state.entries.remove(&(block, position)) {
+                state.order.remove(&entry.used);
+                state.resident -= entry.bytes;
+            }
+        }
+        state.blocks.remove(&block);
+    }
+
+    fn evict(&self, state: &mut State) -> Result<()> {
+        let budget = self.budget.load(Ordering::Relaxed);
+        while state.resident > budget {
+            let Some((_, &key)) = state.order.first_key_value() else {
                 break;
             };
             let (id, _) = key;
-            if let Some(block) = self.blocks.get(&id).and_then(Weak::upgrade) {
-                if block.path.borrow().is_none() {
-                    let columns: Vec<Rc<Column>> = (0..block.kept.len())
+            if let Some(block) = state.blocks.get(&id).and_then(Weak::upgrade) {
+                if block.path.get().is_none() {
+                    let columns: Vec<Arc<Column>> = (0..block.kept.len())
                         .map(|position| {
-                            self.entries
+                            state
+                                .entries
                                 .get(&(id, position))
                                 .map(|entry| entry.column.clone())
                                 .expect("a block without a file has every column held")
                         })
                         .collect();
-                    let path = spill::write(&columns, block.rows)?;
-                    *block.path.borrow_mut() = Some(path);
+                    let directory = lock(&self.directory).clone().unwrap_or_else(std::env::temp_dir);
+                    let _ = block.path.set(spill::write(&directory, &columns, block.rows)?);
                 }
             }
-            let entry = self.entries.remove(&key).expect("every key in order has an entry");
-            self.order.remove(&entry.used);
-            self.resident -= entry.bytes;
+            let entry = state.entries.remove(&key).expect("every key in order has an entry");
+            state.order.remove(&entry.used);
+            state.resident -= entry.bytes;
         }
         Ok(())
     }
-}
 
-#[cfg(test)]
-pub(super) fn held(block: u64, position: usize) -> bool {
-    CACHE.with_borrow(|cache| cache.entries.contains_key(&(block, position)))
+    #[cfg(test)]
+    pub(super) fn held(&self, block: u64, position: usize) -> bool {
+        lock(&self.state).entries.contains_key(&(block, position))
+    }
 }

@@ -39,7 +39,7 @@ mod cache;
 mod spill;
 
 use cache::Cache;
-pub use cache::{set_budget, set_directory};
+pub use cache::{held, set_budget, set_directory};
 
 /// The most rows a block holds.
 pub const BLOCK: usize = 65_536;
@@ -170,6 +170,51 @@ impl Blocks {
         Ok(())
     }
 
+    /// How many rows are held, once `finish()` has been called.
+    pub fn len(&self) -> usize {
+        self.blocks
+            .iter()
+            .map(|block| match block {
+                Block::Columns(stored) => stored.rows,
+                Block::Rows(rows) => rows.len(),
+            })
+            .sum()
+    }
+
+    /// Calls `f` with each of `count` rows from row `start`, once `finish()` has been
+    /// called.
+    pub fn visit(&self, mut start: usize, mut count: usize, f: &mut dyn FnMut(&dyn Record)) {
+        for block in &self.blocks {
+            if count == 0 {
+                break;
+            }
+            let rows = match block {
+                Block::Columns(stored) => stored.rows,
+                Block::Rows(rows) => rows.len(),
+            };
+            if start >= rows {
+                start -= rows;
+                continue;
+            }
+            let end = rows.min(start + count);
+            match block {
+                Block::Columns(stored) => {
+                    let columns = Columns::of(stored);
+                    for row in start..end {
+                        f(&columns.row(row));
+                    }
+                }
+                Block::Rows(held) => {
+                    for row in start..end {
+                        f(&held.get(row));
+                    }
+                }
+            }
+            count -= end - start;
+            start = 0;
+        }
+    }
+
     #[cfg(test)]
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
@@ -220,6 +265,7 @@ impl Blocks {
         };
         if threads < 2 || (work.partial.is_none() && work.compiled.is_none() && work.tests.is_empty()) {
             for block in &self.blocks {
+                crate::io::check()?;
                 match block {
                     Block::Columns(stored) => {
                         let whole = whole(stored);
@@ -263,6 +309,7 @@ impl Blocks {
             let mut kinds: Vec<Option<bool>> = Vec::with_capacity(self.blocks.len());
             let mut early = HashMap::new();
             for next in 0..self.blocks.len() {
+                crate::io::check()?;
                 while kinds.len() < self.blocks.len() && kinds.len() - next < threads + 1 {
                     let number = kinds.len();
                     kinds.push(match &self.blocks[number] {
@@ -1380,11 +1427,11 @@ mod tests {
             panic!("expected columns");
         };
         assert!(stored.path.get().is_some());
-        assert!(!cache.held(stored.id, 0));
+        assert!(!cache.holds(stored.id, 0));
         assert_eq!(rows(&blocks), input());
         cache.set_budget(usize::MAX);
         assert_eq!(rows(&blocks), input());
-        assert!(cache.held(stored.id, 0));
+        assert!(cache.holds(stored.id, 0));
         drop(blocks);
         assert!(!directory.join(format!("hawk-{}", std::process::id())).exists());
         std::fs::remove_dir(&directory).unwrap();

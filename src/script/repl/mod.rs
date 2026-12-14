@@ -1,0 +1,257 @@
+//! The interactive mode, `hawk --repl`: reads Lua and shows what each entry gives. On a
+//! terminal it takes the whole screen (`screen`); otherwise, as when entries are piped
+//! in, it reads them a line at a time.
+//!
+//! entry     what is run at once: one line, or several when the first lines are not yet
+//!           whole Lua, e.g. an unclosed `{`.
+//! command   an entry that starts with `.`, which hawk handles itself, e.g. `.format csv`.
+
+mod history;
+mod input;
+mod screen;
+mod syntax;
+mod view;
+
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use mlua::{HookTriggers, Lua, MultiValue, Table, VmState};
+use rustyline::error::ReadlineError;
+use rustyline::DefaultEditor;
+
+use super::plan::Session;
+use super::stream::Stream;
+use super::{assign, compile, define, forgive_nil, show, Program};
+use crate::format::{Format, Source};
+use crate::grid;
+
+const HELP: &str = "\
+Type Lua, as in a hawk program. An entry that gives a stream, or a table of columns,
+shows its rows. Any other value is printed.
+
+  where 'total > 10'                      rows of the input files
+  orders = source('orders.csv')           a name is kept for later entries
+  orders { 'customer', n = count() }      (a local is not; leave out `local`)
+  codes = from { { code = 1, name = 'a' } } a stream of the rows of a table
+
+Every entry reads its files again. `orders = source('orders.csv'):snapshot()` reads
+them once, at the first entry that shows it, and holds the rows for later entries.
+
+Enter runs an entry once it is whole Lua; Alt-Enter starts a new line. Up and Down
+go through earlier entries, Ctrl-R searches them, and Ctrl-E edits the entry in
+$EDITOR. Ctrl-O shows the last table on the whole screen. Ctrl-C stops an entry.
+
+  .format NAME     show results as table, box, csv, json or text
+  .help            this text
+  .quit            leave, as does Ctrl-D";
+
+/// Where entries are remembered between runs: `.hawk_history` in the home directory.
+fn history() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".hawk_history"))
+}
+
+/// Runs one entry and shows what it gives. Returns false if the entry is not yet whole.
+fn enter(lua: &Lua, env: &Table, session: &Session, input: &Stream, entry: &str) -> Result<bool> {
+    let program = Program {
+        name: "=entry".to_string(),
+        text: entry.to_string(),
+    };
+    let function = match compile(lua, &program, env) {
+        Err(mlua::Error::SyntaxError {
+            incomplete_input: true, ..
+        }) => return Ok(false),
+        function => function?,
+    };
+    show(lua, input, function.call::<MultiValue>(())?)?;
+    session.execute()?;
+    Ok(true)
+}
+
+/// What a command does.
+enum Done {
+    Nothing,
+    Leave,
+    Show(String),
+}
+
+/// Handles a command.
+fn command(session: &Session, command: &str) -> Result<Done> {
+    let mut words = command.split_whitespace();
+    Ok(match (words.next(), words.next()) {
+        (Some(".quit" | ".exit"), None) => Done::Leave,
+        (Some(".help"), None) => Done::Show(format!("{HELP}\n")),
+        (Some(".format"), Some(name)) => match Format::named(name) {
+            Some(Format::Sqlite) | None => anyhow::bail!("{name} is not a format to show results in"),
+            Some(format) => {
+                session.show_as(format);
+                Done::Nothing
+            }
+        },
+        _ => anyhow::bail!("unknown command; see .help"),
+    })
+}
+
+/// What the program's thread tells the screen.
+pub enum Event {
+    Shown(crate::io::Shown),
+    Error(String),
+    /// An entry is done, after `took`. `quit` says it was `.quit`, and `held` gives
+    /// the bytes snapshots hold and the budget.
+    Done {
+        took: Duration,
+        quit: bool,
+        held: (usize, usize),
+    },
+}
+
+/// An error as the user sees it, without Lua's stack traceback.
+fn message(error: &anyhow::Error) -> String {
+    if error
+        .chain()
+        .any(|cause| cause.to_string().contains(crate::io::CANCELLED))
+    {
+        return crate::io::CANCELLED.to_string();
+    }
+    let error = format!("{error:#}");
+    error.split("\nstack traceback:").next().unwrap_or(&error).to_string()
+}
+
+/// Reads and runs entries until the user leaves. `input` is the predefined stream, and
+/// `first` a program to run before the first entry. Results are drawn as a table unless
+/// `output` gives another format.
+pub fn run(
+    first: Option<&Program>,
+    input: Source,
+    header: Option<bool>,
+    output: Option<Format>,
+    vars: &[(String, String)],
+) -> Result<()> {
+    let lua = Lua::new();
+    // NOTE: Lua does not see the memory a userdata holds outside it, such as the
+    // digits of a decimal, and its incremental collector lets millions of dead ones
+    // pile up. The generational one collects them young.
+    lua.gc_set_mode(mlua::prelude::LuaGcMode::Generational(Default::default()));
+    forgive_nil(&lua)?;
+    let env = lua.create_table()?;
+    let session = Rc::new(Session::new(env.clone(), header, Some(output.unwrap_or(Format::Table))));
+    let input = Stream::source(&session, input);
+    define(&lua, &env, &session, &input)?;
+    assign(&lua, &env, vars)?;
+    grid::show_footer(true);
+    if let Some(first) = first {
+        compile(&lua, first, &env)?.call::<()>(())?;
+        session.execute()?;
+        session.forget();
+    }
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        return full_screen(&lua, &env, &session, &input);
+    }
+    lines(&lua, &env, &session, &input)
+}
+
+/// Runs entries from the full-screen REPL, which runs on a thread of its own, until it
+/// ends.
+fn full_screen(lua: &Lua, env: &Table, session: &Session, input: &Stream) -> Result<()> {
+    let (requests, entries) = mpsc::channel::<String>();
+    let (events, received) = mpsc::channel::<Event>();
+    let screen = std::thread::spawn(move || screen::run(requests, received));
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(10_000),
+        |_, _| match crate::io::cancelled() {
+            true => Err(mlua::Error::runtime(crate::io::CANCELLED)),
+            false => Ok(VmState::Continue),
+        },
+    )?;
+    for entry in entries {
+        crate::io::cancel(false);
+        crate::io::show_on(Some(Box::new({
+            let events = events.clone();
+            move |shown| {
+                let _ = events.send(Event::Shown(shown));
+            }
+        })));
+        let started = Instant::now();
+        let mut quit = false;
+        let outcome = match entry.trim_start().starts_with('.') {
+            true => command(session, entry.trim()).map(|done| match done {
+                Done::Leave => quit = true,
+                Done::Show(text) => crate::io::show(crate::io::Shown::Text(text)),
+                Done::Nothing => {}
+            }),
+            false => match enter(lua, env, session, input, &format!("{entry}\n")) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(anyhow::anyhow!("the entry is not whole Lua")),
+                Err(error) => Err(error),
+            },
+        };
+        if let Err(error) = outcome {
+            let _ = events.send(Event::Error(format!("hawk: {}", message(&error))));
+        }
+        session.forget();
+        let _ = events.send(Event::Done {
+            took: started.elapsed(),
+            quit,
+            held: crate::blocks::held(),
+        });
+        if quit {
+            break;
+        }
+    }
+    crate::io::show_on(None);
+    lua.remove_hook();
+    match screen.join() {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!("the screen of the REPL stopped"),
+    }
+}
+
+/// Reads entries a line at a time, as when they are piped in.
+fn lines(lua: &Lua, env: &Table, session: &Session, input: &Stream) -> Result<()> {
+    let mut editor = DefaultEditor::new()?;
+    if let Some(history) = history() {
+        let _ = editor.load_history(&history);
+    }
+    let mut entry = String::new();
+    loop {
+        let line = match editor.readline(if entry.is_empty() { "hawk> " } else { "  ... " }) {
+            Ok(line) => line,
+            Err(ReadlineError::Interrupted) => {
+                entry.clear();
+                continue;
+            }
+            Err(ReadlineError::Eof) => break,
+            Err(error) => return Err(error.into()),
+        };
+        if entry.is_empty() && line.trim().is_empty() {
+            continue;
+        }
+        if entry.is_empty() && line.trim_start().starts_with('.') {
+            let _ = editor.add_history_entry(line.trim());
+            match command(session, line.trim()) {
+                Ok(Done::Leave) => break,
+                Ok(Done::Show(text)) => print!("{text}"),
+                Ok(Done::Nothing) => {}
+                Err(error) => eprintln!("hawk: {error}"),
+            }
+            continue;
+        }
+        entry.push_str(&line);
+        entry.push('\n');
+        match enter(lua, env, session, input, &entry) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(error) => eprintln!("hawk: {}", message(&error)),
+        }
+        session.forget();
+        let _ = editor.add_history_entry(entry.trim_end());
+        entry.clear();
+    }
+    if let Some(history) = history() {
+        let _ = editor.save_history(&history);
+    }
+    Ok(())
+}

@@ -446,7 +446,11 @@ impl Session {
         }
         let fallback = match (output, source(node).format()) {
             _ if matches!(**node, Node::Format { .. }) => Format::Text,
-            (Output::Stdout, _) if format::on_terminal() && !matches!(**node, Node::Source(_)) => Format::Table,
+            (Output::Stdout, _)
+                if (format::on_terminal() || crate::io::showing()) && !matches!(**node, Node::Source(_)) =>
+            {
+                Format::Table
+            }
             (_, format) => format.unchosen(),
         };
         (fallback, true)

@@ -3,10 +3,12 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{bail, Context, Result};
 use serde::de::IgnoredAny;
 
+use crate::blocks::Blocks;
 use crate::listen::Address;
 use crate::record::{Layout, Record};
 use crate::stage::{Compiled, Stage, Written};
@@ -145,6 +147,7 @@ impl Output {
 
     pub fn create(&self) -> Result<Box<dyn Write>> {
         Ok(match self {
+            Output::Stdout if showing() => Box::new(ShownWriter),
             Output::Stdout => Box::new(io::stdout().lock()),
             Output::File(path) => {
                 Box::new(File::create(path).with_context(|| format!("cannot create {}", path.display()))?)
@@ -413,7 +416,107 @@ impl<R: Read> Read for Lossy<R> {
     }
 }
 
+/// What the full-screen REPL shows in place of standard output: text written there, or
+/// the rows of a table, which it draws itself.
+pub enum Shown {
+    Text(String),
+    Table {
+        /// The names of the columns, or `None` when they have none.
+        names: Option<Vec<String>>,
+        /// Whether a row's value of a column is its field of the column's name, as
+        /// for rows that name their own fields, and not the field at its position.
+        by_name: bool,
+        rows: Blocks,
+    },
+}
+
+/// The most bytes of text an entry shows. The rest is dropped, and a line says so.
+const SHOWN_TEXT: usize = 16 << 20;
+
+/// Set while an entry is to stop, as Ctrl-C asks in the full-screen REPL. Sinks, the
+/// reading loops and a hook in Lua check it, and fail with `CANCELLED`.
+static CANCEL: AtomicBool = AtomicBool::new(false);
+
+pub const CANCELLED: &str = "cancelled";
+
+pub fn cancel(cancel: bool) {
+    CANCEL.store(cancel, Ordering::Relaxed);
+}
+
+pub fn cancelled() -> bool {
+    CANCEL.load(Ordering::Relaxed)
+}
+
+/// Fails with `CANCELLED` if the entry is to stop.
+pub fn check() -> Result<()> {
+    match cancelled() {
+        true => bail!(CANCELLED),
+        false => Ok(()),
+    }
+}
+
+/// What gives the full-screen REPL what standard output shows.
+pub type Show = Box<dyn Fn(Shown)>;
+
+/// Sends what standard output shows to `show`, or to the terminal again for `None`.
+pub fn show_on(show: Option<Show>) {
+    SHOWN.set(show);
+    SHOWN_BYTES.set(0);
+}
+
+/// Whether standard output is shown by the full-screen REPL.
+pub fn showing() -> bool {
+    SHOWN.with_borrow(Option::is_some)
+}
+
+/// Gives `shown` to the full-screen REPL.
+pub fn show(shown: Shown) {
+    SHOWN.with_borrow(|show| {
+        if let Some(show) = show {
+            show(shown);
+        }
+    });
+}
+
+/// Writes `text` to standard output, or gives it to the full-screen REPL.
+fn write_out(text: &[u8]) -> io::Result<()> {
+    if !showing() {
+        let mut stdout = io::stdout();
+        stdout.write_all(text)?;
+        return stdout.flush();
+    }
+    let before = SHOWN_BYTES.get();
+    SHOWN_BYTES.set(before + text.len());
+    match before + text.len() <= SHOWN_TEXT {
+        true => show(Shown::Text(String::from_utf8_lossy(text).into_owned())),
+        false if before <= SHOWN_TEXT => show(Shown::Text("\n(the rest of the output is not shown)\n".to_string())),
+        false => {}
+    }
+    Ok(())
+}
+
+/// Standard output in the full-screen REPL.
+struct ShownWriter;
+
+impl Write for ShownWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if cancelled() {
+            return Err(io::Error::other(CANCELLED));
+        }
+        write_out(bytes)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 thread_local! {
+    /// Where standard output goes in the full-screen REPL; see `show_on()`.
+    static SHOWN: RefCell<Option<Show>> = const { RefCell::new(None) };
+    /// The bytes of text shown for the entry so far.
+    static SHOWN_BYTES: Cell<usize> = const { Cell::new(0) };
     /// Whether the last row written to standard output was more than a lone null or
     /// false, if any row was written; see `gave_a_result()`.
     static RESULT: Cell<Option<bool>> = const { Cell::new(None) };
@@ -430,9 +533,7 @@ thread_local! {
 /// written at once.
 pub fn print(text: &[u8]) -> io::Result<()> {
     if ECHOES.get() == 0 {
-        let mut stdout = io::stdout();
-        stdout.write_all(text)?;
-        return stdout.flush();
+        return write_out(text);
     }
     PRINTED.with_borrow_mut(|printed| printed.extend_from_slice(text));
     Ok(())
@@ -478,9 +579,7 @@ impl Echo {
         let text = PRINTED.take();
         if !text.is_empty() {
             self.sink.flush()?;
-            let mut stdout = io::stdout();
-            stdout.write_all(&text)?;
-            stdout.flush()?;
+            write_out(&text)?;
         }
         Ok(())
     }
@@ -500,6 +599,7 @@ impl Stage for Echo {
     }
 
     fn push(&mut self, record: &dyn Record) -> Result<()> {
+        check()?;
         self.printed()?;
         let empty = record.len() == 1 && matches!(record.get(0).infer(), Value::Null | Value::Bool(false));
         RESULT.set(Some(!empty));
@@ -520,6 +620,7 @@ impl Stage for Echo {
     }
 
     fn write(&mut self, written: Written) -> Result<()> {
+        check()?;
         self.printed()?;
         if let Some(empty) = written.empty.last() {
             RESULT.set(Some(!empty));

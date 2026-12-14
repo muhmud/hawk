@@ -70,6 +70,11 @@ pub fn set_directory(directory: PathBuf) {
     GLOBAL.set_directory(directory);
 }
 
+/// The bytes the run's cache holds, and its budget.
+pub fn held() -> (usize, usize) {
+    (lock(&GLOBAL.state).resident, GLOBAL.budget.load(Ordering::Relaxed))
+}
+
 /// A number for a new block, which no other block of the run has.
 pub(super) fn number() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -176,7 +181,7 @@ impl Cache {
     }
 
     #[cfg(test)]
-    pub(super) fn held(&self, block: u64, position: usize) -> bool {
+    pub(super) fn holds(&self, block: u64, position: usize) -> bool {
         lock(&self.state).entries.contains_key(&(block, position))
     }
 }

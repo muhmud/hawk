@@ -447,8 +447,27 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
   - The files are the stream that `where`, `select` and the rest read, as in a
     program. With no files, open one with `source()`.
   - A name set in one entry is there in the next. A `local` is not.
-  - An entry that is not whole Lua yet, such as an open `{`, carries on to the next
-    line. Ctrl-C drops it.
+  - On a terminal the REPL takes the whole screen: what entries gave above, the entry
+    being typed below, and a status line. Enter runs an entry once it is whole Lua,
+    and otherwise starts a new line, as an open `{` does. Alt-Enter (or Shift-Enter,
+    or Ctrl-J) always starts one.
+  - Keys:
+
+    | Key | Does |
+    | --- | --- |
+    | Up, Down | move between lines, then through earlier entries that start with what was typed |
+    | Right, End | at the end, take the dimmed rest of an earlier entry; Alt-Right takes one word |
+    | Ctrl-R | search earlier entries for words |
+    | Ctrl-E | edit the entry in `$VISUAL` or `$EDITOR` |
+    | Ctrl-O | show the last table on the whole screen: arrows, PageUp, PageDown, Home, End, `q` |
+    | PageUp, PageDown | scroll what entries gave |
+    | Ctrl-C | stop the entry running, or clear the one being typed |
+    | Ctrl-L | clear the screen |
+    | Ctrl-D | leave, when nothing is typed |
+
+    A table shows its first 15 rows, and Ctrl-O shows the rest.
+  - When entries are piped in, as in `hawk --repl < entries.lua`, each line is read
+    as typed, and an entry that is not whole Lua carries on to the next line.
   - Every entry reads its files again, so it sees a file as it is then.
     `:snapshot()` reads a stream once, at the first entry that shows it, and holds
     its rows in memory for the entries after:
@@ -469,7 +488,8 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
   - `.format csv` (or `json`, `yaml`, `text`, `table`) changes how results are shown,
     as does `-o`. `.help` lists the commands, and `.quit` or Ctrl-D leaves.
   - `-f file.lua` runs a file first, to set up names.
-  - Entries are remembered in `~/.hawk_history`.
+  - Entries are remembered in `~/.hawk_history.jsonl`, an entry of several lines as
+    one. Piped-in entries are remembered in `~/.hawk_history`.
 - YAML is read and written. Files ending `.yaml` or `.yml` are read as YAML, as is any
   input with `-i yaml`, and `-o yaml` writes it:
 

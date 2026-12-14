@@ -1,0 +1,811 @@
+//! The full-screen REPL: a transcript of entries and what they gave, the entry being
+//! typed at the bottom, and a status line. It runs on a thread of its own, so that it
+//! stays live while the program's thread runs an entry.
+//!
+//! transcript   the entries run so far and their results, newest at the bottom. It is
+//!              scrolled with PageUp and PageDown.
+//! ghost        the rest of the newest entry in the history that starts with what is
+//!              typed, shown dimmed after the cursor. Right or End takes it.
+//! pager        a table shown on the whole screen, with its header fixed, scrolled by
+//!              rows and columns; Ctrl-O opens it on the last table.
+//!
+//! NOTE: the screen thread holds a Lua state of its own only to tell whether an entry
+//! is whole Lua, so that Enter runs it or starts a new line.
+
+use std::io::{self, Stdout, Write};
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event as Key, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::execute;
+use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use ratatui::{Frame, Terminal};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use super::history::History;
+use super::input::Input;
+use super::syntax::{self, Kind};
+use super::view::Table;
+use super::Event;
+use crate::io::Shown;
+
+/// The rows of a table shown in the transcript. Ctrl-O shows the rest.
+const INLINE: usize = 15;
+
+/// The most lines the input grows to before it scrolls.
+const INPUT_LINES: usize = 10;
+
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+type Screen = Terminal<CrosstermBackend<Stdout>>;
+
+/// One thing in the transcript.
+enum Item {
+    Entry(String),
+    /// Text an entry wrote, as lines, the last of which may not have ended yet.
+    Text(Vec<String>),
+    Table(Box<Table>),
+    Error(String),
+    Note(String),
+}
+
+/// What the keys work on.
+enum Mode {
+    Typing,
+    /// The pager, on the table at an index of the transcript, with the first row and
+    /// column shown.
+    Paging {
+        item: usize,
+        row: usize,
+        column: usize,
+    },
+    /// A search of the history, with what is typed and which match is chosen.
+    Searching {
+        query: String,
+        chosen: usize,
+    },
+}
+
+struct App {
+    items: Vec<Item>,
+    /// Whether text from the entry running goes on the last item.
+    open_text: bool,
+    input: Input,
+    history: History,
+    /// How many lines the transcript is scrolled up from its bottom.
+    scroll: usize,
+    /// When the entry running started.
+    running: Option<Instant>,
+    cancelling: bool,
+    /// How long the last entry took.
+    took: Option<Duration>,
+    /// The bytes snapshots hold, and the budget.
+    held: (usize, usize),
+    mode: Mode,
+    checker: mlua::Lua,
+    quit: bool,
+    /// The height of the transcript when it was last drawn.
+    height: usize,
+}
+
+/// Runs the screen until the user leaves. `requests` takes the entries to run, and
+/// `events` gives what they did.
+pub fn run(requests: Sender<String>, events: Receiver<Event>) -> Result<()> {
+    let mut screen = enter()?;
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        leave();
+        previous(info);
+    }));
+    let mut app = App {
+        items: vec![Item::Note(
+            "hawk: Enter runs an entry, Alt-Enter starts a new line, .help for more, Ctrl-D leaves".to_string(),
+        )],
+        open_text: false,
+        input: Input::new(),
+        history: History::load(),
+        scroll: 0,
+        running: None,
+        cancelling: false,
+        took: None,
+        held: crate::blocks::held(),
+        mode: Mode::Typing,
+        checker: mlua::Lua::new(),
+        quit: false,
+        height: 0,
+    };
+    let result = app.run(&mut screen, &requests, &events);
+    leave();
+    let _ = std::panic::take_hook();
+    result
+}
+
+fn enter() -> Result<Screen> {
+    terminal::enable_raw_mode()?;
+    let mut out = io::stdout();
+    execute!(out, EnterAlternateScreen, EnableBracketedPaste)?;
+    if terminal::supports_keyboard_enhancement().unwrap_or(false) {
+        execute!(
+            out,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+    }
+    Ok(Terminal::new(CrosstermBackend::new(out))?)
+}
+
+fn leave() {
+    let mut out = io::stdout();
+    if terminal::supports_keyboard_enhancement().unwrap_or(false) {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+    let _ = execute!(out, DisableBracketedPaste, LeaveAlternateScreen);
+    let _ = terminal::disable_raw_mode();
+    let _ = out.flush();
+}
+
+impl App {
+    fn run(&mut self, screen: &mut Screen, requests: &Sender<String>, events: &Receiver<Event>) -> Result<()> {
+        let mut dirty = true;
+        while !self.quit {
+            while let Ok(event) = events.try_recv() {
+                self.receive(event);
+                dirty = true;
+            }
+            if dirty || self.running.is_some() {
+                screen.draw(|frame| self.draw(frame))?;
+                dirty = false;
+            }
+            if event::poll(Duration::from_millis(50))? {
+                match event::read()? {
+                    Key::Key(key) if key.kind != KeyEventKind::Release => self.key(key, screen, requests)?,
+                    Key::Paste(text) => {
+                        self.history.stop();
+                        self.input.insert_str(&text.replace("\r\n", "\n"));
+                    }
+                    _ => {}
+                }
+                dirty = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self, event: Event) {
+        match event {
+            Event::Shown(Shown::Text(text)) => {
+                if !self.open_text {
+                    self.items.push(Item::Text(vec![String::new()]));
+                    self.open_text = true;
+                }
+                if let Some(Item::Text(lines)) = self.items.last_mut() {
+                    let mut parts = text.split('\n');
+                    if let (Some(first), Some(last)) = (parts.next(), lines.last_mut()) {
+                        last.push_str(first);
+                    }
+                    lines.extend(parts.map(str::to_string));
+                }
+            }
+            Event::Shown(Shown::Table { names, by_name, rows }) => {
+                self.close_text();
+                self.items.push(Item::Table(Box::new(Table::new(names, by_name, rows))));
+            }
+            Event::Error(error) => {
+                self.close_text();
+                self.items.push(Item::Error(error));
+            }
+            Event::Done { took, quit, held } => {
+                self.close_text();
+                self.running = None;
+                self.cancelling = false;
+                self.took = Some(took);
+                self.held = held;
+                self.quit |= quit;
+            }
+        }
+    }
+
+    /// Ends the text of the entry running, dropping a last line that is empty.
+    fn close_text(&mut self) {
+        if self.open_text {
+            if let Some(Item::Text(lines)) = self.items.last_mut() {
+                if lines.last().is_some_and(String::is_empty) {
+                    lines.pop();
+                }
+            }
+        }
+        self.open_text = false;
+    }
+
+    fn key(&mut self, key: KeyEvent, screen: &mut Screen, requests: &Sender<String>) -> Result<()> {
+        match self.mode {
+            Mode::Paging { .. } => self.page(key),
+            Mode::Searching { .. } => self.search(key),
+            Mode::Typing => self.type_key(key, screen, requests)?,
+        }
+        Ok(())
+    }
+
+    fn type_key(&mut self, key: KeyEvent, screen: &mut Screen, requests: &Sender<String>) -> Result<()> {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            self.history.stop();
+        }
+        match key.code {
+            KeyCode::Char('c') if control => {
+                if self.running.is_some() {
+                    crate::io::cancel(true);
+                    self.cancelling = true;
+                } else if !self.input.is_empty() {
+                    self.input.clear();
+                } else {
+                    self.note("Ctrl-D leaves");
+                }
+            }
+            KeyCode::Char('d') if control => match self.input.is_empty() {
+                true => self.quit = true,
+                false => self.input.delete(),
+            },
+            KeyCode::Char('e') if control => self.edit(screen)?,
+            KeyCode::Char('l') if control => {
+                self.items.clear();
+                self.scroll = 0;
+            }
+            KeyCode::Char('o') if control => self.open_pager(),
+            KeyCode::Char('r') if control => {
+                self.mode = Mode::Searching {
+                    query: String::new(),
+                    chosen: 0,
+                }
+            }
+            KeyCode::Char('a') if control => self.input.home(),
+            KeyCode::Char('u') if control => self.input.kill_start(),
+            KeyCode::Char('k') if control => self.input.kill_end(),
+            KeyCode::Char('w') if control => self.input.delete_word(),
+            KeyCode::Char('j') if control => self.input.newline(),
+            KeyCode::Char('b') if alt => self.input.word_left(),
+            KeyCode::Char('f') if alt => self.input.word_right(),
+            KeyCode::Char(letter) if !control => self.input.insert(letter),
+            KeyCode::Enter if alt || shift => self.input.newline(),
+            KeyCode::Enter => self.submit(requests),
+            KeyCode::Tab => self.input.insert_str("  "),
+            KeyCode::Backspace if alt || control => self.input.delete_word(),
+            KeyCode::Backspace => self.input.backspace(),
+            KeyCode::Delete => self.input.delete(),
+            KeyCode::Left if alt || control => self.input.word_left(),
+            KeyCode::Left => self.input.left(),
+            KeyCode::Right if alt || control => match self.ghost() {
+                Some(ghost) if self.input.at_end() => {
+                    let word = next_word(&ghost);
+                    self.input.insert_str(&word);
+                }
+                _ => self.input.word_right(),
+            },
+            KeyCode::Right | KeyCode::End if self.input.at_end() => {
+                if let Some(ghost) = self.ghost() {
+                    self.input.insert_str(&ghost);
+                }
+            }
+            KeyCode::Right => self.input.right(),
+            KeyCode::Home => self.input.home(),
+            KeyCode::End => self.input.end(),
+            KeyCode::Up => {
+                if !self.input.up() {
+                    if let Some(older) = self.history.older(&self.input.text()) {
+                        self.input.set(&older);
+                    }
+                }
+            }
+            KeyCode::Down => {
+                if !self.input.down() {
+                    if let Some(newer) = self.history.newer(&self.input.text()) {
+                        self.input.set(&newer);
+                    }
+                }
+            }
+            KeyCode::PageUp => self.scroll += (self.height / 2).max(1),
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub((self.height / 2).max(1)),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The ghost text, when the cursor is at the end of what is typed.
+    fn ghost(&self) -> Option<String> {
+        match self.input.at_end() {
+            true => self.history.suggest(&self.input.text()).map(str::to_string),
+            false => None,
+        }
+    }
+
+    fn note(&mut self, note: &str) {
+        self.close_text();
+        self.items.push(Item::Note(note.to_string()));
+        self.scroll = 0;
+    }
+
+    /// Runs the entry if it is whole, and otherwise starts a new line.
+    fn submit(&mut self, requests: &Sender<String>) {
+        let text = self.input.text();
+        if text.trim().is_empty() {
+            return;
+        }
+        if !text.trim_start().starts_with('.') && !self.whole(&text) {
+            self.input.newline();
+            return;
+        }
+        if self.running.is_some() {
+            self.note("an entry is running; Ctrl-C stops it");
+            return;
+        }
+        let entry = text.trim_end().to_string();
+        self.history.add(&entry);
+        self.close_text();
+        self.items.push(Item::Entry(entry.clone()));
+        self.input.clear();
+        self.scroll = 0;
+        self.running = Some(Instant::now());
+        if requests.send(entry).is_err() {
+            self.quit = true;
+        }
+    }
+
+    /// Whether `text` is whole Lua, as the program's thread compiles an entry: either as
+    /// an expression or as statements.
+    fn whole(&self, text: &str) -> bool {
+        let load = |text: &str| self.checker.load(text).set_name("=entry").into_function();
+        if load(&format!("return {text}")).is_ok() {
+            return true;
+        }
+        !matches!(
+            load(text),
+            Err(mlua::Error::SyntaxError {
+                incomplete_input: true,
+                ..
+            })
+        )
+    }
+
+    /// Edits the entry in `$VISUAL` or `$EDITOR`, in a file of its own, and takes the
+    /// file back as the entry.
+    fn edit(&mut self, screen: &mut Screen) -> Result<()> {
+        let path = std::env::temp_dir().join(format!("hawk-entry-{}.lua", std::process::id()));
+        std::fs::write(&path, self.input.text() + "\n")?;
+        let editor = std::env::var("VISUAL")
+            .or_else(|_| std::env::var("EDITOR"))
+            .unwrap_or_else(|_| "vi".to_string());
+        leave();
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{editor} \"$1\""))
+            .arg("sh")
+            .arg(&path)
+            .status();
+        *screen = enter()?;
+        screen.clear()?;
+        match status {
+            Ok(status) if status.success() => {
+                let text = std::fs::read_to_string(&path)?;
+                self.input.set(text.trim_end_matches('\n'));
+            }
+            Ok(status) => self.note(&format!("{editor} ended with {status}; the entry is unchanged")),
+            Err(error) => self.note(&format!("cannot run {editor}: {error}")),
+        }
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    fn open_pager(&mut self) {
+        match self.items.iter().rposition(|item| matches!(item, Item::Table(_))) {
+            Some(item) => {
+                self.mode = Mode::Paging {
+                    item,
+                    row: 0,
+                    column: 0,
+                }
+            }
+            None => self.note("no table to page"),
+        }
+    }
+
+    fn page(&mut self, key: KeyEvent) {
+        let Mode::Paging { item, row, column } = &mut self.mode else {
+            return;
+        };
+        let Some(Item::Table(table)) = self.items.get(*item) else {
+            self.mode = Mode::Typing;
+            return;
+        };
+        let page = self.height.saturating_sub(3).max(1);
+        let last = table.rows().saturating_sub(page);
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => self.mode = Mode::Typing,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.mode = Mode::Typing,
+            KeyCode::Down | KeyCode::Char('j') => *row = (*row + 1).min(last),
+            KeyCode::Up | KeyCode::Char('k') => *row = row.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') | KeyCode::Char('f') => *row = (*row + page).min(last),
+            KeyCode::PageUp | KeyCode::Char('b') => *row = row.saturating_sub(page),
+            KeyCode::Home | KeyCode::Char('g') => *row = 0,
+            KeyCode::End | KeyCode::Char('G') => *row = last,
+            KeyCode::Right | KeyCode::Char('l') => *column = (*column + 1).min(table.columns().saturating_sub(1)),
+            KeyCode::Left | KeyCode::Char('h') => *column = column.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    fn search(&mut self, key: KeyEvent) {
+        let Mode::Searching { query, chosen } = &mut self.mode else {
+            return;
+        };
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Typing,
+            KeyCode::Char('c' | 'g') if control => self.mode = Mode::Typing,
+            KeyCode::Enter => {
+                if let Some(found) = self.history.search(query).get(*chosen) {
+                    self.input.set(found);
+                }
+                self.mode = Mode::Typing;
+            }
+            KeyCode::Up => *chosen += 1,
+            KeyCode::Char('r') if control => *chosen += 1,
+            KeyCode::Down => *chosen = chosen.saturating_sub(1),
+            KeyCode::Backspace => {
+                query.pop();
+                *chosen = 0;
+            }
+            KeyCode::Char(letter) if !control => {
+                query.push(letter);
+                *chosen = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn draw(&mut self, frame: &mut Frame) {
+        let area = frame.area();
+        if let Mode::Paging { item, row, column } = self.mode {
+            if let Some(Item::Table(table)) = self.items.get(item) {
+                self.height = area.height as usize;
+                draw_pager(frame, area, table, row, column);
+                return;
+            }
+        }
+        let width = area.width.saturating_sub(4).max(1) as usize;
+        let shown = self.input.lines().len().min(INPUT_LINES);
+        let [transcript, input, status] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(shown as u16 + 2),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        self.height = transcript.height as usize;
+        self.draw_transcript(frame, transcript);
+        self.draw_input(frame, input, width);
+        self.draw_status(frame, status);
+        if let Mode::Searching { query, chosen } = &self.mode {
+            draw_search(frame, transcript, &self.history.search(query), query, *chosen);
+        }
+    }
+
+    fn draw_transcript(&mut self, frame: &mut Frame, area: Rect) {
+        let width = area.width as usize;
+        let heights: Vec<usize> = self.items.iter().map(|item| height(item, width)).collect();
+        let total: usize = heights.iter().sum();
+        let room = area.height as usize;
+        self.scroll = self.scroll.min(total.saturating_sub(room));
+        let bottom = total - self.scroll;
+        let top = bottom.saturating_sub(room);
+        let mut lines = Vec::with_capacity(room);
+        let mut start = 0;
+        for (item, height) in self.items.iter().zip(&heights) {
+            let end = start + height;
+            if end > top && start < bottom {
+                let from = top.saturating_sub(start);
+                let to = (bottom - start).min(*height);
+                lines.extend(render(item, from, to, width));
+            }
+            start = end;
+            if start >= bottom {
+                break;
+            }
+        }
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+
+    fn draw_input(&self, frame: &mut Frame, area: Rect, width: usize) {
+        let border = match self.running {
+            Some(_) => Color::DarkGray,
+            None => Color::Cyan,
+        };
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(border));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let lines = self.input.lines();
+        let (row, column) = self.input.cursor();
+        let first = row.saturating_sub(INPUT_LINES - 1);
+        let pieces = syntax::pieces(lines);
+        let ghost = self.ghost();
+        let mut shown = Vec::new();
+        for (place, line) in lines.iter().enumerate().skip(first).take(INPUT_LINES) {
+            let prompt = if place == 0 { "› " } else { "  " };
+            let mut spans = vec![Span::styled(prompt, Style::default().fg(Color::Cyan))];
+            let letters: Vec<char> = line.chars().collect();
+            for (start, end, kind) in &pieces[place] {
+                let text: String = letters[*start..*end].iter().collect();
+                spans.push(Span::styled(text, colour(*kind)));
+            }
+            if place + 1 == lines.len() {
+                if let Some(ghost) = &ghost {
+                    let mut ghost_lines = ghost.split('\n');
+                    let first_line = ghost_lines.next().unwrap_or_default();
+                    let more = if ghost_lines.next().is_some() { " …" } else { "" };
+                    spans.push(Span::styled(
+                        format!("{first_line}{more}"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+            }
+            shown.push(Line::from(spans));
+        }
+        frame.render_widget(Paragraph::new(shown), inner);
+        let line = &lines[row];
+        let x: usize = line
+            .chars()
+            .take(column)
+            .map(|letter| letter.width().unwrap_or(0))
+            .sum();
+        let x = (x + 2).min(width + 1);
+        frame.set_cursor_position((inner.x + x as u16, inner.y + (row - first) as u16));
+    }
+
+    fn draw_status(&self, frame: &mut Frame, area: Rect) {
+        let dim = Style::default().fg(Color::DarkGray);
+        let left = match self.running {
+            Some(started) => {
+                let tick = (started.elapsed().as_millis() / 80) as usize % SPINNER.len();
+                let what = if self.cancelling { "stopping" } else { "running" };
+                Span::styled(
+                    format!(
+                        " {} {what} {:.1} s · Ctrl-C stops",
+                        SPINNER[tick],
+                        started.elapsed().as_secs_f64()
+                    ),
+                    Style::default().fg(Color::Yellow),
+                )
+            }
+            None => Span::styled(
+                match self.took {
+                    Some(took) => format!(" took {}", seconds(took)),
+                    None => " ready".to_string(),
+                },
+                dim,
+            ),
+        };
+        let (held, budget) = self.held;
+        let right = format!(
+            "snapshots {} of {} · Ctrl-R search · Ctrl-E editor · Ctrl-O page ",
+            bytes(held),
+            bytes(budget)
+        );
+        let room = (area.width as usize).saturating_sub(left.content.width() + right.width());
+        let line = Line::from(vec![left, Span::raw(" ".repeat(room)), Span::styled(right, dim)]);
+        frame.render_widget(Paragraph::new(line), area);
+    }
+}
+
+fn colour(kind: Kind) -> Style {
+    match kind {
+        Kind::Plain => Style::default(),
+        Kind::Keyword => Style::default().fg(Color::Magenta),
+        Kind::Text => Style::default().fg(Color::Green),
+        Kind::Number => Style::default().fg(Color::Yellow),
+        Kind::Comment => Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+    }
+}
+
+/// The text up to and including the next word of `text`, for Alt-Right on ghost text.
+fn next_word(text: &str) -> String {
+    let mut taken = String::new();
+    let mut seen = false;
+    for letter in text.chars() {
+        let wordy = letter.is_alphanumeric() || letter == '_';
+        if seen && !wordy {
+            break;
+        }
+        seen |= wordy;
+        taken.push(letter);
+    }
+    taken
+}
+
+fn seconds(took: Duration) -> String {
+    match took.as_secs_f64() {
+        seconds if seconds < 1.0 => format!("{} ms", took.as_millis()),
+        seconds => format!("{seconds:.2} s"),
+    }
+}
+
+fn bytes(bytes: usize) -> String {
+    match bytes {
+        usize::MAX => "no limit".to_string(),
+        bytes if bytes >= 1 << 30 => format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64),
+        bytes if bytes >= 1 << 20 => format!("{} MB", bytes >> 20),
+        bytes => format!("{} KB", bytes >> 10),
+    }
+}
+
+/// `text` cut into lines of at most `width` terminal columns.
+fn wrapped(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for line in text.split('\n') {
+        let mut current = String::new();
+        let mut used = 0;
+        for letter in line.chars() {
+            let letter_width = letter.width().unwrap_or(0);
+            if used + letter_width > width && !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            current.push(letter);
+            used += letter_width;
+        }
+        lines.push(current);
+    }
+    lines
+}
+
+/// The number of lines `item` takes in the transcript.
+fn height(item: &Item, width: usize) -> usize {
+    match item {
+        Item::Entry(text) => wrapped(text, width.saturating_sub(2).max(1)).len() + 1,
+        Item::Text(lines) => lines.len(),
+        Item::Error(text) | Item::Note(text) => wrapped(text, width.max(1)).len(),
+        Item::Table(table) => {
+            let header = if table.header(0, width).is_empty() { 0 } else { 2 };
+            header + table.rows().min(INLINE) + usize::from(table.rows() > INLINE) + 1
+        }
+    }
+}
+
+/// The lines `from` up to `to` of `item`.
+fn render(item: &Item, from: usize, to: usize, width: usize) -> Vec<Line<'static>> {
+    let dim = Style::default().fg(Color::DarkGray);
+    let lines: Vec<Line<'static>> = match item {
+        Item::Entry(text) => {
+            let mut lines = vec![Line::raw("")];
+            for (place, line) in wrapped(text, width.saturating_sub(2).max(1)).into_iter().enumerate() {
+                let prompt = if place == 0 { "› " } else { "  " };
+                lines.push(Line::from(vec![
+                    Span::styled(prompt, Style::default().fg(Color::Cyan)),
+                    Span::styled(line, Style::default().add_modifier(Modifier::BOLD)),
+                ]));
+            }
+            lines
+        }
+        Item::Text(lines) => {
+            return lines[from..to.min(lines.len())]
+                .iter()
+                .map(|line| Line::raw(line.clone()))
+                .collect()
+        }
+        Item::Error(text) => wrapped(text, width.max(1))
+            .into_iter()
+            .map(|line| Line::styled(line, Style::default().fg(Color::Red)))
+            .collect(),
+        Item::Note(text) => wrapped(text, width.max(1))
+            .into_iter()
+            .map(|line| Line::styled(line, dim))
+            .collect(),
+        Item::Table(table) => {
+            let cells = table.cells(0, INLINE);
+            let mut lines = table.header(0, width);
+            lines.extend(table.lines(&cells, 0, width));
+            if table.rows() > INLINE {
+                lines.push(Line::styled(
+                    format!("… {} rows in all · Ctrl-O pages them", count(table.rows())),
+                    dim,
+                ));
+            }
+            lines.push(Line::styled(
+                format!(
+                    "({} row{})",
+                    count(table.rows()),
+                    if table.rows() == 1 { "" } else { "s" }
+                ),
+                dim,
+            ));
+            lines
+        }
+    };
+    lines.into_iter().skip(from).take(to - from).collect()
+}
+
+/// `number` with commas between thousands, e.g. `2,000,000`.
+fn count(number: usize) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (place, digit) in digits.chars().enumerate() {
+        if place > 0 && (digits.len() - place).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+fn draw_pager(frame: &mut Frame, area: Rect, table: &Table, row: usize, column: usize) {
+    let width = area.width as usize;
+    let mut lines = table.header(column, width);
+    let page = (area.height as usize).saturating_sub(1 + lines.len());
+    let cells = table.cells(row, page);
+    lines.extend(table.lines(&cells, column, width));
+    let body = Rect {
+        height: area.height.saturating_sub(1),
+        ..area
+    };
+    frame.render_widget(Paragraph::new(lines), body);
+    let last = (row + page).min(table.rows());
+    let status = format!(
+        " rows {}–{} of {} · column {} of {} · arrows, PageUp, PageDown, Home, End · q returns",
+        count((row + 1).min(table.rows())),
+        count(last),
+        count(table.rows()),
+        column + 1,
+        table.columns()
+    );
+    frame.render_widget(
+        Paragraph::new(Line::styled(status, Style::default().fg(Color::Black).bg(Color::Cyan))),
+        Rect {
+            y: area.y + area.height.saturating_sub(1),
+            height: 1,
+            ..area
+        },
+    );
+}
+
+fn draw_search(frame: &mut Frame, area: Rect, found: &[String], query: &str, chosen: usize) {
+    let height = (found.len().min(10) as u16 + 3).min(area.height);
+    let box_area = Rect {
+        y: area.y + area.height - height,
+        height,
+        ..area
+    };
+    frame.render_widget(Clear, box_area);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(format!(" search history: {query}▏"))
+        .border_style(Style::default().fg(Color::Yellow));
+    let inner = block.inner(box_area);
+    frame.render_widget(block, box_area);
+    let chosen = chosen.min(found.len().saturating_sub(1));
+    let lines: Vec<Line> = found
+        .iter()
+        .enumerate()
+        .take(inner.height as usize)
+        .map(|(place, entry)| {
+            let text = entry.replace('\n', " ⏎ ");
+            match place == chosen {
+                true => Line::styled(format!("› {text}"), Style::default().add_modifier(Modifier::REVERSED)),
+                false => Line::raw(format!("  {text}")),
+            }
+        })
+        .rev()
+        .collect();
+    let padding = (inner.height as usize).saturating_sub(lines.len());
+    let mut shown: Vec<Line> = vec![Line::raw(""); padding];
+    shown.extend(lines);
+    frame.render_widget(Paragraph::new(shown), inner);
+}

@@ -149,15 +149,15 @@ impl Style {
 }
 
 #[derive(Clone, Default)]
-struct Cell {
-    text: String,
+pub struct Cell {
+    pub text: String,
     /// Whether the value is a number, or there is none. A column of these is set to the
     /// right.
-    number: bool,
+    pub number: bool,
 }
 
 impl Cell {
-    fn of(value: Value<'_>) -> Cell {
+    pub fn of(value: Value<'_>) -> Cell {
         let value = value.infer();
         let number = matches!(
             value,
@@ -384,6 +384,91 @@ impl Stage for Grid {
             self.draw()?;
         }
         self.footer()
+    }
+}
+
+/// Holds the rows of a table for the full-screen REPL, which draws them itself, and
+/// gives them to it with `io::show()` at the end. A lone table is given as text, as a
+/// `Grid` writes it.
+pub struct Capture {
+    columns: Columns,
+    /// The most fields a row had, for rows without names.
+    width: usize,
+    rows: crate::blocks::Blocks,
+    lone_as_text: bool,
+}
+
+impl Capture {
+    pub fn new(lone_as_text: bool) -> Self {
+        Capture {
+            columns: Columns::Positional,
+            width: 0,
+            rows: crate::blocks::Blocks::default(),
+            lone_as_text,
+        }
+    }
+}
+
+impl Stage for Capture {
+    fn start(&mut self, layout: &Layout) -> Result<()> {
+        self.columns = match layout.columns() {
+            Some(columns) => Columns::Known(columns.to_vec()),
+            None if layout.names_in_records() => Columns::InRecords(Vec::new()),
+            None => Columns::Positional,
+        };
+        Ok(())
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        crate::io::check()?;
+        if let Columns::InRecords(names) = &mut self.columns {
+            for position in 0..record.len() {
+                if let Some(name) = record.name(position) {
+                    if !names.iter().any(|known| known == name) {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+        }
+        self.width = self.width.max(record.len());
+        self.rows.push(record)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.rows.finish()?;
+        let rows = std::mem::take(&mut self.rows);
+        let (names, by_name) = match std::mem::replace(&mut self.columns, Columns::Positional) {
+            Columns::Known(names) => (
+                names.iter().any(Option::is_some).then(|| {
+                    names
+                        .iter()
+                        .enumerate()
+                        .map(|(position, name)| name.clone().unwrap_or((position + 1).to_string()))
+                        .collect()
+                }),
+                false,
+            ),
+            Columns::InRecords(names) => (Some(names), true),
+            Columns::Positional => (None, false),
+        };
+        let columns = names.as_ref().map_or(self.width, Vec::len);
+        if self.lone_as_text && rows.len() == 1 && columns == 1 {
+            let mut text = String::new();
+            rows.visit(0, 1, &mut |record| {
+                let value = match by_name {
+                    true => names
+                        .as_ref()
+                        .and_then(|names| record.field(&names[0]))
+                        .unwrap_or(Value::Null),
+                    false => record.get(0),
+                };
+                text = value.infer().text().into_owned();
+            });
+            crate::io::show(crate::io::Shown::Text(text + "\n"));
+            return Ok(());
+        }
+        crate::io::show(crate::io::Shown::Table { names, by_name, rows });
+        Ok(())
     }
 }
 

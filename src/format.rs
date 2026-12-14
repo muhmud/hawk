@@ -200,6 +200,9 @@ impl Format {
             _ => None,
         };
         let sink: Box<dyn Stage> = match self {
+            Format::Table if matches!(output, Output::Stdout) && crate::io::showing() => {
+                Box::new(crate::grid::Capture::new(look.lone_as_text))
+            }
             Format::Table => Box::new(Grid::new(writer, look, screen())),
             Format::Csv | Format::Tsv => {
                 let delimiter = match look.separator.as_deref() {
@@ -221,7 +224,7 @@ impl Format {
             Format::Toml => Box::new(TomlSink::new(writer, edited())),
             Format::Logfmt => Box::new(LogfmtSink::new(writer)),
             Format::Xml => Box::new(XmlSink::new(writer)),
-            Format::Parquet if matches!(output, Output::Stdout) && on_terminal() => {
+            Format::Parquet if matches!(output, Output::Stdout) && (on_terminal() || crate::io::showing()) => {
                 bail!("Parquet is not text, so it is not written to a terminal; write it to a file or a pipe")
             }
             Format::Parquet => Box::new(ParquetSink::new(writer)),
@@ -392,8 +395,10 @@ fn coloured(output: &Output) -> bool {
 }
 
 /// Whether standard output is a terminal.
+/// Whether standard output is a terminal that rows are written to, which it is not
+/// while the full-screen REPL shows them.
 pub fn on_terminal() -> bool {
-    io::stdout().is_terminal()
+    !crate::io::showing() && io::stdout().is_terminal()
 }
 
 /// Where the source being read has got to. A reader keeps it up to date, and it is what

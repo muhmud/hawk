@@ -35,6 +35,8 @@ memchr = "2"
 flate2 = "1.1"
 zstd = "0.14"
 foldhash = "0.2"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+crossterm = "0.29.0"
 
 # Lua with hawk's changes; see vendor/README.md.
 [patch.crates-io]

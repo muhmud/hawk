@@ -365,6 +365,7 @@ pub fn read<F: Format>(
             if next == sent {
                 return Ok(false);
             }
+            crate::io::check()?;
             let parsed = match early.remove(&next) {
                 Some(parsed) => parsed,
                 None => {

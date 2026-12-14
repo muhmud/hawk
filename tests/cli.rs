@@ -2571,6 +2571,130 @@ fn update_with_a_table_keeps_every_column() {
     assert!(error.contains("needs window()"), "{error}");
 }
 
+/// `matching` stands for the columns whose names a pattern matches, in input order,
+/// passing over the columns a table names and those an earlier pattern chose.
+#[test]
+fn matching_chooses_columns_by_name() {
+    let csv = "region,id,q1,q2,qty\nnorth,1,10,20,5\nsouth,2,1,2,6\nnorth,3,100,200,7\n";
+    let cases = [
+        (
+            "select { 'id', matching '^q[0-9]$' }",
+            "id,q1,q2\n1,10,20\n2,1,2\n3,100,200\n",
+        ),
+        (
+            "select { 'qty', matching '' }",
+            "qty,region,id,q1,q2\n5,north,1,10,20\n6,south,2,1,2\n7,north,3,100,200\n",
+        ),
+        (
+            "select { matching '', 'region' }",
+            "id,q1,q2,qty,region\n1,10,20,5,north\n2,1,2,6,south\n3,100,200,7,north\n",
+        ),
+        (
+            "select { matching '^q[0-9]', matching '^q' }",
+            "q1,q2,qty\n10,20,5\n1,2,6\n100,200,7\n",
+        ),
+        (
+            "select { 'id', matching '^q([0-9])$':as('quarter_{1}') }",
+            "id,quarter_1,quarter_2\n1,10,20\n2,1,2\n3,100,200\n",
+        ),
+        ("select { 'id', matching '^nosuch' }", "id\n1\n2\n3\n"),
+        ("select { matching [[^q\\d$]] }", "q1,q2\n10,20\n1,2\n100,200\n"),
+        ("select { matching '(?i)^Q1' }", "q1\n10\n1\n100\n"),
+        (
+            "select { matching |name => #name > 3| }",
+            "region\nnorth\nsouth\nnorth\n",
+        ),
+        ("drop { matching '^q' }", "region,id\nnorth,1\nsouth,2\nnorth,3\n"),
+        ("drop { matching '^nosuch' }", csv),
+        (
+            "select { 'region', sum(matching '^q[0-9]') }",
+            "region,q1,q2\nnorth,110,220\nsouth,1,2\n",
+        ),
+        (
+            "select { 'region', sum(matching '^q[0-9]'):as('{}_sum'), max(matching '^q[0-9]'):as('{}_max') }",
+            "region,q1_sum,q2_sum,q1_max,q2_max\nnorth,110,220,100,200\nsouth,1,2,1,2\n",
+        ),
+        (
+            "select { 'region', sum(matching '') }",
+            "region,id,q1,q2,qty\nnorth,4,110,220,12\nsouth,2,1,2,6\n",
+        ),
+        (
+            "select { matching '^region$', n = count() }",
+            "region,n\nnorth,2\nsouth,1\n",
+        ),
+        ("sort { desc(matching '^q1') } { 'id' }", "id\n3\n1\n2\n"),
+        (
+            "where |id == 1|:unpivot { matching '^q[0-9]', name = 'quarter', value = 'amount' }",
+            "region,id,qty,quarter,amount\nnorth,1,5,q1,10\nnorth,1,5,q2,20\n",
+        ),
+        (
+            "select { 'id', matching '^q[0-9]', running = sum('qty'):window() }",
+            "id,q1,q2,running\n1,10,20,5\n2,1,2,11\n3,100,200,18\n",
+        ),
+    ];
+    for (program, expected) in cases {
+        let run = hawk(&["-i", "csv", "-o", "csv", program], csv);
+        assert_eq!(run.stdout, expected, "{program}\n{}", run.stderr);
+    }
+}
+
+/// On rows that name their own fields, `matching` chooses from the fields of each row.
+#[test]
+fn matching_chooses_the_fields_of_each_row() {
+    let json = "{\"id\":1,\"q1\":5,\"tmp_a\":1}\n{\"id\":2,\"q2\":7,\"tmp_b\":3}\n";
+    let run = hawk(&["-o", "json", "select { 'id', matching '^q' }"], json);
+    assert_eq!(
+        run.stdout, "{\"id\":1,\"q1\":5}\n{\"id\":2,\"q2\":7}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["-o", "json", "select { 'q1', matching '' }"], json);
+    assert_eq!(
+        run.stdout, "{\"q1\":5,\"id\":1,\"tmp_a\":1}\n{\"q1\":null,\"id\":2,\"q2\":7,\"tmp_b\":3}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["-o", "json", "drop { matching '^tmp_' }"], json);
+    assert_eq!(
+        run.stdout, "{\"id\":1,\"q1\":5}\n{\"id\":2,\"q2\":7}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(
+        &["-o", "json", "unpivot { matching '^q', name = 'k', value = 'v' }"],
+        json,
+    );
+    assert_eq!(
+        run.stdout, "{\"id\":1,\"tmp_a\":1,\"k\":\"q1\",\"v\":5}\n{\"id\":2,\"tmp_b\":3,\"k\":\"q2\",\"v\":7}\n",
+        "{}",
+        run.stderr
+    );
+    let error = failure(&["-o", "json", "select { sum(matching '^q') }"], json);
+    assert!(error.contains("needs the columns before the first row"), "{error}");
+}
+
+/// `matching` is refused where it chooses nothing sensible, and with a bad pattern or
+/// template.
+#[test]
+fn matching_is_refused_where_it_does_not_apply() {
+    let csv = "id,q1\n1,2\n";
+    for (program, message) in [
+        ("distinct { matching '^q' }", "is not allowed here"),
+        ("select { matching '(' }", "is not a pattern"),
+        (
+            "select { sum('q1'):as('x') }",
+            "only an aggregate of matching() takes a template",
+        ),
+        (
+            "select { matching '^q':as('{1}') }",
+            "which the pattern has no group for",
+        ),
+    ] {
+        let error = failure(&["-i", "csv", program], csv);
+        assert!(error.contains(message), "{program}: {error}");
+    }
+}
+
 #[test]
 fn drop_leaves_columns_out() {
     let csv = "id,qty,price\n1,20,2\n";

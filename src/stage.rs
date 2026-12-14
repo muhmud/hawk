@@ -1,11 +1,13 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use anyhow::{bail, Context, Result};
 
 use crate::bits::Bits;
 use crate::format::Cursor;
+use crate::matching::{expand, Expanding, Matcher};
 use crate::native;
 use crate::partial::{Partial, Tally};
 use crate::path::{self, Step};
@@ -543,6 +545,29 @@ pub enum Expr {
     /// row. Without an `Expr` the value is true. An aggregate skips nulls, so this is
     /// how one takes in only some rows.
     Filtered(Test, Option<Box<Expr>>),
+    /// The input columns a pattern chooses, which a stage that takes them replaces with
+    /// plain columns when it starts; see `matching::expand()`.
+    Matching(Rc<Matcher>),
+}
+
+impl Expanding for Column {
+    fn pattern(&self) -> Option<(&Matcher, bool)> {
+        match &self.expr {
+            Expr::Matching(matcher) => Some((matcher, false)),
+            _ => None,
+        }
+    }
+
+    fn plain(&self) -> Option<&Expr> {
+        Some(&self.expr)
+    }
+
+    fn chosen(&self, position: usize, name: String) -> Self {
+        Column {
+            name: Some(name),
+            expr: Expr::Position(position),
+        }
+    }
 }
 
 pub struct Column {
@@ -556,7 +581,24 @@ pub struct Select {
     columns: Vec<Column>,
     readers: Vec<Reader>,
     layout: Layout,
+    /// The columns of each row in order, when they are worked out for each row, as for
+    /// a pattern on records that name their own fields. A row is then passed on as an
+    /// object.
+    shape: Option<RowShape>,
     next: Box<dyn Stage>,
+}
+
+/// The columns of a `Select` that are worked out for each row.
+struct RowShape {
+    parts: Vec<Part>,
+    /// The fields the select reads by name, which no pattern chooses.
+    named: HashSet<String>,
+}
+
+enum Part {
+    /// The reader at this place in `readers`, with the name of its column.
+    Read(usize, String),
+    Pattern(Rc<Matcher>),
 }
 
 /// Reads the value of an `Expr` from each row of a stream.
@@ -607,6 +649,7 @@ impl Select {
             columns,
             readers: Vec::new(),
             layout: Layout::unknown(),
+            shape: None,
             next,
         }
     }
@@ -718,6 +761,7 @@ impl Reader {
             }
             Expr::Compute(compute) => (Source::Compute(compute), None),
             Expr::Native(native, compute) => (Source::Native(native, compute), None),
+            Expr::Matching(_) => bail!("matching() chooses columns for select, drop, unpivot, sort and the aggregates of a select, and is not allowed here"),
         };
         Ok((Reader(source), name))
     }
@@ -748,13 +792,36 @@ impl Reader {
 
 impl Stage for Select {
     fn start(&mut self, layout: &Layout) -> Result<()> {
+        self.layout = layout.clone();
+        let columns = std::mem::take(&mut self.columns);
+        let patterned = columns.iter().any(|column| column.pattern().is_some());
+        if patterned && layout.names_in_records() {
+            let mut shape = RowShape {
+                parts: Vec::new(),
+                named: HashSet::new(),
+            };
+            for column in columns {
+                if let Expr::Matching(matcher) = column.expr {
+                    shape.parts.push(Part::Pattern(matcher));
+                    continue;
+                }
+                let (reader, inherited) = Reader::new(column.expr, layout)?;
+                if let Some(field) = reader.field() {
+                    shape.named.insert(field.to_string());
+                }
+                let name = column.name.or(inherited).unwrap_or_default();
+                shape.parts.push(Part::Read(self.readers.len(), name));
+                self.readers.push(reader);
+            }
+            self.shape = Some(shape);
+            return self.next.start(&Layout::in_records());
+        }
         let mut names = Vec::new();
-        for column in std::mem::take(&mut self.columns) {
+        for column in expand(columns, layout, "select")? {
             let (reader, inherited) = Reader::new(column.expr, layout)?;
             names.push(column.name.or(inherited));
             self.readers.push(reader);
         }
-        self.layout = layout.clone();
         self.next.start(&Layout::new(names))
     }
 
@@ -763,6 +830,31 @@ impl Stage for Select {
             layout: &self.layout,
             record,
         };
+        if let Some(shape) = &self.shape {
+            let mut fields = Vec::new();
+            // The places of the fields that a pattern chose, which a later one passes over.
+            let mut chosen = HashSet::new();
+            for part in &shape.parts {
+                match part {
+                    Part::Read(reader, name) => fields.push((name.clone(), self.readers[*reader].read(row)?.owned())),
+                    Part::Pattern(matcher) => {
+                        for position in 0..record.len() {
+                            let Some(name) = record.name(position) else {
+                                continue;
+                            };
+                            if shape.named.contains(name) || chosen.contains(&position) {
+                                continue;
+                            }
+                            if let Some(renamed) = matcher.renamed(name)? {
+                                chosen.insert(position);
+                                fields.push((renamed, record.get(position).owned()));
+                            }
+                        }
+                    }
+                }
+            }
+            return self.next.push(&Value::Object(Cow::Owned(fields)));
+        }
         let mut values = Vec::with_capacity(self.readers.len());
         for reader in &mut self.readers {
             values.push(reader.read(row)?);
@@ -782,7 +874,7 @@ impl Stage for Select {
     /// `sort` after it, whose keys are of the columns it makes, is not.
     fn compiled(&self) -> Option<Compiled> {
         let mut compiled = self.next.compiled()?;
-        if compiled.columns.is_some() || !compiled.tests.is_empty() || compiled.keys.is_some() {
+        if compiled.columns.is_some() || !compiled.tests.is_empty() || compiled.keys.is_some() || self.shape.is_some() {
             return None;
         }
         compiled.columns = Some(self.readers.iter().map(Reader::projection).collect::<Option<_>>()?);
@@ -976,10 +1068,12 @@ impl Stage for Spread {
     }
 }
 
-/// A column for `Drop` to leave out: a name, or a 0-based position.
+/// A column for `Drop` to leave out: a name, a 0-based position, or the columns a
+/// pattern chooses.
 pub enum Dropped {
     Name(String),
     Position(usize),
+    Matching(Rc<Matcher>),
 }
 
 /// Passes on each row without some of its columns.
@@ -1009,12 +1103,23 @@ impl Stage for Drop {
             return self.next.start(layout);
         }
         for column in &self.columns {
-            self.positions.push(match column {
-                Dropped::Position(position) => *position,
-                Dropped::Name(name) => layout
-                    .position(name)
-                    .with_context(|| format!("drop: no column named \"{name}\"; {}", describe(layout)))?,
-            });
+            match column {
+                Dropped::Position(position) => self.positions.push(*position),
+                Dropped::Name(name) => self.positions.push(
+                    layout
+                        .position(name)
+                        .with_context(|| format!("drop: no column named \"{name}\"; {}", describe(layout)))?,
+                ),
+                Dropped::Matching(matcher) => {
+                    for (position, name) in layout.columns().unwrap_or_default().iter().enumerate() {
+                        if let Some(name) = name {
+                            if matcher.renamed(name)?.is_some() {
+                                self.positions.push(position);
+                            }
+                        }
+                    }
+                }
+            }
         }
         match layout.columns() {
             None => self.next.start(layout),
@@ -1034,14 +1139,30 @@ impl Stage for Drop {
             layout: &self.layout,
             record,
         };
-        let dropped = |position: usize| match self.layout.names_in_records() {
-            false => self.positions.contains(&position),
-            true => self.columns.iter().any(|column| match column {
-                Dropped::Position(dropped) => *dropped == position,
-                Dropped::Name(name) => row.name(position) == Some(name),
-            }),
+        let dropped = |position: usize| -> Result<bool> {
+            if !self.layout.names_in_records() {
+                return Ok(self.positions.contains(&position));
+            }
+            for column in &self.columns {
+                let dropped = match (column, row.name(position)) {
+                    (Dropped::Position(dropped), _) => *dropped == position,
+                    (Dropped::Name(dropped), name) => name == Some(dropped),
+                    (Dropped::Matching(matcher), Some(name)) => matcher.renamed(name)?.is_some(),
+                    (Dropped::Matching(_), None) => false,
+                };
+                if dropped {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         };
-        let kept = (0..record.len()).filter(|position| !dropped(*position));
+        let mut kept = Vec::with_capacity(record.len());
+        for position in 0..record.len() {
+            if !dropped(position)? {
+                kept.push(position);
+            }
+        }
+        let kept = kept.into_iter();
         match record.named() {
             false => self
                 .next

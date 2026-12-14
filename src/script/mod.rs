@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use mlua::{ffi, Error, Function, Lua, MetaMethod, MultiValue, Table, UserData, UserDataMethods, Value, Variadic};
 
 use self::plan::Session;
-use self::stream::{Aggregate, Descending, Stream};
+use self::stream::{Aggregate, Descending, Pattern, Stream};
 use crate::format::{Cursor, Format, Source};
 use crate::group::Kind;
 use crate::window::Function as WindowFunction;
@@ -344,6 +344,10 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     )?;
     text::define(lua, env)?;
     typed::define(lua, env)?;
+    env.set(
+        "matching",
+        lua.create_function(|_, pattern: Value| Pattern::new(pattern))?,
+    )?;
     env.set(
         "desc",
         lua.create_function(|lua, column: Value| {

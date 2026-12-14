@@ -4,12 +4,13 @@ use std::rc::Rc;
 
 use mlua::{Error, Function, Lua, MetaMethod, Table, UserData, UserDataMethods, Value};
 
-use super::plan::{Frame, Held, MatchOutput, MatchRule, Node, PathPart, SelectColumn, SelectExpr, Session};
+use super::plan::{Frame, Held, MatchOutput, MatchRule, Node, PathPart, SelectColumn, SelectExpr, Session, Unpivoted};
 use super::row::{self, RowFunction, State, Template};
 use crate::format::{Format, Look, Source};
 use crate::grid::{self, Style};
 use crate::group::{Kind, Sets};
 use crate::io::{Input, Output};
+use crate::matching::{Matcher, Test};
 use crate::pair::{JoinKind, SetOp};
 use crate::record::Layout;
 use crate::rows::Rows;
@@ -411,7 +412,21 @@ impl Stream {
 
     /// `unpivot { columns..., [name = "name"], [value = "value"] }`; see `Node::Unpivot`.
     pub fn unpivot(&self, options: Table) -> mlua::Result<Self> {
-        let columns: Vec<String> = options.sequence_values().collect::<mlua::Result<_>>()?;
+        let mut columns = Vec::new();
+        for column in options.sequence_values::<Value>() {
+            columns.push(match column? {
+                Value::String(name) => Unpivoted::Name(name.to_str()?.to_string()),
+                Value::UserData(data) if data.is::<Pattern>() => {
+                    Unpivoted::Matching(data.borrow::<Pattern>()?.0.clone())
+                }
+                other => {
+                    return Err(Error::runtime(format!(
+                        "unpivot: expected a column name or matching(), got {}",
+                        other.type_name()
+                    )))
+                }
+            });
+        }
         if columns.is_empty() {
             return Err(Error::runtime("unpivot: no columns given"));
         }
@@ -517,7 +532,11 @@ impl Stream {
                     frame.order.iter_mut().for_each(|(key, _)| self.stated(key));
                 }
             }
-            SelectExpr::Name(_) | SelectExpr::Position(_) | SelectExpr::FromEnd(_) | SelectExpr::Whole => {}
+            SelectExpr::Name(_)
+            | SelectExpr::Position(_)
+            | SelectExpr::FromEnd(_)
+            | SelectExpr::Whole
+            | SelectExpr::Matching(_) => {}
         }
     }
 
@@ -759,8 +778,12 @@ impl Stream {
         let mut dropped = Vec::new();
         for column in columns.sequence_values::<Value>() {
             dropped.push(match reference(column?)? {
-                column @ (SelectExpr::Name(_) | SelectExpr::Position(_)) => column,
-                _ => return Err(Error::runtime("drop: expected a column name or a position from 1")),
+                column @ (SelectExpr::Name(_) | SelectExpr::Position(_) | SelectExpr::Matching(_)) => column,
+                _ => {
+                    return Err(Error::runtime(
+                        "drop: expected a column name, a position from 1 or matching()",
+                    ))
+                }
             });
         }
         if dropped.is_empty() {
@@ -966,6 +989,21 @@ impl UserData for Aggregate {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("window", |lua, this, options: Option<Table>| this.window(lua, options));
         methods.add_method("where", |lua, this, condition: Value| this.filtered(lua, condition));
+        methods.add_method("as", |_, this, template: String| match &this.0 {
+            SelectExpr::Aggregate(function, Some(of), frame) => match &**of {
+                SelectExpr::Matching(matcher) => Ok(Aggregate(SelectExpr::Aggregate(
+                    *function,
+                    Some(Box::new(SelectExpr::Matching(Rc::new(matcher.with_template(template))))),
+                    frame.clone(),
+                ))),
+                _ => Err(Error::runtime(
+                    "as: only an aggregate of matching() takes a template; give the column a name instead",
+                )),
+            },
+            _ => Err(Error::runtime(
+                "as: only an aggregate of matching() takes a template; give the column a name instead",
+            )),
+        });
     }
 }
 
@@ -1279,6 +1317,47 @@ fn order_keys(lua: &Lua, function: &str, columns: Table) -> mlua::Result<Vec<(Se
     Ok(keys)
 }
 
+/// The Lua object that `matching(pattern)` returns, which stands for the input columns
+/// whose names the pattern matches; see `matching.rs`. The pattern is a regular
+/// expression or a function of the name.
+pub struct Pattern(pub Rc<Matcher>);
+
+impl UserData for Pattern {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("as", |_, this, template: String| {
+            Ok(Pattern(Rc::new(this.0.with_template(template))))
+        });
+    }
+}
+
+impl Pattern {
+    pub fn new(pattern: Value) -> mlua::Result<Self> {
+        let test =
+            match pattern {
+                Value::String(pattern) => {
+                    let pattern = pattern.to_str()?;
+                    Test::Regex(regex::Regex::new(&pattern).map_err(|error| {
+                        Error::runtime(format!("matching: \"{pattern}\" is not a pattern: {error}"))
+                    })?)
+                }
+                Value::Function(function) => Test::Function(Box::new(move |name| match function.call::<Value>(name) {
+                    Ok(passed) => Ok(!matches!(passed, Value::Nil | Value::Boolean(false))),
+                    Err(error) => Err(anyhow::anyhow!("matching: {error}")),
+                })),
+                other => {
+                    return Err(Error::runtime(format!(
+                        "matching: expected a pattern or a function of the name, got {}",
+                        other.type_name()
+                    )))
+                }
+            };
+        Ok(Pattern(Rc::new(Matcher {
+            test: Rc::new(test),
+            template: None,
+        })))
+    }
+}
+
 /// The Lua object that `desc(column)` and `nulls_first(column)` return, for `sort` and
 /// the order of a window.
 #[derive(Clone)]
@@ -1319,6 +1398,7 @@ fn computed(lua: &Lua, value: Value) -> mlua::Result<SelectExpr> {
 fn reference(value: Value) -> mlua::Result<SelectExpr> {
     match value {
         Value::UserData(data) if data.is::<Aggregate>() => Ok(data.borrow::<Aggregate>()?.0.clone()),
+        Value::UserData(data) if data.is::<Pattern>() => Ok(SelectExpr::Matching(data.borrow::<Pattern>()?.0.clone())),
         Value::String(name) => Ok(SelectExpr::Name(name.to_str()?.to_string())),
         Value::Integer(position) if position >= 1 => Ok(SelectExpr::Position(position as usize - 1)),
         Value::Integer(0) => Ok(SelectExpr::Whole),

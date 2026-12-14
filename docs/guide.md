@@ -67,6 +67,31 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
   `update` with a function is described under state below.
 - `drop { "secret", 3 }` keeps every column but the ones listed, by name or 1-based
   position.
+- `matching "^q[0-9]$"` stands for every column whose name matches a regular
+  expression, in the order of the input, wherever a `select`, `drop`, `unpivot` or
+  `sort` lists columns, and as the column of an aggregate:
+
+  ```lua
+  select { "id", matching "^q" }                             -- id, q1, q2, ...
+  select { "id", matching "" }                               -- id first, then the rest
+  drop { matching "^tmp_" }
+  select { "region", sum(matching "^q"):as("{}_total") }     -- q1_total, q2_total, ...
+  select { matching [[^q(\d)$]]:as("quarter_{1}") }         -- q1 becomes quarter_1
+  ```
+
+  - A pattern passes over the columns the table names, and those an earlier pattern
+    chose, so `select { matching "", "id" }` moves `id` to the end. A pattern in an
+    aggregate passes over the columns that are not aggregated.
+  - A pattern that matches nothing gives no columns. It matches anywhere in a name
+    unless anchored, and `(?i)` ignores case. A function of the name works too:
+    `matching |name => #name > 30|`.
+  - `:as(template)` names the columns chosen: `{}` is the name and `{1}` the first
+    group of the pattern.
+  - In a Lua string `\d` is written `\\d`, so a pattern with backslashes is easier as a
+    long string: `matching [[^q\d$]]`.
+  - On JSON, a `select`, `drop` or `unpivot` matches the fields of each row, so rows
+    may come out with different columns. An aggregate or a `sort` needs columns
+    known before the first row, as CSV with a header and Parquet have.
 - `orders:format("%-8s bought %3d", "customer", "qty")` turns each row into one value
   of text. The template is one for Lua's `string.format()`, and each argument after
   it is a column name, a position or a function of the row. A missing value is empty

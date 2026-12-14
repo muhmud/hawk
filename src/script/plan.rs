@@ -10,6 +10,7 @@ use super::row::{self, RowFunction, State, Template};
 use crate::format::{self, Cursor, Format, Look, Source};
 use crate::group::{Distinct, Group, GroupColumn, GroupExpr, Kind as GroupKind, Pivot, Sets};
 use crate::io::{Input, Output};
+use crate::matching::Matcher;
 use crate::pair::{Combine, Join, JoinKind, Pair, Port, SetOp};
 use crate::record::{Layout, Record, Row};
 use crate::rows::Rows;
@@ -155,7 +156,7 @@ pub enum Node {
     /// in `value`, in place of those columns.
     Unpivot {
         parent: Rc<Node>,
-        columns: Vec<String>,
+        columns: Vec<Unpivoted>,
         name: String,
         value: String,
     },
@@ -322,6 +323,8 @@ pub enum SelectExpr {
     /// With a frame it is windowed, and without one it is an aggregate of a group.
     Aggregate(WindowFunction, Option<Box<SelectExpr>>, Option<Box<Frame>>),
     Compute(RowFunction),
+    /// The input columns a pattern chooses; see `matching.rs`.
+    Matching(Rc<Matcher>),
 }
 
 /// The rows a windowed column works over; see `window::Over`.
@@ -836,7 +839,8 @@ fn stage_after(
                         let dropped = |column: &SelectExpr| match column {
                             SelectExpr::Name(name) => Dropped::Name(name.clone()),
                             SelectExpr::Position(position) => Dropped::Position(*position),
-                            _ => unreachable!("drop takes only names and positions"),
+                            SelectExpr::Matching(matcher) => Dropped::Matching(matcher.clone()),
+                            _ => unreachable!("drop takes only names, positions and patterns"),
                         };
                         Box::new(Drop::new(columns.iter().map(dropped).collect(), next))
                     }
@@ -1017,6 +1021,7 @@ fn expr(expr: &SelectExpr) -> Expr {
                 None => Expr::Compute(Box::new(move |row| function.compute(row))),
             }
         }
+        SelectExpr::Matching(matcher) => Expr::Matching(matcher.clone()),
         SelectExpr::Aggregate(..) => unreachable!("an aggregate is only allowed as a column of a select"),
     }
 }
@@ -1029,14 +1034,42 @@ fn named_fields(user: &str, row: Row<'_>) -> Result<Vec<(String, Value<'static>)
     }
 }
 
+/// A column for `unpivot` to turn into rows: a name, or the columns a pattern chooses.
+#[derive(Clone)]
+pub enum Unpivoted {
+    Name(String),
+    Matching(Rc<Matcher>),
+}
+
 fn unpivot(
-    columns: &[String],
+    columns: &[Unpivoted],
     name: &str,
     value: &str,
     row: Row<'_>,
     emitted: &mut Vec<Value<'static>>,
 ) -> Result<Acted> {
     let fields = named_fields("unpivot", row)?;
+    // The names of the columns of this row, in the order given, and for a pattern in
+    // the order of the row. A column is taken once.
+    let mut columns_of_row: Vec<String> = Vec::new();
+    for column in columns {
+        match column {
+            Unpivoted::Name(column) => columns_of_row.push(column.clone()),
+            Unpivoted::Matching(matcher) => {
+                for (field, _) in &fields {
+                    if !columns_of_row.contains(field)
+                        && !columns
+                            .iter()
+                            .any(|other| matches!(other, Unpivoted::Name(other) if other == field))
+                        && matcher.renamed(field)?.is_some()
+                    {
+                        columns_of_row.push(field.clone());
+                    }
+                }
+            }
+        }
+    }
+    let columns = &columns_of_row;
     let kept: Vec<_> = fields
         .iter()
         .filter(|(field, _)| !columns.contains(field))

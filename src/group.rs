@@ -15,6 +15,7 @@ use anyhow::{anyhow, bail, Result};
 
 use crate::bits::Bits;
 use crate::decimal::Decimal;
+use crate::matching::{expand, Expanding, Matcher};
 use crate::native;
 use crate::partial::{Of, Partial, Tallied, Tally};
 use crate::record::{Layout, Record, Row};
@@ -90,6 +91,31 @@ pub struct GroupColumn {
     /// aggregate has no name.
     pub name: Option<String>,
     pub expr: GroupExpr,
+}
+
+impl Expanding for GroupColumn {
+    fn pattern(&self) -> Option<(&Matcher, bool)> {
+        match &self.expr {
+            GroupExpr::Key(Expr::Matching(matcher)) => Some((matcher, false)),
+            GroupExpr::Aggregate(_, Some(Expr::Matching(matcher))) => Some((matcher, true)),
+            _ => None,
+        }
+    }
+
+    fn plain(&self) -> Option<&Expr> {
+        match &self.expr {
+            GroupExpr::Key(expr) => Some(expr),
+            GroupExpr::Aggregate(..) => None,
+        }
+    }
+
+    fn chosen(&self, position: usize, name: String) -> Self {
+        let expr = match &self.expr {
+            GroupExpr::Key(_) => GroupExpr::Key(Expr::Position(position)),
+            GroupExpr::Aggregate(kind, _) => GroupExpr::Aggregate(*kind, Some(Expr::Position(position))),
+        };
+        GroupColumn { name: Some(name), expr }
+    }
 }
 
 /// Which sets of the key columns rows are grouped by. Each set gives its own groups, in
@@ -184,7 +210,7 @@ impl Group {
 impl Stage for Group {
     fn start(&mut self, layout: &Layout) -> Result<()> {
         let mut names = Vec::new();
-        for column in std::mem::take(&mut self.columns) {
+        for column in expand(std::mem::take(&mut self.columns), layout, "select")? {
             let (reader, inherited) = match column.expr {
                 GroupExpr::Key(expr) => {
                     let (reader, name) = Reader::new(expr, layout)?;

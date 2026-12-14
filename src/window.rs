@@ -17,6 +17,7 @@ use std::collections::VecDeque;
 use anyhow::{bail, Result};
 
 use crate::group::{Accumulator, Keys, Kind};
+use crate::matching::{expand, Expanding, Matcher};
 use crate::record::{Layout, Record, Row};
 use crate::scalar;
 use crate::sort::{order, Direction, SortKey};
@@ -163,6 +164,31 @@ pub struct WindowColumn {
     /// and a windowed column has no name.
     pub name: Option<String>,
     pub expr: WindowExpr,
+}
+
+/// NOTE: only a plain column may be a pattern. A windowed column of one fails in
+/// `Reader::new()`.
+impl Expanding for WindowColumn {
+    fn pattern(&self) -> Option<(&Matcher, bool)> {
+        match &self.expr {
+            WindowExpr::Plain(Expr::Matching(matcher)) => Some((matcher, false)),
+            _ => None,
+        }
+    }
+
+    fn plain(&self) -> Option<&Expr> {
+        match &self.expr {
+            WindowExpr::Plain(expr) => Some(expr),
+            WindowExpr::Over(_) => None,
+        }
+    }
+
+    fn chosen(&self, position: usize, name: String) -> Self {
+        WindowColumn {
+            name: Some(name),
+            expr: WindowExpr::Plain(Expr::Position(position)),
+        }
+    }
 }
 
 /// Passes on one row for each input row, in input order, built from plain and windowed
@@ -576,7 +602,7 @@ fn aggregate<'a>(kind: Kind, values: impl Iterator<Item = &'a Option<Value<'stat
 impl Stage for Window {
     fn start(&mut self, layout: &Layout) -> Result<()> {
         let mut names = Vec::new();
-        for column in std::mem::take(&mut self.columns) {
+        for column in expand(std::mem::take(&mut self.columns), layout, "select")? {
             let (reader, inherited) = match column.expr {
                 WindowExpr::Plain(expr) => {
                     let (reader, name) = Reader::new(expr, layout)?;

@@ -9,6 +9,7 @@ mod io;
 mod json;
 mod keyed;
 mod listen;
+mod matching;
 mod native;
 mod pair;
 mod parquet;

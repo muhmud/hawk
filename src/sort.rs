@@ -8,6 +8,7 @@ use anyhow::{bail, Result};
 
 use crate::decimal::Decimal;
 use crate::group::compare;
+use crate::matching::{expand, Expanding, Matcher};
 use crate::record::{Keeper, Kept, Layout, Record, Row};
 use crate::rows::Rows;
 use crate::scalar::Scalar;
@@ -18,6 +19,26 @@ use crate::value::Value;
 pub struct SortKey {
     pub expr: Expr,
     pub direction: Direction,
+}
+
+impl Expanding for SortKey {
+    fn pattern(&self) -> Option<(&Matcher, bool)> {
+        match &self.expr {
+            Expr::Matching(matcher) => Some((matcher, false)),
+            _ => None,
+        }
+    }
+
+    fn plain(&self) -> Option<&Expr> {
+        Some(&self.expr)
+    }
+
+    fn chosen(&self, position: usize, _name: String) -> Self {
+        SortKey {
+            expr: Expr::Position(position),
+            direction: self.direction,
+        }
+    }
 }
 
 /// How one key orders rows: from low to high unless `descending`, and with nulls after
@@ -87,7 +108,7 @@ impl Sort {
 
 impl Stage for Sort {
     fn start(&mut self, layout: &Layout) -> Result<()> {
-        for key in std::mem::take(&mut self.keys) {
+        for key in expand(std::mem::take(&mut self.keys), layout, "sort")? {
             self.readers.push(Reader::new(key.expr, layout)?.0);
             self.descending.push(key.direction);
         }

@@ -177,11 +177,12 @@ impl<C: Cells> Stage for TableSink<C> {
         Some(Compiled {
             tests: Vec::new(),
             columns: None,
+            keys: None,
             writing: self.cells.writing()?,
         })
     }
 
-    fn write(&mut self, written: &Written) -> Result<()> {
+    fn write(&mut self, written: Written) -> Result<()> {
         self.cells.written(&written.bytes)?;
         if listen::live() {
             self.cells.flush()?;

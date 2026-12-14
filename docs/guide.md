@@ -529,6 +529,10 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
   - CSV and TSV larger than a few MB are read the same way: the file is cut into
     chunks where rows end, threads parse them, work out such a select or the `where`s
     a stream starts with, and the rows reach the program in the order of the file.
+    A `sort` whose keys are columns or expressions that need no Lua, written out
+    with at most `where`s, a `select` after it, `head` and `skip`, is worked out on
+    those threads too: each works out the keys of its rows and writes them, and the
+    rows are ordered by their keys alone. The same holds for Parquet and NDJSON.
     A quote inside a field that does not start with one, as in `ab"c`, may mean a
     chunk was cut inside a row, so from there the file is read on one thread.
   - A file is read from a path, not from standard input. With no `-o`, the result

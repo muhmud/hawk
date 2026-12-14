@@ -182,6 +182,7 @@ fn write(batch: &dyn Batch, rows: &[u32], compiled: &Compiled, layout: &Layout) 
         bytes: Vec::new(),
         ends: Vec::with_capacity(rows.len()),
         empty: Vec::with_capacity(rows.len()),
+        keys: Default::default(),
     };
     let mut csv = match compiled.writing {
         Writing::Csv(delimiter) => Some(
@@ -194,6 +195,11 @@ fn write(batch: &dyn Batch, rows: &[u32], compiled: &Compiled, layout: &Layout) 
     };
     for row in rows {
         batch.visit(*row as usize, &mut |record| {
+            if let Some(keys) = &compiled.keys {
+                for value in project(keys, record, layout)? {
+                    written.keys.push(&value.infer())?;
+                }
+            }
             let values: Vec<Value<'_>>;
             let record: &dyn Record = match &compiled.columns {
                 None => record,
@@ -354,7 +360,7 @@ pub fn read<F: Format>(
                 }
                 Outcome::Written(written) => {
                     cursor.skip(rows as i64);
-                    stage.write(&written)?;
+                    stage.write(written)?;
                     if stage.done() {
                         return Ok(true);
                     }

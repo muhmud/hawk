@@ -10,6 +10,7 @@ use crate::native;
 use crate::partial::{Partial, Tally};
 use crate::path::{self, Step};
 use crate::record::{Layout, Record, Row};
+use crate::sort::Keys;
 use crate::value::Value;
 
 /// A step in a pipeline. Rows are pushed into it, and it pushes its results into the
@@ -60,7 +61,7 @@ pub trait Stage {
     }
 
     /// Takes rows that a thread worked out and wrote as `compiled()` gave.
-    fn write(&mut self, _written: &Written) -> Result<()> {
+    fn write(&mut self, _written: Written) -> Result<()> {
         bail!("rows written by a thread were given to a stage that cannot take them")
     }
 
@@ -177,6 +178,9 @@ pub struct Compiled {
     pub tests: Vec<native::Expr>,
     /// The columns of a `select`, or `None` for the rows as they are read.
     pub columns: Option<Vec<Projection>>,
+    /// The keys of a `sort`, worked out from each row as it is read; see
+    /// `Written::keys`.
+    pub keys: Option<Vec<Projection>>,
     pub writing: Writing,
 }
 
@@ -196,12 +200,16 @@ pub enum Writing {
 }
 
 /// Rows that a thread wrote as the sink would have.
+#[derive(Default)]
 pub struct Written {
     pub bytes: Vec<u8>,
     /// Where each row ends in `bytes`.
     pub ends: Vec<u32>,
     /// Whether each row is empty as `io::Echo` has it.
     pub empty: Vec<bool>,
+    /// The values of `Compiled::keys` for each row, one row after another, e.g.
+    /// `[3, "b", 1, "a"]` for two rows and two keys. Empty without keys.
+    pub keys: Keys,
 }
 
 impl Written {
@@ -213,11 +221,26 @@ impl Written {
     pub fn part(&self, start: usize, end: usize) -> Written {
         let at = |row: usize| if row == 0 { 0 } else { self.ends[row - 1] };
         let offset = at(start);
+        let width = self.keys.len() / self.rows().max(1);
         Written {
             bytes: self.bytes[offset as usize..at(end) as usize].to_vec(),
             ends: self.ends[start..end].iter().map(|row| row - offset).collect(),
             empty: self.empty[start..end].to_vec(),
+            keys: {
+                let mut keys = Keys::default();
+                keys.extend(&self.keys, start * width, (end - start) * width);
+                keys
+            },
         }
+    }
+
+    /// Adds row `row` of `from`, without its keys.
+    pub fn append(&mut self, from: &Written, row: usize) {
+        let start = if row == 0 { 0 } else { from.ends[row - 1] } as usize;
+        self.bytes
+            .extend_from_slice(&from.bytes[start..from.ends[row] as usize]);
+        self.ends.push(self.bytes.len() as u32);
+        self.empty.push(from.empty[row]);
     }
 }
 
@@ -424,7 +447,7 @@ impl Stage for Filter {
         Some(compiled)
     }
 
-    fn write(&mut self, written: &Written) -> Result<()> {
+    fn write(&mut self, written: Written) -> Result<()> {
         self.next.write(written)
     }
 
@@ -755,17 +778,18 @@ impl Stage for Select {
         self.next.done()
     }
 
-    /// NOTE: only the `where`s before a `select` are worked out on threads.
+    /// NOTE: only the `where`s before a `select` are worked out on threads, and a
+    /// `sort` after it, whose keys are of the columns it makes, is not.
     fn compiled(&self) -> Option<Compiled> {
         let mut compiled = self.next.compiled()?;
-        if compiled.columns.is_some() || !compiled.tests.is_empty() {
+        if compiled.columns.is_some() || !compiled.tests.is_empty() || compiled.keys.is_some() {
             return None;
         }
         compiled.columns = Some(self.readers.iter().map(Reader::projection).collect::<Option<_>>()?);
         Some(compiled)
     }
 
-    fn write(&mut self, written: &Written) -> Result<()> {
+    fn write(&mut self, written: Written) -> Result<()> {
         self.next.write(written)
     }
 }

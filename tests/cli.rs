@@ -4512,6 +4512,76 @@ fn ndjson_read_by_threads_matches_one_thread() {
     );
 }
 
+/// A sort of rows that threads wrote with their keys gives what one thread gives: with
+/// text, nulls and both directions, with a decimal a thread cannot hold as a key, which
+/// leaves its chunk to the sort as records, with keys that bytes cannot order, and with
+/// stages before and after it.
+#[test]
+fn rows_sorted_by_threads_match_one_thread() {
+    let dir = dir("sorted_threads");
+    let (mut csv, mut json) = (String::from("id,name,qty,amount,note,x\n"), String::new());
+    for id in 0..120_000u64 {
+        let note = match id % 6 {
+            0 => "a, quoted \"note\"".to_string(),
+            1 => "caf\u{e9}".to_string(),
+            2 => String::new(),
+            _ => format!("n{}", id % 97),
+        };
+        let qty = if id % 13 == 0 {
+            String::new()
+        } else {
+            (id % 100).to_string()
+        };
+        let amount = match id {
+            90_001 => "123456789012345678901.5".to_string(),
+            id => format!("{}.{:02}", id % 997, id % 100),
+        };
+        // Floats and whole numbers too large for a float to hold exactly.
+        let x = match id % 5 {
+            0 => format!("{}", 9_007_199_254_740_993u64 + id % 7),
+            _ => format!("{}e0", id % 89),
+        };
+        csv.push_str(&format!(
+            "{id},c{},{qty},{amount},\"{}\",{x}\n",
+            id % 31,
+            note.replace('"', "\"\"")
+        ));
+        let qty = if qty.is_empty() { "null".to_string() } else { qty };
+        json.push_str(&format!(
+            "{{\"id\":{id},\"name\":\"c{}\",\"qty\":{qty},\"amount\":{amount},\"note\":{},\"x\":{x}}}\n",
+            id % 31,
+            serde_json::to_string(&note).unwrap()
+        ));
+    }
+    let csv = file(&dir, "t.csv", &csv);
+    let json = file(&dir, "t.json", &json);
+    let programs = [
+        "sort { 'amount', 'id' }",
+        "sort { desc 'note', 'id' }",
+        "sort { nulls_first 'qty', desc 'id' }",
+        "sort { 'x', 'id' }",
+        "sort { 'name', desc 'amount' }:head(10)",
+        "sort { 'qty' }:head(70000)",
+        "sort { 'amount', 'id' }:select { 'id', t = |id * amount| }",
+        "sort { desc 'amount', 'id' }:where |qty > 50|",
+        "where |qty > 50|:sort { 'note', 'id' }",
+        "head(50000):sort { desc 'amount', 'id' }",
+        "select { 'id', 'qty' }:sort { 'qty', 'id' }",
+        "sort { 'id' }:skip(119990)",
+    ];
+    for program in programs {
+        for input in [&csv, &json] {
+            for output in ["csv", "tsv", "json"] {
+                let run = |threads: &str| hawk(&["-j", threads, "-o", output, program, input], "");
+                let (one, many) = (run("1"), run("8"));
+                assert_eq!(one.stderr, "", "{program} {input} {output}");
+                assert_eq!(many.stdout, one.stdout, "{program} {input} {output}\n{}", many.stderr);
+                assert_eq!(many.code, one.code, "{program} {input} {output}");
+            }
+        }
+    }
+}
+
 /// The rows of a Parquet file that its row groups' threads write give what one thread
 /// writes, with nulls, text that needs quoting, a decimal a native test is unsure of, and
 /// stages that stop early.

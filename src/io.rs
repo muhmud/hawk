@@ -370,7 +370,7 @@ impl Stage for Echo {
         self.sink.compiled()
     }
 
-    fn write(&mut self, written: &Written) -> Result<()> {
+    fn write(&mut self, written: Written) -> Result<()> {
         self.printed()?;
         if let Some(empty) = written.empty.last() {
             RESULT.set(Some(!empty));

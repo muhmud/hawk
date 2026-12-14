@@ -2,11 +2,15 @@
 
 use std::cmp::Ordering;
 
-use anyhow::Result;
+use std::borrow::Cow;
 
+use anyhow::{bail, Result};
+
+use crate::decimal::Decimal;
 use crate::group::compare;
 use crate::record::{Keeper, Kept, Layout, Record, Row};
 use crate::rows::Rows;
+use crate::scalar::Scalar;
 use crate::stage::{Compiled, Expr, Reader, Stage, Written};
 use crate::value::Value;
 
@@ -28,6 +32,10 @@ pub struct Direction {
 /// then among rows that are equal in it by the second, and so on. Rows that are equal in
 /// every key keep their input order. A null is after every other value.
 ///
+/// Rows come as records, or as rows threads wrote with their keys; see `compiled()`.
+/// Written rows are passed on to `write()` of the next stage and records to `push()`,
+/// each at its place in the order.
+///
 /// NOTE: this holds every row in memory until the input ends, unless it has a `limit`.
 pub struct Sort {
     /// How many rows are passed on, when only the first so many are wanted. No more
@@ -35,14 +43,31 @@ pub struct Sort {
     limit: Option<usize>,
     keys: Vec<SortKey>,
     readers: Vec<Reader>,
-    /// Whether each key is descending.
+    /// The direction of each key.
     descending: Vec<Direction>,
     layout: Layout,
     /// The rows held, in the order they arrived.
-    rows: Rows,
-    /// The values of the keys of each row, inferred, as a row at the same place.
-    keyed: Rows,
+    held: Vec<Held>,
+    /// How many rows `held` holds.
+    rows: usize,
     next: Box<dyn Stage>,
+}
+
+/// A run of rows that a `Sort` holds.
+enum Held {
+    /// Rows written on a thread, with their keys.
+    Written(Written),
+    /// Records, and the values of the keys of each, inferred, as a row at the same place.
+    Records { rows: Rows, keyed: Rows },
+}
+
+impl Held {
+    fn rows(&self) -> usize {
+        match self {
+            Held::Written(written) => written.rows(),
+            Held::Records { rows, .. } => rows.len(),
+        }
+    }
 }
 
 impl Sort {
@@ -53,8 +78,8 @@ impl Sort {
             readers: Vec::new(),
             descending: Vec::new(),
             layout: Layout::unknown(),
-            rows: Rows::default(),
-            keyed: Rows::default(),
+            held: Vec::new(),
+            rows: 0,
             next,
         }
     }
@@ -79,18 +104,84 @@ impl Stage for Sort {
         for reader in &mut self.readers {
             values.push(reader.read(row)?.infer());
         }
-        self.keyed.push(&values);
-        self.rows.push(record);
-        match self.limit {
-            Some(limit) if self.rows.len() >= limit.max(LIMIT_FLOOR).saturating_mul(LIMIT_SLACK) => self.trim(),
-            _ => Ok(()),
+        if !matches!(self.held.last(), Some(Held::Records { .. })) {
+            self.held.push(Held::Records {
+                rows: Rows::default(),
+                keyed: Rows::default(),
+            });
         }
+        if let Some(Held::Records { rows, keyed }) = self.held.last_mut() {
+            keyed.push(&values);
+            rows.push(record);
+        }
+        self.rows += 1;
+        self.trimmed()
+    }
+
+    /// What the stages after this do, with this sort's keys, which threads work out from
+    /// each row as it is read.
+    fn compiled(&self) -> Option<Compiled> {
+        let mut compiled = self.next.compiled()?;
+        if compiled.keys.is_some() {
+            return None;
+        }
+        compiled.keys = Some(self.readers.iter().map(Reader::projection).collect::<Option<_>>()?);
+        Some(compiled)
+    }
+
+    fn write(&mut self, written: Written) -> Result<()> {
+        if written.keys.len() != written.rows() * self.descending.len() {
+            bail!("rows written by a thread were given to a sort without their keys");
+        }
+        if written.rows() == 0 {
+            return Ok(());
+        }
+        self.rows += written.rows();
+        self.held.push(Held::Written(written));
+        self.trimmed()
     }
 
     fn finish(&mut self) -> Result<()> {
-        let (rows, keyed) = (std::mem::take(&mut self.rows), std::mem::take(&mut self.keyed));
-        for place in self.ordered(&keyed)? {
-            self.next.push(&rows.get(place))?;
+        let held = std::mem::take(&mut self.held);
+        let places = self.ordered(&held)?;
+        let starts = starts(&held);
+        let runs: Option<Vec<&Written>> = held
+            .iter()
+            .map(|run| match run {
+                Held::Written(written) => Some(written),
+                Held::Records { .. } => None,
+            })
+            .collect();
+        if let Some(runs) = runs {
+            gathered(&runs, &starts, &places, &mut |written| {
+                self.next.write(written)?;
+                Ok(!self.next.done())
+            })?;
+            return self.next.finish();
+        }
+        let mut written = Written::default();
+        for place in places {
+            let run = starts.partition_point(|start| *start <= place) - 1;
+            match &held[run] {
+                Held::Written(from) => {
+                    written.append(from, place - starts[run]);
+                    if written.bytes.len() >= crate::chunks::CHUNK {
+                        self.next.write(std::mem::take(&mut written))?;
+                    }
+                }
+                Held::Records { rows, .. } => {
+                    if written.rows() > 0 {
+                        self.next.write(std::mem::take(&mut written))?;
+                    }
+                    self.next.push(&rows.get(place - starts[run]))?;
+                }
+            }
+            if self.next.done() {
+                return self.next.finish();
+            }
+        }
+        if written.rows() > 0 {
+            self.next.write(written)?;
         }
         self.next.finish()
     }
@@ -101,21 +192,105 @@ impl Stage for Sort {
 const LIMIT_SLACK: usize = 2;
 const LIMIT_FLOOR: usize = 1024;
 
-impl Sort {
-    /// The places of the rows of `keyed` in order, and with a limit only the first so
-    /// many. The places are sorted, and the rows stay where they are.
-    fn ordered(&self, keyed: &Rows) -> Result<Vec<usize>> {
-        let width = self.descending.len();
-        let mut values: Vec<Value<'_>> = Vec::with_capacity(keyed.len() * width);
-        for row in keyed.iter() {
-            values.extend((0..width).map(|position| row.value(position)));
+/// Gives `write` the rows of `runs` at `places`, in order, in runs of about a chunk, until
+/// it gives `false`. `starts` has the place of the first row of each run. Threads gather
+/// the rows, each a part of `places`.
+fn gathered(
+    runs: &[&Written],
+    starts: &[usize],
+    places: &[usize],
+    write: &mut dyn FnMut(Written) -> Result<bool>,
+) -> Result<()> {
+    let threads = crate::format::threads();
+    let part = |places: &[usize]| {
+        let mut written = Written::default();
+        for place in places {
+            let run = starts.partition_point(|start| *start <= *place) - 1;
+            written.append(runs[run], place - starts[run]);
         }
-        let mut places = match bytes::ordered(&values, &self.descending) {
+        written
+    };
+    for wave in places.chunks(GATHERED * threads) {
+        let parts: Vec<Written> = std::thread::scope(|scope| {
+            let gathering: Vec<_> = wave
+                .chunks(GATHERED)
+                .map(|places| scope.spawn(move || part(places)))
+                .collect();
+            gathering
+                .into_iter()
+                .map(|part| part.join().expect("a thread that gathers rows panicked"))
+                .collect()
+        });
+        for written in parts {
+            if !write(written)? {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How many rows a thread of `gathered()` gathers at a time.
+const GATHERED: usize = 1 << 14;
+
+/// The place of the first row of each run of `held`, counting the rows of every run.
+fn starts(held: &[Held]) -> Vec<usize> {
+    held.iter()
+        .scan(0, |start, run| {
+            let first = *start;
+            *start += run.rows();
+            Some(first)
+        })
+        .collect()
+}
+
+impl Sort {
+    /// The places of the rows of `held` in order, counted across its runs, and with a
+    /// limit only the first so many. The places are sorted, and the rows stay where
+    /// they are.
+    fn ordered(&self, held: &[Held]) -> Result<Vec<usize>> {
+        let width = self.descending.len();
+        let records: Vec<Vec<Value<'_>>> = held
+            .iter()
+            .map(|run| match run {
+                Held::Written(_) => Vec::new(),
+                Held::Records { keyed, .. } => keyed
+                    .iter()
+                    .flat_map(|row| (0..width).map(move |position| row.value(position)))
+                    .collect(),
+            })
+            .collect();
+        let mut plain: Option<Vec<bytes::Plain<'_>>> = Some(Vec::with_capacity(self.rows * width));
+        for (run, values) in held.iter().zip(&records) {
+            let Some(into) = &mut plain else {
+                break;
+            };
+            match run {
+                Held::Written(written) => into.extend((0..written.keys.len()).map(|at| written.keys.plain(at))),
+                Held::Records { .. } => match values.iter().map(bytes::Plain::of).collect::<Option<Vec<_>>>() {
+                    Some(values) => into.extend(values),
+                    None => plain = None,
+                },
+            }
+        }
+        let mut places = match plain.and_then(|plain| bytes::ordered(&plain, &self.descending)) {
             Some(places) => places,
             None => {
+                let values: Vec<Value<'_>> = held
+                    .iter()
+                    .zip(&records)
+                    .flat_map(|(run, values)| -> Box<dyn Iterator<Item = Value<'_>>> {
+                        match run {
+                            Held::Written(written) => {
+                                Box::new((0..written.keys.len()).map(|at| written.keys.value(at)))
+                            }
+                            Held::Records { .. } => Box::new(values.iter().cloned()),
+                        }
+                    })
+                    .collect();
                 let keys = |place: usize| &values[place * width..(place + 1) * width];
                 let mut failure = None;
-                let mut places: Vec<usize> = (0..keyed.len()).collect();
+                let mut places: Vec<usize> = (0..values.len() / width.max(1)).collect();
                 places.sort_by(|a, b| {
                     order("sort", keys(*a), keys(*b), &self.descending).unwrap_or_else(|error| {
                         failure.get_or_insert(error);
@@ -134,16 +309,137 @@ impl Sort {
         Ok(places)
     }
 
-    /// Keeps only the first `limit` rows in order, for a sort that has a limit.
-    fn trim(&mut self) -> Result<()> {
-        let places = self.ordered(&self.keyed)?;
-        let (mut rows, mut keyed) = (Rows::default(), Rows::default());
-        for place in places {
-            rows.push(&self.rows.get(place));
-            keyed.push(&self.keyed.get(place));
+    /// With a limit, keeps only the first `limit` rows in order once there are enough
+    /// rows held; see `LIMIT_SLACK`.
+    fn trimmed(&mut self) -> Result<()> {
+        let Some(limit) = self.limit else {
+            return Ok(());
+        };
+        if self.rows < limit.max(LIMIT_FLOOR).saturating_mul(LIMIT_SLACK) {
+            return Ok(());
         }
-        (self.rows, self.keyed) = (rows, keyed);
+        let held = std::mem::take(&mut self.held);
+        let places = self.ordered(&held)?;
+        let starts = starts(&held);
+        self.rows = places.len();
+        for place in places {
+            let run = starts.partition_point(|start| *start <= place) - 1;
+            let row = place - starts[run];
+            match (&held[run], self.held.last_mut()) {
+                (Held::Written(from), last) => {
+                    let to = match last {
+                        Some(Held::Written(to)) => to,
+                        _ => {
+                            self.held.push(Held::Written(Written::default()));
+                            let Some(Held::Written(to)) = self.held.last_mut() else {
+                                unreachable!("a run of written rows was just pushed")
+                            };
+                            to
+                        }
+                    };
+                    let width = self.descending.len();
+                    to.append(from, row);
+                    to.keys.extend(&from.keys, row * width, width);
+                }
+                (Held::Records { rows, keyed }, Some(Held::Records { rows: to, keyed: keys })) => {
+                    to.push(&rows.get(row));
+                    keys.push(&keyed.get(row));
+                }
+                (Held::Records { rows, keyed }, _) => {
+                    let (mut to, mut keys) = (Rows::default(), Rows::default());
+                    to.push(&rows.get(row));
+                    keys.push(&keyed.get(row));
+                    self.held.push(Held::Records { rows: to, keyed: keys });
+                }
+            }
+        }
         Ok(())
+    }
+}
+
+/// The values of the keys of rows written on a thread, for a `Sort`; see
+/// `Compiled::keys`. They are of the kinds that `bytes` writes, so that a thread can
+/// send them.
+#[derive(Clone, Default)]
+pub struct Keys {
+    /// One for each key of each row, one row after another.
+    values: Vec<Key>,
+    /// The text of every `Key::Text`.
+    text: String,
+}
+
+#[derive(Clone, Copy)]
+enum Key {
+    Null,
+    /// Where the text is in `Keys::text`.
+    Text(u32, u32),
+    Truth(bool),
+    Whole(i64),
+    /// A small decimal's mantissa and scale.
+    Decimal(i64, u8),
+    Float(f64),
+}
+
+impl Keys {
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Adds `value`, which is inferred, or fails for a value of a kind `Key` does not
+    /// hold, such as a date.
+    pub fn push(&mut self, value: &Value<'_>) -> Result<()> {
+        let key = match value {
+            Value::Null => Key::Null,
+            Value::Str(text) => {
+                let start = u32::try_from(self.text.len())?;
+                self.text.push_str(text);
+                Key::Text(start, u32::try_from(self.text.len())?)
+            }
+            Value::Bool(truth) => Key::Truth(*truth),
+            Value::Int(value) => Key::Whole(*value),
+            Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => Key::Decimal(*mantissa, *scale),
+            Value::Float(value) => Key::Float(*value),
+            _ => bail!("a sort key of a kind that threads do not hold"),
+        };
+        self.values.push(key);
+        Ok(())
+    }
+
+    /// Adds the `count` keys from `at` of `from`.
+    pub fn extend(&mut self, from: &Keys, at: usize, count: usize) {
+        for key in &from.values[at..at + count] {
+            let key = match *key {
+                Key::Text(start, end) => {
+                    let first = self.text.len() as u32;
+                    self.text.push_str(&from.text[start as usize..end as usize]);
+                    Key::Text(first, self.text.len() as u32)
+                }
+                key => key,
+            };
+            self.values.push(key);
+        }
+    }
+
+    fn plain(&self, at: usize) -> bytes::Plain<'_> {
+        match self.values[at] {
+            Key::Null => bytes::Plain::Null,
+            Key::Text(start, end) => bytes::Plain::Text(&self.text[start as usize..end as usize]),
+            Key::Truth(truth) => bytes::Plain::Truth(truth),
+            Key::Whole(value) => bytes::Plain::Whole(value),
+            Key::Decimal(mantissa, scale) => bytes::Plain::Decimal(mantissa, scale),
+            Key::Float(value) => bytes::Plain::Float(value),
+        }
+    }
+
+    fn value(&self, at: usize) -> Value<'_> {
+        match self.values[at] {
+            Key::Null => Value::Null,
+            Key::Text(start, end) => Value::Str(Cow::Borrowed(&self.text[start as usize..end as usize])),
+            Key::Truth(truth) => Value::Bool(truth),
+            Key::Whole(value) => Value::Int(value),
+            Key::Decimal(mantissa, scale) => Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))),
+            Key::Float(value) => Value::Float(value),
+        }
     }
 }
 
@@ -198,7 +494,7 @@ impl Stage for Skip {
         self.next.compiled().filter(|compiled| compiled.tests.is_empty())
     }
 
-    fn write(&mut self, written: &Written) -> Result<()> {
+    fn write(&mut self, written: Written) -> Result<()> {
         let rows = written.rows() as u64;
         if self.count >= rows {
             self.count -= rows;
@@ -207,7 +503,7 @@ impl Stage for Skip {
         let skipped = std::mem::take(&mut self.count) as usize;
         match skipped {
             0 => self.next.write(written),
-            skipped => self.next.write(&written.part(skipped, written.rows())),
+            skipped => self.next.write(written.part(skipped, written.rows())),
         }
     }
 
@@ -380,7 +676,7 @@ impl Stage for Head {
         self.next.compiled().filter(|compiled| compiled.tests.is_empty())
     }
 
-    fn write(&mut self, written: &Written) -> Result<()> {
+    fn write(&mut self, written: Written) -> Result<()> {
         let rows = written.rows() as u64;
         if self.count == 0 {
             return Ok(());
@@ -389,7 +685,7 @@ impl Stage for Head {
         self.count -= taken;
         match taken == rows {
             true => self.next.write(written),
-            false => self.next.write(&written.part(0, taken as usize)),
+            false => self.next.write(written.part(0, taken as usize)),
         }
     }
 
@@ -410,9 +706,9 @@ impl Stage for Head {
 ///            e.g. `Class::Whole` for a column of whole numbers
 ///   key      the bytes of one row: each of its key columns, then its place
 ///
-/// NOTE: a column that holds anything a class does not cover, such as a date or a big
-/// decimal, gives `None`, and the sort compares values, which also reports a column it
-/// cannot order. Each class must order as `group::compare()` does.
+/// NOTE: a value that `Plain` does not hold, such as a date or a big decimal, or a column
+/// that no class covers gives `None`, and the sort compares values, which also reports a
+/// column it cannot order. Each class must order as `group::compare()` does.
 mod bytes {
     use crate::decimal::Decimal;
     use crate::scalar::Scalar;
@@ -427,7 +723,8 @@ mod bytes {
         Nothing,
         /// Whole numbers, as 8 bytes.
         Whole,
-        /// Whole numbers and small decimals, as 16-byte mantissas of this scale.
+        /// Whole numbers and small decimals, as mantissas of this scale: 8 bytes if
+        /// `Class::narrow`, and else 16.
         Decimal(u8),
         /// Floats, and whole numbers that a float holds exactly, as the 8 bytes of a float.
         Float,
@@ -441,65 +738,72 @@ mod bytes {
         number: Number,
         text: bool,
         truth: bool,
+        /// Whether every number of a `Number::Decimal` column fits in 8 bytes as a
+        /// mantissa of its scale.
+        narrow: bool,
     }
 
     /// The class of each column of `values`, which holds `width` values a row, or `None`
-    /// if a column holds a value no class covers, or values `order()` cannot compare.
-    fn classes(values: &[Value<'_>], width: usize) -> Option<Vec<Class>> {
+    /// if a column holds values no class covers, or values `order()` cannot compare.
+    fn classes(values: &[Plain<'_>], width: usize) -> Option<Vec<Class>> {
         let mut classes = vec![
             Class {
                 number: Number::Nothing,
                 text: false,
                 truth: false,
+                narrow: true,
             };
             width
         ];
         for (place, value) in values.iter().enumerate() {
             let class = &mut classes[place % width];
             let number = match value {
-                Value::Null => continue,
-                Value::Str(_) => {
+                Plain::Null => continue,
+                Plain::Text(_) => {
                     class.text = true;
                     continue;
                 }
-                Value::Bool(_) => {
+                Plain::Truth(_) => {
                     class.truth = true;
                     continue;
                 }
-                Value::Int(value) => match class.number {
+                Plain::Whole(value) => match class.number {
                     Number::Float if value.unsigned_abs() > EXACT as u64 => return None,
                     Number::Nothing => Number::Whole,
                     number => number,
                 },
-                Value::Scalar(Scalar::Decimal(Decimal::Small(_, scale))) => match class.number {
+                Plain::Decimal(_, scale) => match class.number {
                     Number::Nothing | Number::Whole => Number::Decimal(*scale),
                     Number::Decimal(other) => Number::Decimal(other.max(*scale)),
                     Number::Float => return None,
                 },
-                Value::Float(_) => match class.number {
+                Plain::Float(_) => match class.number {
                     Number::Nothing | Number::Float => Number::Float,
                     Number::Whole => Number::Float,
                     Number::Decimal(_) => return None,
                 },
-                _ => return None,
             };
             class.number = number;
         }
-        // Whole numbers seen before the first float must also be exact as floats.
+        // Whole numbers seen before the first float must also be exact as floats, and a
+        // decimal column is narrow only if every number in it is.
         for (place, value) in values.iter().enumerate() {
-            if let (Number::Float, Value::Int(value)) = (classes[place % width].number, value) {
-                if value.unsigned_abs() > EXACT as u64 {
-                    return None;
+            let class = &mut classes[place % width];
+            match (class.number, value) {
+                (Number::Float, Plain::Whole(value)) if value.unsigned_abs() > EXACT as u64 => return None,
+                (Number::Decimal(scale), value) if class.narrow => {
+                    class.narrow = mantissa(value, scale).is_some_and(|mantissa| i64::try_from(mantissa).is_ok());
                 }
+                _ => {}
             }
         }
         let mixed = |class: &Class| class.truth && (class.text || class.number != Number::Nothing);
         (!classes.iter().any(mixed)).then_some(classes)
     }
 
-    /// A key value of a kind that `classes()` admits, which threads can share.
+    /// A key value of a kind that bytes can hold, which threads can share.
     #[derive(Clone, Copy, PartialEq)]
-    enum Plain<'a> {
+    pub enum Plain<'a> {
         Null,
         Text(&'a str),
         Truth(bool),
@@ -510,15 +814,17 @@ mod bytes {
     }
 
     impl<'a> Plain<'a> {
-        fn of(value: &'a Value<'_>) -> Plain<'a> {
-            match value {
+        /// `value`, which is inferred, or `None` if it is of a kind bytes do not hold.
+        pub fn of(value: &'a Value<'_>) -> Option<Plain<'a>> {
+            Some(match value {
+                Value::Null => Plain::Null,
                 Value::Str(text) => Plain::Text(text),
                 Value::Bool(truth) => Plain::Truth(*truth),
                 Value::Int(value) => Plain::Whole(*value),
                 Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => Plain::Decimal(*mantissa, *scale),
                 Value::Float(value) => Plain::Float(*value),
-                _ => Plain::Null,
-            }
+                _ => return None,
+            })
         }
     }
 
@@ -543,15 +849,25 @@ mod bytes {
             (Plain::Whole(value), Number::Float) => float(*value as f64, key),
             (Plain::Float(value), _) => float(*value, key),
             (value, Number::Decimal(scale)) => {
-                let mantissa = match value {
-                    Plain::Whole(value) => i128::from(*value) * 10i128.pow(u32::from(scale)),
-                    Plain::Decimal(mantissa, own) => i128::from(*mantissa) * 10i128.pow(u32::from(scale - own)),
-                    _ => unreachable!("classes() admits only whole numbers and small decimals here"),
-                };
+                let mantissa =
+                    mantissa(value, scale).expect("classes() admits only whole numbers and small decimals here");
                 key.push(1);
-                key.extend_from_slice(&((mantissa as u128) ^ (1 << 127)).to_be_bytes());
+                match class.narrow {
+                    true => key.extend_from_slice(&((mantissa as u64) ^ (1 << 63)).to_be_bytes()),
+                    false => key.extend_from_slice(&((mantissa as u128) ^ (1 << 127)).to_be_bytes()),
+                }
             }
             _ => unreachable!("classes() admits no other value"),
+        }
+    }
+
+    /// The mantissa of `value` at `scale`, if it is a whole number or a small decimal of
+    /// no greater scale.
+    fn mantissa(value: &Plain<'_>, scale: u8) -> Option<i128> {
+        match value {
+            Plain::Whole(value) => Some(i128::from(*value) * 10i128.pow(u32::from(scale))),
+            Plain::Decimal(mantissa, own) => Some(i128::from(*mantissa) * 10i128.pow(u32::from(scale - own))),
+            _ => None,
         }
     }
 
@@ -708,15 +1024,13 @@ mod bytes {
 
     /// The places of the rows in order, where `values` holds each row's key values, one
     /// for each of `directions`, or `None` if they cannot be written as bytes.
-    pub fn ordered(values: &[Value<'_>], directions: &[Direction]) -> Option<Vec<usize>> {
+    pub fn ordered(values: &[Plain<'_>], directions: &[Direction]) -> Option<Vec<usize>> {
         let width = directions.len();
         let rows = values.len() / width.max(1);
         if width == 0 || rows > u32::MAX as usize {
             return None;
         }
         let classes = classes(values, width)?;
-        let values: Vec<Plain<'_>> = values.iter().map(Plain::of).collect();
-        let values = &values;
         // The keys are written and sorted in runs of rows, a run to a thread, and the
         // runs are merged.
         let threads = match rows < PARALLEL {
@@ -745,9 +1059,9 @@ mod bytes {
                 .collect()
         });
         let key = |row: usize| runs[row / size].key(row % size);
-        // A key that is no longer than 16 or 32 bytes is sorted as one or two whole
-        // numbers, padded with zeros. Keys differ before either ends, as each ends with
-        // the place of its row, so the padding does not change their order.
+        // A key that is no longer than 16, 24 or 32 bytes is sorted as one, one and a half
+        // or two whole numbers, padded with zeros. Keys differ before either ends, as each
+        // ends with the place of its row, so the padding does not change their order.
         let longest = runs.iter().map(|run| run.longest).max().unwrap_or(0);
         let wide = |row: usize, from: usize| {
             let mut padded = [0u8; 16];
@@ -759,6 +1073,9 @@ mod bytes {
         let places = |sorted: Vec<u32>| Some(sorted.into_iter().map(|row| row as usize).collect());
         if longest <= 16 {
             return places(merged(rows, size, |row| wide(row, 0)));
+        }
+        if longest <= 24 {
+            return places(merged(rows, size, |row| (wide(row, 0), (wide(row, 16) >> 64) as u64)));
         }
         if longest <= 32 {
             return places(merged(rows, size, |row| (wide(row, 0), wide(row, 16))));
@@ -775,8 +1092,12 @@ mod bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decimal::Decimal;
-    use crate::scalar::Scalar;
+
+    /// `bytes::ordered()` of `values`, or `None` if bytes do not hold one of them.
+    fn ordered(values: &[Value<'_>], directions: &[Direction]) -> Option<Vec<usize>> {
+        let plain: Option<Vec<bytes::Plain<'_>>> = values.iter().map(bytes::Plain::of).collect();
+        bytes::ordered(&plain?, directions)
+    }
 
     /// Sorting by keys written as bytes gives the order that comparing values gives, for
     /// every mix of values the bytes cover, in every direction.
@@ -840,7 +1161,7 @@ mod tests {
                         )
                         .unwrap()
                     });
-                    let found = bytes::ordered(&values, &directions).expect("these values are written as bytes");
+                    let found = ordered(&values, &directions).expect("these values are written as bytes");
                     assert_eq!(found, expected, "columns {first} and {second}, directions {direction}");
                 }
             }
@@ -873,8 +1194,23 @@ mod tests {
                 )
                 .unwrap()
             });
-            assert_eq!(bytes::ordered(&values, &directions), Some(expected), "{width} keys");
+            assert_eq!(ordered(&values, &directions), Some(expected), "{width} keys");
         }
+    }
+
+    /// A decimal column whose mantissas do not all fit in 8 bytes at its scale orders as
+    /// values do, either side of zero.
+    #[test]
+    fn wide_decimal_keys_order_as_values_do() {
+        let values: Vec<Value> = [i64::MAX / 10, -(i64::MAX / 10), 3, -3, i64::MAX / 10 - 1]
+            .into_iter()
+            .map(Value::Int)
+            .chain([5, -5, 999].map(|mantissa| Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, 2)))))
+            .collect();
+        let directions = [Direction::default()];
+        let mut expected: Vec<usize> = (0..values.len()).collect();
+        expected.sort_by(|a, b| order("test", &values[*a..=*a], &values[*b..=*b], &directions).unwrap());
+        assert_eq!(ordered(&values, &directions), Some(expected));
     }
 
     /// A column that bytes do not cover is left to the comparison of values.
@@ -882,10 +1218,10 @@ mod tests {
     fn keys_that_bytes_do_not_cover_are_left_to_values() {
         let direction = [Direction::default()];
         let mixed = [Value::Bool(true), Value::Int(1)];
-        assert!(bytes::ordered(&mixed, &direction).is_none());
+        assert!(ordered(&mixed, &direction).is_none());
         let wide = [Value::Int(i64::MAX), Value::Float(1.5)];
-        assert!(bytes::ordered(&wide, &direction).is_none());
+        assert!(ordered(&wide, &direction).is_none());
         let date = [Value::Scalar(Scalar::Date(jiff::civil::date(2024, 3, 1)))];
-        assert!(bytes::ordered(&date, &direction).is_none());
+        assert!(ordered(&date, &direction).is_none());
     }
 }

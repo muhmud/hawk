@@ -1293,11 +1293,12 @@ impl Stage for JsonSink {
         Some(Compiled {
             tests: Vec::new(),
             columns: None,
+            keys: None,
             writing: Writing::Json(self.names.clone()),
         })
     }
 
-    fn write(&mut self, written: &Written) -> Result<()> {
+    fn write(&mut self, written: Written) -> Result<()> {
         self.writer.write_all(&written.bytes)?;
         if listen::live() {
             self.writer.flush()?;

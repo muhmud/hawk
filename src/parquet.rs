@@ -1445,7 +1445,7 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
                     Some(ahead) => match ahead.take(number) {
                         Decoded(_, _, Some(written)) => {
                             cursor.skip(rows as i64);
-                            stage.write(&written)?;
+                            stage.write(written)?;
                             if stage.done() {
                                 return Ok(true);
                             }

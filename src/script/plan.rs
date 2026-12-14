@@ -632,7 +632,7 @@ impl Stage for Root<'_> {
         self.stage.compiled()
     }
 
-    fn write(&mut self, written: &crate::stage::Written) -> Result<()> {
+    fn write(&mut self, written: crate::stage::Written) -> Result<()> {
         self.stage.write(written)
     }
 

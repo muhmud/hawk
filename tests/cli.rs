@@ -241,11 +241,6 @@ fn retained_row_cannot_be_read_later() {
 }
 
 #[test]
-fn program_must_return_a_stream_or_table() {
-    assert!(failure(&["-i", "csv", "42"], ORDERS).contains("got integer"));
-}
-
-#[test]
 fn unwritten_stream_warns() {
     let run = hawk(&["-i", "csv", r#"local s = where "id""#], ORDERS);
     assert!(run.success);
@@ -3261,6 +3256,22 @@ fn exit_status_tells_whether_there_was_a_result() {
     assert_eq!(hawk(&["-e", "{ 'b' }"], input).code, Some(1));
     assert_eq!(hawk(&["-e", "{ x = |a == 2| }"], input).code, Some(1));
     assert_eq!(hawk(&["where |a == 2|"], input).code, Some(0));
+}
+
+#[test]
+fn a_program_returning_values_prints_them() {
+    assert_eq!(hawk(&["-i", "csv", "42"], ORDERS).stdout, "42\n");
+    let run = hawk(&["return 1 + 2"], "");
+    assert_eq!((run.stdout.as_str(), run.code), ("3\n", Some(0)));
+    assert_eq!(hawk(&["return 'hi', 1.5, nil"], "").stdout, "hi\t1.5\tnil\n");
+    assert_eq!(hawk(&["-e", "return true"], "").code, Some(0));
+    assert_eq!(hawk(&["-e", "return false"], "").code, Some(1));
+    let run = hawk(&["return input, 1"], "");
+    assert!(
+        run.stderr.contains("one stream or one table of columns, alone"),
+        "{}",
+        run.stderr
+    );
 }
 
 #[test]

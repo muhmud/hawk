@@ -65,19 +65,44 @@ pub fn run(
     let input = Stream::source(&session, input);
     define(&lua, &env, &session, &input)?;
     assign(&lua, &env, vars)?;
-    match compile(&lua, program, &env)?.call::<Value>(())? {
-        Value::Nil => {}
-        Value::Table(columns) => input.select(&lua, columns)?.print(),
-        Value::UserData(stream) if stream.is::<Stream>() => stream.borrow::<Stream>()?.print(),
-        other => bail!(
-            "expected the program to return a stream or a table of columns, got {}",
-            other.type_name()
-        ),
-    }
+    show(&lua, &input, compile(&lua, program, &env)?.call::<MultiValue>(())?)?;
     if !session.has_outputs() && session.derived.get() {
         eprintln!("hawk: warning: the program built a stream but did not return it or call write()");
     }
     session.execute()
+}
+
+/// Shows what a program or a REPL entry returned. A stream is written to standard
+/// output, and a table selects those columns of `input`. Other values are printed as
+/// `print()` prints them, tab-separated, and count as a row for `--exit-status`: a lone
+/// `false` gives status 1.
+fn show(lua: &Lua, input: &Stream, values: MultiValue) -> Result<()> {
+    let stream = |value: &Value| {
+        matches!(value, Value::Table(_)) || matches!(value, Value::UserData(data) if data.is::<Stream>())
+    };
+    match values.len() {
+        0 => {}
+        1 if values[0].is_nil() => {}
+        1 if stream(&values[0]) => match values.into_iter().next() {
+            Some(Value::Table(columns)) => input.select(lua, columns)?.print(),
+            Some(Value::UserData(stream)) => stream.borrow::<Stream>()?.print(),
+            _ => unreachable!(),
+        },
+        _ if values.iter().any(stream) => bail!("a program returns one stream or one table of columns, alone"),
+        _ => {
+            let empty = values.len() == 1 && values[0] == Value::Boolean(false);
+            let mut line = Vec::new();
+            for (position, value) in values.into_iter().enumerate() {
+                if position > 0 {
+                    line.push(b'\t');
+                }
+                line.extend_from_slice(&value.to_string()?.into_bytes());
+            }
+            line.push(b'\n');
+            crate::io::returned(&line, empty)?;
+        }
+    }
+    Ok(())
 }
 
 /// Gives the program each of `vars`, the names set with `-v`, as a global. The value

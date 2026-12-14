@@ -31,6 +31,11 @@ big:write("big.csv")
 big:select { "id", who = "customer", total = |qty * price| }:write()
 ```
 
+What the program returns is written to standard output. A stream is written as its
+rows, and a table selects those columns of `input`: `hawk '{ "id" }'`. Any other value
+is printed as `print()` prints it, several separated by tabs, so `hawk 'return 6 * 7'`
+prints `42`. For `-e`, a lone `false` counts as no result.
+
 - `where` takes a function of the row, or a string holding a Lua expression in which
   column names are variables: `where "qty > 1"`. The row is `r`, so a column can also
   be read by position: `where "r[3] > 1"`. `r[-1]` is the last field, `#r` is the

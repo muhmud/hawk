@@ -448,6 +448,13 @@ pub fn exit_status() -> Option<i32> {
     EXIT.get()
 }
 
+/// Writes what a program returned that is not a stream, as `print()` writes, and
+/// counts it as the last row for `gave_a_result()`. `empty` says it was a lone false.
+pub fn returned(text: &[u8], empty: bool) -> io::Result<()> {
+    RESULT.set(Some(!empty));
+    print(text)
+}
+
 /// Whether the run wrote a row to standard output, and its last one was not a single
 /// value that is null or false. `--exit-status` turns this into the exit status.
 pub fn gave_a_result() -> bool {

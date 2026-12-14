@@ -9,13 +9,13 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use anyhow::Result;
-use mlua::{Lua, Table, Value};
+use mlua::{Lua, MultiValue, Table};
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 
 use super::plan::Session;
 use super::stream::Stream;
-use super::{assign, compile, define, forgive_nil, Program};
+use super::{assign, compile, define, forgive_nil, show, Program};
 use crate::format::{Format, Source};
 use crate::grid;
 
@@ -54,12 +54,7 @@ fn enter(lua: &Lua, env: &Table, session: &Session, input: &Stream, entry: &str)
         }) => return Ok(false),
         function => function?,
     };
-    match function.call::<Value>(())? {
-        Value::Nil => {}
-        Value::Table(columns) => input.select(lua, columns)?.print(),
-        Value::UserData(stream) if stream.is::<Stream>() => stream.borrow::<Stream>()?.print(),
-        other => println!("{}", other.to_string()?),
-    }
+    show(lua, input, function.call::<MultiValue>(())?)?;
     session.execute()?;
     Ok(true)
 }

@@ -464,7 +464,7 @@ pub struct Source {
 }
 
 /// How many threads a source uses when its stream does not say, as `--threads` sets
-/// it. 0 is one for each core; see `cores()`.
+/// it. 0 is one for each processor.
 pub static THREADS: AtomicUsize = AtomicUsize::new(0);
 
 /// One step of the `rows` path of a source, which leads from a document to its rows.
@@ -506,46 +506,16 @@ pub fn keyed(name: &str, key: String, value: Value<'static>) -> Result<Value<'st
 /// How many threads to work with, as `THREADS` sets it.
 pub fn threads() -> usize {
     match THREADS.load(AtomicOrdering::Relaxed) {
-        0 => cores(),
+        0 => std::thread::available_parallelism().map_or(1, usize::from),
         threads => threads,
     }
-}
-
-/// How many cores hawk may run on: the cores that Linux lists, and at most what
-/// `available_parallelism()` gives, which counts both threads of a core.
-///
-/// NOTE: two threads of one core share its units, so a second thread on a core adds
-/// memory, a chunk or row group in flight, and little speed.
-pub fn cores() -> usize {
-    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CORES.get_or_init(|| {
-        let allowed = std::thread::available_parallelism().map_or(1, usize::from);
-        // Both threads of a core list the same threads, e.g. "0,4" for cpu0 and cpu4, so
-        // a core is counted once.
-        let listed: std::collections::HashSet<String> = std::fs::read_dir("/sys/devices/system/cpu")
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                name.strip_prefix("cpu")
-                    .is_some_and(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
-            })
-            .filter_map(|entry| std::fs::read_to_string(entry.path().join("topology/core_cpus_list")).ok())
-            .collect();
-        match listed.len() {
-            0 => allowed,
-            cores => cores.min(allowed),
-        }
-    })
 }
 
 impl Source {
     /// How many threads to read with; see `threads`.
     pub fn threads(&self) -> usize {
         match self.threads.get() {
-            Some(0) => cores(),
+            Some(0) => std::thread::available_parallelism().map_or(1, usize::from),
             Some(threads) => threads,
             None => threads(),
         }

@@ -19,6 +19,7 @@ use crate::stage::{
     self, Act, Acted, Begin, Column, Drop, Dropped, Expect, Expr, Fanout, Filter, Finish, Mark, Match, Rule, Select,
     Spread, Stage, Stop, Test,
 };
+use crate::summarize::{Statistic, Summarize};
 use crate::value::Value;
 use crate::window::{Exclude, Function as WindowFunction, Over, Unit, Window, WindowColumn, WindowExpr};
 
@@ -123,6 +124,11 @@ pub enum Node {
         parent: Rc<Node>,
         columns: Vec<SelectExpr>,
     },
+    /// See `summarize::Summarize`.
+    Summarize {
+        parent: Rc<Node>,
+        statistics: Vec<Statistic>,
+    },
     /// The columns to order by, each with whether it is descending; see `sort::Sort`.
     Sort {
         parent: Rc<Node>,
@@ -211,6 +217,7 @@ impl Node {
             | Node::Group { parent, .. }
             | Node::Window { parent, .. }
             | Node::Distinct { parent, .. }
+            | Node::Summarize { parent, .. }
             | Node::Sort { parent, .. }
             | Node::Head { parent, .. }
             | Node::Skip { parent, .. }
@@ -489,9 +496,14 @@ impl Session {
         ) in self.outputs.borrow().iter().zip(outputs)
         {
             let (format, fallback) = self.format(node, output, *chosen);
-            // Text is written with the separator it was read with, unless one is chosen.
-            let read_with = || crate::text::written_separator(source(node));
             let read = source(node);
+            // Text, CSV and TSV are written with the separator they were read with, unless
+            // one is chosen. CSV and TSV take one only from their own format.
+            let read_with = || match (format, read.format()) {
+                (Format::Csv, Format::Csv) | (Format::Tsv, Format::Tsv) => read.separator.clone(),
+                (Format::Csv | Format::Tsv, _) => None,
+                _ => crate::text::written_separator(read),
+            };
             let yaml = read.format() == Format::Yaml;
             let look = Look {
                 edits: match (&read.inputs[..], &read.rows) {
@@ -864,6 +876,7 @@ fn stage_after(
                         Box::new(Window::new(columns.iter().map(window_column).collect(), next))
                     }
                     Node::Distinct { columns, .. } => Box::new(Distinct::new(columns.iter().map(expr).collect(), next)),
+                    Node::Summarize { statistics, .. } => Box::new(Summarize::new(statistics.clone(), next)),
                     Node::Sort { keys, .. } => Box::new(Sort::new(keys.iter().map(sort_key).collect(), limit, next)),
                     Node::Head { count, .. } => Box::new(Head::new(*count, next)),
                     Node::Skip { count, .. } => Box::new(Skip::new(*count, next)),

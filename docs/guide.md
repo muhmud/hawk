@@ -19,7 +19,7 @@ hawk -f report.lua                                      # a full program
 
 A program is Lua. `input` is the stream of rows from the files on the command line,
 or from standard input. `where`, `select`, `match`, `match_all`, `expect`, `begin`,
-`update`, `drop`, `finish`, `stop`, `distinct`, `sort`, `head`, `reduce` and `write` act on `input` when
+`update`, `drop`, `finish`, `stop`, `distinct`, `sort`, `summarize`, `head`, `reduce` and `write` act on `input` when
 called on their own.
 
 ```lua
@@ -73,14 +73,16 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
 
   ```lua
   select { "id", matching "^q" }                             -- id, q1, q2, ...
-  select { "id", matching "" }                               -- id first, then the rest
+  select { "id", matching }                                  -- id first, then the rest
+  select { matching:as("old_{}") }                           -- every column, renamed
   drop { matching "^tmp_" }
   select { "region", sum(matching "^q"):as("{}_total") }     -- q1_total, q2_total, ...
   select { matching [[^q(\d)$]]:as("quarter_{1}") }         -- q1 becomes quarter_1
   ```
 
   - A pattern passes over the columns the table names, and those an earlier pattern
-    chose, so `select { matching "", "id" }` moves `id` to the end. A pattern in an
+    chose, so `select { matching, "id" }` moves `id` to the end. `matching` alone,
+    or `matching()`, chooses every column. A pattern in an
     aggregate passes over the columns that are not aggregated.
   - A pattern that matches nothing gives no columns. It matches anywhere in a name
     unless anchored, and `(?i)` ignores case. A function of the name works too:
@@ -291,6 +293,25 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
   `b` does not have. Rows are equal when all their values are, and rows with column
   names when they have the same names with the same values, in any order.
 - A join and the set steps hold both streams in memory until they end.
+- `summarize()` gives a row for each column of a stream, holding statistics of its
+  values, and `summarize { "type", "nulls", "median" }` only the ones named. The
+  columns are those of the input in order, or for JSON every key seen in the order
+  first seen. The statistics come out in this order:
+
+  | Statistic | Gives |
+  | --- | --- |
+  | `type` | the kinds of the values, as first seen, e.g. `integer, text`; a decimal gives its most places, `decimal(2)` |
+  | `count`, `nulls` | the values that are not null, and the rows where the column is null or missing |
+  | `distinct` | how many different values there are; `7` and `7.0` are one |
+  | `min`, `max` | the least and greatest; numbers come before text |
+  | `mean`, `stddev` | for a column of numbers, the mean, exact for decimals, and the sample standard deviation |
+  | `p25`, `median`, `p75` | the quartiles, between two numbers as `percentile` gives them; for other values, the lower |
+  | `mode` | the most common value, or the first seen of those as common |
+  | `minlen`, `maxlen` | the fewest and most characters a value is written in |
+
+  A statistic that does not apply to a column, such as the mean of text, is empty.
+  `select { matching "^q" }:summarize()` summarizes some columns. `distinct`, `min`,
+  `max`, the quartiles and `mode` hold every value in memory until the input ends.
 - More aggregates: `count_distinct`, `median`, `percentile(column, 0.95)`, `stddev` and
   `variance` (of a sample), `collect`, which gives an array, `string_agg(column, ", ")`,
   and `all` and `any`, which say whether every value or any value is true. A value is
@@ -733,14 +754,15 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
   one used longest ago is closed for another and added to later. A TOML, XML or
   Parquet file is written whole, so it is held open to the end.
 - `write` takes more options with or without a path: `style` for a table,
-  `separator = "\t"` for what goes between the fields of text, and `pretty = true`
-  for JSON indented over several lines.
+  `separator = "\t"` for what goes between the fields of text, CSV and TSV,
+  `header = false` to leave out their header row, and `pretty = true` for JSON
+  indented over several lines.
 - `write(path, { format = "json" })` chooses the format, and `write { format = "json" }`
   does so for standard output. Without it, the format is that of the file's
   extension, and failing that the format of the stream's source.
 - `source(path, { format = "csv", header = false, columns = { "id", "customer" } })`
-  opens another file. All options are optional. For text there is also
-  `separator = ":"`.
+  opens another file. All options are optional. For CSV and text there are also
+  `separator = ":"` and `comment = "#"`, and for CSV `ragged = "error"`.
 
 ## Formats
 
@@ -749,6 +771,12 @@ The format of a file comes from its extension: `.csv`, or `.json`, `.jsonl` and
 starts with a JSON object or array, and otherwise text, so CSV on standard input needs
 `-i csv`. `-i` sets the input format and `-o` the format of standard output, which is
 otherwise the format of the input.
+
+A file or standard input compressed with gzip or zstd is read as what it holds, and
+a file named `orders.csv.gz` or `orders.csv.zst` is CSV. Compressed standard input
+needs `-i` to say its format. `--comment '#'` or `comment = "#"` leaves out the lines
+of CSV, TSV or text that start with its text, before the header row too. A line
+inside a quoted field of CSV is not left out.
 
 **Text.** Each line is a row, and its fields are divided by runs of spaces and tabs,
 as in awk. `-F` or the `separator` option gives what divides them instead: one
@@ -796,6 +824,19 @@ field, and when a field is written as JSON, so `7.0` becomes `7`. Digits padded 
 everywhere, as they are an identifier more often than a quantity; `cast` makes a
 number of one. A field that is only
 passed through to CSV is written back unchanged.
+
+- `-F ';'` or `separator = ";"` divides fields at another character, and `-F '\t'`
+  at a tab. CSV is written with the character it was read with, unless `-O` or
+  `write { separator = }` gives another.
+- `--no-output-header` or `write { header = false }` writes CSV, TSV and text without a
+  header row.
+- A row with more or fewer fields than the header has columns is counted, and the
+  count is given on standard error once the input ends. A missing field is null, and
+  a field past the last column has no name, so only a row passed through unchanged
+  keeps it. `--ragged ignore` or `ragged = "ignore"` says nothing, and
+  `--ragged error` stops at the first such row. A stream that stops before its input
+  ends, as `head` does, warns without the count. Without a header row, rows may have
+  any number of fields.
 
 **Exit status.** `-e` makes the exit status 1 when no row is written to standard
 output, or the last one is a single value that is null or false, for use in a shell

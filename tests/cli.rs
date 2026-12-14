@@ -737,7 +737,7 @@ fn separator_divides_text_fields() {
         "root,\n"
     );
     assert!(failure(&["-F", "", "{ 1 }"], passwd).contains("separator cannot be empty"));
-    assert!(failure(&["-i", "csv", "-F", ":", "{ 1 }"], passwd).contains("applies to text only"));
+    assert!(failure(&["-i", "json", "-F", ":", "{ 1 }"], passwd).contains("applies to CSV, TSV and text only"));
 }
 
 #[test]
@@ -2582,6 +2582,14 @@ fn matching_chooses_columns_by_name() {
             "id,q1,q2\n1,10,20\n2,1,2\n3,100,200\n",
         ),
         (
+            "select { 'qty', matching }",
+            "qty,region,id,q1,q2\n5,north,1,10,20\n6,south,2,1,2\n7,north,3,100,200\n",
+        ),
+        (
+            "select { 'id', matching():as 'x_{}' }",
+            "id,x_region,x_q1,x_q2,x_qty\n1,north,10,20,5\n2,south,1,2,6\n3,north,100,200,7\n",
+        ),
+        (
             "select { 'qty', matching '' }",
             "qty,region,id,q1,q2\n5,north,1,10,20\n6,south,2,1,2\n7,north,3,100,200\n",
         ),
@@ -2693,6 +2701,229 @@ fn matching_is_refused_where_it_does_not_apply() {
         let error = failure(&["-i", "csv", program], csv);
         assert!(error.contains(message), "{program}: {error}");
     }
+}
+
+/// `summarize` gives a row for each column, with every statistic or the ones named, in
+/// a fixed order. A statistic that does not apply to a column is empty.
+#[test]
+fn summarize_gives_statistics_of_each_column() {
+    let csv = "id,price,tag,mixed,when\n1,2.50,a,7,2024-01-01\n2,1.125,b,x,2024-02-01\n3,,a,7.0,\n4,3,a,8,2024-03-01\n";
+    let run = hawk(&["-i", "csv", "-o", "csv", "summarize()"], csv);
+    assert_eq!(
+        run.stdout,
+        "column,type,count,nulls,distinct,min,max,mean,stddev,p25,median,p75,mode,minlen,maxlen\n\
+         id,integer,4,0,4,1,4,2.5,1.2909944487358056,1.75,2.5,3.25,1,1,1\n\
+         price,\"decimal(3), integer\",3,1,3,1.125,3,2.208333333333333333333333333333333,0.9709316831442536,1.8125,2.50,2.75,2.50,1,5\n\
+         tag,text,4,0,2,a,b,,,a,a,a,a,1,1\n\
+         mixed,\"integer, text, decimal(1)\",4,0,3,7,x,,,,,,7,1,3\n\
+         when,text,3,1,3,2024-01-01,2024-03-01,,,2024-01-01,2024-02-01,2024-02-01,2024-01-01,10,10\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["-i", "csv", "-o", "csv", "summarize { 'mode', 'type' }"], csv);
+    assert_eq!(
+        run.stdout,
+        "column,type,mode\nid,integer,1\nprice,\"decimal(3), integer\",2.50\ntag,text,a\nmixed,\"integer, text, decimal(1)\",7\nwhen,text,2024-01-01\n",
+        "{}",
+        run.stderr
+    );
+    // The mode is the first seen of the most common values.
+    let run = hawk(
+        &["-i", "csv", "-o", "csv", "summarize { 'mode' }"],
+        "x\nb\na\na\nb\nc\n",
+    );
+    assert_eq!(run.stdout, "column,mode\nx,b\n", "{}", run.stderr);
+    // Enough values to be sorted on threads, where `b` and `a` are as common.
+    let mut many = String::from("x\n");
+    for row in 0..80_000 {
+        many.push_str(["b\n", "a\n", "c\n", "a\n", "b\n"][row % 5]);
+    }
+    let run = hawk(
+        &["-i", "csv", "-o", "csv", "summarize { 'distinct', 'mode', 'median' }"],
+        &many,
+    );
+    assert_eq!(run.stdout, "column,distinct,median,mode\nx,3,b,b\n", "{}", run.stderr);
+    // Rows that name their own fields give every key seen, in the order first seen.
+    let json = "{\"id\":1,\"q1\":5}\n{\"id\":2,\"q2\":7,\"q1\":null}\n";
+    let run = hawk(&["-o", "csv", "summarize { 'count', 'nulls' }"], json);
+    assert_eq!(
+        run.stdout, "column,count,nulls\nid,2,0\nq1,1,1\nq2,1,1\n",
+        "{}",
+        run.stderr
+    );
+    // Dates sort as values, which bytes do not cover.
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "-o",
+            "csv",
+            "select { d = |date(when)| }:summarize { 'min', 'median' }",
+        ],
+        "when\n2024-03-01\n2024-01-01\n2024-02-01\n",
+    );
+    assert_eq!(
+        run.stdout, "column,min,median\nd,2024-01-01,2024-02-01\n",
+        "{}",
+        run.stderr
+    );
+    let error = failure(&["-i", "csv", "summarize { 'avg' }"], csv);
+    assert!(error.contains("no statistic called \"avg\""), "{error}");
+}
+
+/// `-F` divides the fields of CSV at one character, and CSV is written with the one it
+/// was read with unless `-O` says otherwise. Other formats do not take it.
+#[test]
+fn csv_takes_a_separator() {
+    let csv = "a;b\n1;\"x;y\"\n3;4\n";
+    let run = hawk(&["-i", "csv", "-F", ";", "-o", "csv", "."], csv);
+    assert_eq!(run.stdout, csv, "{}", run.stderr);
+    let run = hawk(
+        &["-i", "csv", "-F", ";", "-O", ",", "-o", "csv", "select { 'a', 'b' }"],
+        csv,
+    );
+    assert_eq!(run.stdout, "a,b\n1,x;y\n3,4\n", "{}", run.stderr);
+    let run = hawk(
+        &["-i", "csv", "-F", "\\t", "-o", "json", "--compact", "."],
+        "a\tb\n1\t2\n",
+    );
+    assert_eq!(run.stdout, "{\"a\":1,\"b\":2}\n", "{}", run.stderr);
+    // TSV is written with a tab, whatever CSV was read with.
+    let run = hawk(&["-i", "csv", "-F", ";", "write { format = 'tsv' }"], csv);
+    assert_eq!(run.stdout, "a\tb\n1\tx;y\n3\t4\n", "{}", run.stderr);
+    let error = failure(&["-i", "csv", "-F", ";;", "."], csv);
+    assert!(error.contains("one character"), "{error}");
+    let error = failure(&["-i", "json", "-F", ";", "."], "{\"a\":1}\n");
+    assert!(error.contains("applies to CSV, TSV and text only"), "{error}");
+}
+
+/// `--comment` leaves out lines that start with its text, before the header row too,
+/// but not a line inside a quoted field.
+#[test]
+fn comment_lines_are_left_out() {
+    let csv = "# made by x\n# \"odd\na,b\n1,\"two\n# kept\"\n# skip\n3,4\n";
+    let run = hawk(&["-i", "csv", "--comment", "#", "-o", "json", "--compact", "."], csv);
+    assert_eq!(
+        run.stdout, "{\"a\":1,\"b\":\"two\\n# kept\"}\n{\"a\":3,\"b\":4}\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(
+        &["-i", "text", "--comment", "//", "-o", "csv", "{ 1 }"],
+        "// a\nb c\n//\nd\n/ e\n",
+    );
+    assert_eq!(run.stdout, "b\nd\n/\n", "{}", run.stderr);
+    let dir = dir("comment_lines_are_left_out");
+    let path = file(&dir, "c.csv", csv);
+    let program = format!("source('{path}', {{ comment = '#' }}):select {{ n = count() }}");
+    let run = hawk(&["-o", "csv", &program], "");
+    assert_eq!(run.stdout, "n\n2\n", "{}", run.stderr);
+    let error = failure(&["-i", "json", "--comment", "#", "."], "{\"a\":1}\n");
+    assert!(error.contains("applies to CSV, TSV and text only"), "{error}");
+}
+
+/// A row with more or fewer fields than the columns is counted on standard error, read
+/// without a word, or stops the run, by `--ragged`. A missing field is null.
+#[test]
+fn ragged_rows_warn_by_default() {
+    let csv = "a,b,c\n1,2,3\n4,5\n6,7,8,9\n";
+    let run = hawk(&["-i", "csv", "-o", "csv", "select { 'a', 'c' }"], csv);
+    assert_eq!(run.stdout, "a,c\n1,3\n4,\n6,8\n");
+    assert_eq!(
+        run.stderr,
+        "hawk: warning: standard input: 2 rows have more or fewer fields than the 3 columns (see --ragged)\n"
+    );
+    let run = hawk(
+        &["-i", "csv", "--ragged", "ignore", "-o", "csv", "select { 'a', 'c' }"],
+        csv,
+    );
+    assert_eq!((run.stdout.as_str(), run.stderr.as_str()), ("a,c\n1,3\n4,\n6,8\n", ""));
+    let run = hawk(&["-i", "csv", "--ragged", "error", "-o", "csv", "."], csv);
+    assert!(!run.success);
+    assert!(
+        run.stderr
+            .contains("standard input: row 2 has 2 fields, and there are 3 columns"),
+        "{}",
+        run.stderr
+    );
+    // Without a header row, rows may have any number of fields.
+    let run = hawk(&["-i", "csv", "--no-header", "-o", "csv", "."], csv);
+    assert_eq!(run.stderr, "");
+    // Rows read on threads are counted once each, and the one that stops the run is
+    // named as it is a row at a time.
+    let dir = dir("ragged_rows_warn_by_default");
+    let mut big = String::from("a,b,c\n");
+    // The first ragged row is past the first chunk.
+    for row in 0..400_000 {
+        big.push_str(&match (row >= 100_000, row % 100_000) {
+            (true, 7) => format!("{row},x\n"),
+            (true, 9) => format!("{row},x,y,z\n"),
+            _ => format!("{row},x,y\n"),
+        });
+    }
+    let path = file(&dir, "big.csv", &big);
+    for threads in ["1", "4"] {
+        let run = hawk(&["-j", threads, "-o", "csv", "select { n = count() }", &path], "");
+        assert_eq!(run.stdout, "n\n400000\n", "{}", run.stderr);
+        assert!(
+            run.stderr.contains(": 6 rows have more or fewer fields"),
+            "{}",
+            run.stderr
+        );
+        // Stopped early, it does not say how many, as threads may read past the stop.
+        let run = hawk(&["-j", threads, "-o", "csv", "head(100008)", &path], "");
+        assert!(run.stderr.contains(": some rows have more or fewer"), "{}", run.stderr);
+        let program = format!("source('{path}', {{ ragged = 'error' }})");
+        let error = failure(&["-j", threads, "-o", "csv", &program], "");
+        assert!(error.contains("row 100008 has 2 fields"), "{error}");
+    }
+}
+
+/// A file compressed with gzip or zstd is read as what it holds, in the format of its
+/// name without `.gz` or `.zst`, and so is standard input.
+#[test]
+fn compressed_inputs_are_read() {
+    use std::io::Write as _;
+    let csv = "a,b\n1,2\n";
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(csv.as_bytes()).unwrap();
+    let gzip = gzip.finish().unwrap();
+    let zstd = zstd::encode_all(csv.as_bytes(), 0).unwrap();
+    let dir = dir("compressed_inputs_are_read");
+    for (name, bytes) in [("x.csv.gz", &gzip), ("x.csv.zst", &zstd)] {
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        let run = hawk(&["-o", "json", "--compact", ".", path.to_str().unwrap()], "");
+        assert_eq!(run.stdout, "{\"a\":1,\"b\":2}\n", "{name}: {}", run.stderr);
+        let run = hawk_bytes(&["-i", "csv", "-o", "csv", "."], bytes);
+        assert_eq!(run.stdout, csv, "{name}: {}", run.stderr);
+    }
+}
+
+/// `--no-output-header` and `write { header = false }` leave the header row out of CSV,
+/// TSV and text.
+#[test]
+fn output_header_can_be_left_out() {
+    let csv = "a,b\n1,2\n";
+    let run = hawk(&["-i", "csv", "--no-output-header", "-o", "csv", "."], csv);
+    assert_eq!(run.stdout, "1,2\n", "{}", run.stderr);
+    let run = hawk(&["-i", "csv", "write { format = 'tsv', header = false }"], csv);
+    assert_eq!(run.stdout, "1\t2\n", "{}", run.stderr);
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "--no-output-header",
+            "write { format = 'csv', header = true }",
+        ],
+        csv,
+    );
+    assert_eq!(run.stdout, csv, "{}", run.stderr);
+    let run = hawk(
+        &["-i", "text", "-H", "--no-output-header", "-o", "text", "."],
+        "a b\n1 2\n",
+    );
+    assert_eq!(run.stdout, "1 2\n", "{}", run.stderr);
 }
 
 #[test]
@@ -4541,7 +4772,9 @@ fn csv_read_by_threads_matches_one_thread() {
                 hawk(&all, "")
             };
             let (one, many) = (run("1"), run("8"));
-            assert_eq!(one.stderr, "", "{program} {file}");
+            assert!(one.success, "{program} {file}\n{}", one.stderr);
+            // The rows with extra fields are counted once each, however they were read.
+            assert_eq!(many.stderr, one.stderr, "{program} {file}");
             assert_eq!(many.stdout, one.stdout, "{program} {file}\n{}", many.stderr);
         }
         let both = |threads: &str| hawk(&["-j", threads, "-o", "csv", program, &path, &path], "").stdout;

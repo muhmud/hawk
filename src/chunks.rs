@@ -60,6 +60,10 @@ pub trait Rows: Send + Default {
     /// `Stage::push_passed()`.
     fn push(&self, row: usize, passed: usize, stage: &mut dyn Stage) -> Result<()>;
 
+    /// Called once the reader takes the chunk's rows, which it does unless they are to
+    /// be read again.
+    fn taken(&self) {}
+
     /// How many lines the chunk holds, for a format whose errors give the line they are
     /// on.
     fn lines(&self) -> usize {
@@ -350,6 +354,9 @@ pub fn read<F: Format>(
             next += 1;
             let rows = parsed.rows.len();
             lines += parsed.rows.lines();
+            if !matches!(parsed.outcome, Outcome::Again) {
+                parsed.rows.taken();
+            }
             let chosen: Vec<(u32, usize)> = match parsed.outcome {
                 Outcome::Tally(tally) if stage.merge(&tally)? => {
                     cursor.skip(rows as i64);

@@ -32,6 +32,8 @@ fearless_simd = "1.3.0"
 fearless_simd_macros = "0.1.0"
 hashbrown = "0.17"
 memchr = "2"
+flate2 = "1.1"
+zstd = "0.14"
 foldhash = "0.2"
 
 # Lua with hawk's changes; see vendor/README.md.

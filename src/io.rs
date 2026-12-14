@@ -38,6 +38,7 @@ impl Input {
             Input::Stdin => Box::new(io::stdin().lock()),
             Input::File(path) => Box::new(File::open(path).with_context(|| format!("cannot open {self}"))?),
         };
+        let reader = decompressed(reader).with_context(|| format!("cannot read {self}"))?;
         Ok(Box::new(Lossy::new(reader, self.to_string())))
     }
 
@@ -162,6 +163,147 @@ impl Output {
                 Box::new(file)
             }
         })
+    }
+}
+
+/// `reader`, decompressed if it starts as gzip or zstd does, and otherwise as it is.
+fn decompressed(mut reader: Box<dyn Read>) -> io::Result<Box<dyn Read>> {
+    let mut head = Vec::with_capacity(4);
+    while head.len() < 4 {
+        if reader.by_ref().take(4 - head.len() as u64).read_to_end(&mut head)? == 0 {
+            break;
+        }
+    }
+    let whole = io::Cursor::new(head.clone()).chain(reader);
+    Ok(match head.as_slice() {
+        [0x1f, 0x8b, ..] => Box::new(flate2::read::MultiGzDecoder::new(whole)),
+        [0x28, 0xb5, 0x2f, 0xfd] => Box::new(zstd::stream::read::Decoder::new(whole)?),
+        _ => Box::new(whole),
+    })
+}
+
+/// The path of a file without the extension of a compression that `Input::open()`
+/// undoes, so `orders.csv.gz` is `orders.csv`.
+pub fn uncompressed(path: &Path) -> &Path {
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some("gz" | "zst") => path.file_stem().map_or(path, Path::new),
+        _ => path,
+    }
+}
+
+/// Passes on what `reader` gives, leaving out every line that starts with `prefix`, for
+/// `Source::comment`. With `quotes`, a line break inside a double-quoted field of CSV
+/// does not start a line.
+pub struct Uncommented<R> {
+    reader: R,
+    prefix: Vec<u8>,
+    quotes: bool,
+    /// What was read and not yet looked at.
+    held: Vec<u8>,
+    /// What is to be passed on, from `start`.
+    ready: Vec<u8>,
+    start: usize,
+    /// Whether the next byte of `held` starts a line.
+    line: bool,
+    /// Whether the bytes up to the next line break are left out.
+    skipping: bool,
+    quoted: bool,
+    ended: bool,
+}
+
+impl<R: Read> Uncommented<R> {
+    pub fn new(reader: R, prefix: &str, quotes: bool) -> Self {
+        Uncommented {
+            reader,
+            prefix: prefix.as_bytes().to_vec(),
+            quotes,
+            held: Vec::new(),
+            ready: Vec::new(),
+            start: 0,
+            line: true,
+            skipping: false,
+            quoted: false,
+            ended: false,
+        }
+    }
+
+    /// Moves what `held` holds into `ready`, leaving out comment lines. A line start
+    /// with fewer bytes after it than `prefix` has is kept in `held` until more arrive.
+    fn sift(&mut self) {
+        let bytes = std::mem::take(&mut self.held);
+        let mut at = 0;
+        while at < bytes.len() {
+            let rest = &bytes[at..];
+            if self.skipping {
+                match memchr::memchr(b'\n', rest) {
+                    Some(end) => {
+                        at += end + 1;
+                        (self.skipping, self.line) = (false, true);
+                    }
+                    None => at = bytes.len(),
+                }
+                continue;
+            }
+            if self.line {
+                if rest.len() < self.prefix.len() && !self.ended && self.prefix.starts_with(rest) {
+                    break;
+                }
+                self.line = false;
+                if rest.starts_with(&self.prefix) {
+                    self.skipping = true;
+                    continue;
+                }
+            }
+            let end = match self.quotes {
+                false => memchr::memchr(b'\n', rest),
+                true => {
+                    let mut end = None;
+                    for found in memchr::memchr2_iter(b'"', b'\n', rest) {
+                        match rest[found] {
+                            b'"' => self.quoted = !self.quoted,
+                            _ if !self.quoted => {
+                                end = Some(found);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    end
+                }
+            };
+            match end {
+                Some(end) => {
+                    self.ready.extend_from_slice(&rest[..=end]);
+                    at += end + 1;
+                    self.line = true;
+                }
+                None => {
+                    self.ready.extend_from_slice(rest);
+                    at = bytes.len();
+                }
+            }
+        }
+        self.held = bytes[at..].to_vec();
+    }
+}
+
+impl<R: Read> Read for Uncommented<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        while self.start == self.ready.len() {
+            if self.ended && self.held.is_empty() {
+                return Ok(0);
+            }
+            (self.ready, self.start) = (Vec::new(), 0);
+            let mut more = vec![0u8; 64 * 1024];
+            let count = self.reader.read(&mut more)?;
+            self.ended = count == 0;
+            self.held.extend_from_slice(&more[..count]);
+            self.sift();
+        }
+        let count = buffer.len().min(self.ready.len() - self.start);
+        buffer[..count].copy_from_slice(&self.ready[self.start..self.start + count]);
+        self.start += count;
+        Ok(count)
     }
 }
 
@@ -376,5 +518,36 @@ impl Stage for Echo {
             RESULT.set(Some(!empty));
         }
         self.sink.write(written)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use super::Uncommented;
+
+    /// A reader that gives one byte at a time, so that a prefix arrives over several reads.
+    struct Trickle(&'static [u8]);
+
+    impl Read for Trickle {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let Some((first, rest)) = self.0.split_first() else {
+                return Ok(0);
+            };
+            buffer[0] = *first;
+            self.0 = rest;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn a_prefix_over_several_reads_is_a_comment() {
+        let text = b"//a\n/b\n\"//\n//c\"\n//d\n/";
+        let mut sifted = String::new();
+        Uncommented::new(Trickle(text), "//", true)
+            .read_to_string(&mut sifted)
+            .unwrap();
+        assert_eq!(sifted, "/b\n\"//\n//c\"\n/");
     }
 }

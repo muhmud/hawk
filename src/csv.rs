@@ -1,11 +1,13 @@
 use std::borrow::Cow;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use csv::StringRecord;
 
 use crate::chunks;
-use crate::format::{Cursor, Source};
+use crate::format::{Cursor, Ragged, Source};
 use crate::io::Input;
 use crate::record::{Layout, Record};
 use crate::stage::{Stage, Writing};
@@ -54,11 +56,22 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage, delimiter: 
         if index == 0 {
             stage.start(&layout)?;
         }
+        let ragged = source.ragged.unwrap_or(Ragged::Warn);
+        let shape = Shape {
+            columns: match (&source.columns, ragged) {
+                (_, Ragged::Ignore) => None,
+                (Some(columns), _) => Some(columns.len()),
+                (None, _) => has_header.then(|| header.len()),
+            },
+            ragged,
+            seen: Arc::new(AtomicUsize::new(0)),
+        };
         held.drain(..start);
         let done = match threads {
             1 => rows(
                 std::io::Cursor::new(held).chain(reader),
                 delimiter,
+                &shape,
                 input,
                 cursor,
                 stage,
@@ -67,14 +80,16 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage, delimiter: 
                 let format = parallel::Csv {
                     delimiter,
                     layout: layout.clone(),
+                    shape: shape.clone(),
                     partial: stage.partial(),
                     tests: stage.tests(),
                     compiled: stage.compiled(),
                 };
-                let again = |rest, _, stage: &mut dyn Stage| rows(rest, delimiter, input, cursor, stage);
+                let again = |rest, _, stage: &mut dyn Stage| rows(rest, delimiter, &shape, input, cursor, stage);
                 chunks::read(&format, held, reader, threads, cursor, stage, again)?
             }
         };
+        shape.warn(input, done);
         if done {
             break;
         }
@@ -82,9 +97,69 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage, delimiter: 
     stage.finish()
 }
 
+/// How many fields a row of an input should have, and what is done with one that has
+/// more or fewer; see `Ragged`.
+#[derive(Clone)]
+pub struct Shape {
+    /// The number of columns, or `None` when any number of fields is taken.
+    columns: Option<usize>,
+    ragged: Ragged,
+    /// The rows taken so far with more or fewer fields, for `Ragged::Warn`.
+    seen: Arc<AtomicUsize>,
+}
+
+impl Shape {
+    /// Whether a row of `fields` fields has more or fewer than the columns.
+    fn ragged(&self, fields: usize) -> bool {
+        self.columns.is_some_and(|columns| columns != fields)
+    }
+
+    /// Checks a row of `fields` fields, the current row of `cursor`.
+    fn check(&self, fields: usize, input: &Input, cursor: &Cursor) -> Result<()> {
+        if !self.ragged(fields) {
+            return Ok(());
+        }
+        if self.ragged == Ragged::Error {
+            bail!(
+                "{input}: row {} has {fields} fields, and there are {} columns; give --ragged warn or ignore to read it",
+                cursor.input_row(),
+                self.columns.unwrap_or_default()
+            );
+        }
+        self.seen.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Says on standard error how many rows of `input` had more or fewer fields. When
+    /// the stages were `done` before the input ended, it does not say how many, as
+    /// threads may have read rows past the last one taken.
+    fn warn(&self, input: &Input, done: bool) {
+        let seen = self.seen.swap(0, Ordering::Relaxed);
+        if seen == 0 || self.ragged != Ragged::Warn {
+            return;
+        }
+        let rows = match (done, seen) {
+            (true, _) => "some rows have".to_string(),
+            (false, 1) => "1 row has".to_string(),
+            (false, seen) => format!("{seen} rows have"),
+        };
+        eprintln!(
+            "hawk: warning: {input}: {rows} more or fewer fields than the {} columns (see --ragged)",
+            self.columns.unwrap_or_default()
+        );
+    }
+}
+
 /// Pushes every row that `reader` holds into `stage`, a row at a time, and gives whether
 /// `stage` is done.
-fn rows(reader: impl Read, delimiter: u8, input: &Input, cursor: &Cursor, stage: &mut dyn Stage) -> Result<bool> {
+fn rows(
+    reader: impl Read,
+    delimiter: u8,
+    shape: &Shape,
+    input: &Input,
+    cursor: &Cursor,
+    stage: &mut dyn Stage,
+) -> Result<bool> {
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .delimiter(delimiter)
@@ -96,6 +171,7 @@ fn rows(reader: impl Read, delimiter: u8, input: &Input, cursor: &Cursor, stage:
         .with_context(|| format!("cannot read {input}"))?
     {
         cursor.advance();
+        shape.check(record.len(), input, cursor)?;
         stage.push(&record)?;
         if stage.done() {
             return Ok(true);
@@ -116,8 +192,13 @@ fn rows(reader: impl Read, delimiter: u8, input: &Input, cursor: &Cursor, stage:
 /// `Outcome::Again`, and the input is read a row at a time from there.
 mod parallel {
     use std::io::Read;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     use anyhow::Result;
+
+    use super::Shape;
+    use crate::format::Ragged;
 
     use crate::chunks::{self, Outcome};
     use crate::native;
@@ -216,6 +297,10 @@ mod parallel {
         ends: Vec<u32>,
         /// Where each row's fields start in `ends`, and one more for where they end.
         rows: Vec<u32>,
+        /// How many rows have more or fewer fields than the columns, and the count of
+        /// `Shape` to add them to once the chunk is taken.
+        ragged: usize,
+        seen: Option<Arc<AtomicUsize>>,
     }
 
     impl Fields {
@@ -353,6 +438,7 @@ mod parallel {
     pub struct Csv {
         pub delimiter: u8,
         pub layout: Layout,
+        pub shape: Shape,
         pub partial: Option<Partial>,
         pub tests: Vec<native::Expr>,
         pub compiled: Option<Compiled>,
@@ -365,6 +451,12 @@ mod parallel {
 
         fn push(&self, row: usize, passed: usize, stage: &mut dyn Stage) -> Result<()> {
             stage.push_passed(&self.row(row), passed)
+        }
+
+        fn taken(&self) {
+            if let Some(seen) = &self.seen {
+                seen.fetch_add(self.ragged, Ordering::Relaxed);
+            }
         }
     }
 
@@ -386,9 +478,21 @@ mod parallel {
         if anomalous(bytes, plan.delimiter) {
             return (Fields::default(), Outcome::Again);
         }
-        let Some(fields) = Fields::of(bytes, plan.delimiter) else {
+        let Some(mut fields) = Fields::of(bytes, plan.delimiter) else {
             return (Fields::default(), Outcome::Again);
         };
+        if plan.shape.columns.is_some() {
+            fields.ragged = fields
+                .rows
+                .windows(2)
+                .filter(|row| plan.shape.ragged((row[1] - row[0]) as usize))
+                .count();
+            // A row that stops the input is found a row at a time, which knows its number.
+            if fields.ragged > 0 && plan.shape.ragged == Ragged::Error {
+                return (Fields::default(), Outcome::Again);
+            }
+            fields.seen = Some(plan.shape.seen.clone());
+        }
         let chunk = Chunk { fields: &fields };
         let outcome = match plan
             .partial

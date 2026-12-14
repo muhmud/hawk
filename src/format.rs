@@ -42,6 +42,9 @@ pub struct Look {
     pub pretty: Option<bool>,
     /// Whether the output already holds rows, so that a header row is not written again.
     pub resumed: bool,
+    /// CSV, TSV and text: whether a header row is written, as `write { header = false }`
+    /// sets it.
+    pub header: Option<bool>,
     /// The file the rows were read from, if they are the rows of one file read without
     /// a `rows` path in a format that is edited in place: YAML, TOML, env and
     /// properties. An output that replaces it is edited; see `yaml::Editor`,
@@ -54,8 +57,12 @@ pub struct Look {
 /// What the command line says about every output.
 #[derive(Default)]
 pub struct Chosen {
-    /// `-O`: what goes between the fields of text, for outputs that do not say.
+    /// `-O`: what goes between the fields of text, CSV and TSV, for outputs that do not
+    /// say.
     pub separator: Option<String>,
+    /// `--no-output-header`: whether CSV, TSV and text are written without a header row,
+    /// for outputs that do not say.
+    pub headerless: bool,
     /// `--pretty` or `--compact`: whether JSON is indented, for outputs that do not say.
     pub pretty: Option<bool>,
     /// `--sort-keys`: whether the keys of objects are written in order, in JSON and YAML.
@@ -194,8 +201,14 @@ impl Format {
         };
         let sink: Box<dyn Stage> = match self {
             Format::Table => Box::new(Grid::new(writer, look, screen())),
-            Format::Csv => Box::new(csv::sink(writer, b',', !look.resumed)),
-            Format::Tsv => Box::new(csv::sink(writer, b'\t', !look.resumed)),
+            Format::Csv | Format::Tsv => {
+                let delimiter = match look.separator.as_deref() {
+                    Some(separator) => delimiter(separator)?,
+                    None if self == Format::Csv => b',',
+                    None => b'\t',
+                };
+                Box::new(csv::sink(writer, delimiter, written_header(&look, true)))
+            }
             Format::Json => {
                 let on_screen = matches!(output, Output::Stdout) && on_terminal();
                 let pretty = look.pretty.or(CHOSEN.get().and_then(|chosen| chosen.pretty));
@@ -216,7 +229,7 @@ impl Format {
             Format::Properties => Box::new(KeyedSink::new(writer, Dialect::Properties, edited())),
             Format::Text => Box::new(text::sink(
                 writer,
-                header && !look.resumed,
+                written_header(&look, header),
                 look.separator.as_deref().unwrap_or(" "),
             )),
             Format::Sqlite => bail!("a SQLite database cannot be written; give another format with -o or write()"),
@@ -226,6 +239,23 @@ impl Format {
             Output::Stdout => Box::new(Echo::new(sink)),
             _ => sink,
         })
+    }
+}
+
+/// Whether an output with `look` starts with a header row, where `header` is whether
+/// it does when nothing says.
+fn written_header(look: &Look, header: bool) -> bool {
+    let headerless = CHOSEN.get().is_some_and(|chosen| chosen.headerless);
+    !look.resumed && look.header.unwrap_or(header && !headerless)
+}
+
+/// The byte that divides the fields of CSV, for `separator` as `-F` or `-O` gives it:
+/// one character, or `\t` for a tab.
+pub fn delimiter(separator: &str) -> Result<u8> {
+    match separator.as_bytes() {
+        b"\\t" => Ok(b'\t'),
+        [byte] if *byte != b'"' && *byte != b'\n' && *byte != b'\r' => Ok(*byte),
+        _ => bail!("the separator of CSV and TSV is one character, or \\t for a tab, not \"{separator}\""),
     }
 }
 
@@ -434,8 +464,15 @@ pub struct Source {
     /// CSV and text: column names to use in place of those in the header row, if any.
     pub columns: Option<Vec<String>>,
     /// Text: the string that divides fields. When `None` or a single space, runs of
-    /// spaces and tabs do.
+    /// spaces and tabs do. CSV and TSV: the character that does, as `delimiter()` reads
+    /// it.
     pub separator: Option<String>,
+    /// CSV, TSV and text: lines that start with this are left out, before the header row
+    /// too; see `io::Uncommented`.
+    pub comment: Option<String>,
+    /// CSV and TSV: what is done with a row whose fields are more or fewer than the
+    /// columns. When `None`, it is `Ragged::Warn`.
+    pub ragged: Option<Ragged>,
     /// Text: the widths of the fields, when they are at fixed places and not divided.
     pub widths: Option<Vec<usize>>,
     /// Text: what ends a record: a string as `separator` is, or empty for one or more
@@ -461,6 +498,29 @@ pub struct Source {
     /// CSV and Parquet: how many threads parse chunks or decode row groups, as
     /// `threads()` of a stream sets it. When `None`, `THREADS` decides.
     pub threads: Rc<Cell<Option<usize>>>,
+}
+
+/// What a reader of CSV does with a row whose fields are more or fewer than the
+/// columns. A missing field is null, and a field past the last column has no name, so
+/// only a row passed on unchanged keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
+pub enum Ragged {
+    /// Say how many rows there were on standard error once an input ends.
+    Warn,
+    Ignore,
+    /// Stop at the first.
+    Error,
+}
+
+impl Ragged {
+    pub fn named(name: &str) -> Option<Ragged> {
+        match name {
+            "warn" => Some(Ragged::Warn),
+            "ignore" => Some(Ragged::Ignore),
+            "error" => Some(Ragged::Error),
+            _ => None,
+        }
+    }
 }
 
 /// How many threads a source uses when its stream does not say, as `--threads` sets
@@ -582,7 +642,7 @@ impl Source {
     /// NOTE: for standard input this waits for the first input to arrive.
     pub fn format(&self) -> Format {
         let detected = || match self.inputs.first() {
-            Some(Input::File(path)) => Format::of_path(path),
+            Some(Input::File(path)) => Format::of_path(crate::io::uncompressed(path)),
             Some(Input::Stdin) if Input::stdin_looks_like_json() => Some(Format::Json),
             Some(Input::Listen(_)) => Some(Format::Json),
             _ => None,
@@ -593,10 +653,17 @@ impl Source {
     /// Opens `input` for a reader of rows. `header` says whether the reader takes the
     /// first line of an input as a header row.
     pub fn open(&self, input: &Input, header: bool) -> Result<Box<dyn Read>> {
-        match input {
-            Input::Listen(address) => listen::open(address, header, self.connections),
-            input => input.open(),
-        }
+        let reader = match input {
+            Input::Listen(address) => listen::open(address, header, self.connections)?,
+            input => input.open()?,
+        };
+        Ok(match &self.comment {
+            Some(prefix) => {
+                let quotes = matches!(self.format(), Format::Csv | Format::Tsv);
+                Box::new(crate::io::Uncommented::new(reader, prefix, quotes))
+            }
+            None => reader,
+        })
     }
 
     /// Pushes every row of every input into `stage`, keeping `cursor` up to date.
@@ -614,8 +681,17 @@ impl Source {
         if self.columns.is_some() && matches!(format, Format::Json | Format::Yaml | Format::Toml) {
             bail!("source: \"columns\" applies to CSV and text only");
         }
-        if self.separator.is_some() && format != Format::Text {
-            bail!("source: \"separator\" (-F) applies to text only");
+        if self.separator.is_some() && !matches!(format, Format::Text | Format::Csv | Format::Tsv) {
+            bail!("source: \"separator\" (-F) applies to CSV, TSV and text only");
+        }
+        if self.comment.is_some() && !matches!(format, Format::Text | Format::Csv | Format::Tsv) {
+            bail!("source: \"comment\" applies to CSV, TSV and text only");
+        }
+        if self.comment.as_deref() == Some("") {
+            bail!("source: \"comment\" cannot be empty");
+        }
+        if self.ragged.is_some() && !matches!(format, Format::Csv | Format::Tsv) {
+            bail!("source: \"ragged\" applies to CSV and TSV only");
         }
         if (self.widths.is_some() || self.record.is_some()) && format != Format::Text {
             bail!("source: \"widths\" and \"record\" apply to text only");
@@ -634,8 +710,14 @@ impl Source {
             Format::Sqlite => sqlite::read(self, cursor, stage),
             Format::Xlsx => xlsx::read(self, cursor, stage),
             Format::Parquet => parquet::read(self, cursor, stage),
-            Format::Csv => csv::read(self, cursor, stage, b','),
-            Format::Tsv => csv::read(self, cursor, stage, b'\t'),
+            Format::Csv | Format::Tsv => {
+                let delimiter = match self.separator.as_deref() {
+                    Some(separator) => delimiter(separator).map_err(|error| anyhow::anyhow!("source: {error}"))?,
+                    None if format == Format::Csv => b',',
+                    None => b'\t',
+                };
+                csv::read(self, cursor, stage, delimiter)
+            }
             Format::Json => json::read(self, cursor, stage),
             Format::Yaml => yaml::read(self, cursor, stage),
             Format::Toml => toml::read(self, cursor, stage),

@@ -6,7 +6,7 @@ use mlua::{Error, Function, Lua, MetaMethod, Table, UserData, UserDataMethods, V
 
 use super::plan::{Frame, Held, MatchOutput, MatchRule, Node, PathPart, SelectColumn, SelectExpr, Session, Unpivoted};
 use super::row::{self, RowFunction, State, Template};
-use crate::format::{Format, Look, Source};
+use crate::format::{Format, Look, Ragged, Source};
 use crate::grid::{self, Style};
 use crate::group::{Kind, Sets};
 use crate::io::{Input, Output};
@@ -55,8 +55,8 @@ impl Stream {
     }
 
     /// `source(path [, options])`. A path of `-` is standard input. The options are
-    /// `format`, `header` and `columns` for CSV and text, `separator` for text, and `rows`
-    /// for JSON.
+    /// `format`, `header`, `columns`, `separator` and `comment` for CSV and text, `ragged`
+    /// for CSV, and `rows` for JSON.
     pub fn open(session: &Rc<Session>, path: String, options: Option<Table>) -> mlua::Result<Self> {
         let input = Input::named(&path);
         let mut source = Source {
@@ -75,6 +75,13 @@ impl Stream {
                 ("rows", Value::String(rows)) => source.rows = Some(rows.to_str()?.to_string()),
                 ("key", Value::String(key)) => source.key = Some(key.to_str()?.to_string()),
                 ("separator", Value::String(separator)) => source.separator = Some(separator.to_str()?.to_string()),
+                ("comment", Value::String(comment)) => source.comment = Some(comment.to_str()?.to_string()),
+                ("ragged", Value::String(ragged)) => {
+                    let ragged = ragged.to_str()?;
+                    source.ragged = Some(Ragged::named(&ragged).ok_or_else(|| {
+                        Error::runtime(format!("source: \"ragged\" is warn, ignore or error, not \"{ragged}\""))
+                    })?)
+                }
                 ("record", Value::String(record)) => source.record = Some(record.to_str()?.to_string()),
                 ("widths", Value::Table(widths)) => {
                     source.widths = Some(widths.sequence_values::<usize>().collect::<mlua::Result<_>>()?)
@@ -83,8 +90,8 @@ impl Stream {
                 ("table", Value::String(table)) => source.table = Some(table.to_str()?.to_string()),
                 ("connections", Value::Integer(count)) if count > 0 => source.connections = Some(count as u64),
                 (
-                    "format" | "header" | "columns" | "separator" | "record" | "widths" | "rows" | "query" | "table"
-                    | "connections",
+                    "format" | "header" | "columns" | "separator" | "comment" | "ragged" | "record" | "widths" | "rows"
+                    | "query" | "table" | "connections",
                     value,
                 ) => {
                     return Err(Error::runtime(format!(
@@ -299,6 +306,18 @@ impl Stream {
         Ok(self.derive(Node::Distinct {
             parent: self.node.clone(),
             columns: keys,
+        }))
+    }
+
+    /// `summarize()` or `summarize { statistics }`; see `summarize::Summarize`.
+    pub fn summarize(&self, statistics: Option<Table>) -> mlua::Result<Self> {
+        let names = statistics
+            .map(|statistics| statistics.sequence_values::<String>().collect::<mlua::Result<Vec<_>>>())
+            .transpose()?;
+        let statistics = crate::summarize::statistics(names).map_err(|error| Error::runtime(error.to_string()))?;
+        Ok(self.derive(Node::Summarize {
+            parent: self.node.clone(),
+            statistics,
         }))
     }
 
@@ -841,8 +860,8 @@ impl Stream {
     /// `write([path] [, options])`. Without a path the stream is written to standard
     /// output. A path that names columns in braces, as in `"out/{customer}.csv"`, or
     /// that is a function of the row, sends each row to the file it gives; see
-    /// `format::Split`. The options are `format`, `style` for a table, `separator` for text and
-    /// `pretty` for JSON.
+    /// `format::Split`. The options are `format`, `style` for a table, `separator` for text,
+    /// CSV and TSV, `header` for those three, and `pretty` for JSON.
     pub fn write(&self, lua: &Lua, path: Value, options: Option<Table>) -> mlua::Result<()> {
         let mut parts = None;
         let (path, options) = match (path, options) {
@@ -890,7 +909,8 @@ impl Stream {
                 }
                 ("separator", Value::String(separator)) => look.separator = Some(separator.to_str()?.to_string()),
                 ("pretty", Value::Boolean(pretty)) => look.pretty = Some(pretty),
-                ("format" | "style" | "separator" | "pretty", value) => {
+                ("header", Value::Boolean(header)) => look.header = Some(header),
+                ("format" | "style" | "separator" | "pretty" | "header", value) => {
                     return Err(Error::runtime(format!(
                         "write: bad value for {key}: {}",
                         value.type_name()
@@ -1320,6 +1340,9 @@ fn order_keys(lua: &Lua, function: &str, columns: Table) -> mlua::Result<Vec<(Se
 /// The Lua object that `matching(pattern)` returns, which stands for the input columns
 /// whose names the pattern matches; see `matching.rs`. The pattern is a regular
 /// expression or a function of the name.
+///
+/// The global `matching` is the pattern that chooses every column, and calling it, as in
+/// `matching "^q"`, gives another.
 pub struct Pattern(pub Rc<Matcher>);
 
 impl UserData for Pattern {
@@ -1327,13 +1350,17 @@ impl UserData for Pattern {
         methods.add_method("as", |_, this, template: String| {
             Ok(Pattern(Rc::new(this.0.with_template(template))))
         });
+        methods.add_meta_method(MetaMethod::Call, |_, _, pattern: Value| Pattern::new(pattern));
     }
 }
 
 impl Pattern {
+    /// The pattern `matching(pattern)` gives: a regular expression, a function of the
+    /// name, or nothing for every column.
     pub fn new(pattern: Value) -> mlua::Result<Self> {
         let test =
             match pattern {
+                Value::Nil => Test::Regex(regex::Regex::new("").expect("an empty pattern is valid")),
                 Value::String(pattern) => {
                     let pattern = pattern.to_str()?;
                     Test::Regex(regex::Regex::new(&pattern).map_err(|error| {
@@ -1450,6 +1477,9 @@ impl UserData for Stream {
             this.distinct(lua, columns)
         });
         methods.add_method("sort", |lua, this, columns: Table| this.sort(lua, columns));
+        methods.add_method("summarize", |_, this, statistics: Option<Table>| {
+            this.summarize(statistics)
+        });
         methods.add_method(
             "join",
             |lua, this, (other, options): (mlua::UserDataRef<Stream>, Value)| this.join(lua, &other, options),

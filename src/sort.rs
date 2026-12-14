@@ -730,7 +730,7 @@ impl Stage for Head {
 /// NOTE: a value that `Plain` does not hold, such as a date or a big decimal, or a column
 /// that no class covers gives `None`, and the sort compares values, which also reports a
 /// column it cannot order. Each class must order as `group::compare()` does.
-mod bytes {
+pub mod bytes {
     use crate::decimal::Decimal;
     use crate::scalar::Scalar;
     use crate::value::Value;

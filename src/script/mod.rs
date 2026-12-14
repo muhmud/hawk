@@ -111,15 +111,18 @@ impl UserData for Environment {
 /// NOTE: `HAWK_FUNCTIONS` in `lparser.c` of `vendor/lua-src` has to be the same.
 const FUNCTIONS: &str = "hawk.functions";
 
-/// The names a program starts with that hold functions: those of `env`, and Lua's own.
-/// After one of them a `|` opens a lambda, as in `where |qty > 1|`, and after any
-/// other name it is a bitwise or. Lua adds the functions that the program defines.
+/// The names a program starts with that hold functions: those of `env`, and Lua's own,
+/// and `matching`, a `Pattern` that can be called. After one of them a `|` opens a
+/// lambda, as in `where |qty > 1|`, and after any other name it is a bitwise or. Lua
+/// adds the functions that the program defines.
 fn functions(lua: &Lua, env: &Table) -> mlua::Result<Table> {
     let names = lua.create_table()?;
     for table in [env.clone(), lua.globals()] {
         for pair in table.pairs::<Value, Value>() {
-            if let (Value::String(name), Value::Function(_)) = pair? {
-                names.raw_set(name, true)?;
+            match pair? {
+                (Value::String(name), Value::Function(_)) => names.raw_set(name, true)?,
+                (Value::String(name), Value::UserData(data)) if data.is::<Pattern>() => names.raw_set(name, true)?,
+                _ => {}
             }
         }
     }
@@ -344,10 +347,7 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     )?;
     text::define(lua, env)?;
     typed::define(lua, env)?;
-    env.set(
-        "matching",
-        lua.create_function(|_, pattern: Value| Pattern::new(pattern))?,
-    )?;
+    env.set("matching", Pattern::new(Value::Nil)?)?;
     env.set(
         "desc",
         lua.create_function(|lua, column: Value| {
@@ -394,6 +394,12 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     );
     forward!(env, lua, input, stream, "sort", move |lua, columns: Table| stream
         .sort(lua, columns));
+    forward!(env, lua, input, stream, "summarize", move |_lua,
+                                                         statistics: Option<
+        Table,
+    >| {
+        stream.summarize(statistics)
+    });
     forward!(env, lua, input, stream, "reduce", move |lua,
                                                       (start, function): (
         Value,

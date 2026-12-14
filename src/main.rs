@@ -24,6 +24,7 @@ mod simd;
 mod sort;
 mod sqlite;
 mod stage;
+mod summarize;
 mod table;
 mod temporal;
 mod text;
@@ -93,9 +94,19 @@ struct Args {
     header: bool,
 
     /// What divides the fields of text input: one character, \t for a tab, or a
-    /// regular expression (default: runs of spaces and tabs)
+    /// regular expression (default: runs of spaces and tabs). For csv and tsv, one
+    /// character
     #[arg(short = 'F', long = "separator", value_name = "SEPARATOR")]
     separator: Option<String>,
+
+    /// Leave out lines of csv, tsv or text input that start with this, e.g. '#'
+    #[arg(long, value_name = "PREFIX")]
+    comment: Option<String>,
+
+    /// What to do with a csv row whose fields are more or fewer than the columns:
+    /// warn, ignore or error (default: warn)
+    #[arg(long, value_name = "WHAT")]
+    ragged: Option<format::Ragged>,
 
     /// The widths of the fields of text input that has them at fixed places, e.g.
     /// 8,12,4
@@ -137,10 +148,14 @@ struct Args {
     #[arg(short = 'o', long = "output-format", value_name = "FORMAT", value_parser = formats(&["csv", "tsv", "json", "yaml", "toml", "xml", "logfmt", "env", "properties", "text", "parquet", "table"]))]
     output_format: Option<Format>,
 
-    /// What goes between the fields of text output (default: the separator given
-    /// with -F, or a space)
+    /// What goes between the fields of text, csv or tsv output (default: the
+    /// separator given with -F, or a space for text)
     #[arg(short = 'O', long = "output-separator", value_name = "SEPARATOR")]
     output_separator: Option<String>,
+
+    /// Write csv, tsv and text output without a header row
+    #[arg(long = "no-output-header")]
+    no_output_header: bool,
 
     /// Indent JSON output over several lines (default on a terminal)
     #[arg(long, conflicts_with = "compact")]
@@ -240,6 +255,7 @@ fn run(args: Args) -> Result<()> {
     };
     format::choose(format::Chosen {
         separator: args.output_separator.as_deref().map(unescaped),
+        headerless: args.no_output_header,
         pretty,
         sort_keys: args.sort_keys,
         colour: match args.color.as_str() {
@@ -288,6 +304,8 @@ fn run(args: Args) -> Result<()> {
         format: args.input_format,
         header,
         separator: args.separator,
+        comment: args.comment,
+        ragged: args.ragged,
         widths: args.widths,
         record: args.record_separator,
         query: args.query,

@@ -3267,11 +3267,11 @@ fn a_program_returning_values_prints_them() {
     assert_eq!(hawk(&["-e", "return true"], "").code, Some(0));
     assert_eq!(hawk(&["-e", "return false"], "").code, Some(1));
     let run = hawk(&["return input, 1"], "");
-    assert!(
-        run.stderr.contains("one stream or one table of columns, alone"),
-        "{}",
-        run.stderr
-    );
+    assert!(run.stderr.contains("aggregates, alone"), "{}", run.stderr);
+    let returned = hawk(&["-i", "csv", "-o", "csv", "return sum('qty'), count()"], ORDERS);
+    let selected = hawk(&["-i", "csv", "-o", "csv", "{ sum('qty'), count() }"], ORDERS);
+    assert_eq!((returned.stdout.as_str(), selected.stdout.as_str()), ("7,4\n", "7,4\n"));
+    assert!(!hawk(&["return sum('qty'), 1"], "").success);
 }
 
 #[test]

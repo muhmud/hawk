@@ -73,13 +73,15 @@ pub fn run(
 }
 
 /// Shows what a program or a REPL entry returned. A stream is written to standard
-/// output, and a table selects those columns of `input`. Other values are printed as
-/// `print()` prints them, tab-separated, and count as a row for `--exit-status`: a lone
-/// `false` gives status 1.
+/// output, a table selects those columns of `input`, and aggregates are selected from
+/// `input` together, so `return sum("qty"), count()` gives one row. Other values are
+/// printed as `print()` prints them, tab-separated, and count as a row for
+/// `--exit-status`: a lone `false` gives status 1.
 fn show(lua: &Lua, input: &Stream, values: MultiValue) -> Result<()> {
     let stream = |value: &Value| {
         matches!(value, Value::Table(_)) || matches!(value, Value::UserData(data) if data.is::<Stream>())
     };
+    let aggregate = |value: &Value| matches!(value, Value::UserData(data) if data.is::<Aggregate>());
     match values.len() {
         0 => {}
         1 if values[0].is_nil() => {}
@@ -88,7 +90,13 @@ fn show(lua: &Lua, input: &Stream, values: MultiValue) -> Result<()> {
             Some(Value::UserData(stream)) => stream.borrow::<Stream>()?.print(),
             _ => unreachable!(),
         },
-        _ if values.iter().any(stream) => bail!("a program returns one stream or one table of columns, alone"),
+        _ if values.iter().all(aggregate) => {
+            let columns = lua.create_sequence_from(values)?;
+            input.select(lua, columns)?.print();
+        }
+        _ if values.iter().any(|value| stream(value) || aggregate(value)) => {
+            bail!("a program returns one stream, one table of columns, or aggregates, alone")
+        }
         _ => {
             let empty = values.len() == 1 && values[0] == Value::Boolean(false);
             let mut line = Vec::new();

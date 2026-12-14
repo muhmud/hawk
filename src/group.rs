@@ -123,6 +123,9 @@ pub struct Group {
     sets: Sets,
     /// For each set, whether it has each key column, in column order.
     masks: Vec<Vec<bool>>,
+    /// The place in `groups` of each key that a tally has given, found by its parts
+    /// without making its values; see `merge()`.
+    tallied: hashbrown::HashMap<Box<[Part]>, usize, foldhash::fast::FixedState>,
     next: Box<dyn Stage>,
 }
 
@@ -151,6 +154,7 @@ impl Group {
             layout: Layout::unknown(),
             keys: Vec::new(),
             groups: Vec::new(),
+            tallied: Default::default(),
             next,
         }
     }
@@ -322,10 +326,23 @@ impl Stage for Group {
                 Column::Aggregate(kind, _) => Some(*kind),
             })
             .collect();
+        // The place of each group of the tally that there is a group for already.
+        let mut found = Vec::with_capacity(tally.groups.len());
         for (parts, tallied) in &tally.groups {
-            let values: Vec<Value<'_>> = parts.iter().map(Part::value).collect();
-            let (keys, places) = &self.keys[0];
-            let members = keys.find(&values).map(|number| &self.groups[places[number]]);
+            let place = match self.tallied.get(parts) {
+                Some(place) => Some(*place),
+                None => {
+                    let values: Vec<Value<'_>> = parts.iter().map(Part::value).collect();
+                    let (keys, places) = &self.keys[0];
+                    let place = keys.find(&values).map(|number| places[number]);
+                    if let Some(place) = place {
+                        self.tallied.insert(parts.clone(), place);
+                    }
+                    place
+                }
+            };
+            found.push(place);
+            let members = place.map(|place| &self.groups[place]);
             for (aggregate, tallied) in tallied.iter().enumerate() {
                 let takes = match members {
                     Some(members) => members.accumulators[aggregate].takes(tallied),
@@ -336,17 +353,21 @@ impl Stage for Group {
                 }
             }
         }
-        for (parts, tallied) in &tally.groups {
-            let key: Vec<Value<'_>> = parts.iter().map(Part::value).collect();
-            let place = self.place(0, &key);
+        for ((parts, tallied), place) in tally.groups.iter().zip(found) {
+            let place = match place {
+                Some(place) => place,
+                None => {
+                    let key: Vec<Value<'_>> = parts.iter().map(Part::value).collect();
+                    let place = self.place(0, &key);
+                    self.tallied.insert(parts.clone(), place);
+                    place
+                }
+            };
             for (accumulator, tallied) in self.groups[place].accumulators.iter_mut().zip(tallied) {
                 match tallied {
                     Tallied::Count(count) => accumulator.take(*count as usize, None)?,
                     Tallied::Whole(total) => drop(accumulator.add(*total)),
-                    Tallied::Decimal(total, scale) => {
-                        let total = Decimal::fit(*total, i64::from(*scale));
-                        accumulator.step(Some(Value::Scalar(Scalar::Decimal(total))))?
-                    }
+                    Tallied::Decimal(total, scale) => accumulator.add_decimal(*total, *scale)?,
                     Tallied::Bound(bound, scale) => accumulator.step(Some(Tallied::bound(*bound, *scale)))?,
                     Tallied::Average {
                         total, count, scale, ..
@@ -947,7 +968,7 @@ impl Keys {
 
 /// A value of a key exactly as it is, for the kinds of value `Group::batch()`
 /// remembers. Two values with equal parts have the same number in `Keys`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Part {
     Null,
     Bool(bool),
@@ -1381,6 +1402,23 @@ impl Accumulator {
 
     /// Takes in the total of some whole numbers, for a sum, and gives whether it did;
     /// see `fits()`. A caller that is refused steps through the values.
+    /// Takes in the total of some decimals of `scale`, given as a mantissa, as `step()`
+    /// would take it as one value. A total that is a small decimal of the same scale
+    /// adds the mantissas, which is what decimal addition gives.
+    pub fn add_decimal(&mut self, total: i128, scale: u8) -> Result<()> {
+        if let Accumulator::Total(Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, held)))) = self {
+            if *held == scale {
+                let sum = Decimal::fit(i128::from(*mantissa) + total, i64::from(scale));
+                *self = Accumulator::Total(Value::Scalar(Scalar::Decimal(sum)));
+                return Ok(());
+            }
+        }
+        self.step(Some(Value::Scalar(Scalar::Decimal(Decimal::fit(
+            total,
+            i64::from(scale),
+        )))))
+    }
+
     pub fn add(&mut self, total: i128) -> bool {
         if !self.fits(total) {
             return false;
@@ -1568,5 +1606,41 @@ impl Stage for Distinct {
 
     fn finish(&mut self) -> Result<()> {
         self.next.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `add_decimal()` gives what `step()` gives with the same total as a decimal, from
+    /// a small total, across the largest small mantissa, and from a big one.
+    #[test]
+    fn decimal_totals_add_as_steps_do() {
+        let decimal =
+            |mantissa: i128, scale: u8| Value::Scalar(Scalar::Decimal(Decimal::fit(mantissa, i64::from(scale))));
+        let limit = i128::from(crate::decimal::MANTISSA);
+        for (start, scale) in [
+            (0, 2),
+            (12_345, 2),
+            (limit - 10, 2),
+            (-limit + 3, 4),
+            (limit * 4, 2),
+            (999, 3),
+        ] {
+            for (total, other) in [(7, 2), (-12_345, 2), (20, 2), (-30, 4), (5, 3), (1, 0)] {
+                let mut stepped = Accumulator::new(Kind::Sum);
+                stepped.step(Some(decimal(start, scale))).unwrap();
+                let mut added = Accumulator::new(Kind::Sum);
+                added.step(Some(decimal(start, scale))).unwrap();
+                stepped.step(Some(decimal(total, other))).unwrap();
+                added.add_decimal(total, other).unwrap();
+                assert_eq!(
+                    format!("{:?}", stepped.value()),
+                    format!("{:?}", added.value()),
+                    "{start}/{scale} + {total}/{other}"
+                );
+            }
+        }
     }
 }

@@ -515,7 +515,7 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
     on a file sorted by `id`. A row group with a null in a column the test reads
     is always read.
   - The row groups of a Parquet file after the first are decoded on other threads,
-    one for each processor unless `-j`/`--threads` says otherwise, or `threads(n)`
+    one for each core unless `-j`/`--threads` says otherwise, or `threads(n)`
     for one stream:
 
     ```lua

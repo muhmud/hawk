@@ -4512,6 +4512,60 @@ fn ndjson_read_by_threads_matches_one_thread() {
     );
 }
 
+/// The rows of a Parquet file that its row groups' threads write give what one thread
+/// writes, with nulls, text that needs quoting, a decimal a native test is unsure of, and
+/// stages that stop early.
+#[test]
+fn parquet_rows_written_by_threads_match_one_thread() {
+    let dir = dir("parquet_written");
+    let out = dir.join("t.parquet").to_str().unwrap().to_string();
+    let mut csv = String::from("id,name,qty,amount,note\n");
+    for id in 0..200_000u64 {
+        let note = match id % 6 {
+            0 => "a, quoted \"note\"".to_string(),
+            1 => "caf\u{e9}".to_string(),
+            2 => String::new(),
+            _ => format!("n{}", id % 97),
+        };
+        let qty = if id % 13 == 0 {
+            String::new()
+        } else {
+            (id % 100).to_string()
+        };
+        // A decimal too large for 18 digits, which a native test is unsure of.
+        let amount = match id {
+            30_001 => "123456789012345678901.5".to_string(),
+            id => format!("{}.{:02}", id % 997, id % 100),
+        };
+        csv.push_str(&format!(
+            "{id},c{},{qty},{amount},\"{}\"\n",
+            id % 31,
+            note.replace('"', "\"\"")
+        ));
+    }
+    let run = hawk(&["-i", "csv", &format!("write('{out}')")], &csv);
+    assert_eq!(run.stderr, "");
+    let programs = [
+        "where |qty > 50| { 'id', 'note' }",
+        "where |qty > 50| { 'id', t = |qty * amount| }",
+        "where |amount > 900| { 'id', 'name', 'amount' }",
+        ".",
+        "where |qty == nil| { 'id', 'qty' }",
+        "where |qty > 50|:head(70000)",
+        "where |qty > 50|:skip(90000):head(5)",
+        "select { 'id', 'note' }:skip(199998)",
+    ];
+    for program in programs {
+        for output in ["csv", "tsv", "json"] {
+            let run = |threads: &str| hawk(&["-j", threads, "-o", output, program, &out], "");
+            let (one, many) = (run("1"), run("4"));
+            assert_eq!(one.stderr, "", "{program} {output}");
+            assert_eq!(many.stdout, one.stdout, "{program} {output}\n{}", many.stderr);
+            assert_eq!(many.code, one.code, "{program} {output}");
+        }
+    }
+}
+
 #[test]
 fn rows_written_by_threads_match_one_thread() {
     let dir = dir("written_threads");

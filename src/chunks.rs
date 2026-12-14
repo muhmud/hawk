@@ -34,8 +34,11 @@ use crate::scalar::Scalar;
 use crate::stage::{picked, Batch, Compiled, Projection, Slice, Stage, Writing, Written};
 use crate::value::Value;
 
-/// The size of a chunk, before it is cut where a row ends.
-pub const CHUNK: usize = 2 << 20;
+/// The size of a chunk, before it is cut where a row ends. The reader keeps one more
+/// chunk than there are threads out, each held with its rows' places and anything
+/// written from it, so memory grows with it. A smaller chunk makes more tallies for the
+/// program's thread to merge, which slows a group of many keys.
+pub const CHUNK: usize = 1 << 20;
 
 /// What a thread worked out of a chunk.
 pub enum Outcome {

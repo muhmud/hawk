@@ -38,6 +38,7 @@ use parquet::record::Field;
 use parquet::schema::types::{ColumnDescriptor, Type};
 
 use crate::bits::Bits;
+use crate::chunks::{written as written_rows, Outcome};
 use crate::decimal::Decimal;
 use crate::format::{Cursor, Source};
 use crate::io::Input;
@@ -45,7 +46,7 @@ use crate::json::{self, Line};
 use crate::partial::{tally, Partial, Tally};
 use crate::record::{Layout, Record};
 use crate::scalar::Scalar;
-use crate::stage::{Batch, Bounds, Chosen, Coded, Known, Slice, Stage, Summary, NULL_CODE};
+use crate::stage::{Batch, Bounds, Chosen, Coded, Compiled, Known, Slice, Stage, Summary, Written, NULL_CODE};
 use crate::value::Value;
 
 fn epoch() -> jiff::civil::Date {
@@ -1137,7 +1138,7 @@ fn run(
 struct Ahead {
     shared: Arc<(Mutex<Queue>, Condvar)>,
     decoded: Receiver<(usize, Decoded)>,
-    early: HashMap<usize, (Vec<OnceCell<Column>>, Option<Tally>)>,
+    early: HashMap<usize, Decoded>,
     width: usize,
 }
 
@@ -1150,6 +1151,11 @@ struct Plan {
     wanted: Vec<bool>,
     /// What the stages ask to have worked out of each row group; see `tally()`.
     partial: Option<Partial>,
+    /// The tests and output of the stages, for a row group to be written on its
+    /// thread when it has no tally; see `chunks::written()`.
+    compiled: Option<Compiled>,
+    /// The columns of the file, by name.
+    layout: Layout,
 }
 
 /// The statistics of a row group, as a `Summary` of its rows by field.
@@ -1217,8 +1223,10 @@ fn bounds(column: &parquet::file::metadata::ColumnChunkMetaData, statistics: &St
     }
 }
 
-/// The columns of a row group that a thread of `Ahead` decoded, each by `leaf()`.
-struct Decoded(Vec<OnceCell<Column>>, Option<Tally>);
+/// What a thread of `Ahead` made of a row group: the columns it decoded, each by
+/// `leaf()`, its tally if it was worked out, and else its rows as the stages write them
+/// if they were.
+struct Decoded(Vec<OnceCell<Column>>, Option<Tally>, Option<Written>);
 
 // SAFETY: a `Column` holds values that are not `Send` only in `Values::Made`, which
 // `nested()` makes and `leaf()` never does.
@@ -1277,6 +1285,7 @@ impl Ahead {
                     }
                     let held: Vec<OnceCell<Column>> = leaves.iter().map(|_| OnceCell::new()).collect();
                     let mut tallied = None;
+                    let mut written = None;
                     if let Ok(group) = reader.get_row_group(number) {
                         for (field, cell) in held.iter().enumerate().filter(|(field, _)| plan.wanted[*field]) {
                             if let Some(Ok(column)) = leaves[field].map(|column| leaf(group.as_ref(), column, None)) {
@@ -1285,7 +1294,7 @@ impl Ahead {
                                 let _ = cell.set(column);
                             }
                         }
-                        if let Some(partial) = &plan.partial {
+                        if plan.partial.is_some() || plan.compiled.is_some() {
                             // Only leaf columns are read here; see `Decoded`.
                             let load = |field: usize, rows: Option<&[u32]>| match leaves[field] {
                                 Some(column) => leaf(group.as_ref(), column, rows),
@@ -1301,10 +1310,24 @@ impl Ahead {
                                 current: Cell::new(-1),
                                 picked: &picked,
                             };
-                            tallied = tally(partial, &whole).filter(|_| failure.borrow().is_none());
+                            if let Some(partial) = &plan.partial {
+                                tallied = tally(partial, &whole);
+                            }
+                            if let (None, Some(compiled)) = (&tallied, &plan.compiled) {
+                                if let Outcome::Written(made) =
+                                    written_rows(&whole, compiled, &plan.layout, &plan.layout)
+                                {
+                                    written = Some(made);
+                                }
+                            }
+                            // A column that failed to read is left for the program's
+                            // thread to fail on, as the row path would.
+                            if failure.borrow().is_some() {
+                                (tallied, written) = (None, None);
+                            }
                         }
                     }
-                    if send.send((number, Decoded(held, tallied))).is_err() {
+                    if send.send((number, Decoded(held, tallied, written))).is_err() {
                         return;
                     }
                 }
@@ -1320,16 +1343,16 @@ impl Ahead {
 
     /// The columns of row group `number`, as far as they were decoded, and its tally
     /// if it was worked out.
-    fn take(&mut self, number: usize) -> (Vec<OnceCell<Column>>, Option<Tally>) {
+    fn take(&mut self, number: usize) -> Decoded {
         let held = loop {
             if let Some(held) = self.early.remove(&number) {
                 break held;
             }
             match self.decoded.recv() {
-                Ok((decoded, Decoded(held, tally))) if decoded == number => break (held, tally),
-                Ok((decoded, Decoded(held, tally))) => drop(self.early.insert(decoded, (held, tally))),
+                Ok((decoded, held)) if decoded == number => break held,
+                Ok((decoded, held)) => drop(self.early.insert(decoded, held)),
                 // Every thread failed to open the file, so the reader decodes it.
-                Err(_) => break ((0..self.width).map(|_| OnceCell::new()).collect(), None),
+                Err(_) => break Decoded((0..self.width).map(|_| OnceCell::new()).collect(), None, None),
             }
         };
         self.passed(number);
@@ -1420,7 +1443,15 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
                 let rows = group.metadata().num_rows() as usize;
                 let held = match &mut ahead {
                     Some(ahead) => match ahead.take(number) {
-                        (held, Some(tally)) => {
+                        Decoded(_, _, Some(written)) => {
+                            cursor.skip(rows as i64);
+                            stage.write(&written)?;
+                            if stage.done() {
+                                return Ok(true);
+                            }
+                            continue;
+                        }
+                        Decoded(held, Some(tally), _) => {
                             if stage.merge(&tally)? {
                                 cursor.skip(rows as i64);
                                 if stage.done() {
@@ -1430,7 +1461,7 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
                             }
                             held
                         }
-                        (held, None) => held,
+                        Decoded(held, None, _) => held,
                     },
                     None => leaves.iter().map(|_| OnceCell::new()).collect(),
                 };
@@ -1459,6 +1490,8 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
                         skipped: skipped.clone(),
                         wanted,
                         partial: stage.partial(),
+                        compiled: stage.compiled(),
+                        layout: Layout::named(columns.clone().unwrap_or_default()),
                     };
                     ahead = Some(Ahead::start(scope, path, threads, plan, &leaves));
                 }

@@ -24,7 +24,7 @@
           # The dependencies alone, built once and reused while only hawk's code changes.
           # NOTE: `mkDummySrc()` empties every Rust file, so the patched crates in vendor/
           # are put back whole; see vendor/README.md.
-          cargoArtifacts = craneLib.buildDepsOnly (common // {
+          cargoArtifacts = craneLib.buildDepsOnly (builtins.removeAttrs common [ "src" ] // {
             dummySrc = craneLib.mkDummySrc {
               inherit src;
               extraDummyScript = ''

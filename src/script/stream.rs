@@ -6,6 +6,7 @@ use mlua::{Error, Function, Lua, MetaMethod, Table, UserData, UserDataMethods, V
 
 use super::plan::{Frame, Held, MatchOutput, MatchRule, Node, PathPart, SelectColumn, SelectExpr, Session, Unpivoted};
 use super::row::{self, RowFunction, State, Template};
+use crate::blocks::Blocks;
 use crate::format::{Format, Look, Ragged, Source};
 use crate::grid::{self, Style};
 use crate::group::{Kind, Sets};
@@ -13,7 +14,6 @@ use crate::io::{Input, Output};
 use crate::matching::{Matcher, Test};
 use crate::pair::{JoinKind, SetOp};
 use crate::record::Layout;
-use crate::rows::Rows;
 use crate::scalar::Scalar;
 use crate::sort::{Direction, KeptRows};
 use crate::window::{Exclude, Function as WindowFunction, Unit, RANGE_SCALE};
@@ -111,10 +111,11 @@ impl Stream {
     /// says that output is JSON unless chosen.
     pub fn from(session: &Rc<Session>, rows: Table) -> mlua::Result<Self> {
         let (names, rows) = row::from_rows(rows).map_err(|error| Error::runtime(error.to_string()))?;
-        let mut held = Rows::default();
+        let mut held = Blocks::default();
         for row in &rows {
             held.push(row);
         }
+        held.finish();
         let parent = Source {
             format: Some(Format::Json),
             ..Default::default()

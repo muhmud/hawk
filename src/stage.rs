@@ -257,6 +257,19 @@ pub fn picked<'s>(batch: &'s dyn Batch, rows: &'s [u32]) -> Box<dyn Batch + 's> 
 pub struct Coded<'a> {
     pub codes: Cow<'a, [u32]>,
     pub words: Vec<&'a str>,
+    /// Whether the words are untyped text, so that a word stands for `Value::Text` and
+    /// not `Value::Str`; see `Coded::word()`.
+    pub untyped: bool,
+}
+
+impl<'a> Coded<'a> {
+    /// The value that `word` stands for.
+    pub fn word(&self, word: &'a str) -> Value<'a> {
+        match self.untyped {
+            true => Value::Text(Cow::Borrowed(word)),
+            false => Value::Str(Cow::Borrowed(word)),
+        }
+    }
 }
 
 pub const NULL_CODE: u32 = u32::MAX;
@@ -346,10 +359,11 @@ impl Batch for Chosen<'_> {
     }
 
     fn codes(&self, position: usize) -> Option<Coded<'_>> {
-        let Coded { codes, words } = self.batch.codes(position)?;
+        let Coded { codes, words, untyped } = self.batch.codes(position)?;
         Some(Coded {
             codes: self.rows.iter().map(|row| codes[*row as usize]).collect(),
             words,
+            untyped,
         })
     }
 

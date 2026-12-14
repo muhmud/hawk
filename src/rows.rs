@@ -90,7 +90,7 @@ fn text<'a>(input: &mut &'a [u8]) -> &'a str {
 
 /// Writes `value` to `out`. Untyped text that is a part of `line` is written as a span
 /// of it.
-fn encode(value: &Value<'_>, out: &mut Vec<u8>, labels: &mut Labels, line: Option<&str>) {
+pub fn encode(value: &Value<'_>, out: &mut Vec<u8>, labels: &mut Labels, line: Option<&str>) {
     match value {
         Value::Null => out.push(Tag::Null as u8),
         Value::Bool(false) => out.push(Tag::False as u8),
@@ -156,7 +156,7 @@ fn within(line: &str, text: &str) -> Option<usize> {
 
 /// Reads a value that `encode()` wrote at the start of `input`, and moves `input` past
 /// it. `line` is the row's line, which a span is of.
-fn decode<'a>(input: &mut &'a [u8], labels: &Labels, line: &'a str) -> Value<'a> {
+pub fn decode<'a>(input: &mut &'a [u8], labels: &Labels, line: &'a str) -> Value<'a> {
     let [tag] = take(input);
     match tag {
         tag if tag == Tag::Null as u8 => Value::Null,

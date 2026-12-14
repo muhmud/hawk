@@ -242,6 +242,7 @@ impl Column {
             return Some(Coded {
                 codes,
                 words: words.iter().map(String::as_str).collect(),
+                untyped: false,
             });
         }
         let Values::Bytes(values, Held::Text) = &self.values else {
@@ -285,6 +286,7 @@ impl Column {
         Some(Coded {
             codes: Cow::Borrowed(codes),
             words,
+            untyped: false,
         })
     }
 

@@ -145,13 +145,13 @@ pub fn tally(partial: &Partial, batch: &dyn Batch) -> Option<Tally> {
         _ => None,
     };
     match &coded {
-        Some(Coded { codes, words }) => {
+        Some(coded @ Coded { codes, words, .. }) => {
             let mut found = vec![usize::MAX; words.len() + 1];
             for code in codes.iter() {
                 let slot = (*code as usize).min(words.len());
                 if found[slot] == usize::MAX {
                     found[slot] = match words.get(slot) {
-                        Some(word) => find(&[Value::Str(Cow::Borrowed(word))])?,
+                        Some(word) => find(&[coded.word(word)])?,
                         None => find(&[Value::Null])?,
                     };
                 }

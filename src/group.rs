@@ -553,13 +553,13 @@ impl Group {
             [position] => batch.codes(position),
             _ => None,
         };
-        if let Some(Coded { codes, words }) = &coded {
+        if let Some(coded @ Coded { codes, words, .. }) = &coded {
             let mut found = vec![usize::MAX; words.len() + 1];
             for code in codes.iter() {
                 let slot = (*code as usize).min(words.len());
                 if found[slot] == usize::MAX {
                     found[slot] = match words.get(slot) {
-                        Some(word) => self.place(0, &[Value::Str(Cow::Borrowed(word))]),
+                        Some(word) => self.place(0, &[coded.word(word)]),
                         None => self.place(0, &[Value::Null]),
                     };
                 }

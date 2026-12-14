@@ -7,13 +7,13 @@ use anyhow::{bail, Result};
 use mlua::{Function, Table};
 
 use super::row::{self, RowFunction, State, Template};
+use crate::blocks::Blocks;
 use crate::format::{self, Cursor, Format, Look, Source};
 use crate::group::{Distinct, Group, GroupColumn, GroupExpr, Kind as GroupKind, Pivot, Sets};
 use crate::io::{Input, Output};
 use crate::matching::Matcher;
 use crate::pair::{Combine, Join, JoinKind, Pair, Port, SetOp};
 use crate::record::{Layout, Record, Row};
-use crate::rows::Rows;
 use crate::sort::{Direction, Head, Keep, KeptRows, Sample, Skip, Sort, SortKey};
 use crate::stage::{
     self, Act, Acted, Begin, Column, Drop, Dropped, Expect, Expr, Fanout, Filter, Finish, Mark, Match, Rule, Select,
@@ -244,11 +244,11 @@ impl Node {
 /// The rows of a `Node::Snapshot`, and the layout they arrived with.
 pub struct Held {
     layout: Layout,
-    rows: Rows,
+    rows: Blocks,
 }
 
 impl Held {
-    pub fn new(layout: Layout, rows: Rows) -> Self {
+    pub fn new(layout: Layout, rows: Blocks) -> Self {
         Held { layout, rows }
     }
 }
@@ -275,6 +275,7 @@ impl Stage for Snapshot {
     }
 
     fn finish(&mut self) -> Result<()> {
+        self.taken.rows.finish();
         let taken = Held {
             layout: self.taken.layout.clone(),
             rows: std::mem::take(&mut self.taken.rows),
@@ -591,9 +592,8 @@ impl Session {
                     let held = held.borrow();
                     let held = held.as_ref().expect("a snapshot without rows has a parent");
                     stage.start(&held.layout)?;
-                    for row in held.rows.iter() {
-                        stage.push(&row)?;
-                    }
+                    let width = held.layout.columns().map(<[_]>::len);
+                    held.rows.replay(&mut *stage, width)?;
                     stage.finish()?;
                 }
                 _ => unreachable!("only a source or a filled snapshot has no parent"),
@@ -781,7 +781,7 @@ fn stage_after(
                         held: held.clone(),
                         taken: Held {
                             layout: Layout::unknown(),
-                            rows: Rows::default(),
+                            rows: Blocks::default(),
                         },
                         next,
                     }),

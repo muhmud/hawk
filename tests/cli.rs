@@ -2128,6 +2128,98 @@ fn the_repl_carries_on_after_an_error_and_takes_commands() {
     );
 }
 
+/// Runs each query over a fresh read of `name` and over a snapshot of it replayed in
+/// the REPL, and checks that the two give the same output.
+fn replays_as_read(test: &str, name: &str, content: &str, queries: &[&str]) {
+    let dir = dir(test);
+    let path = file(&dir, name, content);
+    let source = match name.ends_with(".csv") {
+        true => format!("source('{path}', {{ ragged = 'ignore' }})"),
+        false => format!("source('{path}')"),
+    };
+    for format in ["csv", "json"] {
+        for query in queries {
+            let entries = format!(
+                ".format {format}\nheld = {source}:snapshot()\nheld:head(0)\nprint('--')\n\
+                 {source}:{query}\nprint('--')\nheld:{query}\n"
+            );
+            let run = hawk(&["--repl"], &entries);
+            let parts: Vec<&str> = run.stdout.split("--\n").collect();
+            assert_eq!(parts.len(), 3, "{query}: {}{}", run.stdout, run.stderr);
+            assert!(!parts[1].is_empty(), "{query} gave nothing: {}", run.stderr);
+            assert_eq!(parts[1], parts[2], "{format} {query}: {}", run.stderr);
+        }
+    }
+}
+
+#[test]
+fn a_replayed_snapshot_gives_what_a_read_gives() {
+    // The second block has `007` among whole numbers, decimals of another scale, and
+    // text that reads as a number among words.
+    let mut csv = String::from("id,a,d,k,t,b\n");
+    for row in 0..70_000 {
+        let a = if row > 66_000 && row % 7 == 0 {
+            "007".to_string()
+        } else {
+            (row % 100).to_string()
+        };
+        let d = if row > 66_000 && row % 5 == 0 { "1.5" } else { "2.25" };
+        let k = ["x", "y", "12", "", "z"][row % 5];
+        let b = ["true", "false", ""][row % 3];
+        csv.push_str(&format!("{row},{a},{d},{k},\"t, {row}\",{b}\n"));
+    }
+    replays_as_read(
+        "replay_csv",
+        "held.csv",
+        &csv,
+        &[
+            "tail(3)",
+            "where(|a == 7|):select { n = count() }",
+            "where 'id > 69998'",
+            "select { s = count('a'), d = sum('d'), m = max('id') }",
+            "select { 'k', n = count(), s = sum('d') }",
+            "where(|r => r.k == '12'|):select { n = count() }",
+            "where(|d > 2|):select { n = count() }",
+            "sort({ 'k', 'id' }):head(5)",
+            "distinct { 'k' }",
+        ],
+    );
+    let mut json = String::new();
+    for row in 0..400 {
+        match row % 3 {
+            0 => json.push_str(&format!("{{\"id\": {row}, \"x\": \"{row}\", \"n\": null}}\n")),
+            1 => json.push_str(&format!("{{\"x\": {row}.5, \"id\": {row}, \"tags\": [1, \"a\"]}}\n")),
+            _ => json.push_str(&format!("{{\"id\": {row}, \"o\": {{\"p\": {row}}}}}\n")),
+        }
+    }
+    replays_as_read(
+        "replay_json",
+        "held.json",
+        &json,
+        &[
+            "tail(4)",
+            "select({ 'x', 'o.p' }):tail(4)",
+            "select { n = count(), s = sum('id') }",
+        ],
+    );
+    let mut text = String::new();
+    for row in 0..300 {
+        text.push_str(&format!("{row}  user{}   {}\n", row % 4, "x ".repeat(row % 3)));
+    }
+    replays_as_read(
+        "replay_text",
+        "held.txt",
+        &text,
+        &["tail(3)", "select({ 0 }):tail(2)", "select { 2, n = count() }"],
+    );
+    replays_as_read(
+        "replay_ragged",
+        "ragged.csv",
+        "a,b\n1,2\n3\n4,5,6\n7,8\n",
+        &["tail(4)", "select { 'b' }"],
+    );
+}
+
 #[test]
 fn a_snapshot_reads_its_source_once() {
     let dir = dir("repl_snapshot");

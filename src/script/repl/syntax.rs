@@ -2,13 +2,18 @@
 //!
 //! piece   a run of characters of one kind on one line, e.g. a string `'qty > 5'`
 //!
-//! It is a scanner, not a parser: it knows keywords, strings, numbers and comments, and
+//! It is a scanner, not a parser: it knows keywords, hawk's functions and methods,
+//! strings, numbers and comments, and
 //! a long string or comment (`[[ … ]]`, `--[[ … ]]`) that runs over several lines.
+
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     Plain,
     Keyword,
+    /// A function or method of hawk's, e.g. `select`.
+    Hawk,
     Text,
     Number,
     Comment,
@@ -19,8 +24,9 @@ const KEYWORDS: [&str; 22] = [
     "not", "or", "repeat", "return", "then", "true", "until", "while",
 ];
 
-/// The pieces of each line of `lines`, as places in characters and kinds.
-pub fn pieces(lines: &[String]) -> Vec<Vec<(usize, usize, Kind)>> {
+/// The pieces of each line of `lines`, as places in characters and kinds. `hawk` is
+/// the names of hawk's functions and methods.
+pub fn pieces(lines: &[String], hawk: &HashSet<String>) -> Vec<Vec<(usize, usize, Kind)>> {
     // The kind and closing of a long string or comment open at the end of a line.
     let mut open: Option<(Kind, String)> = None;
     let mut out = Vec::with_capacity(lines.len());
@@ -89,9 +95,10 @@ pub fn pieces(lines: &[String]) -> Vec<Vec<(usize, usize, Kind)>> {
                     at += 1;
                 }
                 let word: String = letters[start..at].iter().collect();
-                let kind = match KEYWORDS.contains(&word.as_str()) {
-                    true => Kind::Keyword,
-                    false => Kind::Plain,
+                let kind = match (KEYWORDS.contains(&word.as_str()), hawk.contains(&word)) {
+                    (true, _) => Kind::Keyword,
+                    (false, true) => Kind::Hawk,
+                    (false, false) => Kind::Plain,
                 };
                 pieces.push((start, at, kind));
             } else {
@@ -131,7 +138,7 @@ mod tests {
 
     fn kinds(line: &str) -> Vec<(String, Kind)> {
         let letters: Vec<char> = line.chars().collect();
-        pieces(&[line.to_string()])[0]
+        pieces(&[line.to_string()], &HashSet::from(["where".to_string()]))[0]
             .iter()
             .filter(|(start, end, kind)| {
                 *kind != Kind::Plain || letters[*start..*end].iter().any(|l| l.is_alphanumeric())
@@ -147,7 +154,7 @@ mod tests {
             [
                 ("local".to_string(), Kind::Keyword),
                 ("n".to_string(), Kind::Plain),
-                ("where".to_string(), Kind::Plain),
+                ("where".to_string(), Kind::Hawk),
                 ("'qty > 5'".to_string(), Kind::Text),
                 ("-- note".to_string(), Kind::Comment),
             ]
@@ -161,7 +168,7 @@ mod tests {
     #[test]
     fn a_long_string_runs_over_lines() {
         let lines = ["a = [[one".to_string(), "two]] b".to_string()];
-        let pieces = pieces(&lines);
+        let pieces = pieces(&lines, &HashSet::new());
         assert_eq!(pieces[0].last(), Some(&(4, 9, Kind::Text)));
         assert_eq!(pieces[1][0], (0, 5, Kind::Text));
     }

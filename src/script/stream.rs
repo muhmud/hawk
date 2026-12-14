@@ -45,6 +45,12 @@ struct Matching {
 }
 
 impl Stream {
+    /// The names of the stream's columns, as far as they are known without reading it;
+    /// see `plan::columns()`.
+    pub fn columns_known(&self) -> Option<Vec<String>> {
+        super::plan::columns(&self.node)
+    }
+
     pub fn source(session: &Rc<Session>, source: Source) -> Self {
         Stream {
             node: Rc::new(Node::Source(source)),
@@ -256,6 +262,10 @@ impl Stream {
 
     /// `select { ... }`. See `columns()` for the table.
     pub fn select(&self, lua: &Lua, table: Table) -> mlua::Result<Self> {
+        // `select {}` keeps every column.
+        if table.pairs::<Value, Value>().next().is_none() {
+            return Ok(self.clone());
+        }
         let parent = self.node.clone();
         let columns = self.columns(lua, table)?;
         let any = |windowed: bool| {

@@ -79,6 +79,7 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
   `sort` lists columns, and as the column of an aggregate:
 
   ```lua
+  select {}                                                  -- every column, as it is
   select { "id", matching "^q" }                             -- id, q1, q2, ...
   select { "id", matching }                                  -- id first, then the rest
   select { matching:as("old_{}") }                           -- every column, renamed
@@ -272,6 +273,7 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
   appear, and a row without one of them has a null there. Nested tables are arrays and
   objects, as in `update`. Its output is JSON unless a format is chosen. It reads no
   input, so it serves for a small lookup table: `input:join(from { ... }, "code")`.
+  A single table of named columns, as `from { id = 1, name = "a" }`, is one row.
 - `a:join(b, "customer")` pairs the rows of two streams that are equal in a column,
   or in a list of them:
 
@@ -455,6 +457,7 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
 
     | Key | Does |
     | --- | --- |
+    | Tab | complete a name, a method after `:`, a column inside a string, a path inside `source('…'`, or a command; Tab again goes through the choices |
     | Up, Down | move between lines, then through earlier entries that start with what was typed |
     | Right, End | at the end, take the dimmed rest of an earlier entry; Alt-Right takes one word |
     | Ctrl-R | search earlier entries for words |

@@ -849,14 +849,21 @@ fn from_table(table: Table, depth: usize) -> Result<Value<'static>> {
     }
 }
 
-/// The rows that `rows`, a list of tables of named columns, holds for `from()`, and the
+/// The rows that `rows`, a list of tables of named columns or one such table, holds for
+/// `from()`, and the
 /// names of the columns in the order they first appear. A row without a column has a
 /// null in it, e.g. `{ { a = 1 }, { b = 2 } }` gives the columns `a, b` and the rows
 /// `1, null` and `null, 2`.
 pub fn from_rows(rows: Table) -> Result<(Vec<String>, Vec<Vec<Value<'static>>>)> {
     let mut names: Vec<String> = Vec::new();
     let mut found = Vec::new();
-    for (place, row) in rows.sequence_values::<mlua::Value>().enumerate() {
+    // A table of named fields and no list, e.g. `{ a = 1 }`, is one row.
+    let single = rows.raw_len() == 0 && rows.pairs::<mlua::Value, mlua::Value>().next().is_some();
+    let items: Vec<mlua::Result<mlua::Value>> = match single {
+        true => vec![Ok(mlua::Value::Table(rows))],
+        false => rows.sequence_values::<mlua::Value>().collect(),
+    };
+    for (place, row) in items.into_iter().enumerate() {
         let fields = match row? {
             mlua::Value::Table(row) => match from_table(row, 0)? {
                 Value::Object(fields) => fields.into_owned(),

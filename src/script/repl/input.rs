@@ -37,6 +37,16 @@ impl Input {
         (self.row, self.column)
     }
 
+    /// The text before the cursor.
+    pub fn before(&self) -> String {
+        let mut text = self.lines[..self.row].join("\n");
+        if self.row > 0 {
+            text.push('\n');
+        }
+        text.push_str(&self.lines[self.row][..self.byte(self.row, self.column)]);
+        text
+    }
+
     pub fn is_empty(&self) -> bool {
         self.lines.len() == 1 && self.lines[0].is_empty()
     }

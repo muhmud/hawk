@@ -12,6 +12,7 @@
 //! NOTE: the screen thread holds a Lua state of its own only to tell whether an entry
 //! is whole Lua, so that Enter runs it or starts a new line.
 
+use std::collections::HashSet;
 use std::io::{self, Stdout, Write};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -35,7 +36,7 @@ use super::history::History;
 use super::input::Input;
 use super::syntax::{self, Kind};
 use super::view::Table;
-use super::Event;
+use super::{Event, Request};
 use crate::io::Shown;
 
 /// The rows of a table shown in the transcript. Ctrl-O shows the rest.
@@ -43,6 +44,9 @@ const INLINE: usize = 15;
 
 /// The most lines the input grows to before it scrolls.
 const INPUT_LINES: usize = 10;
+
+/// The background of an entry in the transcript.
+const ENTRY: Color = Color::Rgb(55, 55, 55);
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -56,6 +60,15 @@ enum Item {
     Table(Box<Table>),
     Error(String),
     Note(String),
+}
+
+/// The choices Tab offered, while they are shown.
+struct Menu {
+    choices: Vec<String>,
+    /// The choice in the input, if Tab has gone to one.
+    chosen: Option<usize>,
+    /// What stands in the input in place of the word, which the next choice replaces.
+    shown: String,
 }
 
 /// What the keys work on.
@@ -91,7 +104,13 @@ struct App {
     /// The bytes snapshots hold, and the budget.
     held: (usize, usize),
     mode: Mode,
+    menu: Option<Menu>,
+    /// The number of the last request for choices, and the text before the cursor then.
+    asked: Option<(u64, String)>,
+    asking: u64,
     checker: mlua::Lua,
+    /// The names of hawk's functions and methods, for colouring them.
+    hawk: HashSet<String>,
     quit: bool,
     /// The height of the transcript when it was last drawn.
     height: usize,
@@ -99,7 +118,7 @@ struct App {
 
 /// Runs the screen until the user leaves. `requests` takes the entries to run, and
 /// `events` gives what they did.
-pub fn run(requests: Sender<String>, events: Receiver<Event>) -> Result<()> {
+pub fn run(requests: Sender<Request>, events: Receiver<Event>) -> Result<()> {
     let mut screen = enter()?;
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -107,9 +126,7 @@ pub fn run(requests: Sender<String>, events: Receiver<Event>) -> Result<()> {
         previous(info);
     }));
     let mut app = App {
-        items: vec![Item::Note(
-            "hawk: Enter runs an entry, Alt-Enter starts a new line, .help for more, Ctrl-D leaves".to_string(),
-        )],
+        items: Vec::new(),
         open_text: false,
         input: Input::new(),
         history: History::load(),
@@ -119,7 +136,11 @@ pub fn run(requests: Sender<String>, events: Receiver<Event>) -> Result<()> {
         took: None,
         held: crate::blocks::held(),
         mode: Mode::Typing,
+        menu: None,
+        asked: None,
+        asking: 0,
         checker: mlua::Lua::new(),
+        hawk: HashSet::new(),
         quit: false,
         height: 0,
     };
@@ -153,7 +174,7 @@ fn leave() {
 }
 
 impl App {
-    fn run(&mut self, screen: &mut Screen, requests: &Sender<String>, events: &Receiver<Event>) -> Result<()> {
+    fn run(&mut self, screen: &mut Screen, requests: &Sender<Request>, events: &Receiver<Event>) -> Result<()> {
         let mut dirty = true;
         while !self.quit {
             while let Ok(event) = events.try_recv() {
@@ -181,6 +202,17 @@ impl App {
 
     fn receive(&mut self, event: Event) {
         match event {
+            Event::Names(names) => self.hawk = names.into_iter().collect(),
+            Event::Choices(choices, number) => {
+                if self
+                    .asked
+                    .as_ref()
+                    .is_some_and(|(asked, before)| *asked == number && *before == self.input.before())
+                {
+                    self.offer(choices.word, choices.choices);
+                }
+                self.asked = None;
+            }
             Event::Shown(Shown::Text(text)) => {
                 if !self.open_text {
                     self.items.push(Item::Text(vec![String::new()]));
@@ -225,7 +257,7 @@ impl App {
         self.open_text = false;
     }
 
-    fn key(&mut self, key: KeyEvent, screen: &mut Screen, requests: &Sender<String>) -> Result<()> {
+    fn key(&mut self, key: KeyEvent, screen: &mut Screen, requests: &Sender<Request>) -> Result<()> {
         match self.mode {
             Mode::Paging { .. } => self.page(key),
             Mode::Searching { .. } => self.search(key),
@@ -234,10 +266,31 @@ impl App {
         Ok(())
     }
 
-    fn type_key(&mut self, key: KeyEvent, screen: &mut Screen, requests: &Sender<String>) -> Result<()> {
+    fn type_key(&mut self, key: KeyEvent, screen: &mut Screen, requests: &Sender<Request>) -> Result<()> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if self.menu.is_some() {
+            match key.code {
+                KeyCode::Tab | KeyCode::Down => {
+                    self.choose(1);
+                    return Ok(());
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    self.choose(-1);
+                    return Ok(());
+                }
+                KeyCode::Enter if self.menu.as_ref().is_some_and(|menu| menu.chosen.is_some()) => {
+                    self.menu = None;
+                    return Ok(());
+                }
+                KeyCode::Esc => {
+                    self.menu = None;
+                    return Ok(());
+                }
+                _ => self.menu = None,
+            }
+        }
         if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
             self.history.stop();
         }
@@ -278,7 +331,7 @@ impl App {
             KeyCode::Char(letter) if !control => self.input.insert(letter),
             KeyCode::Enter if alt || shift => self.input.newline(),
             KeyCode::Enter => self.submit(requests),
-            KeyCode::Tab => self.input.insert_str("  "),
+            KeyCode::Tab => self.complete(requests),
             KeyCode::Backspace if alt || control => self.input.delete_word(),
             KeyCode::Backspace => self.input.backspace(),
             KeyCode::Delete => self.input.delete(),
@@ -320,6 +373,66 @@ impl App {
         Ok(())
     }
 
+    /// Asks for the choices for the word before the cursor, or indents at the start of
+    /// a line.
+    fn complete(&mut self, requests: &Sender<Request>) {
+        let before = self.input.before();
+        if before.rsplit('\n').next().unwrap_or_default().trim().is_empty() {
+            self.input.insert_str("  ");
+            return;
+        }
+        self.asking += 1;
+        self.asked = Some((self.asking, before.clone()));
+        if requests.send(Request::Complete(before, self.asking)).is_err() {
+            self.quit = true;
+        }
+    }
+
+    /// Takes the one choice, or the start all choices share and shows them all.
+    fn offer(&mut self, word: String, choices: Vec<String>) {
+        match choices.len() {
+            0 => {}
+            1 => self.input.insert_str(&choices[0][word.len()..]),
+            _ => {
+                let shared = choices.iter().skip(1).fold(choices[0].clone(), |shared, choice| {
+                    shared
+                        .chars()
+                        .zip(choice.chars())
+                        .take_while(|(a, b)| a == b)
+                        .map(|(letter, _)| letter)
+                        .collect()
+                });
+                if shared.len() > word.len() {
+                    self.input.insert_str(&shared[word.len()..]);
+                }
+                self.menu = Some(Menu {
+                    choices,
+                    chosen: None,
+                    shown: if shared.len() > word.len() { shared } else { word },
+                });
+            }
+        }
+    }
+
+    /// Puts the next choice, or the one before, in place of the word.
+    fn choose(&mut self, step: isize) {
+        let Some(menu) = &mut self.menu else {
+            return;
+        };
+        let count = menu.choices.len() as isize;
+        let chosen = match menu.chosen {
+            None if step > 0 => 0,
+            None => count - 1,
+            Some(chosen) => (chosen as isize + step).rem_euclid(count),
+        } as usize;
+        for _ in 0..menu.shown.chars().count() {
+            self.input.backspace();
+        }
+        menu.shown = menu.choices[chosen].clone();
+        menu.chosen = Some(chosen);
+        self.input.insert_str(&menu.shown);
+    }
+
     /// The ghost text, when the cursor is at the end of what is typed.
     fn ghost(&self) -> Option<String> {
         match self.input.at_end() {
@@ -335,7 +448,7 @@ impl App {
     }
 
     /// Runs the entry if it is whole, and otherwise starts a new line.
-    fn submit(&mut self, requests: &Sender<String>) {
+    fn submit(&mut self, requests: &Sender<Request>) {
         let text = self.input.text();
         if text.trim().is_empty() {
             return;
@@ -355,7 +468,7 @@ impl App {
         self.input.clear();
         self.scroll = 0;
         self.running = Some(Instant::now());
-        if requests.send(entry).is_err() {
+        if requests.send(Request::Run(entry)).is_err() {
             self.quit = true;
         }
     }
@@ -496,6 +609,9 @@ impl App {
         if let Mode::Searching { query, chosen } = &self.mode {
             draw_search(frame, transcript, &self.history.search(query), query, *chosen);
         }
+        if let Some(menu) = &self.menu {
+            draw_menu(frame, transcript, menu);
+        }
     }
 
     fn draw_transcript(&mut self, frame: &mut Frame, area: Rect) {
@@ -536,7 +652,7 @@ impl App {
         let lines = self.input.lines();
         let (row, column) = self.input.cursor();
         let first = row.saturating_sub(INPUT_LINES - 1);
-        let pieces = syntax::pieces(lines);
+        let pieces = syntax::pieces(lines, &self.hawk);
         let ghost = self.ghost();
         let mut shown = Vec::new();
         for (place, line) in lines.iter().enumerate().skip(first).take(INPUT_LINES) {
@@ -596,7 +712,7 @@ impl App {
         };
         let (held, budget) = self.held;
         let right = format!(
-            "snapshots {} of {} · Ctrl-R search · Ctrl-E editor · Ctrl-O page ",
+            "snapshots {} of {} · Shift-Enter new line · Ctrl-R search · Ctrl-E editor · Ctrl-O page ",
             bytes(held),
             bytes(budget)
         );
@@ -610,6 +726,7 @@ fn colour(kind: Kind) -> Style {
     match kind {
         Kind::Plain => Style::default(),
         Kind::Keyword => Style::default().fg(Color::Magenta),
+        Kind::Hawk => Style::default().fg(Color::Blue),
         Kind::Text => Style::default().fg(Color::Green),
         Kind::Number => Style::default().fg(Color::Yellow),
         Kind::Comment => Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
@@ -685,12 +802,15 @@ fn render(item: &Item, from: usize, to: usize, width: usize) -> Vec<Line<'static
     let dim = Style::default().fg(Color::DarkGray);
     let lines: Vec<Line<'static>> = match item {
         Item::Entry(text) => {
+            let shaded = Style::default().bg(ENTRY);
             let mut lines = vec![Line::raw("")];
             for (place, line) in wrapped(text, width.saturating_sub(2).max(1)).into_iter().enumerate() {
                 let prompt = if place == 0 { "› " } else { "  " };
+                let padding = " ".repeat(width.saturating_sub(2 + line.width()));
                 lines.push(Line::from(vec![
-                    Span::styled(prompt, Style::default().fg(Color::Cyan)),
-                    Span::styled(line, Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(prompt, shaded.fg(Color::Cyan)),
+                    Span::styled(line, shaded),
+                    Span::styled(padding, shaded),
                 ]));
             }
             lines
@@ -774,6 +894,47 @@ fn draw_pager(frame: &mut Frame, area: Rect, table: &Table, row: usize, column: 
             ..area
         },
     );
+}
+
+/// The choices of `menu`, in columns at the bottom of `area`, the one chosen marked.
+fn draw_menu(frame: &mut Frame, area: Rect, menu: &Menu) {
+    let widest = menu.choices.iter().map(|choice| choice.width()).max().unwrap_or(0) + 2;
+    let across = ((area.width as usize).saturating_sub(2) / widest).max(1);
+    let rows = menu.choices.len().div_ceil(across).min(8);
+    let height = (rows as u16 + 2).min(area.height);
+    let box_area = Rect {
+        y: area.y + area.height - height,
+        height,
+        ..area
+    };
+    frame.render_widget(Clear, box_area);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(" Tab, Shift-Tab choose · Enter takes · Esc closes ")
+        .border_style(Style::default().fg(Color::DarkGray));
+    let inner = block.inner(box_area);
+    frame.render_widget(block, box_area);
+    // The rows shown keep the chosen one in sight.
+    let first_row = menu
+        .chosen
+        .map_or(0, |chosen| (chosen / across).saturating_sub(rows - 1));
+    let lines: Vec<Line> = (first_row..first_row + rows)
+        .map(|row| {
+            let spans: Vec<Span> = (0..across)
+                .filter_map(|column| {
+                    let place = row * across + column;
+                    let choice = menu.choices.get(place)?;
+                    let text = format!("{choice:<width$}", width = widest);
+                    Some(match menu.chosen == Some(place) {
+                        true => Span::styled(text, Style::default().add_modifier(Modifier::REVERSED)),
+                        false => Span::raw(text),
+                    })
+                })
+                .collect();
+            Line::from(spans)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_search(frame: &mut Frame, area: Rect, found: &[String], query: &str, chosen: usize) {

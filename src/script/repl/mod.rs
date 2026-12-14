@@ -6,6 +6,7 @@
 //!           whole Lua, e.g. an unclosed `{`.
 //! command   an entry that starts with `.`, which hawk handles itself, e.g. `.format csv`.
 
+mod complete;
 mod history;
 mod input;
 mod screen;
@@ -41,7 +42,8 @@ shows its rows. Any other value is printed.
 Every entry reads its files again. `orders = source('orders.csv'):snapshot()` reads
 them once, at the first entry that shows it, and holds the rows for later entries.
 
-Enter runs an entry once it is whole Lua; Alt-Enter starts a new line. Up and Down
+Enter runs an entry once it is whole Lua; Alt-Enter starts a new line. Tab completes
+names, methods, columns and paths. Up and Down
 go through earlier entries, Ctrl-R searches them, and Ctrl-E edits the entry in
 $EDITOR. Ctrl-O shows the last table on the whole screen. Ctrl-C stops an entry.
 
@@ -95,8 +97,20 @@ fn command(session: &Session, command: &str) -> Result<Done> {
     })
 }
 
+/// What the screen asks of the program's thread.
+pub enum Request {
+    Run(String),
+    /// The choices for the word before the cursor, given the text before it, and a
+    /// number to tell the answer by.
+    Complete(String, u64),
+}
+
 /// What the program's thread tells the screen.
 pub enum Event {
+    /// The names of hawk's functions and methods, given once at the start.
+    Names(Vec<String>),
+    /// The choices for a `Request::Complete` of the same number.
+    Choices(complete::Choices, u64),
     Shown(crate::io::Shown),
     Error(String),
     /// An entry is done, after `took`. `quit` says it was `.quit`, and `held` gives
@@ -156,8 +170,9 @@ pub fn run(
 /// Runs entries from the full-screen REPL, which runs on a thread of its own, until it
 /// ends.
 fn full_screen(lua: &Lua, env: &Table, session: &Session, input: &Stream) -> Result<()> {
-    let (requests, entries) = mpsc::channel::<String>();
+    let (requests, entries) = mpsc::channel::<Request>();
     let (events, received) = mpsc::channel::<Event>();
+    let _ = events.send(Event::Names(complete::hawk_names(env)));
     let screen = std::thread::spawn(move || screen::run(requests, received));
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(10_000),
@@ -166,7 +181,14 @@ fn full_screen(lua: &Lua, env: &Table, session: &Session, input: &Stream) -> Res
             false => Ok(VmState::Continue),
         },
     )?;
-    for entry in entries {
+    for request in entries {
+        let entry = match request {
+            Request::Run(entry) => entry,
+            Request::Complete(before, number) => {
+                let _ = events.send(Event::Choices(complete::choices(lua, env, &before), number));
+                continue;
+            }
+        };
         crate::io::cancel(false);
         crate::io::show_on(Some(Box::new({
             let events = events.clone();

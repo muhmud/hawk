@@ -607,6 +607,59 @@ pub fn cores() -> usize {
 }
 
 impl Source {
+    /// The names of the columns of the first input, from its header row, first object
+    /// or schema, without reading the rest. `None` for a format or an input this does
+    /// not look into, such as standard input.
+    pub fn peek_columns(&self) -> Option<Vec<String>> {
+        if let Some(columns) = &self.columns {
+            return Some(columns.clone());
+        }
+        let Some(crate::io::Input::File(path)) = self.inputs.first() else {
+            return None;
+        };
+        let first_line = || -> Option<String> {
+            let file = std::fs::File::open(path).ok()?;
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(file), &mut line).ok()?;
+            Some(line)
+        };
+        match self.format() {
+            Format::Csv | Format::Tsv if self.header != Some(false) => {
+                let delimiter = match (&self.separator, self.format()) {
+                    (Some(separator), _) => delimiter(separator).ok()?,
+                    (None, Format::Tsv) => b'\t',
+                    (None, _) => b',',
+                };
+                let line = first_line()?;
+                let mut reader = ::csv::ReaderBuilder::new()
+                    .has_headers(false)
+                    .delimiter(delimiter)
+                    .from_reader(line.as_bytes());
+                let record = reader.records().next()?.ok()?;
+                Some(record.iter().map(str::to_string).collect())
+            }
+            Format::Json => {
+                let value: serde_json::Value = serde_json::from_str(first_line()?.trim()).ok()?;
+                Some(value.as_object()?.keys().cloned().collect())
+            }
+            Format::Parquet => {
+                use ::parquet::file::reader::FileReader;
+                let file = std::fs::File::open(path).ok()?;
+                let reader = ::parquet::file::reader::SerializedFileReader::new(file).ok()?;
+                let schema = reader.metadata().file_metadata().schema_descr_ptr();
+                Some(
+                    schema
+                        .root_schema()
+                        .get_fields()
+                        .iter()
+                        .map(|field| field.name().to_string())
+                        .collect(),
+                )
+            }
+            _ => None,
+        }
+    }
+
     /// How many threads to read with; see `threads`.
     pub fn threads(&self) -> usize {
         match self.threads.get() {

@@ -5191,6 +5191,9 @@ fn from_makes_a_stream_of_the_rows_of_a_table() {
         "{}",
         run.stderr
     );
+    // A table of named fields alone is one row, and `select {}` keeps every column.
+    let run = hawk(&["-o", "csv", "from({ a = 'x', b = 'y' }):select {}"], "");
+    assert_eq!(run.stdout, "a,b\nx,y\n", "{}", run.stderr);
     // It is a stream like any other, and output is JSON unless chosen.
     let run = hawk(
         &["from { { id = 1, qty = 3 }, { id = 2, qty = 9 } }:where |qty > 5| { 'id' }"],

@@ -683,6 +683,26 @@ impl Stage for Root<'_> {
     }
 }
 
+/// The names of the columns of the stream ending at `node`, as far as they are known
+/// without reading it: those a snapshot holds, or those its source's first row or
+/// schema gives. A step after the source is taken to keep the source's columns, so for
+/// a `select` they are a guess.
+pub fn columns(node: &Rc<Node>) -> Option<Vec<String>> {
+    match &**node {
+        Node::Snapshot { parent, held } => held
+            .borrow()
+            .as_ref()
+            .and_then(|held| {
+                held.layout
+                    .columns()
+                    .map(|columns| columns.iter().flatten().cloned().collect())
+            })
+            .or_else(|| columns(parent)),
+        Node::Source(source) => source.peek_columns(),
+        _ => node.parent().and_then(columns),
+    }
+}
+
 /// The source that the stream ending at `node` reads.
 fn source(node: &Rc<Node>) -> &Source {
     match (&**node, node.parent()) {

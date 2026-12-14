@@ -1,24 +1,17 @@
-//! Blocks written to Parquet files when the blocks held in memory would pass the
-//! budget. A replay reads back only the columns that its stages ask for.
+//! Blocks written to Parquet files, so that the cache can let their columns go.
 //!
-//! Glossary:
-//!   budget     the bytes that blocks of columns may take in memory, for all snapshots
-//!              of the run together; see `set_budget()`
-//!   resident   the bytes that blocks of columns held in memory take now
-//!   spilled    a block whose values are in a file. Its shape, encodings, labels and
-//!              summary stay in memory, so that a replay can skip it unread
-//!
-//! A spilled block is one row group of a file of its own, in a directory for the
-//! process under the directory `set_directory()` gave. Column `cN` holds the
-//! dense values of column N of the block, and a null where its row is null. Column
-//! `line` holds the line of each row, when rows have one.
+//! A block's file is one row group, in a directory for the process under the directory
+//! `set_directory()` gave. Column `cN` holds the dense values of column N of the block,
+//! and a null where its row is null. The lines of the rows, when they have them, are
+//! the last column.
 //!
 //! NOTE: the file is removed when its block is dropped. A run that is killed leaves its
 //! directory behind.
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -30,45 +23,21 @@ use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::Type;
 
-use super::{Column, Columns, Shape, Texts, Typing, Values, Words, NONE};
+use super::{Column, Texts, Typing, Values, Words, NONE};
 use crate::bits::Bits;
-use crate::scalar::Labels;
-use crate::stage::{Known, Summary};
 
 thread_local! {
-    static BUDGET: Cell<usize> = const { Cell::new(usize::MAX) };
-    static RESIDENT: Cell<usize> = const { Cell::new(0) };
+    static DIRECTORY: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     /// The number of the next file.
     static NEXT: Cell<u64> = const { Cell::new(0) };
-    static DIRECTORY: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
-/// Sets the directory that spilled blocks are written under, which is `--temp-dir`.
+/// Sets the directory that blocks are written under, which is `--temp-dir`.
 pub fn set_directory(directory: PathBuf) {
     DIRECTORY.set(Some(directory));
 }
 
-/// Sets the budget for the rest of the run.
-pub fn set_budget(bytes: usize) {
-    BUDGET.set(bytes);
-}
-
-/// Counts `bytes` as resident, if they fit in the budget, and gives whether they did.
-pub(super) fn reserve(bytes: usize) -> bool {
-    let resident = RESIDENT.get();
-    let fits = resident.saturating_add(bytes) <= BUDGET.get();
-    if fits {
-        RESIDENT.set(resident + bytes);
-    }
-    fits
-}
-
-/// Stops counting `bytes` that `reserve()` counted.
-pub(super) fn release(bytes: usize) {
-    RESIDENT.set(RESIDENT.get() - bytes);
-}
-
-/// How a column of a spilled block held its values, which its file does not say.
+/// How a column of a block holds its values, which its file does not say.
 #[derive(Clone, Copy)]
 pub(super) enum Kept {
     Empty,
@@ -81,44 +50,23 @@ pub(super) enum Kept {
     Encoded,
 }
 
-/// A block whose values are in a file.
-pub struct Spilled {
-    path: PathBuf,
-    shape: Shape,
-    rows: usize,
-    kept: Vec<Kept>,
-    known: Vec<Option<Known>>,
-    labels: Labels,
-}
-
-impl Spilled {
-    pub(super) fn shape(&self) -> &Shape {
-        &self.shape
-    }
-
-    /// Writes `columns` to a file of its own.
-    pub(super) fn write(mut columns: Columns) -> Result<Spilled> {
-        let directory = DIRECTORY
-            .with_borrow(Clone::clone)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(format!("hawk-{}", std::process::id()));
-        std::fs::create_dir_all(&directory)
-            .with_context(|| format!("cannot make {} for a snapshot past --memory", directory.display()))?;
-        let number = NEXT.get();
-        NEXT.set(number + 1);
-        let path = directory.join(format!("block-{number}.parquet"));
-        let file = File::create(&path).with_context(|| format!("cannot write {}", path.display()))?;
-        let held: Vec<&Column> = columns
-            .columns
-            .iter()
-            .map(|column| column.get().expect("a block in memory holds every column"))
-            .collect();
-        let lines = columns.lines.get().filter(|lines| lines.len() > 0);
-        let fields = held
+/// Writes the columns of a block of `rows` rows to a file of its own, and gives its path.
+pub(super) fn write(columns: &[Rc<Column>], rows: usize) -> Result<PathBuf> {
+    let directory = DIRECTORY
+        .with_borrow(Clone::clone)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("hawk-{}", std::process::id()));
+    std::fs::create_dir_all(&directory)
+        .with_context(|| format!("cannot make {} for a snapshot past --memory", directory.display()))?;
+    let number = NEXT.get();
+    NEXT.set(number + 1);
+    let path = directory.join(format!("block-{number}.parquet"));
+    let written = (|| {
+        let file = File::create(&path)?;
+        let fields = columns
             .iter()
             .enumerate()
-            .map(|(position, column)| field(&format!("c{position}"), physical(&column.values), Repetition::OPTIONAL))
-            .chain(lines.map(|_| field("line", Physical::BYTE_ARRAY, Repetition::REQUIRED)))
+            .map(|(position, column)| field(&format!("c{position}"), physical(&column.values)))
             .collect::<Result<Vec<_>>>()?;
         let schema = Type::group_type_builder("block").with_fields(fields).build()?;
         let properties = WriterProperties::builder()
@@ -126,12 +74,12 @@ impl Spilled {
             .build();
         let mut writer = SerializedFileWriter::new(file, Arc::new(schema), Arc::new(properties))?;
         let mut group = writer.next_row_group()?;
-        for column in &held {
+        for column in columns {
             let Some(mut writer) = group.next_column()? else {
                 bail!("the Parquet writer has fewer columns than were declared");
             };
             let present: Vec<i16> = match &column.places {
-                None => vec![1; columns.rows],
+                None => vec![1; rows],
                 Some(places) => places.iter().map(|place| i16::from(*place != NONE)).collect(),
             };
             let levels = Some(&present[..]);
@@ -171,59 +119,27 @@ impl Spilled {
             }
             writer.close()?;
         }
-        if let Some(lines) = lines {
-            let Some(mut writer) = group.next_column()? else {
-                bail!("the Parquet writer has fewer columns than were declared");
-            };
-            let lines: Vec<ByteArray> = (0..lines.len()).map(|row| ByteArray::from(lines.get(row))).collect();
-            writer.typed::<ByteArrayType>().write_batch(&lines, None, None)?;
-            writer.close()?;
-        }
         group.close()?;
         writer.close()?;
-        let known = (0..columns.columns.len())
-            .map(|position| Summary::column(&columns, position))
-            .collect();
-        let kept = held.iter().map(|column| kept(&column.values)).collect();
-        drop(held);
-        Ok(Spilled {
-            path,
-            shape: columns.shape.clone(),
-            rows: columns.rows,
-            kept,
-            known,
-            labels: std::mem::take(&mut columns.labels),
-        })
+        Ok(())
+    })();
+    if let Err(error) = written {
+        remove(&path);
+        return Err(error.context(format!("cannot write {}", path.display())));
     }
+    Ok(path)
+}
 
-    /// Opens the block's file, as a block that reads each column when it is first asked
-    /// for, and does not count against the budget.
-    pub(super) fn read(&self) -> Result<Columns> {
-        let file = File::open(&self.path).with_context(|| self.failed())?;
-        let reader = SerializedFileReader::new(file).with_context(|| self.failed())?;
-        Ok(Columns {
-            shape: self.shape.clone(),
-            rows: self.rows,
-            columns: self.kept.iter().map(|_| OnceCell::new()).collect(),
-            lines: OnceCell::new(),
-            labels: self.labels.clone(),
-            counted: 0,
-            file: Some(Opened {
-                reader,
-                kept: self.kept.clone(),
-                rows: self.rows,
-                path: self.path.clone(),
-            }),
-            failure: RefCell::new(None),
-        })
-    }
-
-    fn failed(&self) -> String {
-        format!("cannot read {}, which held part of a snapshot", self.path.display())
+/// Removes the file of a block that is dropped, and the directory once it is empty.
+pub(super) fn remove(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    if let Some(directory) = path.parent() {
+        // This fails while other blocks are still in the directory, which then stays.
+        let _ = std::fs::remove_dir(directory);
     }
 }
 
-/// The file of a spilled block, opened to read its columns.
+/// The file of a block, opened to read its columns.
 pub(super) struct Opened {
     reader: SerializedFileReader<File>,
     kept: Vec<Kept>,
@@ -232,50 +148,30 @@ pub(super) struct Opened {
 }
 
 impl Opened {
-    fn failed(&self) -> String {
-        format!("cannot read {}, which held part of a snapshot", self.path.display())
+    pub(super) fn open(path: PathBuf, kept: Vec<Kept>, rows: usize) -> Result<Opened> {
+        let failed = || format!("cannot read {}, which held part of a snapshot", path.display());
+        let file = File::open(&path).with_context(failed)?;
+        let reader = SerializedFileReader::new(file).with_context(failed)?;
+        Ok(Opened {
+            reader,
+            kept,
+            rows,
+            path,
+        })
     }
 
     pub(super) fn column(&self, position: usize) -> Result<Column> {
-        let group = self.reader.get_row_group(0).with_context(|| self.failed())?;
-        let reader = group.get_column_reader(position).with_context(|| self.failed())?;
-        column(reader, self.kept[position], self.rows).with_context(|| self.failed())
-    }
-
-    pub(super) fn lines(&self) -> Result<Texts> {
-        let group = self.reader.get_row_group(0).with_context(|| self.failed())?;
-        let ColumnReader::ByteArrayColumnReader(mut reader) = group.get_column_reader(self.kept.len())? else {
-            bail!("{}: the lines of a block are not text", self.path.display());
-        };
-        let (values, _) = read(&mut reader, self.rows)?;
-        let mut lines = Texts::default();
-        for line in &values {
-            lines.push(std::str::from_utf8(line.data())?);
-        }
-        Ok(lines)
+        let failed = || format!("cannot read {}, which held part of a snapshot", self.path.display());
+        let group = self.reader.get_row_group(0).with_context(failed)?;
+        let reader = group.get_column_reader(position).with_context(failed)?;
+        column(reader, self.kept[position], self.rows).with_context(failed)
     }
 }
 
-impl Summary for Spilled {
-    fn column(&self, position: usize) -> Option<Known> {
-        self.known.get(position)?.clone()
-    }
-}
-
-impl Drop for Spilled {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        if let Some(directory) = self.path.parent() {
-            // This fails while other blocks are still in the directory, which then stays.
-            let _ = std::fs::remove_dir(directory);
-        }
-    }
-}
-
-fn field(name: &str, physical: Physical, repetition: Repetition) -> Result<Arc<Type>> {
+fn field(name: &str, physical: Physical) -> Result<Arc<Type>> {
     Ok(Arc::new(
         Type::primitive_type_builder(name, physical)
-            .with_repetition(repetition)
+            .with_repetition(Repetition::OPTIONAL)
             .build()?,
     ))
 }
@@ -289,7 +185,7 @@ fn physical(values: &Values) -> Physical {
     }
 }
 
-fn kept(values: &Values) -> Kept {
+pub(super) fn kept(values: &Values) -> Kept {
     match values {
         Values::Empty => Kept::Empty,
         Values::Int(_, typing) => Kept::Int(*typing),

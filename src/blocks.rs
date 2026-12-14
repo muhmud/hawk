@@ -33,10 +33,11 @@ use crate::scalar::{Labels, Scalar};
 use crate::stage::{Batch, Bounds, Coded, Known, Slice, Stage, Summary, NULL_CODE};
 use crate::value::Value;
 
+mod cache;
 mod spill;
 
-use spill::Spilled;
-pub use spill::{set_budget, set_directory};
+pub use cache::set_budget;
+pub use spill::set_directory;
 
 /// The most rows a block holds.
 pub const BLOCK: usize = 65_536;
@@ -57,8 +58,7 @@ pub struct Blocks {
 }
 
 pub enum Block {
-    Columns(Columns),
-    Spilled(Spilled),
+    Columns(Rc<Stored>),
     Rows(Rows),
 }
 
@@ -75,9 +75,9 @@ impl Blocks {
                 match rows < SMALL {
                     // The rows so far are copied into `Rows`, and the new one follows them.
                     true => {
-                        let columns = building.finish();
+                        let columns = building.finish().view();
                         let mut held = Rows::default();
-                        for row in 0..columns.rows {
+                        for row in 0..columns.block.rows {
                             held.push(&columns.row(row));
                         }
                         self.building = Some(Building::Rows(held));
@@ -121,16 +121,11 @@ impl Blocks {
         Ok(())
     }
 
-    /// Holds `columns` in memory if they fit in the budget, and otherwise in a file.
-    fn keep(&mut self, mut columns: Columns) -> Result<()> {
-        let bytes = columns.bytes();
-        match spill::reserve(bytes) {
-            true => {
-                columns.counted = bytes;
-                self.blocks.push(Block::Columns(columns));
-            }
-            false => self.blocks.push(Block::Spilled(Spilled::write(columns)?)),
-        }
+    /// Gives the columns of `built` to the cache, which may write them to a file.
+    fn keep(&mut self, built: Built) -> Result<()> {
+        let (stored, columns) = built.store();
+        cache::insert(&stored, columns)?;
+        self.blocks.push(Block::Columns(stored));
         Ok(())
     }
 
@@ -141,22 +136,15 @@ impl Blocks {
 
     /// Gives every row to `stage`. A block of columns is offered to `skips()` and then
     /// to `batch()` when its rows have `width` fields by position, as the columns a
-    /// stage knows of then are those of the block. A spilled block is read only if
-    /// `skips()` does not pass over it.
+    /// stage knows of then are those of the block. A block's columns are fetched only
+    /// if `skips()` does not pass over it, and only those that are asked for.
     pub fn replay(&self, stage: &mut dyn Stage, width: Option<usize>) -> Result<()> {
-        let whole = |shape: &Shape| shape.names.is_none() && Some(shape.width) == width;
         for block in &self.blocks {
             match block {
-                Block::Columns(columns) => {
-                    let whole = whole(&columns.shape);
-                    if !(whole && stage.skips(columns)) {
-                        replay(columns, whole, stage)?;
-                    }
-                }
-                Block::Spilled(spilled) => {
-                    let whole = whole(spilled.shape());
-                    if !(whole && stage.skips(spilled)) {
-                        let columns = spilled.read()?;
+                Block::Columns(stored) => {
+                    let whole = stored.shape.names.is_none() && Some(stored.shape.width) == width;
+                    if !(whole && stage.skips(&**stored)) {
+                        let columns = Columns::of(stored);
                         replay(&columns, whole, stage)?;
                         if let Some(error) = columns.failure.take() {
                             return Err(error);
@@ -185,7 +173,7 @@ fn replay(columns: &Columns, whole: bool, stage: &mut dyn Stage) -> Result<()> {
     if whole && stage.batch(columns)? {
         return Ok(());
     }
-    for row in 0..columns.rows {
+    for row in 0..columns.block.rows {
         stage.push(&columns.row(row))?;
         if stage.done() {
             break;
@@ -252,21 +240,89 @@ impl Builder {
         self.rows += 1;
     }
 
-    fn finish(self) -> Columns {
+    fn finish(self) -> Built {
         let rows = self.rows;
-        Columns {
-            columns: self
-                .columns
-                .into_iter()
-                .map(|column| OnceCell::from(column.finish(rows)))
-                .collect(),
+        let mut columns: Vec<Column> = self.columns.into_iter().map(|column| column.finish(rows)).collect();
+        if self.shape.lined {
+            columns.push(Column {
+                values: Values::Plain(self.lines, Typing::Typed),
+                places: None,
+                nulls: None,
+            });
+        }
+        Built {
             shape: self.shape,
             rows,
-            lines: OnceCell::from(self.lines),
+            columns,
             labels: self.labels,
-            counted: 0,
-            file: None,
+        }
+    }
+}
+
+/// A block of columns that has been built, before the cache takes its columns.
+struct Built {
+    shape: Shape,
+    rows: usize,
+    /// The columns, and after them the lines of the rows if they have them.
+    columns: Vec<Column>,
+    labels: Labels,
+}
+
+impl Built {
+    /// The block, and its columns by position for the cache.
+    fn store(self) -> (Rc<Stored>, Vec<(usize, Rc<Column>)>) {
+        let stored = Rc::new(Stored {
+            id: cache::number(),
+            known: self.columns[..self.shape.width].iter().map(known).collect(),
+            kept: self.columns.iter().map(|column| spill::kept(&column.values)).collect(),
+            shape: self.shape,
+            rows: self.rows,
+            labels: self.labels,
+            path: RefCell::new(None),
+        });
+        let columns = self.columns.into_iter().map(Rc::new).enumerate().collect();
+        (stored, columns)
+    }
+
+    /// A view of the block that holds every column, for a block that is not kept.
+    fn view(self) -> Columns {
+        let (stored, columns) = self.store();
+        Columns {
+            held: columns.into_iter().map(|(_, column)| OnceCell::from(column)).collect(),
+            block: stored,
+            opened: OnceCell::new(),
             failure: RefCell::new(None),
+        }
+    }
+}
+
+/// A block of columns as the cache knows it. Its columns are in the cache, or in its
+/// file, or both. A column the cache does not hold is always in the file, as the cache
+/// writes the block's file before it lets the first of its columns go.
+pub struct Stored {
+    id: u64,
+    shape: Shape,
+    rows: usize,
+    labels: Labels,
+    /// What is known of each column, so that a stage can skip the block unread.
+    known: Vec<Option<Known>>,
+    /// How each column holds its values, which its file does not say.
+    kept: Vec<spill::Kept>,
+    /// The block's file, once it is written.
+    path: RefCell<Option<std::path::PathBuf>>,
+}
+
+impl Summary for Stored {
+    fn column(&self, position: usize) -> Option<Known> {
+        self.known.get(position)?.clone()
+    }
+}
+
+impl Drop for Stored {
+    fn drop(&mut self) {
+        cache::forget(self.id, self.kept.len());
+        if let Some(path) = self.path.get_mut().take() {
+            spill::remove(&path);
         }
     }
 }
@@ -661,82 +717,98 @@ impl Column {
     }
 }
 
-/// A block of columns. A block held in memory has every column. A block read back from
-/// a file reads each column from `file` when it is first asked for.
+/// A view of a block for a replay. It fetches each column from the cache, or from the
+/// block's file, when it is first asked for, and keeps it until the view is dropped,
+/// so that the cache can let it go while the view still reads it.
 pub struct Columns {
-    shape: Shape,
-    rows: usize,
-    columns: Vec<OnceCell<Column>>,
-    /// The line of each row, when rows have one.
-    lines: OnceCell<Texts>,
-    labels: Labels,
-    /// The bytes counted against the budget for this block, which it gives back when
-    /// it is dropped. A block read back from a file counts nothing.
-    counted: usize,
-    file: Option<spill::Opened>,
-    /// The first failure to read a column from `file`. The column then reads as nulls,
-    /// and `replay()` gives the failure once the block is done.
+    block: Rc<Stored>,
+    held: Vec<OnceCell<Rc<Column>>>,
+    opened: OnceCell<Option<spill::Opened>>,
+    /// The first failure to read a column from the file. The column then reads as
+    /// nulls, and `replay()` gives the failure once the block is done.
     failure: RefCell<Option<anyhow::Error>>,
 }
 
-impl Drop for Columns {
-    fn drop(&mut self) {
-        spill::release(self.counted);
+/// About the bytes `column` takes in memory.
+fn bytes(column: &Column) -> usize {
+    fn of<T>(values: &Vec<T>) -> usize {
+        values.capacity() * std::mem::size_of::<T>()
     }
+    let values = match &column.values {
+        Values::Empty => 0,
+        Values::Int(values, _) | Values::Decimal(values, _, _) => of(values),
+        Values::Float(values) => of(values),
+        Values::Bool(values) => of(values),
+        Values::Coded { words, codes, .. } => of(codes) + words.iter().map(|word| word.capacity() + 24).sum::<usize>(),
+        Values::Plain(texts, _) => texts.bytes.capacity() + of(&texts.ends),
+        Values::Encoded(bytes, ends) => of(bytes) + of(ends),
+    };
+    values + column.places.as_ref().map_or(0, of) + column.nulls.as_ref().map_or(0, |nulls| nulls.words().len() * 8)
 }
 
 impl Columns {
-    /// About the bytes the block takes in memory.
-    fn bytes(&self) -> usize {
-        fn of<T>(values: &Vec<T>) -> usize {
-            values.capacity() * std::mem::size_of::<T>()
+    fn of(block: &Rc<Stored>) -> Columns {
+        Columns {
+            block: block.clone(),
+            held: block.kept.iter().map(|_| OnceCell::new()).collect(),
+            opened: OnceCell::new(),
+            failure: RefCell::new(None),
         }
-        let texts = |texts: &Texts| texts.bytes.capacity() + of(&texts.ends);
-        let columns: usize = self
-            .columns
-            .iter()
-            .filter_map(OnceCell::get)
-            .map(|column| {
-                let values = match &column.values {
-                    Values::Empty => 0,
-                    Values::Int(values, _) | Values::Decimal(values, _, _) => of(values),
-                    Values::Float(values) => of(values),
-                    Values::Bool(values) => of(values),
-                    Values::Coded { words, codes, .. } => {
-                        of(codes) + words.iter().map(|word| word.capacity() + 24).sum::<usize>()
-                    }
-                    Values::Plain(values, _) => texts(values),
-                    Values::Encoded(bytes, ends) => of(bytes) + of(ends),
-                };
-                values
-                    + column.places.as_ref().map_or(0, of)
-                    + column.nulls.as_ref().map_or(0, |nulls| nulls.words().len() * 8)
-            })
-            .sum();
-        columns + self.lines.get().map_or(0, texts)
     }
 
-    /// The column at `position`, read from the file on first use.
+    /// The column at `position`, fetched on first use.
     fn held(&self, position: usize) -> Option<&Column> {
-        let cell = self.columns.get(position)?;
-        Some(cell.get_or_init(|| {
-            let file = self.file.as_ref().expect("a block in memory holds every column");
-            file.column(position).unwrap_or_else(|error| {
-                self.failure.borrow_mut().get_or_insert(error);
-                Column::nulls(self.rows)
-            })
-        }))
+        let cell = self.held.get(position)?;
+        Some(cell.get_or_init(|| self.fetch(position)))
     }
 
-    /// The line of each row, which is empty when rows have none.
-    fn lines(&self) -> &Texts {
-        self.lines.get_or_init(|| match (&self.file, self.shape.lined) {
-            (Some(file), true) => file.lines().unwrap_or_else(|error| {
-                self.failure.borrow_mut().get_or_insert(error);
-                Texts::default()
-            }),
-            _ => Texts::default(),
-        })
+    fn fetch(&self, position: usize) -> Rc<Column> {
+        if let Some(column) = cache::get(self.block.id, position) {
+            return column;
+        }
+        let fail = |error: anyhow::Error| {
+            self.failure.borrow_mut().get_or_insert(error);
+            Rc::new(Column::nulls(self.block.rows))
+        };
+        let opened = self.opened.get_or_init(|| {
+            let path = self
+                .block
+                .path
+                .borrow()
+                .clone()
+                .expect("a column the cache lets go is in the file");
+            match spill::Opened::open(path, self.block.kept.clone(), self.block.rows) {
+                Ok(opened) => Some(opened),
+                Err(error) => {
+                    self.failure.borrow_mut().get_or_insert(error);
+                    None
+                }
+            }
+        });
+        let Some(opened) = opened else {
+            return Rc::new(Column::nulls(self.block.rows));
+        };
+        match opened.column(position) {
+            Ok(column) => {
+                let column = Rc::new(column);
+                if let Err(error) = cache::insert(&self.block, vec![(position, column.clone())]) {
+                    self.failure.borrow_mut().get_or_insert(error);
+                }
+                column
+            }
+            Err(error) => fail(error),
+        }
+    }
+
+    /// The line of each row, when rows have one.
+    fn lines(&self) -> Option<&Texts> {
+        if !self.block.shape.lined {
+            return None;
+        }
+        match &self.held(self.block.shape.width)?.values {
+            Values::Plain(texts, _) => Some(texts),
+            _ => None,
+        }
     }
 
     fn row(&self, row: usize) -> RowOf<'_> {
@@ -755,6 +827,9 @@ impl Columns {
     }
 
     fn get(&self, position: usize, row: usize) -> Value<'_> {
+        if position >= self.block.shape.width {
+            return Value::Null;
+        }
         let Some(column) = self.held(position) else {
             return Value::Null;
         };
@@ -772,7 +847,7 @@ impl Columns {
             Values::Encoded(bytes, ends) => {
                 let start = if place == 0 { 0 } else { ends[place - 1] as usize };
                 let mut input = &bytes[start..ends[place] as usize];
-                rows::decode(&mut input, &self.labels, "")
+                rows::decode(&mut input, &self.block.labels, "")
             }
         }
     }
@@ -786,7 +861,7 @@ struct RowOf<'a> {
 
 impl Record for RowOf<'_> {
     fn len(&self) -> usize {
-        self.block.shape.width
+        self.block.block.shape.width
     }
 
     fn get(&self, position: usize) -> Value<'_> {
@@ -794,15 +869,16 @@ impl Record for RowOf<'_> {
     }
 
     fn named(&self) -> bool {
-        self.block.shape.names.is_some()
+        self.block.block.shape.names.is_some()
     }
 
     fn name(&self, position: usize) -> Option<&str> {
-        self.block.shape.names.as_ref()?.get(position).map(String::as_str)
+        self.block.block.shape.names.as_ref()?.get(position).map(String::as_str)
     }
 
     fn field(&self, name: &str) -> Option<Value<'_>> {
         let position = self
+            .block
             .block
             .shape
             .names
@@ -813,14 +889,13 @@ impl Record for RowOf<'_> {
     }
 
     fn line(&self) -> Option<&str> {
-        let lines = self.block.lines();
-        (lines.len() > 0).then(|| lines.get(self.row))
+        self.block.lines().map(|lines| lines.get(self.row))
     }
 }
 
 impl Batch for Columns {
     fn rows(&self) -> usize {
-        self.rows
+        self.block.rows
     }
 
     fn column(&self, position: usize) -> Result<Slice<'_>> {
@@ -892,11 +967,10 @@ impl Batch for Columns {
     }
 }
 
-impl Summary for Columns {
-    /// Bounds of numbers and of typed text. Untyped text has none, as what it reads as
-    /// is not ordered as its text is.
-    fn column(&self, position: usize) -> Option<Known> {
-        let column = self.held(position)?;
+/// What is known of `column`: bounds of numbers and of typed text. Untyped text has
+/// none, as what it reads as is not ordered as its text is.
+fn known(column: &Column) -> Option<Known> {
+    {
         let nulls = column.nulls.is_some();
         let bounds = match &column.values {
             Values::Empty => None,
@@ -947,10 +1021,10 @@ mod tests {
         let mut out = Vec::new();
         for block in blocks.blocks() {
             match block {
-                Block::Columns(held) => out.extend((0..held.rows).map(|row| values(&held.row(row)))),
-                Block::Spilled(spilled) => {
-                    let held = spilled.read().unwrap();
-                    out.extend((0..held.rows).map(|row| values(&held.row(row))));
+                Block::Columns(stored) => {
+                    let held = Columns::of(stored);
+                    out.extend((0..stored.rows).map(|row| values(&held.row(row))));
+                    assert!(held.failure.take().is_none());
                 }
                 Block::Rows(held) => out.extend(held.iter().map(|row| values(&row))),
             }
@@ -988,10 +1062,11 @@ mod tests {
         assert_eq!(rows(&blocks), input());
     }
 
-    /// A block past the budget is written to a file, reads back as it was, and its
-    /// file goes when the block does.
+    /// Columns past the budget are let go once their block is written to a file. The
+    /// block reads back as it was, its columns come back to the cache as they are read,
+    /// and its file goes when the block does.
     #[test]
-    fn spilled_blocks_read_back_as_they_were() {
+    fn evicted_columns_read_back_as_they_were() {
         let directory = std::env::temp_dir().join(format!("hawk-test-spill-{}", std::process::id()));
         set_budget(0);
         set_directory(directory.clone());
@@ -1000,8 +1075,15 @@ mod tests {
             blocks.push(row).unwrap();
         }
         blocks.finish().unwrap();
-        assert!(matches!(blocks.blocks()[0], Block::Spilled(_)));
+        let Block::Columns(stored) = &blocks.blocks()[0] else {
+            panic!("expected columns");
+        };
+        assert!(stored.path.borrow().is_some());
+        assert!(!cache::held(stored.id, 0));
         assert_eq!(rows(&blocks), input());
+        set_budget(usize::MAX);
+        assert_eq!(rows(&blocks), input());
+        assert!(cache::held(stored.id, 0));
         drop(blocks);
         assert!(!directory.join(format!("hawk-{}", std::process::id())).exists());
         std::fs::remove_dir(&directory).unwrap();
@@ -1016,14 +1098,15 @@ mod tests {
             blocks.push(&row.to_vec()).unwrap();
         }
         blocks.finish().unwrap();
-        let Block::Columns(columns) = &blocks.blocks()[0] else {
+        let Block::Columns(stored) = &blocks.blocks()[0] else {
             panic!("expected columns");
         };
+        let columns = &Columns::of(stored);
         assert!(matches!(Batch::column(columns, 0).unwrap(), Slice::Int64(values) if values[..] == [10, -2]));
         assert!(matches!(Batch::column(columns, 1).unwrap(), Slice::Decimal64(values, 2) if values[..] == [150, 25]));
         assert_eq!(columns.get(1, 1), text("0.25"));
         assert_eq!(
-            Summary::column(columns, 0),
+            Summary::column(&**stored, 0),
             Some(Known {
                 bounds: Some(Bounds::Int(-2, 10)),
                 nulls: false

@@ -1,5 +1,5 @@
 //! Blocks written to Parquet files when the blocks held in memory would pass the
-//! budget, and read back for each replay.
+//! budget. A replay reads back only the columns that its stages ask for.
 //!
 //! Glossary:
 //!   budget     the bytes that blocks of columns may take in memory, for all snapshots
@@ -16,7 +16,7 @@
 //! NOTE: the file is removed when its block is dropped. A run that is killed leaves its
 //! directory behind.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -70,7 +70,7 @@ pub(super) fn release(bytes: usize) {
 
 /// How a column of a spilled block held its values, which its file does not say.
 #[derive(Clone, Copy)]
-enum Kept {
+pub(super) enum Kept {
     Empty,
     Int(Typing),
     Float,
@@ -108,12 +108,17 @@ impl Spilled {
         NEXT.set(number + 1);
         let path = directory.join(format!("block-{number}.parquet"));
         let file = File::create(&path).with_context(|| format!("cannot write {}", path.display()))?;
-        let fields = columns
+        let held: Vec<&Column> = columns
             .columns
+            .iter()
+            .map(|column| column.get().expect("a block in memory holds every column"))
+            .collect();
+        let lines = columns.lines.get().filter(|lines| lines.len() > 0);
+        let fields = held
             .iter()
             .enumerate()
             .map(|(position, column)| field(&format!("c{position}"), physical(&column.values), Repetition::OPTIONAL))
-            .chain((columns.lines.len() > 0).then(|| field("line", Physical::BYTE_ARRAY, Repetition::REQUIRED)))
+            .chain(lines.map(|_| field("line", Physical::BYTE_ARRAY, Repetition::REQUIRED)))
             .collect::<Result<Vec<_>>>()?;
         let schema = Type::group_type_builder("block").with_fields(fields).build()?;
         let properties = WriterProperties::builder()
@@ -121,7 +126,7 @@ impl Spilled {
             .build();
         let mut writer = SerializedFileWriter::new(file, Arc::new(schema), Arc::new(properties))?;
         let mut group = writer.next_row_group()?;
-        for column in &columns.columns {
+        for column in &held {
             let Some(mut writer) = group.next_column()? else {
                 bail!("the Parquet writer has fewer columns than were declared");
             };
@@ -166,13 +171,11 @@ impl Spilled {
             }
             writer.close()?;
         }
-        if columns.lines.len() > 0 {
+        if let Some(lines) = lines {
             let Some(mut writer) = group.next_column()? else {
                 bail!("the Parquet writer has fewer columns than were declared");
             };
-            let lines: Vec<ByteArray> = (0..columns.lines.len())
-                .map(|row| ByteArray::from(columns.lines.get(row)))
-                .collect();
+            let lines: Vec<ByteArray> = (0..lines.len()).map(|row| ByteArray::from(lines.get(row))).collect();
             writer.typed::<ByteArrayType>().write_batch(&lines, None, None)?;
             writer.close()?;
         }
@@ -181,7 +184,8 @@ impl Spilled {
         let known = (0..columns.columns.len())
             .map(|position| Summary::column(&columns, position))
             .collect();
-        let kept = columns.columns.iter().map(|column| kept(&column.values)).collect();
+        let kept = held.iter().map(|column| kept(&column.values)).collect();
+        drop(held);
         Ok(Spilled {
             path,
             shape: columns.shape.clone(),
@@ -192,35 +196,63 @@ impl Spilled {
         })
     }
 
-    /// Reads the block back, as a block that does not count against the budget.
+    /// Opens the block's file, as a block that reads each column when it is first asked
+    /// for, and does not count against the budget.
     pub(super) fn read(&self) -> Result<Columns> {
-        let failed = || format!("cannot read {}, which held part of a snapshot", self.path.display());
-        let file = File::open(&self.path).with_context(failed)?;
-        let reader = SerializedFileReader::new(file).with_context(failed)?;
-        let group = reader.get_row_group(0).with_context(failed)?;
-        let mut columns = Vec::with_capacity(self.kept.len());
-        for (position, kept) in self.kept.iter().enumerate() {
-            let reader = group.get_column_reader(position).with_context(failed)?;
-            columns.push(column(reader, *kept, self.rows).with_context(failed)?);
-        }
-        let mut lines = Texts::default();
-        if self.shape.lined {
-            let ColumnReader::ByteArrayColumnReader(mut reader) = group.get_column_reader(self.kept.len())? else {
-                bail!("{}: the lines of a block are not text", self.path.display());
-            };
-            let (values, _) = read(&mut reader, self.rows)?;
-            for line in &values {
-                lines.push(std::str::from_utf8(line.data())?);
-            }
-        }
+        let file = File::open(&self.path).with_context(|| self.failed())?;
+        let reader = SerializedFileReader::new(file).with_context(|| self.failed())?;
         Ok(Columns {
             shape: self.shape.clone(),
             rows: self.rows,
-            columns,
-            lines,
+            columns: self.kept.iter().map(|_| OnceCell::new()).collect(),
+            lines: OnceCell::new(),
             labels: self.labels.clone(),
             counted: 0,
+            file: Some(Opened {
+                reader,
+                kept: self.kept.clone(),
+                rows: self.rows,
+                path: self.path.clone(),
+            }),
+            failure: RefCell::new(None),
         })
+    }
+
+    fn failed(&self) -> String {
+        format!("cannot read {}, which held part of a snapshot", self.path.display())
+    }
+}
+
+/// The file of a spilled block, opened to read its columns.
+pub(super) struct Opened {
+    reader: SerializedFileReader<File>,
+    kept: Vec<Kept>,
+    rows: usize,
+    path: PathBuf,
+}
+
+impl Opened {
+    fn failed(&self) -> String {
+        format!("cannot read {}, which held part of a snapshot", self.path.display())
+    }
+
+    pub(super) fn column(&self, position: usize) -> Result<Column> {
+        let group = self.reader.get_row_group(0).with_context(|| self.failed())?;
+        let reader = group.get_column_reader(position).with_context(|| self.failed())?;
+        column(reader, self.kept[position], self.rows).with_context(|| self.failed())
+    }
+
+    pub(super) fn lines(&self) -> Result<Texts> {
+        let group = self.reader.get_row_group(0).with_context(|| self.failed())?;
+        let ColumnReader::ByteArrayColumnReader(mut reader) = group.get_column_reader(self.kept.len())? else {
+            bail!("{}: the lines of a block are not text", self.path.display());
+        };
+        let (values, _) = read(&mut reader, self.rows)?;
+        let mut lines = Texts::default();
+        for line in &values {
+            lines.push(std::str::from_utf8(line.data())?);
+        }
+        Ok(lines)
     }
 }
 

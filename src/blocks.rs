@@ -19,6 +19,7 @@
 //! treats a block as it treats a chunk of CSV.
 
 use std::borrow::Cow;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -146,11 +147,20 @@ impl Blocks {
         let whole = |shape: &Shape| shape.names.is_none() && Some(shape.width) == width;
         for block in &self.blocks {
             match block {
-                Block::Columns(columns) => replay(columns, whole(&columns.shape), stage)?,
+                Block::Columns(columns) => {
+                    let whole = whole(&columns.shape);
+                    if !(whole && stage.skips(columns)) {
+                        replay(columns, whole, stage)?;
+                    }
+                }
                 Block::Spilled(spilled) => {
                     let whole = whole(spilled.shape());
                     if !(whole && stage.skips(spilled)) {
-                        replay(&spilled.read()?, whole, stage)?;
+                        let columns = spilled.read()?;
+                        replay(&columns, whole, stage)?;
+                        if let Some(error) = columns.failure.take() {
+                            return Err(error);
+                        }
                     }
                 }
                 Block::Rows(rows) => {
@@ -172,9 +182,6 @@ impl Blocks {
 
 /// Gives the rows of `columns` to `stage`, as a batch if `whole` and the stage takes it.
 fn replay(columns: &Columns, whole: bool, stage: &mut dyn Stage) -> Result<()> {
-    if whole && stage.skips(columns) {
-        return Ok(());
-    }
     if whole && stage.batch(columns)? {
         return Ok(());
     }
@@ -248,12 +255,18 @@ impl Builder {
     fn finish(self) -> Columns {
         let rows = self.rows;
         Columns {
-            columns: self.columns.into_iter().map(|column| column.finish(rows)).collect(),
+            columns: self
+                .columns
+                .into_iter()
+                .map(|column| OnceCell::from(column.finish(rows)))
+                .collect(),
             shape: self.shape,
             rows,
-            lines: self.lines,
+            lines: OnceCell::from(self.lines),
             labels: self.labels,
             counted: 0,
+            file: None,
+            failure: RefCell::new(None),
         }
     }
 }
@@ -637,17 +650,33 @@ struct Column {
     nulls: Option<Bits>,
 }
 
-/// A block of columns.
+impl Column {
+    /// A column of `rows` nulls.
+    fn nulls(rows: usize) -> Column {
+        Column {
+            values: Values::Empty,
+            places: Some(vec![NONE; rows]),
+            nulls: Some(Bits::ones(rows)),
+        }
+    }
+}
+
+/// A block of columns. A block held in memory has every column. A block read back from
+/// a file reads each column from `file` when it is first asked for.
 pub struct Columns {
     shape: Shape,
     rows: usize,
-    columns: Vec<Column>,
+    columns: Vec<OnceCell<Column>>,
     /// The line of each row, when rows have one.
-    lines: Texts,
+    lines: OnceCell<Texts>,
     labels: Labels,
     /// The bytes counted against the budget for this block, which it gives back when
     /// it is dropped. A block read back from a file counts nothing.
     counted: usize,
+    file: Option<spill::Opened>,
+    /// The first failure to read a column from `file`. The column then reads as nulls,
+    /// and `replay()` gives the failure once the block is done.
+    failure: RefCell<Option<anyhow::Error>>,
 }
 
 impl Drop for Columns {
@@ -666,6 +695,7 @@ impl Columns {
         let columns: usize = self
             .columns
             .iter()
+            .filter_map(OnceCell::get)
             .map(|column| {
                 let values = match &column.values {
                     Values::Empty => 0,
@@ -683,7 +713,30 @@ impl Columns {
                     + column.nulls.as_ref().map_or(0, |nulls| nulls.words().len() * 8)
             })
             .sum();
-        columns + texts(&self.lines)
+        columns + self.lines.get().map_or(0, texts)
+    }
+
+    /// The column at `position`, read from the file on first use.
+    fn held(&self, position: usize) -> Option<&Column> {
+        let cell = self.columns.get(position)?;
+        Some(cell.get_or_init(|| {
+            let file = self.file.as_ref().expect("a block in memory holds every column");
+            file.column(position).unwrap_or_else(|error| {
+                self.failure.borrow_mut().get_or_insert(error);
+                Column::nulls(self.rows)
+            })
+        }))
+    }
+
+    /// The line of each row, which is empty when rows have none.
+    fn lines(&self) -> &Texts {
+        self.lines.get_or_init(|| match (&self.file, self.shape.lined) {
+            (Some(file), true) => file.lines().unwrap_or_else(|error| {
+                self.failure.borrow_mut().get_or_insert(error);
+                Texts::default()
+            }),
+            _ => Texts::default(),
+        })
     }
 
     fn row(&self, row: usize) -> RowOf<'_> {
@@ -702,7 +755,7 @@ impl Columns {
     }
 
     fn get(&self, position: usize, row: usize) -> Value<'_> {
-        let Some(column) = self.columns.get(position) else {
+        let Some(column) = self.held(position) else {
             return Value::Null;
         };
         let Some(place) = Self::place(column, row) else {
@@ -760,7 +813,8 @@ impl Record for RowOf<'_> {
     }
 
     fn line(&self) -> Option<&str> {
-        (self.block.lines.len() > 0).then(|| self.block.lines.get(self.row))
+        let lines = self.block.lines();
+        (lines.len() > 0).then(|| lines.get(self.row))
     }
 }
 
@@ -770,7 +824,7 @@ impl Batch for Columns {
     }
 
     fn column(&self, position: usize) -> Result<Slice<'_>> {
-        let Some(column) = self.columns.get(position) else {
+        let Some(column) = self.held(position) else {
             return Ok(Slice::Int64(Cow::Owned(Vec::new())));
         };
         Ok(match &column.values {
@@ -787,14 +841,14 @@ impl Batch for Columns {
     }
 
     fn is_null(&self, position: usize, row: usize) -> bool {
-        match self.columns.get(position) {
+        match self.held(position) {
             Some(column) => Self::place(column, row).is_none(),
             None => true,
         }
     }
 
     fn nulls(&self, position: usize) -> Option<Bits> {
-        self.columns.get(position)?.nulls.clone()
+        self.held(position)?.nulls.clone()
     }
 
     fn push(&self, row: usize, stage: &mut dyn Stage) -> Result<()> {
@@ -808,7 +862,7 @@ impl Batch for Columns {
     /// Typed text, and untyped text whose every value reads as the text it is, so that
     /// a code stands for one value however it is read.
     fn codes(&self, position: usize) -> Option<Coded<'_>> {
-        let column = self.columns.get(position)?;
+        let column = self.held(position)?;
         let Values::Coded { typing, words, codes } = &column.values else {
             return None;
         };
@@ -842,7 +896,7 @@ impl Summary for Columns {
     /// Bounds of numbers and of typed text. Untyped text has none, as what it reads as
     /// is not ordered as its text is.
     fn column(&self, position: usize) -> Option<Known> {
-        let column = self.columns.get(position)?;
+        let column = self.held(position)?;
         let nulls = column.nulls.is_some();
         let bounds = match &column.values {
             Values::Empty => None,

@@ -112,10 +112,11 @@ impl Stream {
     pub fn from(session: &Rc<Session>, rows: Table) -> mlua::Result<Self> {
         let (names, rows) = row::from_rows(rows).map_err(|error| Error::runtime(error.to_string()))?;
         let mut held = Blocks::default();
+        let failed = |error: anyhow::Error| Error::runtime(format!("from: {error:#}"));
         for row in &rows {
-            held.push(row);
+            held.push(row).map_err(failed)?;
         }
-        held.finish();
+        held.finish().map_err(failed)?;
         let parent = Source {
             format: Some(Format::Json),
             ..Default::default()

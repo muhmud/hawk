@@ -260,7 +260,7 @@ impl Scalar {
 
 /// The label lists of the enum values a `rows::Rows` holds, which a held enum names by
 /// its place here. A list is found by its address, as every value of one enum shares it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Labels(Vec<Rc<Vec<String>>>);
 
 impl Labels {

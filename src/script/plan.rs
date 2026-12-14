@@ -267,7 +267,7 @@ impl Stage for Snapshot {
     }
 
     fn push(&mut self, record: &dyn Record) -> Result<()> {
-        self.taken.rows.push(record);
+        self.taken.rows.push(record)?;
         match self.next.done() {
             true => Ok(()),
             false => self.next.push(record),
@@ -275,7 +275,7 @@ impl Stage for Snapshot {
     }
 
     fn finish(&mut self) -> Result<()> {
-        self.taken.rows.finish();
+        self.taken.rows.finish()?;
         let taken = Held {
             layout: self.taken.layout.clone(),
             rows: std::mem::take(&mut self.taken.rows),

@@ -2137,19 +2137,30 @@ fn replays_as_read(test: &str, name: &str, content: &str, queries: &[&str]) {
         true => format!("source('{path}', {{ ragged = 'ignore' }})"),
         false => format!("source('{path}')"),
     };
-    for format in ["csv", "json"] {
-        for query in queries {
-            let entries = format!(
-                ".format {format}\nheld = {source}:snapshot()\nheld:head(0)\nprint('--')\n\
-                 {source}:{query}\nprint('--')\nheld:{query}\n"
-            );
-            let run = hawk(&["--repl"], &entries);
-            let parts: Vec<&str> = run.stdout.split("--\n").collect();
-            assert_eq!(parts.len(), 3, "{query}: {}{}", run.stdout, run.stderr);
-            assert!(!parts[1].is_empty(), "{query} gave nothing: {}", run.stderr);
-            assert_eq!(parts[1], parts[2], "{format} {query}: {}", run.stderr);
+    // With a budget of 1K every block is spilled to a file in `spill`.
+    let spill = dir.join("spill");
+    fs::create_dir_all(&spill).unwrap();
+    let spilling = ["--repl", "--memory", "1K", "--temp-dir", spill.to_str().unwrap()];
+    for args in [&["--repl"][..], &spilling[..]] {
+        for format in ["csv", "json"] {
+            for query in queries {
+                let entries = format!(
+                    ".format {format}\nheld = {source}:snapshot()\nheld:head(0)\nprint('--')\n\
+                     {source}:{query}\nprint('--')\nheld:{query}\n"
+                );
+                let run = hawk(args, &entries);
+                let parts: Vec<&str> = run.stdout.split("--\n").collect();
+                assert_eq!(parts.len(), 3, "{query}: {}{}", run.stdout, run.stderr);
+                assert!(!parts[1].is_empty(), "{query} gave nothing: {}", run.stderr);
+                assert_eq!(parts[1], parts[2], "{args:?} {format} {query}: {}", run.stderr);
+            }
         }
     }
+    assert_eq!(
+        fs::read_dir(&spill).unwrap().count(),
+        0,
+        "spilled files were left behind"
+    );
 }
 
 #[test]

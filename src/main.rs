@@ -144,6 +144,15 @@ struct Args {
     #[arg(long)]
     repl: bool,
 
+    /// The memory that snapshots may hold, e.g. 512M or 4G; past it, their blocks are
+    /// written to files in --temp-dir (default: half the machine's memory)
+    #[arg(long, value_name = "SIZE", value_parser = size)]
+    memory: Option<usize>,
+
+    /// Where snapshots past --memory are written (default: $TMPDIR, or /tmp)
+    #[arg(long = "temp-dir", value_name = "DIR")]
+    temp_dir: Option<PathBuf>,
+
     /// The format of standard output (default: table on a terminal, where one value
     /// alone is written as text; otherwise the format of the input)
     #[arg(short = 'o', long = "output-format", value_name = "FORMAT", value_parser = formats(&["csv", "tsv", "json", "yaml", "toml", "xml", "logfmt", "env", "properties", "text", "parquet", "table"]))]
@@ -226,6 +235,37 @@ fn variable(text: &str) -> Result<(String, String), String> {
     }
 }
 
+/// A number of bytes written as digits and a unit: `512M`, `4G`, `100KB`, `1000`.
+fn size(text: &str) -> Result<usize, String> {
+    let upper = text.trim().to_ascii_uppercase();
+    let upper = upper.strip_suffix('B').unwrap_or(&upper);
+    let (digits, unit) = match upper.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((at, _)) => upper.split_at(at),
+        None => (upper, ""),
+    };
+    let scale: usize = match unit {
+        "" => 1,
+        "K" => 1 << 10,
+        "M" => 1 << 20,
+        "G" => 1 << 30,
+        "T" => 1 << 40,
+        _ => return Err(format!("{text} is not a size; write e.g. 512M or 4G")),
+    };
+    digits
+        .parse::<usize>()
+        .ok()
+        .and_then(|count| count.checked_mul(scale))
+        .ok_or_else(|| format!("{text} is not a size; write e.g. 512M or 4G"))
+}
+
+/// Half of the machine's memory, from `/proc/meminfo`, where there is one.
+fn half_the_memory() -> Option<usize> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find(|line| line.starts_with("MemTotal:"))?;
+    let kilobytes: usize = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kilobytes * 1024 / 2)
+}
+
 fn main() -> ExitCode {
     keep_freed_memory();
     let args = Args::parse();
@@ -247,6 +287,10 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<()> {
+    if let Some(bytes) = args.memory.or_else(half_the_memory) {
+        blocks::set_budget(bytes);
+    }
+    blocks::set_directory(args.temp_dir.clone().unwrap_or_else(std::env::temp_dir));
     grid::set_style(&args.table_style);
     grid::allow_pager(!args.no_pager);
     let pretty = match (args.pretty, args.compact) {

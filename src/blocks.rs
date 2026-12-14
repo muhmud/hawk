@@ -32,6 +32,11 @@ use crate::scalar::{Labels, Scalar};
 use crate::stage::{Batch, Bounds, Coded, Known, Slice, Stage, Summary, NULL_CODE};
 use crate::value::Value;
 
+mod spill;
+
+use spill::Spilled;
+pub use spill::{set_budget, set_directory};
+
 /// The most rows a block holds.
 pub const BLOCK: usize = 65_536;
 
@@ -52,12 +57,13 @@ pub struct Blocks {
 
 pub enum Block {
     Columns(Columns),
+    Spilled(Spilled),
     Rows(Rows),
 }
 
 impl Blocks {
     /// Adds a copy of `record`.
-    pub fn push(&mut self, record: &dyn Record) {
+    pub fn push(&mut self, record: &dyn Record) -> Result<()> {
         let shape = Shape::of(record);
         match &mut self.building {
             Some(Building::Columns(building)) if building.shape != shape => {
@@ -76,7 +82,7 @@ impl Blocks {
                         self.building = Some(Building::Rows(held));
                     }
                     false => {
-                        self.blocks.push(Block::Columns(building.finish()));
+                        self.keep(building.finish())?;
                         self.building = Some(Building::Columns(Builder::new(shape)));
                     }
                 }
@@ -95,21 +101,36 @@ impl Blocks {
             }
         };
         if full {
-            self.end_block();
+            self.end_block()?;
         }
+        Ok(())
     }
 
     /// Ends the block being built, after the last row.
-    pub fn finish(&mut self) {
-        self.end_block();
+    pub fn finish(&mut self) -> Result<()> {
+        self.end_block()
     }
 
-    fn end_block(&mut self) {
+    fn end_block(&mut self) -> Result<()> {
         match self.building.take() {
-            Some(Building::Columns(building)) => self.blocks.push(Block::Columns(building.finish())),
+            Some(Building::Columns(building)) => self.keep(building.finish())?,
             Some(Building::Rows(rows)) => self.blocks.push(Block::Rows(rows)),
             None => {}
         }
+        Ok(())
+    }
+
+    /// Holds `columns` in memory if they fit in the budget, and otherwise in a file.
+    fn keep(&mut self, mut columns: Columns) -> Result<()> {
+        let bytes = columns.bytes();
+        match spill::reserve(bytes) {
+            true => {
+                columns.counted = bytes;
+                self.blocks.push(Block::Columns(columns));
+            }
+            false => self.blocks.push(Block::Spilled(Spilled::write(columns)?)),
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -117,28 +138,19 @@ impl Blocks {
         &self.blocks
     }
 
-    /// Gives every row to `stage`, from its `start()` to its `finish()`. A block of
-    /// columns is offered to `skips()` and then to `batch()` when its rows have `width`
-    /// fields by position, as the columns a stage knows of then are those of the block.
+    /// Gives every row to `stage`. A block of columns is offered to `skips()` and then
+    /// to `batch()` when its rows have `width` fields by position, as the columns a
+    /// stage knows of then are those of the block. A spilled block is read only if
+    /// `skips()` does not pass over it.
     pub fn replay(&self, stage: &mut dyn Stage, width: Option<usize>) -> Result<()> {
+        let whole = |shape: &Shape| shape.names.is_none() && Some(shape.width) == width;
         for block in &self.blocks {
             match block {
-                Block::Columns(columns) => {
-                    let whole = columns.shape.names.is_none() && Some(columns.shape.width) == width;
-                    if whole && stage.skips(columns) {
-                        continue;
-                    }
-                    if whole && stage.batch(columns)? {
-                        if stage.done() {
-                            break;
-                        }
-                        continue;
-                    }
-                    for row in 0..columns.rows {
-                        stage.push(&columns.row(row))?;
-                        if stage.done() {
-                            break;
-                        }
+                Block::Columns(columns) => replay(columns, whole(&columns.shape), stage)?,
+                Block::Spilled(spilled) => {
+                    let whole = whole(spilled.shape());
+                    if !(whole && stage.skips(spilled)) {
+                        replay(&spilled.read()?, whole, stage)?;
                     }
                 }
                 Block::Rows(rows) => {
@@ -156,6 +168,23 @@ impl Blocks {
         }
         Ok(())
     }
+}
+
+/// Gives the rows of `columns` to `stage`, as a batch if `whole` and the stage takes it.
+fn replay(columns: &Columns, whole: bool, stage: &mut dyn Stage) -> Result<()> {
+    if whole && stage.skips(columns) {
+        return Ok(());
+    }
+    if whole && stage.batch(columns)? {
+        return Ok(());
+    }
+    for row in 0..columns.rows {
+        stage.push(&columns.row(row))?;
+        if stage.done() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// The block being built.
@@ -224,6 +253,7 @@ impl Builder {
             rows,
             lines: self.lines,
             labels: self.labels,
+            counted: 0,
         }
     }
 }
@@ -615,9 +645,47 @@ pub struct Columns {
     /// The line of each row, when rows have one.
     lines: Texts,
     labels: Labels,
+    /// The bytes counted against the budget for this block, which it gives back when
+    /// it is dropped. A block read back from a file counts nothing.
+    counted: usize,
+}
+
+impl Drop for Columns {
+    fn drop(&mut self) {
+        spill::release(self.counted);
+    }
 }
 
 impl Columns {
+    /// About the bytes the block takes in memory.
+    fn bytes(&self) -> usize {
+        fn of<T>(values: &Vec<T>) -> usize {
+            values.capacity() * std::mem::size_of::<T>()
+        }
+        let texts = |texts: &Texts| texts.bytes.capacity() + of(&texts.ends);
+        let columns: usize = self
+            .columns
+            .iter()
+            .map(|column| {
+                let values = match &column.values {
+                    Values::Empty => 0,
+                    Values::Int(values, _) | Values::Decimal(values, _, _) => of(values),
+                    Values::Float(values) => of(values),
+                    Values::Bool(values) => of(values),
+                    Values::Coded { words, codes, .. } => {
+                        of(codes) + words.iter().map(|word| word.capacity() + 24).sum::<usize>()
+                    }
+                    Values::Plain(values, _) => texts(values),
+                    Values::Encoded(bytes, ends) => of(bytes) + of(ends),
+                };
+                values
+                    + column.places.as_ref().map_or(0, of)
+                    + column.nulls.as_ref().map_or(0, |nulls| nulls.words().len() * 8)
+            })
+            .sum();
+        columns + texts(&self.lines)
+    }
+
     fn row(&self, row: usize) -> RowOf<'_> {
         RowOf { block: self, row }
     }
@@ -819,20 +887,18 @@ mod tests {
     use super::*;
 
     fn rows(blocks: &Blocks) -> Vec<Vec<Value<'static>>> {
+        fn values(row: &dyn Record) -> Vec<Value<'static>> {
+            (0..row.len()).map(|position| row.get(position).owned()).collect()
+        }
         let mut out = Vec::new();
         for block in blocks.blocks() {
             match block {
-                Block::Columns(columns) => {
-                    for row in 0..columns.rows {
-                        let row = columns.row(row);
-                        out.push((0..row.len()).map(|position| row.get(position).owned()).collect());
-                    }
+                Block::Columns(held) => out.extend((0..held.rows).map(|row| values(&held.row(row)))),
+                Block::Spilled(spilled) => {
+                    let held = spilled.read().unwrap();
+                    out.extend((0..held.rows).map(|row| values(&held.row(row))));
                 }
-                Block::Rows(held) => {
-                    for row in held.iter() {
-                        out.push((0..row.len()).map(|position| row.get(position).owned()).collect());
-                    }
-                }
+                Block::Rows(held) => out.extend(held.iter().map(|row| values(&row))),
             }
         }
         out
@@ -842,10 +908,8 @@ mod tests {
         Value::Text(Cow::Owned(value.to_string()))
     }
 
-    /// Each value reads back as it arrived, whatever the encoding its column took.
-    #[test]
-    fn values_read_back_as_they_arrived() {
-        let input: Vec<Vec<Value<'static>>> = vec![
+    fn input() -> Vec<Vec<Value<'static>>> {
+        vec![
             vec![
                 text("7"),
                 text("1.50"),
@@ -856,13 +920,37 @@ mod tests {
             vec![text("007"), text("2.25"), Value::Null, text("b"), Value::Float(1.5)],
             vec![Value::Null, text("-3.00"), Value::Int(-4), Value::Null, Value::Null],
             vec![text("+8"), text("1e3"), Value::Int(9), text("a"), Value::Bool(true)],
-        ];
+        ]
+    }
+
+    /// Each value reads back as it arrived, whatever the encoding its column took.
+    #[test]
+    fn values_read_back_as_they_arrived() {
         let mut blocks = Blocks::default();
-        for row in &input {
-            blocks.push(row);
+        for row in &input() {
+            blocks.push(row).unwrap();
         }
-        blocks.finish();
-        assert_eq!(rows(&blocks), input);
+        blocks.finish().unwrap();
+        assert_eq!(rows(&blocks), input());
+    }
+
+    /// A block past the budget is written to a file, reads back as it was, and its
+    /// file goes when the block does.
+    #[test]
+    fn spilled_blocks_read_back_as_they_were() {
+        let directory = std::env::temp_dir().join(format!("hawk-test-spill-{}", std::process::id()));
+        set_budget(0);
+        set_directory(directory.clone());
+        let mut blocks = Blocks::default();
+        for row in &input() {
+            blocks.push(row).unwrap();
+        }
+        blocks.finish().unwrap();
+        assert!(matches!(blocks.blocks()[0], Block::Spilled(_)));
+        assert_eq!(rows(&blocks), input());
+        drop(blocks);
+        assert!(!directory.join(format!("hawk-{}", std::process::id())).exists());
+        std::fs::remove_dir(&directory).unwrap();
     }
 
     /// Untyped text that prints back as it was is held as numbers, and its column reads
@@ -871,9 +959,9 @@ mod tests {
     fn untyped_numbers_are_held_as_numbers() {
         let mut blocks = Blocks::default();
         for row in [[text("10"), text("1.50")], [text("-2"), text("0.25")]] {
-            blocks.push(&row.to_vec());
+            blocks.push(&row.to_vec()).unwrap();
         }
-        blocks.finish();
+        blocks.finish().unwrap();
         let Block::Columns(columns) = &blocks.blocks()[0] else {
             panic!("expected columns");
         };
@@ -950,11 +1038,11 @@ mod tests {
     fn shapes_divide_blocks() {
         let mut blocks = Blocks::default();
         for number in 0..SMALL as i64 {
-            blocks.push(&vec![Value::Int(number)]);
+            blocks.push(&vec![Value::Int(number)]).unwrap();
         }
-        blocks.push(&vec![Value::Int(1), Value::Int(2)]);
-        blocks.push(&vec![Value::Int(3)]);
-        blocks.finish();
+        blocks.push(&vec![Value::Int(1), Value::Int(2)]).unwrap();
+        blocks.push(&vec![Value::Int(3)]).unwrap();
+        blocks.finish().unwrap();
         let kinds: Vec<bool> = blocks
             .blocks()
             .iter()

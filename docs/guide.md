@@ -460,6 +460,12 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
 
     A later change to the file is not seen. `at` does not give row numbers for the
     held rows.
+
+    The rows are held by column, so an aggregate over a snapshot takes about what it
+    takes over Parquet. Snapshots together hold at most `--memory` (`512M`, `4G`;
+    half the machine's memory by default). Past it, their rows go to files in
+    `--temp-dir` (`$TMPDIR` by default), which are read back by each entry that uses
+    them and removed when hawk ends.
   - `.format csv` (or `json`, `yaml`, `text`, `table`) changes how results are shown,
     as does `-o`. `.help` lists the commands, and `.quit` or Ctrl-D leaves.
   - `-f file.lua` runs a file first, to set up names.

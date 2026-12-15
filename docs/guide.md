@@ -1002,8 +1002,10 @@ orders:update { id = 1, qty = 3 }
 orders:rows():where |qty > 2|:write()
 ```
 
-- `store(dir)` opens the store in `dir`, making it if there is none. `store()` keeps
-  its tables in memory only. One process at a time opens a store.
+- `store(dir)` opens the store in `dir`, making it if there is none. One process at
+  a time opens a store. `store()` is a store whose tables last as long as the
+  program: it has no log, and pages that do not fit `--memory` go to a file under
+  `--temp-dir`, which is removed at the end.
 - `shop:table(name, schema)` declares a table. Its rows fit the schema, which fills
   them in and checks them as [Schemas](#schemas) says. A field added to the schema
   is filled in on the stored rows, by its default. A stored field the schema lacks
@@ -1020,6 +1022,12 @@ orders:rows():where |qty > 2|:write()
   `merge()` of streams does, in one transaction, and gives how many rows it wrote.
   `key` is the table's key unless given; any other key reads the whole table. A
   merge that would change a row's key fails.
+- `t:update(filter, changes)` changes every row that passes `filter`, which is what
+  `where` takes, and gives how many. `changes` is a table of fields, where a function
+  is called with the row, as in `t:update(|qty > 2|, { status = "paid", qty = |qty + 1| })`,
+  or a function that changes a copy of the row or returns the fields to change.
+  `t:delete(filter)` removes every row a function passes, and gives how many. Each is
+  one transaction, over the table as it was when it began.
 - `t:get(key)` gives the row with `key`, or `nil`, and `t:delete(key)` removes it and
   gives whether there was one. A key is the key field's value, such as `5` or `"5"`,
   a list of the values of several key fields, or a row that has them.

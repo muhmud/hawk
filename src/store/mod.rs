@@ -52,9 +52,16 @@ pub type Row = Arc<[Value<'static>]>;
 const PAGE_BYTES: usize = 16 << 10;
 
 /// The size of the log, and of the dirty pages, past which a commit is followed by a
-/// checkpoint. The dirty pages are measured every 1024 commits.
+/// checkpoint. The dirty pages are measured every 1024 commits, and every 1024 changes
+/// of a transaction of a store in memory; see `dirty_limit()`.
 const LOG_BYTES: u64 = 64 << 20;
 const DIRTY_BYTES: usize = 64 << 20;
+
+/// The dirty pages past which they are written: `DIRTY_BYTES`, or half of `--memory`
+/// if that is less.
+fn dirty_limit() -> usize {
+    DIRTY_BYTES.min(cache::held().1 / 2)
+}
 
 const MAGIC: &[u8; 8] = b"HAWKST01";
 
@@ -107,17 +114,28 @@ impl Drop for Slot {
 
 type Index = BTreeMap<Vec<u8>, Rc<Slot>>;
 
-/// The files of a store, which its tables read pages from.
+/// The files of a store, which its tables read pages from. A store in memory has a
+/// data file in a directory of its own under `--temp-dir`, removed when it is dropped,
+/// and no log, lock or manifest.
 struct Files {
     directory: PathBuf,
     /// The data file's name and the file.
     data: RefCell<(String, File)>,
-    log: RefCell<Log>,
+    /// The log, which a store in memory lacks.
+    log: Option<RefCell<Log>>,
     /// Data files that a compaction replaced, removed once a manifest no longer names
     /// them.
     old: RefCell<Vec<PathBuf>>,
     /// Held for as long as the store is open, so that no other process opens it.
-    _lock: File,
+    _lock: Option<File>,
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        if self.log.is_none() {
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
 }
 
 pub struct Table {
@@ -186,10 +204,7 @@ impl Table {
             return Ok(page);
         }
         let place = slot.place.get().expect("a clean page has a place");
-        let files = self
-            .files
-            .as_ref()
-            .expect("a store without files keeps its pages dirty");
+        let files = self.files.as_ref().expect("a clean page has a data file");
         let payload = read(&files.data.borrow().1, place)?;
         let page = Arc::new(self.decode(&payload)?);
         cache::hold_page(slot.id, page.clone() as Arc<dyn Any + Send + Sync>, page.bytes)?;
@@ -442,6 +457,20 @@ impl Store {
             transaction: RefCell::new(None),
         };
         let Some(directory) = directory else {
+            let directory = cache::directory().join(format!("hawk-store-{}-{}", std::process::id(), cache::number()));
+            std::fs::create_dir_all(&directory).with_context(|| format!("cannot make {}", directory.display()))?;
+            let file = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .create(true)
+                .open(directory.join("data.0"))?;
+            store.files = Some(Rc::new(Files {
+                directory,
+                data: RefCell::new(("data.0".to_string(), file)),
+                log: None,
+                old: RefCell::default(),
+                _lock: None,
+            }));
             return Ok(store);
         };
         std::fs::create_dir_all(directory).with_context(|| format!("cannot make {}", directory.display()))?;
@@ -482,9 +511,9 @@ impl Store {
         store.files = Some(Rc::new(Files {
             directory: directory.to_path_buf(),
             data: RefCell::new((data, file)),
-            log: RefCell::new(log),
+            log: Some(RefCell::new(log)),
             old: RefCell::default(),
-            _lock: lock,
+            _lock: Some(lock),
         }));
         Ok(store)
     }
@@ -656,6 +685,10 @@ impl Store {
         if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
             transaction.ops.push(op);
             transaction.undo.push((table.clone(), key, old));
+            let spilling = self.files.as_ref().is_some_and(|files| files.log.is_none());
+            if spilling && transaction.undo.len().is_multiple_of(1024) && self.dirty() > dirty_limit() {
+                self.write_pages(false)?;
+            }
             return Ok(());
         }
         if let Err(error) = self.commit(vec![op]) {
@@ -674,17 +707,17 @@ impl Store {
         let Some(files) = &self.files else {
             return Ok(());
         };
-        let record = Record {
-            lsn: self.lsn.get() + 1,
-            ops,
+        let lsn = self.lsn.get() + 1;
+        self.lsn.set(lsn);
+        let logged = match &files.log {
+            Some(log) => {
+                let record = Record { lsn, ops };
+                log.borrow_mut().append(&record, self.sync == Durability::Commit)?;
+                log.borrow().len()
+            }
+            None => 0,
         };
-        files
-            .log
-            .borrow_mut()
-            .append(&record, self.sync == Durability::Commit)?;
-        self.lsn.set(record.lsn);
-        let dirty = || -> usize { self.tables.borrow().values().map(|table| table.dirty()).sum() };
-        if files.log.borrow().len() > LOG_BYTES || (record.lsn.is_multiple_of(1024) && dirty() > DIRTY_BYTES) {
+        if logged > LOG_BYTES || (lsn.is_multiple_of(1024) && self.dirty() > dirty_limit()) {
             self.checkpoint()?;
         }
         Ok(())
@@ -727,15 +760,32 @@ impl Store {
     }
 
     /// Writes the dirty pages and a manifest naming every page, then empties the log.
-    /// Does nothing for a store in memory, or while the log holds changes to a table
-    /// the program has not declared.
+    /// Does nothing while a transaction runs, or while the log holds changes to a table
+    /// the program has not declared. A store in memory only writes its dirty pages, so
+    /// that the run's cache can let them go.
     pub fn checkpoint(&self) -> Result<()> {
         let Some(files) = &self.files else {
             return Ok(());
         };
-        if self.pending.borrow().values().any(|ops| !ops.is_empty()) || self.transaction.borrow().is_some() {
+        let durable = files.log.is_some();
+        if durable && (self.pending.borrow().values().any(|ops| !ops.is_empty()) || self.transaction.borrow().is_some())
+        {
             return Ok(());
         }
+        self.write_pages(durable)
+    }
+
+    /// The bytes of the dirty pages of every table.
+    fn dirty(&self) -> usize {
+        self.tables.borrow().values().map(|table| table.dirty()).sum()
+    }
+
+    /// Writes the dirty pages, compacts the data file if it is large, and, with
+    /// `durable`, syncs it, writes the manifest and empties the log.
+    fn write_pages(&self, durable: bool) -> Result<()> {
+        let Some(files) = &self.files else {
+            return Ok(());
+        };
         let tables = self.tables.borrow();
         let data = files.data.borrow();
         let file = &data.1;
@@ -762,14 +812,22 @@ impl Store {
         for kept in self.kept.borrow().values() {
             live += kept.pages.iter().map(|(_, place)| u64::from(place.length)).sum::<u64>();
         }
-        file.sync_all()?;
+        if durable {
+            file.sync_all()?;
+        }
         drop(data);
         let reading = tables.values().any(|table| table.reading.get() > 0);
         if end > 2 * live + (4 << 20) && !reading {
-            self.compact(files, &tables)?;
+            self.compact(files, &tables, durable)?;
         }
+        let Some(log) = &files.log else {
+            for old in files.old.borrow_mut().drain(..) {
+                let _ = std::fs::remove_file(old);
+            }
+            return Ok(());
+        };
         self.manifest(files, &tables)?;
-        files.log.borrow_mut().reset()
+        log.borrow_mut().reset()
     }
 
     /// Copies every page into a new data file, which the next manifest names, leaving
@@ -777,7 +835,7 @@ impl Store {
     ///
     /// NOTE: the old file is removed, so this waits until no scan is running. A scan's
     /// version may hold a page that the tables no longer do.
-    fn compact(&self, files: &Files, tables: &BTreeMap<String, Rc<Table>>) -> Result<()> {
+    fn compact(&self, files: &Files, tables: &BTreeMap<String, Rc<Table>>, durable: bool) -> Result<()> {
         let data = files.data.borrow();
         let (old_name, old) = (&data.0, &data.1);
         let number: u64 = old_name.trim_start_matches("data.").parse().unwrap_or(0) + 1;
@@ -814,7 +872,9 @@ impl Store {
                 *place = copy(*place)?;
             }
         }
-        file.sync_all()?;
+        if durable {
+            file.sync_all()?;
+        }
         let old_path = files.directory.join(old_name);
         drop(data);
         *files.data.borrow_mut() = (name, file);
@@ -874,6 +934,9 @@ impl Drop for Store {
     /// Checkpoints, so that the next open has no log to replay. A failure leaves the
     /// log, which that open replays.
     fn drop(&mut self) {
+        if self.files.as_ref().is_none_or(|files| files.log.is_none()) {
+            return;
+        }
         if let Err(error) = self.checkpoint() {
             eprintln!("hawk: cannot checkpoint the store: {error:#}");
         }

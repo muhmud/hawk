@@ -386,6 +386,126 @@ impl LuaTable {
         Ok(1)
     }
 
+    /// The keys of the rows that pass `filter`, as `where` takes it, as the table is
+    /// now.
+    fn passing(&self, lua: &Lua, filter: Value) -> mlua::Result<Vec<Vec<u8>>> {
+        let passed = Stream::stored(&self.session, self.table.clone()).filter(lua, filter)?;
+        let rows = incoming(Value::UserData(lua.create_userdata(passed)?))?;
+        rows.into_iter()
+            .map(|row| self.key_of(row, &self.table.schema.key))
+            .collect()
+    }
+
+    fn delete_where(&self, lua: &Lua, filter: Value) -> mlua::Result<usize> {
+        let keys = self.passing(lua, filter)?;
+        self.atomically(|| {
+            let mut deleted = 0;
+            for key in keys {
+                deleted += self.store.delete(&self.table, key).map_err(failed(&self.table.name))? as usize;
+            }
+            Ok(deleted)
+        })
+    }
+
+    fn update_where(&self, lua: &Lua, filter: Value, changes: Value) -> mlua::Result<usize> {
+        let keys = self.passing(lua, filter)?;
+        self.atomically(|| {
+            let mut updated = 0;
+            for key in keys {
+                let Some(stored) = self.table.get(&key).map_err(failed(&self.table.name))? else {
+                    continue;
+                };
+                let row = self.changed(lua, &stored, &changes)?;
+                if self.table.key(&row).map_err(failed(&self.table.name))? != key {
+                    return Err(mlua::Error::runtime(format!(
+                        "{}: update cannot change a key",
+                        self.table.name
+                    )));
+                }
+                self.store
+                    .put(&self.table, row, Put::Update)
+                    .map_err(failed(&self.table.name))?;
+                updated += 1;
+            }
+            Ok(updated)
+        })
+    }
+
+    /// `stored` with `changes` made; see `update` of a table.
+    fn changed(&self, lua: &Lua, stored: &Row, changes: &Value) -> mlua::Result<Row> {
+        let fields = to_lua(lua, store::object(&self.table, stored))?;
+        let Value::Table(fields) = fields else {
+            unreachable!("a row is an object")
+        };
+        // A lambda without parameters sees the row's fields by name, and the program's
+        // other names.
+        let scope = lua.create_table()?;
+        for pair in fields.pairs::<Value, Value>() {
+            let (name, value) = pair?;
+            scope.raw_set(name, value)?;
+        }
+        let meta = lua.create_table()?;
+        meta.set("__index", self.session.env.clone())?;
+        scope.set_metatable(Some(meta))?;
+        let call = |function: &Function| -> mlua::Result<Value> {
+            match super::row::scoped(lua, function)? {
+                true => function.call(&scope),
+                false => function.call(&fields),
+            }
+        };
+        let given = match changes {
+            Value::Function(function) => match call(function)? {
+                Value::Nil => Value::Table(fields.clone()),
+                changes @ Value::Table(_) => changes,
+                other => {
+                    return Err(mlua::Error::runtime(format!(
+                        "update: expected the function to return a table or nothing, got {}",
+                        other.type_name()
+                    )))
+                }
+            },
+            Value::Table(changes) => {
+                let given = lua.create_table()?;
+                for pair in changes.pairs::<Value, Value>() {
+                    let (name, value) = pair?;
+                    let value = match &value {
+                        Value::Function(function) => call(function)?,
+                        _ => value,
+                    };
+                    given.raw_set(name, value)?;
+                }
+                Value::Table(given)
+            }
+            other => {
+                return Err(mlua::Error::runtime(format!(
+                    "update: expected a table of changes or a function, got {}",
+                    other.type_name()
+                )))
+            }
+        };
+        let given =
+            from_lua(given, 0).map_err(|error| mlua::Error::runtime(format!("{}: {error}", self.table.name)))?;
+        let given = match given {
+            Field::Object(fields) => Field::Object(
+                fields
+                    .into_owned()
+                    .into_iter()
+                    .filter(|(name, _)| {
+                        !self
+                            .table
+                            .schema
+                            .fields
+                            .iter()
+                            .any(|(field, kind)| field == name && kind.generated.is_some())
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+            given => given,
+        };
+        self.filled(given, Some(stored))
+    }
+
     fn put(&self, lua: &Lua, row: Row, put: Put) -> mlua::Result<Value> {
         self.store
             .put(&self.table, row.clone(), put)
@@ -465,7 +585,16 @@ impl UserData for LuaTable {
         });
         // `t:update(row)`: changes the fields that `row` gives of the row with its key,
         // and fails if there is none.
-        methods.add_method("update", |lua, this, row: Value| {
+        // `t:update(filter, changes)` changes the rows that pass `filter`, as `where`
+        // takes it, in one transaction, and gives how many. `changes` is a table of
+        // fields, whose functions are called with the row, or a function that changes
+        // a copy of the row or returns the fields to change.
+        methods.add_method("update", |lua, this, (row, changes): (Value, Option<Value>)| {
+            if let Some(changes) = changes {
+                return this
+                    .update_where(lua, row, changes)
+                    .map(|count| Value::Integer(count as i64));
+            }
             let key = this.key(row.clone())?;
             let Some(stored) = this.table.get(&key).map_err(failed(&this.table.name))? else {
                 return Err(mlua::Error::runtime(format!(
@@ -483,9 +612,15 @@ impl UserData for LuaTable {
             this.put(lua, row, Put::Update)
         });
         // `t:delete(key)`: removes the row with `key`, and gives whether there was one.
-        methods.add_method("delete", |_, this, key: Value| {
+        // `t:delete(function)` removes the rows the function passes, as `where` takes
+        // it, in one transaction, and gives how many.
+        methods.add_method("delete", |lua, this, key: Value| {
+            if let Value::Function(_) = key {
+                return this.delete_where(lua, key).map(|count| Value::Integer(count as i64));
+            }
             let key = this.key(key)?;
-            this.store.delete(&this.table, key).map_err(failed(&this.table.name))
+            let deleted = this.store.delete(&this.table, key).map_err(failed(&this.table.name))?;
+            Ok(Value::Boolean(deleted))
         });
         // `t:get(key)`: the row with `key`, or nil.
         methods.add_method("get", |lua, this, key: Value| {

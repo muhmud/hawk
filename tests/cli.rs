@@ -5907,3 +5907,45 @@ fn a_store_table_merges_and_inserts_streams_of_rows() {
         ][..]
     );
 }
+
+#[test]
+fn a_store_table_updates_and_deletes_the_rows_a_filter_passes() {
+    let dir = dir("store_filtered");
+    let program = format!(
+        r#"{ORDER}
+        local orders = store(DIR):table("orders", order)
+        orders:insert {{ {{ name = "ann" }}, {{ name = "bob", qty = 3 }}, {{ name = "cy", qty = 5 }} }}
+        print(orders:update(|qty > 2|, {{ qty = |qty + 1|, name = "big" }}))
+        print(orders:update(|r => r.id == 1|, function(r) r.qty = 9 end))
+        print((pcall(orders.update, orders, |qty > 0|, {{ qty = 0 }})))
+        print(orders:delete(|qty == 6|), orders:delete(2), orders:delete(2))
+        orders:rows():write()
+        "#
+    );
+    let run = stored(&dir, &program);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "2\n1\nfalse\n1\ttrue\tfalse\n{\"id\":1,\"name\":\"ann\",\"qty\":9,\"total\":90}\n"
+    );
+}
+
+#[test]
+fn a_store_in_memory_writes_its_pages_under_the_temp_dir_and_removes_them() {
+    let dir = dir("store_memory");
+    let program = r#"
+        local t = store():table("t", schema({ id = types.integer, name = types.text }, { key = "id" }))
+        t:insert(from((function()
+          local rows = {}
+          for i = 1, 20000 do rows[i] = { id = i, name = string.rep("x", 40) } end
+          return rows
+        end)()))
+        t:delete(|id % 2 == 0|)
+        t:rows():select { n = count(), s = sum("id") }:write()
+    "#;
+    let temp = dir.display().to_string();
+    let run = hawk(&["--memory", "1M", "--temp-dir", &temp, program], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "{\"n\":10000,\"s\":100000000}\n");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+}

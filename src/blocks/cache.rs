@@ -83,6 +83,12 @@ pub fn set_directory(directory: PathBuf) {
     GLOBAL.set_directory(directory);
 }
 
+/// The directory that the run writes temporary files under: `--temp-dir`, or the
+/// system's.
+pub(crate) fn directory() -> PathBuf {
+    lock(&GLOBAL.directory).clone().unwrap_or_else(std::env::temp_dir)
+}
+
 /// The bytes the run's cache holds, and its budget.
 pub fn held() -> (usize, usize) {
     (lock(&GLOBAL.state).resident, GLOBAL.budget.load(Ordering::Relaxed))

@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
-use mlua::{AnyUserData, Function, Lua, MultiValue, ObjectLike, Table, UserData, UserDataMethods, Value};
+use mlua::{AnyUserData, Function, Lua, MultiValue, Table, UserData, UserDataMethods, Value};
 
 use super::merge::{policy, Policy};
 use super::plan::Session;
@@ -28,13 +28,13 @@ struct LuaStore {
     session: Rc<Session>,
 }
 
-struct LuaTable {
-    store: Rc<Store>,
-    table: Rc<store::Table>,
-    session: Rc<Session>,
+pub(super) struct LuaTable {
+    pub(super) store: Rc<Store>,
+    pub(super) table: Rc<store::Table>,
+    pub(super) session: Rc<Session>,
 }
 
-fn failed(name: &str) -> impl Fn(anyhow::Error) -> mlua::Error + '_ {
+pub(super) fn failed(name: &str) -> impl Fn(anyhow::Error) -> mlua::Error + '_ {
     move |error| mlua::Error::runtime(format!("{name}: {error:#}"))
 }
 
@@ -112,7 +112,7 @@ impl LuaTable {
     }
 
     /// `given`, a row as an object, converted as `row()` converts a row of Lua.
-    fn filled(&self, given: Field<'static>, stored: Option<&Row>) -> mlua::Result<Row> {
+    pub(super) fn filled(&self, given: Field<'static>, stored: Option<&Row>) -> mlua::Result<Row> {
         let given = match given {
             Field::Object(fields) => fields.into_owned(),
             Field::Array(items) if items.is_empty() => Vec::new(),
@@ -143,7 +143,7 @@ impl LuaTable {
     }
 
     /// The key that `value` gives; see the glossary.
-    fn key(&self, value: Value) -> mlua::Result<Vec<u8>> {
+    pub(super) fn key(&self, value: Value) -> mlua::Result<Vec<u8>> {
         let given =
             from_lua(value, 0).map_err(|error| mlua::Error::runtime(format!("{}: {error}", self.table.name)))?;
         self.key_of(given, &self.table.schema.key)
@@ -151,7 +151,7 @@ impl LuaTable {
 
     /// The bytes of the fields `names` of `given`, a key or a row as the glossary says,
     /// each converted to the type of its field.
-    fn key_of(&self, given: Field<'static>, names: &[String]) -> mlua::Result<Vec<u8>> {
+    pub(super) fn key_of(&self, given: Field<'static>, names: &[String]) -> mlua::Result<Vec<u8>> {
         let schema = &self.table.schema;
         let fail = |message: String| mlua::Error::runtime(format!("{}: {message}", self.table.name));
         let values: Vec<Field<'static>> = match given {
@@ -191,7 +191,7 @@ impl LuaTable {
     }
 
     /// Runs `body` as one transaction of the store; see `Store::transaction()`.
-    fn atomically<T>(&self, body: impl FnOnce() -> mlua::Result<T>) -> mlua::Result<T> {
+    pub(super) fn atomically<T>(&self, body: impl FnOnce() -> mlua::Result<T>) -> mlua::Result<T> {
         let raised = RefCell::new(None);
         let result = self.store.transaction(|| {
             body().map_err(|error| {
@@ -389,7 +389,11 @@ impl LuaTable {
     /// The keys of the rows that pass `filter`, as `where` takes it, as the table is
     /// now.
     fn passing(&self, lua: &Lua, filter: Value) -> mlua::Result<Vec<Vec<u8>>> {
+        // NOTE: the filter runs here, so it is not a stream that the program built and
+        // left unused; see `Session::derived`.
+        let derived = self.session.derived.get();
         let passed = Stream::stored(&self.session, self.table.clone()).filter(lua, filter)?;
+        self.session.derived.set(derived);
         let rows = incoming(Value::UserData(lua.create_userdata(passed)?))?;
         rows.into_iter()
             .map(|row| self.key_of(row, &self.table.schema.key))
@@ -527,7 +531,7 @@ fn many(rows: &Value) -> bool {
 
 /// The rows of `rows`, a stream or a list of rows, each as an object. A stream is run
 /// now, and its null fields are left out, so that defaults fill them in.
-fn incoming(rows: Value) -> mlua::Result<Vec<Field<'static>>> {
+pub(super) fn incoming(rows: Value) -> mlua::Result<Vec<Field<'static>>> {
     match rows {
         Value::UserData(data) if data.is::<Stream>() => {
             let stream = data.borrow::<Stream>()?;
@@ -640,176 +644,3 @@ impl UserData for LuaTable {
         });
     }
 }
-
-/// A route of `crud()`: its method, whether its path has the key, and its handler.
-pub(super) type Crud = (&'static str, bool, Function);
-
-/// The routes that `server:crud()` adds for `table`, a table of a store: the names of
-/// its key fields, which follow the path in that order, and its routes.
-///
-/// | route             | does                                                     |
-/// | ----------------- | -------------------------------------------------------- |
-/// | `GET path`        | the rows, with `limit` and `offset` in the query          |
-/// | `GET path/key`    | the row, or 404                                           |
-/// | `POST path`       | adds the rows of the body in one transaction: 201, or 409 |
-/// | `PUT path/key`    | adds or replaces the row                                  |
-/// | `PATCH path/key`  | changes the fields the body gives, or 404                 |
-/// | `DELETE path/key` | removes the row: 204, or 404                              |
-///
-/// A row that does not fit the schema is answered with 422, as any handler's is.
-pub(super) fn crud(lua: &Lua, table: &AnyUserData) -> mlua::Result<(Vec<String>, Vec<Crud>)> {
-    let key = table
-        .borrow::<LuaTable>()
-        .map_err(|_| mlua::Error::runtime("crud: expected a table of a store, as shop:table() makes"))?
-        .table
-        .schema
-        .key
-        .clone();
-    let mut handlers = Vec::new();
-    let this = table.clone();
-    handlers.push((
-        "GET",
-        false,
-        lua.create_function(move |lua, req: Table| {
-            let this = this.borrow::<LuaTable>()?;
-            let mut stream = Stream::stored(&this.session, this.table.clone());
-            let query: Table = req.get("query")?;
-            for pair in query.pairs::<String, Value>() {
-                let (name, value) = pair?;
-                let count = match &value {
-                    Value::Integer(count) if *count >= 0 => *count as u64,
-                    _ if name == "limit" || name == "offset" => {
-                        return super::serve::refused(lua, 400, &format!("{name} is a count, e.g. {name}=10"))
-                    }
-                    _ => {
-                        return super::serve::refused(
-                            lua,
-                            400,
-                            &format!("a table's rows take only limit and offset, not \"{name}\""),
-                        )
-                    }
-                };
-                stream = match name.as_str() {
-                    "offset" => stream.skip(count),
-                    _ => stream,
-                };
-            }
-            if let Ok(Value::Integer(limit)) = query.get::<Value>("limit") {
-                stream = stream.head(limit as u64);
-            }
-            Ok(Value::UserData(lua.create_userdata(stream)?))
-        })?,
-    ));
-    let this = table.clone();
-    handlers.push((
-        "GET",
-        true,
-        lua.create_function(move |lua, req: Table| {
-            let this = this.borrow::<LuaTable>()?;
-            let key = this.key(Value::Table(req.get("params")?))?;
-            match this.table.get(&key).map_err(failed(&this.table.name))? {
-                Some(row) => to_lua(lua, store::object(&this.table, &row)),
-                None => super::serve::refused(lua, 404, "no row has this key"),
-            }
-        })?,
-    ));
-    let this = table.clone();
-    handlers.push((
-        "POST",
-        false,
-        lua.create_function(move |lua, req: Table| {
-            let this = this.borrow::<LuaTable>()?;
-            let rows: Value = req.call_method("rows", ())?;
-            let rows = incoming(rows)?;
-            let many = rows.len() != 1;
-            let mut made = Vec::with_capacity(rows.len());
-            let conflict = this.atomically(|| {
-                for row in rows {
-                    let row = this.filled(row, None)?;
-                    let key = this.table.key(&row).map_err(failed(&this.table.name))?;
-                    if this.table.get(&key).map_err(failed(&this.table.name))?.is_some() {
-                        return Err(mlua::Error::runtime(CONFLICT));
-                    }
-                    this.store
-                        .put(&this.table, row.clone(), Put::Insert)
-                        .map_err(failed(&this.table.name))?;
-                    made.push(row);
-                }
-                Ok(())
-            });
-            match conflict {
-                Err(mlua::Error::RuntimeError(message)) if message == CONFLICT => {
-                    return super::serve::refused(lua, 409, "a row has this key")
-                }
-                result => result?,
-            }
-            let made: Vec<Value> = made
-                .iter()
-                .map(|row| to_lua(lua, store::object(&this.table, row)))
-                .collect::<mlua::Result<_>>()?;
-            let body = match many {
-                true => Value::Table(lua.create_sequence_from(made)?),
-                false => made.into_iter().next().unwrap_or(Value::Nil),
-            };
-            super::serve::respond(lua, 201, body)
-        })?,
-    ));
-    for (method, put) in [("PUT", Put::Upsert), ("PATCH", Put::Update)] {
-        let this = table.clone();
-        handlers.push((
-            method,
-            true,
-            lua.create_function(move |lua, req: Table| {
-                let this = this.borrow::<LuaTable>()?;
-                let params: Table = req.get("params")?;
-                let key = this.key(Value::Table(params.clone()))?;
-                let rows = incoming(req.call_method("rows", ())?)?;
-                let [given] = <[Field<'static>; 1]>::try_from(rows)
-                    .map_err(|_| mlua::Error::runtime(format!("{method}: the body is one row")))?;
-                let Field::Object(mut fields) = given else {
-                    return Err(mlua::Error::runtime(format!("{method}: the body is an object")));
-                };
-                let named = this
-                    .table
-                    .schema
-                    .key
-                    .iter()
-                    .all(|name| fields.iter().any(|(field, _)| field == name));
-                if named && this.key_of(Field::Object(fields.clone()), &this.table.schema.key)? != key {
-                    return super::serve::refused(lua, 400, "the body's key differs from the path's");
-                }
-                for name in &this.table.schema.key {
-                    let value: String = params.get(name.as_str())?;
-                    let value = Field::Text(value.into());
-                    let fields = fields.to_mut();
-                    fields.retain(|(field, _)| field != name);
-                    fields.push((name.clone(), value));
-                }
-                let stored = this.table.get(&key).map_err(failed(&this.table.name))?;
-                let row = match (put, &stored) {
-                    (Put::Update, None) => return super::serve::refused(lua, 404, "no row has this key"),
-                    (Put::Update, Some(stored)) => this.filled(Field::Object(fields), Some(stored))?,
-                    _ => this.filled(Field::Object(fields), None)?,
-                };
-                this.put(lua, row, Put::Upsert)
-            })?,
-        ));
-    }
-    let this = table.clone();
-    handlers.push((
-        "DELETE",
-        true,
-        lua.create_function(move |lua, req: Table| {
-            let this = this.borrow::<LuaTable>()?;
-            let key = this.key(Value::Table(req.get("params")?))?;
-            match this.store.delete(&this.table, key).map_err(failed(&this.table.name))? {
-                true => super::serve::respond(lua, 204, Value::Nil),
-                false => super::serve::refused(lua, 404, "no row has this key"),
-            }
-        })?,
-    ));
-    Ok((key, handlers))
-}
-
-/// The error that a crud `POST` fails its transaction with when a key is taken.
-const CONFLICT: &str = "hawk: a row has this key";

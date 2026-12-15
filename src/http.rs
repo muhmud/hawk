@@ -75,6 +75,8 @@ struct Replying {
     head: Option<oneshot::Sender<Head>>,
     status: u16,
     headers: Vec<(String, String)>,
+    /// Headers that the head has whatever status it is given, e.g. those of CORS.
+    always: Vec<(String, String)>,
     body: Option<mpsc::Sender<Chunk>>,
     buffer: Vec<u8>,
     /// The bytes of the body sent so far.
@@ -89,9 +91,15 @@ impl Replying {
             crate::store::log::sync_pending()?;
         }
         if let Some(head) = self.head.take() {
+            let mut headers = std::mem::take(&mut self.headers);
+            for (name, value) in std::mem::take(&mut self.always) {
+                if !headers.iter().any(|(known, _)| *known == name) {
+                    headers.push((name, value));
+                }
+            }
             let _ = head.send(Head {
                 status: self.status,
-                headers: std::mem::take(&mut self.headers),
+                headers,
             });
         }
         if self.buffer.is_empty() {
@@ -126,6 +134,7 @@ impl Reply {
             head: Some(head),
             status: 200,
             headers: Vec::new(),
+            always: Vec::new(),
             body: Some(body),
             buffer: Vec::new(),
             sent: 0,
@@ -142,6 +151,11 @@ impl Reply {
         let mut replying = self.lock();
         replying.status = status;
         replying.headers = headers;
+    }
+
+    /// Adds `headers` to the head, whatever status and headers it is given later.
+    pub fn always(&self, headers: Vec<(String, String)>) {
+        self.lock().always.extend(headers);
     }
 
     /// What writes the body.
@@ -185,6 +199,7 @@ pub fn error_body(status: u16, message: &str, details: Option<&str>, hint: Optio
         405 => "method_not_allowed",
         406 => "not_acceptable",
         409 => "conflict",
+        412 => "precondition_failed",
         413 => "too_large",
         422 => "invalid",
         503 => "unavailable",

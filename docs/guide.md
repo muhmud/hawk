@@ -862,6 +862,9 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
 
 - `serve "http://:8080"` listens on every interface, `http://127.0.0.1:8080` on
   one, and port 0 on any free port. hawk prints where it serves on standard error.
+- `serve("http://:8080", { cors = { "https://app.example" } })` lets pages from
+  those origins read the server's responses, and `{ cors = "*" }` lets any page.
+  hawk answers a browser's preflight `OPTIONS` with the methods of the path.
 - `:get`, `:post`, `:put`, `:patch` and `:delete` add a route and give the server
   back, so calls can be chained. `{name}` in a path matches one segment, which the
   handler finds in `req.params`.
@@ -881,6 +884,9 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
     status is 200 unless given.
 - `api:crud("/orders", orders)` serves the rows of a store's table; see
   [Stores](#stores).
+- `api:openapi("/openapi.json", { title = "shop", version = "1" })` serves an
+  OpenAPI 3.1 document of the server's routes. It describes the rows of each crud
+  table by its schema.
 - `api:model("/data", { orders = orders, customers = customers })` lets clients
   query streams with hawk itself. `POST /data` runs the body as a program that sees
   the model's streams by name, and answers with what it returns, as a handler's
@@ -902,7 +908,8 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
     query. A query that breaks one, or fails, gets 400 with the reason. `memory`
     counts what Lua holds, not the rows hawk sorts or groups.
   - `GET /data/orders?limit=10&offset=20` pages a stream of the model. It takes no
-    other parameter.
+    other parameter. `Prefer: count=exact` adds the rows of the stream, counted, as
+    in `Content-Range: 20-29/1000`.
 - A body that does not fit the schema given to `req:rows { schema = ... }` gets 422,
   before the handler goes on, with each problem in `details`, e.g.
   `{"field":"qty","message":"is below 1","row":2}`.
@@ -1051,6 +1058,17 @@ orders:rows():where |qty > 2|:write()
 
   A row that does not fit the schema gets 422, and a body whose key differs from
   the path's gets 400.
+
+  - `Prefer: count=exact` on `GET /orders` adds `Content-Range`, as a model's pages
+    do.
+  - `Prefer: return=minimal` leaves the rows out of a write's response, and
+    `return=headers-only` does too. `return=representation` makes `DELETE` send the
+    row it removed. A row that `POST` adds is at its `Location`.
+  - `Prefer: tx=rollback` answers a write as if it were made, and undoes it.
+  - Each row has an `ETag` that changes whenever the row does. `GET` with
+    `If-None-Match` gets 304 if the row is unchanged, and `PUT`, `PATCH` or `DELETE`
+    with `If-Match` gets 412 if it has changed.
+  - `Preference-Applied` lists the preferences that a response honours.
 - Each write is a commit of its own. `shop:transaction(function() ... end)` makes the
   writes of the function one commit, across tables, and undoes them all if it fails.
 - A commit is in the store's log before the write returns, and `{ sync = "commit" }`,

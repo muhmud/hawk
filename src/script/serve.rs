@@ -34,6 +34,8 @@ use crate::server::{self, Event};
 #[derive(Default)]
 struct Serving {
     servers: Vec<Vec<Route>>,
+    /// The origins each server lets browsers read its responses from; see `Cors`.
+    cors: Vec<Option<Cors>>,
     timers: Vec<(Function, Arc<AtomicBool>)>,
     /// Set in the REPL, which cannot serve.
     refused: bool,
@@ -43,6 +45,31 @@ struct Route {
     method: &'static str,
     pattern: Vec<Part>,
     handler: Handler,
+    about: About,
+}
+
+/// What a route serves, as `server:openapi()` describes it.
+#[derive(Clone)]
+enum About {
+    Function,
+    /// A route of `server:crud()`, whose path has the key if it is `keyed`.
+    Crud {
+        name: String,
+        schema: Rc<crate::schema::Schema>,
+        keyed: bool,
+    },
+    Query,
+    /// The pages of a model's streams, which the last param names.
+    Page(Vec<String>),
+    OpenApi,
+}
+
+/// The origins a server lets browsers read its responses from: any, as
+/// `{ cors = "*" }` gives, or those listed.
+#[derive(Clone)]
+enum Cors {
+    Any,
+    Origins(Vec<String>),
 }
 
 /// What answers a route: a function of the program, or a model, which runs the query
@@ -52,6 +79,12 @@ enum Handler {
     Function(Function),
     Query(Rc<Model>),
     Page(Rc<Model>),
+    /// The OpenAPI document of the server whose number it is.
+    OpenApi {
+        server: usize,
+        title: String,
+        version: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,7 +104,23 @@ pub(super) fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
     lua.set_app_data::<Shared>(Rc::default());
     env.set(
         "serve",
-        lua.create_function(|lua, address: String| {
+        lua.create_function(|lua, (address, options): (String, Option<Table>)| {
+            let failed = |message: &str| mlua::Error::runtime(format!("serve: {message}"));
+            let mut cors = None;
+            for pair in options
+                .iter()
+                .flat_map(|options| options.pairs::<String, Value>().collect::<Vec<_>>())
+            {
+                let (name, value) = pair?;
+                cors = match (name.as_str(), value) {
+                    ("cors", Value::String(any)) if any.to_str()? == "*" => Some(Cors::Any),
+                    ("cors", Value::Table(origins)) => Some(Cors::Origins(
+                        origins.sequence_values::<String>().collect::<mlua::Result<_>>()?,
+                    )),
+                    ("cors", _) => return Err(failed("cors is \"*\" or a list of origins")),
+                    (name, _) => return Err(failed(&format!("no option is called \"{name}\""))),
+                };
+            }
             let serving = serving(lua);
             let mut serving = serving.borrow_mut();
             if serving.refused {
@@ -84,6 +133,7 @@ pub(super) fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
                 http::listen(number, &address).map_err(|error| mlua::Error::runtime(format!("serve: {error:#}")))?;
             eprintln!("hawk: serving http://{local}");
             serving.servers.push(Vec::new());
+            serving.cors.push(cors);
             Ok(Server(number))
         })?,
     )?;
@@ -141,13 +191,14 @@ impl UserData for Server {
                         method,
                         pattern,
                         handler: Handler::Function(handler),
+                        about: About::Function,
                     });
                     Ok(this)
                 },
             );
         }
         // `server:crud(path, table, { only = { "get", ... } })` serves the rows of a
-        // store's table; see `store::crud()`.
+        // store's table; see `crud`.
         methods.add_function(
             "crud",
             |lua, (this, path, table, options): (AnyUserData, String, AnyUserData, Option<Table>)| {
@@ -182,22 +233,63 @@ impl UserData for Server {
                         (name, _) => return Err(failed(format!("no option is called \"{name}\""))),
                     }
                 }
-                let (key, handlers) = super::store::crud(lua, &table)?;
+                let crud = super::crud::routes(lua, &table, &path)?;
                 let mut keyed = base.clone();
-                keyed.extend(key.into_iter().map(Part::Param));
+                keyed.extend(crud.key.iter().cloned().map(Part::Param));
                 let serving = serving(lua);
                 let mut serving = serving.borrow_mut();
-                for (method, by_key, handler) in handlers {
-                    let lower = method.to_ascii_lowercase();
-                    if only.as_ref().is_some_and(|only| !only.contains(&lower)) {
+                for (method, by_key, handler) in crud.routes {
+                    if only
+                        .as_ref()
+                        .is_some_and(|only| !only.contains(&method.to_ascii_lowercase()))
+                    {
                         continue;
                     }
                     serving.servers[number].push(Route {
                         method,
                         pattern: if by_key { keyed.clone() } else { base.clone() },
                         handler: Handler::Function(handler),
+                        about: About::Crud {
+                            name: crud.name.clone(),
+                            schema: crud.schema.clone(),
+                            keyed: by_key,
+                        },
                     });
                 }
+                Ok(this)
+            },
+        );
+        // `server:openapi(path, { title, version })` serves an OpenAPI document of the
+        // server's routes; see `openapi()`.
+        methods.add_function(
+            "openapi",
+            |lua, (this, path, options): (AnyUserData, String, Option<Table>)| {
+                let number = this.borrow::<Server>()?.0;
+                let failed = |error: String| mlua::Error::runtime(format!("openapi: {error}"));
+                let pattern = pattern(&path).map_err(failed)?;
+                let mut title = "hawk".to_string();
+                let mut version = "1".to_string();
+                for pair in options
+                    .into_iter()
+                    .flat_map(|options| options.pairs::<String, String>().collect::<Vec<_>>())
+                {
+                    let (name, value) = pair?;
+                    match name.as_str() {
+                        "title" => title = value,
+                        "version" => version = value,
+                        name => return Err(failed(format!("no option is called \"{name}\""))),
+                    }
+                }
+                serving(lua).borrow_mut().servers[number].push(Route {
+                    method: "GET",
+                    pattern,
+                    handler: Handler::OpenApi {
+                        server: number,
+                        title,
+                        version,
+                    },
+                    about: About::OpenApi,
+                });
                 Ok(this)
             },
         );
@@ -220,10 +312,12 @@ impl UserData for Server {
                     method: "POST",
                     pattern: queried,
                     handler: Handler::Query(model.clone()),
+                    about: About::Query,
                 });
                 routes.push(Route {
                     method: "GET",
                     pattern: paged,
+                    about: About::Page(model.names()),
                     handler: Handler::Page(model),
                 });
                 Ok(this)
@@ -233,12 +327,8 @@ impl UserData for Server {
 }
 
 /// A response of `status` with `body`, as `response()` makes it.
-pub(super) fn respond(lua: &Lua, status: u16, body: Value) -> mlua::Result<Value> {
-    let response = Response {
-        status,
-        headers: Vec::new(),
-        body,
-    };
+pub(super) fn respond(lua: &Lua, status: u16, headers: Vec<(String, String)>, body: Value) -> mlua::Result<Value> {
+    let response = Response { status, headers, body };
     Ok(Value::UserData(lua.create_userdata(response)?))
 }
 
@@ -250,6 +340,44 @@ pub(super) fn refused(lua: &Lua, status: u16, message: &str) -> mlua::Result<Val
         body: Value::String(lua.create_string(http::error_body(status, message, None, None))?),
     };
     Ok(Value::UserData(lua.create_userdata(response)?))
+}
+
+/// The preferences of a `Prefer` header, e.g. `return=minimal, count=exact`, each as
+/// its name and value, both in lower case.
+pub(super) fn preferences(header: Option<&str>) -> Vec<(String, String)> {
+    header
+        .into_iter()
+        .flat_map(|header| header.split(','))
+        .filter_map(|preference| {
+            let (name, value) = preference.split_once('=').unwrap_or((preference, ""));
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().trim_matches('"').to_ascii_lowercase();
+            (!name.is_empty()).then_some((name, value))
+        })
+        .collect()
+}
+
+/// A `Content-Range` for the rows from `offset`, at most `limit` of them, of `total`,
+/// e.g. `0-24/1000`, or `*/1000` for none.
+pub(super) fn content_range(offset: u64, limit: Option<u64>, total: u64) -> String {
+    match total.saturating_sub(offset).min(limit.unwrap_or(u64::MAX)) {
+        0 => format!("*/{total}"),
+        shown => format!("{offset}-{}/{total}", offset + shown - 1),
+    }
+}
+
+/// The rows of `stream`, counted by running it.
+pub(super) fn counted(stream: &Stream) -> mlua::Result<u64> {
+    let count = Rc::new(std::cell::Cell::new(0u64));
+    let kept = count.clone();
+    let each: super::plan::Each = Rc::new(RefCell::new(move |_: crate::record::Row<'_>| {
+        kept.set(kept.get() + 1);
+        Ok(())
+    }));
+    stream
+        .each(each)
+        .map_err(|error| mlua::Error::runtime(format!("{error:#}")))?;
+    Ok(count.get())
 }
 
 /// Whether `value` is what `serve()` gives.
@@ -488,9 +616,180 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
 /// The most replies held for one sync; see `run()`.
 const MOST_HELD: usize = 64;
 
+/// The response headers that a page from an allowed origin may read.
+const EXPOSED: &str = "content-range, location, etag, preference-applied";
+
+/// Adds the CORS headers to the reply to `request` if its server allows its origin,
+/// and answers a preflight request. Gives whether it answered.
+fn cors(serving: &Shared, request: &http::Request) -> bool {
+    let serving = serving.borrow();
+    let (Some(cors), Some(origin)) = (&serving.cors[request.server], request.header("origin")) else {
+        return false;
+    };
+    let allowed = match cors {
+        Cors::Any => "*",
+        Cors::Origins(origins) if origins.iter().any(|known| known == origin) => origin,
+        Cors::Origins(_) => return false,
+    };
+    let text = |name: &str, value: &str| (name.to_string(), value.to_string());
+    request.reply.always(vec![
+        text("access-control-allow-origin", allowed),
+        text("access-control-expose-headers", EXPOSED),
+        text("vary", "origin"),
+    ]);
+    if request.method != "OPTIONS" || request.header("access-control-request-method").is_none() {
+        return false;
+    }
+    let methods: Vec<&str> = serving.servers[request.server]
+        .iter()
+        .filter(|route| matched(&route.pattern, &request.path).is_some())
+        .map(|route| route.method)
+        .collect();
+    if methods.is_empty() {
+        return false;
+    }
+    let asked = request
+        .header("access-control-request-headers")
+        .unwrap_or("content-type");
+    request.reply.set_head(
+        204,
+        vec![
+            text("access-control-allow-methods", &methods.join(", ")),
+            text("access-control-allow-headers", asked),
+            text("access-control-max-age", "86400"),
+        ],
+    );
+    true
+}
+
+/// The OpenAPI document of `routes`, the routes of one server.
+fn openapi(routes: &[Route], title: &str, version: &str) -> serde_json::Value {
+    use serde_json::json;
+    let error = json!({ "$ref": "#/components/schemas/error" });
+    let failure = |description: &str| json!({ "description": description, "content": { "application/json": { "schema": error } } });
+    let rows = |schema: serde_json::Value| json!({ "description": "the rows", "content": { "application/json": { "schema": schema } } });
+    let count = |name: &str, description: &str| json!({ "name": name, "in": "query", "description": description, "schema": { "type": "integer", "minimum": 0 } });
+    let mut paths = serde_json::Map::new();
+    let mut schemas = serde_json::Map::new();
+    schemas.insert(
+        "error".to_string(),
+        json!({
+            "type": "object",
+            "properties": {
+                "code": { "type": "string" },
+                "message": { "type": "string" },
+                "details": {},
+                "hint": { "type": ["string", "null"] },
+            },
+        }),
+    );
+    for route in routes {
+        let mut path: String = route
+            .pattern
+            .iter()
+            .map(|part| match part {
+                Part::Text(text) => format!("/{text}"),
+                Part::Param(name) => format!("/{{{name}}}"),
+            })
+            .collect();
+        if path.is_empty() {
+            path.push('/');
+        }
+        let param = |name: &str, schema: serde_json::Value| json!({ "name": name, "in": "path", "required": true, "schema": schema });
+        let mut parameters: Vec<serde_json::Value> = Vec::new();
+        let operation = match &route.about {
+            About::Function => {
+                for part in &route.pattern {
+                    if let Part::Param(name) = part {
+                        parameters.push(param(name, json!({ "type": "string" })));
+                    }
+                }
+                json!({ "responses": { "default": { "description": "what the handler gives" } } })
+            }
+            About::Crud { name, schema, keyed } => {
+                schemas.insert(name.clone(), schema.json());
+                let row = json!({ "$ref": format!("#/components/schemas/{name}") });
+                if *keyed {
+                    for field in &schema.key {
+                        let kind = schema
+                            .fields
+                            .iter()
+                            .find(|(known, _)| known == field)
+                            .map(|(_, kind)| kind.json());
+                        parameters.push(param(field, kind.unwrap_or(json!({}))));
+                    }
+                }
+                let body = |schema: serde_json::Value| json!({ "required": true, "content": { "application/json": { "schema": schema } } });
+                match (route.method, keyed) {
+                    ("GET", false) => {
+                        parameters.push(count("limit", "the most rows"));
+                        parameters.push(count("offset", "the rows to skip"));
+                        json!({ "summary": format!("the rows of {name}"), "responses": { "200": rows(json!({ "type": "array", "items": row })), "400": failure("the query string is refused") } })
+                    }
+                    ("GET", true) => {
+                        json!({ "summary": format!("a row of {name}"), "responses": { "200": rows(row), "304": { "description": "the row is the one If-None-Match names" }, "404": failure("no row has this key") } })
+                    }
+                    ("POST", _) => json!({
+                        "summary": format!("adds rows to {name}"),
+                        "requestBody": body(json!({ "oneOf": [row, { "type": "array", "items": row }] })),
+                        "responses": { "201": rows(json!({ "oneOf": [row, { "type": "array", "items": row }] })), "409": failure("a row has this key"), "422": failure("the rows do not fit the schema") },
+                    }),
+                    ("PUT", _) => json!({
+                        "summary": format!("adds or replaces a row of {name}"),
+                        "requestBody": body(row.clone()),
+                        "responses": { "200": rows(row), "400": failure("the body's key differs from the path's"), "412": failure("the row is not the one If-Match names"), "422": failure("the row does not fit the schema") },
+                    }),
+                    ("PATCH", _) => json!({
+                        "summary": format!("changes fields of a row of {name}"),
+                        "requestBody": body(json!({ "type": "object" })),
+                        "responses": { "200": rows(row), "404": failure("no row has this key"), "412": failure("the row is not the one If-Match names"), "422": failure("the row does not fit the schema") },
+                    }),
+                    _ => json!({
+                        "summary": format!("removes a row of {name}"),
+                        "responses": { "204": { "description": "the row is removed" }, "404": failure("no row has this key"), "412": failure("the row is not the one If-Match names") },
+                    }),
+                }
+            }
+            About::Query => json!({
+                "summary": "runs a hawk query of the model's streams",
+                "requestBody": { "required": true, "content": { "text/plain": { "schema": { "type": "string" } } } },
+                "responses": { "200": rows(json!({ "type": "array", "items": { "type": "object" } })), "400": failure("the query is refused") },
+            }),
+            About::Page(names) => {
+                for part in &route.pattern {
+                    if let Part::Param(name) = part {
+                        parameters.push(param(name, json!({ "type": "string", "enum": names })));
+                    }
+                }
+                parameters.push(count("limit", "the most rows"));
+                parameters.push(count("offset", "the rows to skip"));
+                json!({ "summary": "a page of a stream of the model", "responses": { "200": rows(json!({ "type": "array", "items": { "type": "object" } })), "404": failure("the model has no stream of this name") } })
+            }
+            About::OpenApi => {
+                json!({ "summary": "this document", "responses": { "200": { "description": "the OpenAPI document" } } })
+            }
+        };
+        let mut operation = operation;
+        if !parameters.is_empty() {
+            operation["parameters"] = parameters.into();
+        }
+        let entry = paths.entry(path).or_insert_with(|| json!({}));
+        entry[route.method.to_ascii_lowercase()] = operation;
+    }
+    json!({
+        "openapi": "3.1.0",
+        "info": { "title": title, "version": version },
+        "paths": paths,
+        "components": { "schemas": schemas },
+    })
+}
+
 /// Answers `request` with the handler of the route that matches it. The reply is
 /// finished by `conclude()`.
 fn answer(lua: &Lua, session: &Rc<Session>, serving: &Shared, request: &http::Request) -> Result<()> {
+    if cors(serving, request) {
+        return Ok(());
+    }
     let found = {
         let serving = serving.borrow();
         let routes = &serving.servers[request.server];
@@ -510,11 +809,32 @@ fn answer(lua: &Lua, session: &Rc<Session>, serving: &Shared, request: &http::Re
     let outcome = match found {
         Ok((Handler::Function(handler), params)) => handle(lua, session, request, handler, params),
         Ok((Handler::Query(model), _)) => queried(lua, session, request, &model),
+        Ok((Handler::OpenApi { server, title, version }, _)) => {
+            let document = openapi(&serving.borrow().servers[server], &title, &version).to_string();
+            let headers = vec![("content-type".to_string(), "application/json".to_string())];
+            reply(
+                session,
+                request,
+                Value::String(lua.create_string(document)?),
+                200,
+                headers,
+            )
+        }
         Ok((Handler::Page(model), params)) => match model.page(&params[params.len() - 1].1, &query(&request.query)) {
-            Some(Ok(stream)) => lua
-                .create_userdata(stream)
-                .map_err(anyhow::Error::from)
-                .and_then(|stream| reply(session, request, Value::UserData(stream), 200, Vec::new())),
+            Some(Ok(paged)) => (|| {
+                let mut headers = Vec::new();
+                let prefer = preferences(request.header("prefer"));
+                if prefer.iter().any(|(name, value)| name == "count" && value == "exact") {
+                    let total = counted(&paged.whole)?;
+                    headers.push((
+                        "content-range".to_string(),
+                        content_range(paged.offset, paged.limit, total),
+                    ));
+                    headers.push(("preference-applied".to_string(), "count=exact".to_string()));
+                }
+                let stream = Value::UserData(lua.create_userdata(paged.page)?);
+                reply(session, request, stream, 200, headers)
+            })(),
             Some(Err(refused)) => {
                 failed(&request.reply, 400, Vec::new(), &refused, None);
                 Ok(())

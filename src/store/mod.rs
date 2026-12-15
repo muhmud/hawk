@@ -32,6 +32,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::ops::Bound;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -253,7 +254,10 @@ impl Table {
     fn put(&self, key: Vec<u8>, row: Row, put: Put) -> Result<Option<Row>> {
         let mut index = self.index.borrow_mut();
         let index = Rc::make_mut(&mut index);
-        let first = match index.range(..=key.clone()).next_back() {
+        let first = match index
+            .range::<[u8], _>((Bound::Unbounded, Bound::Included(key.as_slice())))
+            .next_back()
+        {
             Some((first, _)) => first.clone(),
             None => match index.keys().next() {
                 Some(first) => first.clone(),
@@ -276,15 +280,14 @@ impl Table {
         let found = self
             .page(&index[&first])?
             .rows
-            .binary_search_by(|(known, _)| known.cmp(&key))
-            .is_ok();
+            .binary_search_by(|(known, _)| known.cmp(&key));
         match (found, put) {
-            (true, Put::Insert) => bail!("a row has this key"),
-            (false, Put::Update) => bail!("no row has this key"),
+            (Ok(_), Put::Insert) => bail!("a row has this key"),
+            (Err(_), Put::Update) => bail!("no row has this key"),
             _ => {}
         }
         let mut page = self.writable(index, &first)?;
-        let old = match page.rows.binary_search_by(|(known, _)| known.cmp(&key)) {
+        let old = match found {
             Ok(at) => {
                 page.bytes -= footprint(&key, &page.rows[at].1);
                 page.bytes += footprint(&key, &row);
@@ -296,16 +299,20 @@ impl Table {
                 None
             }
         };
-        let starts = page.rows[0].0.clone();
         let split = (page.bytes > PAGE_BYTES && page.rows.len() > 1).then(|| {
             let rows = page.rows.split_off(page.rows.len() / 2);
             let bytes = rows.iter().map(|(key, row)| footprint(key, row)).sum();
             page.bytes -= bytes;
             Page { rows, bytes }
         });
-        let slot = index.remove(&first).expect("the page being written is in the index");
-        *slot.dirty.borrow_mut() = Some(Arc::new(page));
-        index.insert(starts, slot);
+        if page.rows[0].0 == first {
+            *index[&first].dirty.borrow_mut() = Some(Arc::new(page));
+        } else {
+            let starts = page.rows[0].0.clone();
+            let slot = index.remove(&first).expect("the page being written is in the index");
+            *slot.dirty.borrow_mut() = Some(Arc::new(page));
+            index.insert(starts, slot);
+        }
         if let Some(page) = split {
             index.insert(page.rows[0].0.clone(), Slot::dirty(page));
         }
@@ -316,7 +323,11 @@ impl Table {
     fn remove(&self, key: &[u8]) -> Result<Option<Row>> {
         let mut index = self.index.borrow_mut();
         let index = Rc::make_mut(&mut index);
-        let Some(first) = index.range(..=key.to_vec()).next_back().map(|(first, _)| first.clone()) else {
+        let Some(first) = index
+            .range::<[u8], _>((Bound::Unbounded, Bound::Included(key)))
+            .next_back()
+            .map(|(first, _)| first.clone())
+        else {
             return Ok(None);
         };
         let Ok(at) = self
@@ -329,11 +340,17 @@ impl Table {
         let mut page = self.writable(index, &first)?;
         let (key, row) = page.rows.remove(at);
         page.bytes -= footprint(&key, &row);
-        let slot = index.remove(&first).expect("the page being written is in the index");
-        if let Some((starts, _)) = page.rows.first() {
-            let starts = starts.clone();
-            *slot.dirty.borrow_mut() = Some(Arc::new(page));
-            index.insert(starts, slot);
+        match page.rows.first() {
+            Some((starts, _)) if *starts == first => *index[&first].dirty.borrow_mut() = Some(Arc::new(page)),
+            Some((starts, _)) => {
+                let starts = starts.clone();
+                let slot = index.remove(&first).expect("the page being written is in the index");
+                *slot.dirty.borrow_mut() = Some(Arc::new(page));
+                index.insert(starts, slot);
+            }
+            None => {
+                index.remove(&first);
+            }
         }
         Ok(Some(row))
     }
@@ -396,6 +413,18 @@ impl Table {
     pub fn fields(&self) -> Vec<String> {
         self.schema.fields.iter().map(|(name, _)| name.clone()).collect()
     }
+}
+
+/// A tag of `row` that changes whenever the row does, as crud's `ETag` gives it.
+pub fn tag(row: &[Value<'static>]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut bytes = Vec::new();
+    for value in row {
+        codec::put(&mut bytes, value);
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    format!("\"{:016x}\"", hasher.finish())
 }
 
 /// `row`, a row of `table`, as an object, as the log holds it.
@@ -572,6 +601,9 @@ impl Store {
                 Op::Delete { key, .. } => {
                     table.remove(&key)?;
                 }
+                Op::Row { row, .. } => {
+                    table.put(table.key(&row)?, row, Put::Upsert)?;
+                }
             }
         }
         self.serials(&table)?;
@@ -672,9 +704,9 @@ impl Store {
                 next.set(next.get().max(value + 1));
             }
         }
-        let op = Op::Put {
-            table: table.name.clone(),
-            row: object(table, &row),
+        let op = Op::Row {
+            table: table.clone(),
+            row,
         };
         self.changed(table, key, old, op)
     }

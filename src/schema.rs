@@ -103,6 +103,54 @@ impl Type {
         }
     }
 
+    /// The type as JSON Schema; see `Schema::json()`.
+    pub fn json(&self) -> serde_json::Value {
+        use serde_json::json;
+        let text = |format: &str| json!({ "type": "string", "format": format });
+        let mut json = match &self.kind {
+            Kind::Integer | Kind::Scalar(scalar::Kind::Int128) => json!({ "type": "integer" }),
+            Kind::Number | Kind::Scalar(scalar::Kind::Decimal) => json!({ "type": "number" }),
+            Kind::Text | Kind::Scalar(scalar::Kind::Money | scalar::Kind::Enum) => json!({ "type": "string" }),
+            Kind::Boolean => json!({ "type": "boolean" }),
+            Kind::Any => json!({}),
+            Kind::Scalar(scalar::Kind::Timestamp | scalar::Kind::DateTime) => text("date-time"),
+            Kind::Scalar(kind) => text(kind.name()),
+            Kind::Enum(labels) => json!({ "type": "string", "enum": labels.as_slice() }),
+            Kind::List(item) => json!({ "type": "array", "items": item.json() }),
+            Kind::Object(schema) => schema.json(),
+        };
+        let (least, most) = match &self.kind {
+            Kind::Text => ("minLength", "maxLength"),
+            Kind::List(_) => ("minItems", "maxItems"),
+            _ => ("minimum", "maximum"),
+        };
+        let bound = |bound: f64| match bound.fract() == 0.0 && bound.abs() < 9e15 {
+            true => serde_json::Value::from(bound as i64),
+            false => serde_json::Value::from(bound),
+        };
+        if let Some(min) = self.min {
+            json[least] = bound(min);
+        }
+        if let Some(max) = self.max {
+            json[most] = bound(max);
+        }
+        if let Some(pattern) = &self.matches {
+            json["pattern"] = pattern.as_str().into();
+        }
+        if self.generated.is_some() {
+            json["readOnly"] = true.into();
+        }
+        if let Some(description) = &self.description {
+            json["description"] = description.clone().into();
+        }
+        if self.optional {
+            if let Some(kind) = json.get("type").cloned() {
+                json["type"] = json!([kind, "null"]);
+            }
+        }
+        json
+    }
+
     /// The name of the kind, e.g. `integer` or `list`.
     pub fn name(&self) -> &'static str {
         match &self.kind {
@@ -370,6 +418,24 @@ pub struct Schema {
 }
 
 impl Schema {
+    /// The schema as JSON Schema, as `server:openapi()` describes rows. A field is
+    /// required unless it is optional, has a default or is generated.
+    pub fn json(&self) -> serde_json::Value {
+        let mut properties = serde_json::Map::new();
+        let mut required = Vec::new();
+        for (name, kind) in &self.fields {
+            properties.insert(name.clone(), kind.json());
+            if !kind.optional && kind.default.is_none() && kind.generated.is_none() {
+                required.push(name.clone());
+            }
+        }
+        let mut json = serde_json::json!({ "type": "object", "properties": properties, "required": required });
+        if let Some(description) = &self.description {
+            json["description"] = description.clone().into();
+        }
+        json
+    }
+
     /// `value`, which has to be an object, converted to the schema; see `convert()`.
     pub fn check(&self, value: &Value<'_>) -> Result<Value<'static>, Vec<Problem>> {
         let mut problems = Vec::new();

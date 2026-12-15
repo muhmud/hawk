@@ -7,6 +7,8 @@
 //!   LSN     the number of a record, which rises by one each commit
 //!   torn    a record that a crash cut short, so its length or its CRC is wrong. It
 //!           and anything after it are cut off when the log is opened
+//!   reserved the bytes of the file past the records, zeros that `reserve()` allocates
+//!           ahead, so that the sync of an append need not also record a new size
 //!   pending a log whose last records are written but not yet synced, while syncs are
 //!           deferred; see `defer()`
 //!
@@ -26,7 +28,7 @@ use super::codec::{self, Reader};
 use crate::value::Value;
 
 /// A change to one row.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum Op {
     /// The row, as an object, whose key is that of the row it adds or replaces.
     Put {
@@ -37,17 +39,23 @@ pub enum Op {
         table: String,
         key: Vec<u8>,
     },
+    /// A row as its table's schema orders its fields, which is logged as the `Put` of
+    /// the row as an object, so that a write need not make the object.
+    Row {
+        table: std::rc::Rc<super::Table>,
+        row: super::Row,
+    },
 }
 
 impl Op {
     pub fn table(&self) -> &str {
         match self {
             Op::Put { table, .. } | Op::Delete { table, .. } => table,
+            Op::Row { table, .. } => &table.name,
         }
     }
 }
 
-#[derive(Debug)]
 pub struct Record {
     pub lsn: u64,
     pub ops: Vec<Op>,
@@ -57,10 +65,15 @@ pub struct Log {
     file: File,
     /// The bytes of whole records in the file.
     end: u64,
+    /// The size of the file, records and reserved bytes.
+    size: u64,
     /// The file again, which `PENDING` holds while it waits for a sync, and whether it
     /// does.
     shared: Arc<(File, AtomicBool)>,
 }
+
+/// The bytes the log file grows by; see `reserve()`.
+const RESERVED: u64 = 4 << 20;
 
 /// Whether syncs are deferred; see `defer()`.
 static DEFERRING: AtomicBool = AtomicBool::new(false);
@@ -106,7 +119,8 @@ impl Log {
             }
             at += size;
         }
-        if at < bytes.len() {
+        let reserved = bytes[at..].iter().all(|byte| *byte == 0);
+        if at < bytes.len() && !reserved {
             eprintln!(
                 "hawk: {}: cut off {} bytes of a record that a crash left unfinished",
                 path.display(),
@@ -121,6 +135,7 @@ impl Log {
             Log {
                 file,
                 end: at as u64,
+                size: if reserved { bytes.len() as u64 } else { at as u64 },
                 shared,
             },
             records,
@@ -140,6 +155,16 @@ impl Log {
                     codec::text(&mut payload, table);
                     codec::put(&mut payload, row);
                 }
+                Op::Row { table, row } => {
+                    payload.push(1);
+                    codec::text(&mut payload, &table.name);
+                    payload.push(7);
+                    codec::varint(&mut payload, row.len() as u64);
+                    for ((name, _), value) in table.schema.fields.iter().zip(row.iter()) {
+                        codec::text(&mut payload, name);
+                        codec::put(&mut payload, value);
+                    }
+                }
                 Op::Delete { table, key } => {
                     payload.push(2);
                     codec::text(&mut payload, table);
@@ -149,6 +174,7 @@ impl Log {
             }
         }
         let framed = frame(&payload);
+        self.reserve(self.end + framed.len() as u64)?;
         self.file.write_all(&framed)?;
         self.end += framed.len() as u64;
         match (sync, DEFERRING.load(Ordering::SeqCst)) {
@@ -172,6 +198,27 @@ impl Log {
         self.file.seek(SeekFrom::Start(0))?;
         self.file.sync_all()?;
         self.end = 0;
+        self.size = 0;
+        Ok(())
+    }
+
+    /// Grows the file by `RESERVED` at a time until it holds `bytes`; see `reserved` in
+    /// the glossary. It reserves nothing off Linux.
+    fn reserve(&mut self, bytes: u64) -> Result<()> {
+        if bytes <= self.size {
+            return Ok(());
+        }
+        let size = bytes.div_ceil(RESERVED) * RESERVED;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the descriptor is the log's open file.
+            let failed = unsafe { libc::posix_fallocate(self.file.as_raw_fd(), 0, size as libc::off_t) };
+            if failed != 0 {
+                return Err(std::io::Error::from_raw_os_error(failed)).context("cannot grow the log");
+            }
+        }
+        self.size = size;
         Ok(())
     }
 
@@ -250,6 +297,33 @@ mod tests {
         assert_eq!(records.iter().map(|record| record.lsn).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(log.len(), whole);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), whole);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn records_after_reserved_bytes_reopen_where_they_ended() {
+        let dir = std::env::temp_dir().join(format!("hawk-log-reserved-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("log");
+        let _ = std::fs::remove_file(&path);
+        let record = |lsn: u64| Record {
+            lsn,
+            ops: vec![Op::Delete {
+                table: "t".to_string(),
+                key: vec![lsn as u8],
+            }],
+        };
+        let (mut log, _) = Log::open(&path).unwrap();
+        log.append(&record(1), true).unwrap();
+        drop(log);
+        let (mut log, records) = Log::open(&path).unwrap();
+        assert_eq!(records.len(), 1);
+        log.append(&record(2), true).unwrap();
+        let whole = log.len();
+        drop(log);
+        let (log, records) = Log::open(&path).unwrap();
+        assert_eq!(records.iter().map(|record| record.lsn).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(log.len(), whole);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

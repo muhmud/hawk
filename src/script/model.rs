@@ -29,6 +29,15 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const MEMORY: usize = 256 << 20;
 
 /// The streams that `server:model()` serves, with the limits of its queries.
+/// A page of a model's stream, and what `Content-Range` needs to describe it.
+pub(super) struct Paged {
+    pub page: Stream,
+    /// The stream unpaged, which `Prefer: count=exact` counts.
+    pub whole: Stream,
+    pub offset: u64,
+    pub limit: Option<u64>,
+}
+
 pub(super) struct Model {
     /// Sorted by name.
     streams: Vec<(String, Stream)>,
@@ -108,12 +117,17 @@ impl Model {
         Ok(model)
     }
 
+    /// The names of the model's streams.
+    pub fn names(&self) -> Vec<String> {
+        self.streams.iter().map(|(name, _)| name.clone()).collect()
+    }
+
     /// The rows of the stream called `name`, paged by `query`, the names and values of
     /// a query string. `None` if the model has no such stream, and `Err` says why the
     /// query string is refused.
-    pub fn page(&self, name: &str, query: &[(String, String)]) -> Option<Result<Stream, String>> {
-        let (_, stream) = self.streams.iter().find(|(known, _)| known == name)?;
-        let mut stream = stream.clone();
+    pub fn page(&self, name: &str, query: &[(String, String)]) -> Option<Result<Paged, String>> {
+        let (_, whole) = self.streams.iter().find(|(known, _)| known == name)?;
+        let mut stream = whole.clone();
         let mut limit = self.limit;
         let mut offset = None;
         for (parameter, value) in query {
@@ -135,7 +149,12 @@ impl Model {
         if let Some(limit) = limit {
             stream = stream.head(limit);
         }
-        Some(Ok(stream))
+        Some(Ok(Paged {
+            page: stream,
+            whole: whole.clone(),
+            offset: offset.unwrap_or(0),
+            limit,
+        }))
     }
 
     /// Starts a query within the model's limits, which hold until the `Query` is

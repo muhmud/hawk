@@ -6042,3 +6042,112 @@ fn crud_serves_the_rows_of_a_table() {
     });
     assert!(run.success, "{}", run.stderr);
 }
+
+#[test]
+fn crud_honours_prefer_etags_and_cors() {
+    let program = r#"
+        local s = schema({ id = types.integer { serial = true }, name = types.text }, { key = "id" })
+        local orders = store("shop"):table("orders", s)
+        serve("http://127.0.0.1:0", { cors = { "https://app.example" } }):crud("/orders", orders)
+    "#;
+    let run = serving("crud_prefer", program, |address| {
+        let send = |head: &str, body: &str| request(address, head, body);
+        let json = "content-type: application/json";
+        let (status, _, _) = send(
+            &format!("POST /orders HTTP/1.1\r\n{json}"),
+            r#"[{"name":"a"},{"name":"b"},{"name":"c"}]"#,
+        );
+        assert_eq!(status, 201);
+
+        let (status, headers, body) = send(
+            &format!("POST /orders HTTP/1.1\r\n{json}\r\nprefer: return=headers-only"),
+            r#"{"name":"d"}"#,
+        );
+        assert_eq!((status, body.as_str()), (201, ""));
+        assert!(headers.contains("location: /orders/4"), "{headers}");
+        assert!(headers.contains("preference-applied: return=headers-only"), "{headers}");
+
+        let (status, _, body) = send(
+            &format!("POST /orders HTTP/1.1\r\n{json}\r\nprefer: tx=rollback"),
+            r#"{"id":9,"name":"x"}"#,
+        );
+        assert_eq!((status, body.as_str()), (201, "{\"id\":9,\"name\":\"x\"}\n"));
+        assert_eq!(send("GET /orders/9 HTTP/1.1", "").0, 404);
+
+        let (_, headers, body) = send("GET /orders?offset=1&limit=2 HTTP/1.1\r\nprefer: count=exact", "");
+        assert!(headers.contains("content-range: 1-2/4"), "{headers}");
+        assert_eq!(body.lines().count(), 2);
+        let (_, headers, _) = send("GET /orders?offset=7 HTTP/1.1\r\nprefer: count=exact", "");
+        assert!(headers.contains("content-range: */4"), "{headers}");
+
+        let (_, headers, _) = send("GET /orders/1 HTTP/1.1", "");
+        let tag = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("etag: "))
+            .unwrap()
+            .to_string();
+        let (status, _, body) = send(&format!("GET /orders/1 HTTP/1.1\r\nif-none-match: {tag}"), "");
+        assert_eq!((status, body.as_str()), (304, ""));
+        let patch =
+            |tag: &str| format!("PATCH /orders/1 HTTP/1.1\r\n{json}\r\nif-match: {tag}\r\nprefer: return=minimal");
+        assert_eq!(send(&patch("\"stale\""), r#"{"name":"z"}"#).0, 412);
+        assert_eq!(send(&patch(&tag), r#"{"name":"z"}"#).0, 204);
+        assert_eq!(send(&patch(&tag), r#"{"name":"y"}"#).0, 412);
+
+        let (status, _, body) = send("DELETE /orders/2 HTTP/1.1\r\nprefer: return=representation", "");
+        assert_eq!((status, body.as_str()), (200, "{\"id\":2,\"name\":\"b\"}\n"));
+
+        let (status, headers, _) = send(
+            "OPTIONS /orders/3 HTTP/1.1\r\norigin: https://app.example\r\naccess-control-request-method: DELETE",
+            "",
+        );
+        assert_eq!(status, 204);
+        assert!(
+            headers.contains("access-control-allow-origin: https://app.example"),
+            "{headers}"
+        );
+        assert!(
+            headers.contains("access-control-allow-methods: get, put, patch, delete"),
+            "{headers}"
+        );
+        let (_, headers, _) = send("GET /orders/3 HTTP/1.1\r\norigin: https://other.example", "");
+        assert!(!headers.contains("access-control-allow-origin"), "{headers}");
+    });
+    assert!(run.success, "{}", run.stderr);
+}
+
+#[test]
+fn openapi_describes_the_routes_and_schemas() {
+    let program = r#"
+        local s = schema({ id = types.integer, qty = types.integer { min = 1, default = 1 } }, { key = "id" })
+        local orders = store("shop"):table("orders", s)
+        serve("http://127.0.0.1:0")
+          :crud("/orders", orders, { only = { "get" } })
+          :get("/hello/{name}", function(req) return "hi" end)
+          :openapi("/openapi.json", { title = "shop" })
+    "#;
+    let run = serving("openapi", program, |address| {
+        let (status, _, body) = request(address, "GET /openapi.json HTTP/1.1", "");
+        assert_eq!(status, 200);
+        let document: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(document["info"]["title"], "shop");
+        assert_eq!(
+            document["components"]["schemas"]["orders"]["properties"]["qty"],
+            serde_json::json!({ "type": "integer", "minimum": 1 })
+        );
+        assert_eq!(
+            document["components"]["schemas"]["orders"]["required"],
+            serde_json::json!(["id"])
+        );
+        let paths = document["paths"].as_object().unwrap();
+        let mut names: Vec<&str> = paths.keys().map(String::as_str).collect();
+        names.sort();
+        assert_eq!(names, ["/hello/{name}", "/openapi.json", "/orders", "/orders/{id}"]);
+        assert!(paths["/orders/{id}"].get("delete").is_none());
+        assert_eq!(
+            paths["/orders/{id}"]["get"]["parameters"][0]["schema"]["type"],
+            "integer"
+        );
+    });
+    assert!(run.success, "{}", run.stderr);
+}

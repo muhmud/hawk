@@ -72,6 +72,13 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
   whose name the row already has replaces it in place. An aggregate needs
   `window()`: `update { rank = row_number():window { order = { desc "qty" } } }`.
   `update` with a function is described under state below.
+- `insert` adds rows to a stream: `insert { { id = 9 }, ... }` and `insert(other)`
+  add rows, or a stream's, after the last row, and `insert(function)` adds what the
+  function returns for each row, and the rows it gives to `emit`. It is given the
+  row, and does not change it. Where the rows are added is not fixed.
+- `map(function)` is `update` with a function that may also drop rows and add them,
+  as described under state below. It takes a lambda too:
+  `map |qty > 0 and { id = id, half = qty / 2 } or false|`.
 - `drop { "secret", 3 }` keeps every column but the ones listed, by name or 1-based
   position.
 - `matching "^q[0-9]$"` stands for every column whose name matches a regular
@@ -754,12 +761,12 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
 - `stop "id == 'END'"` drops the rest of an input from the first row that passes the
   condition, including that row. Rows are passed on again from the next input. Other
   streams on the same source are not affected.
-- `begin`, `update` and `finish` hold a stream's own state:
+- `begin`, `update`, `map` and `finish` hold a stream's own state:
 
   ```lua
   orders
     :begin |columns => { spend = {} }|
-    :update(function(r, s)
+    :map(function(r, s)
       s.spend[r.customer] = (s.spend[r.customer] or 0) + r.qty * r.price
       return false
     end)
@@ -772,15 +779,16 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
     known. What it returns is the state. Every function of a later step of that
     stream is passed it after the row.
   - `update` is given a table that is a copy of the row, and changes it. The table is
-    then passed on as the row. Returning another table passes that on instead, and
-    returning `false` drops the row. Columns keep their order, and new ones follow.
+    then passed on as the row. Returning another table passes that on instead.
+    Columns keep their order, and new ones follow.
     A column that is missing in the row is `nil` in the table, and is still passed on.
     `null` writes a missing value where `nil` cannot, such as into a new table:
     `return { id = r.id, note = null }`.
   - `finish` runs after the last row. The stream is the rows that reached it, then
     the rows it gives to `emit`.
-  - `update` and `match` actions are passed `emit` after the state, to add rows
-    before the row itself: `function(r, s, emit)`.
+  - `map` is given the row as `update` is, and may also return `false` to drop it.
+    It and `match` actions are passed `emit` after the state, to add rows before
+    the row itself: `function(r, s, emit)`.
 - `at` describes the row being processed: `at.row` is its number in its source,
   `at.input_row` its number in its input, and `at.input` the name of the input, which
   is the path of a file or `-` for standard input. In `finish`, `at.row` is the number

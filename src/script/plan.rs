@@ -104,8 +104,16 @@ pub enum Node {
         parent: Rc<Node>,
         columns: Vec<SelectExpr>,
     },
-    /// See `RowFunction::update()`.
-    Update {
+    /// `map()`, or `update()` with a function; see `RowFunction::map()`.
+    Map {
+        parent: Rc<Node>,
+        function: RowFunction,
+        /// Whether the function may drop a row, as `map()`'s may.
+        dropping: bool,
+    },
+    /// `insert(function)`: the rows of the parent and those the function adds; see
+    /// `RowFunction::insert()`.
+    Insert {
         parent: Rc<Node>,
         function: RowFunction,
     },
@@ -220,7 +228,8 @@ impl Node {
             | Node::Expect { parent, .. }
             | Node::Conform { parent, .. }
             | Node::Begin { parent, .. }
-            | Node::Update { parent, .. }
+            | Node::Map { parent, .. }
+            | Node::Insert { parent, .. }
             | Node::Extend { parent, .. }
             | Node::Format { parent, .. }
             | Node::Drop { parent, .. }
@@ -940,10 +949,17 @@ fn stage_after(
                         };
                         Box::new(Drop::new(columns.iter().map(dropped).collect(), next))
                     }
-                    Node::Update { function, .. } => {
+                    Node::Map { function, dropping, .. } => {
+                        let (function, dropping) = (function.clone(), *dropping);
+                        Box::new(Act::new(
+                            Box::new(move |row, emitted| function.map(row, emitted, dropping)),
+                            next,
+                        ))
+                    }
+                    Node::Insert { function, .. } => {
                         let function = function.clone();
                         Box::new(Act::new(
-                            Box::new(move |row, emitted| function.update(row, emitted)),
+                            Box::new(move |row, emitted| function.insert(row, emitted)),
                             next,
                         ))
                     }

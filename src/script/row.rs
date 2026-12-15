@@ -36,7 +36,7 @@ pub struct RowFunction {
     /// The metatables of `copy_meta()`, for a row that is an object and one that is an
     /// array, made when first needed.
     copy_metas: Rc<RefCell<[Option<Table>; 2]>>,
-    /// The names of the last row an `update` was given whose layout names its columns,
+    /// The names of the last row a `map` or `update` was given whose layout names its columns,
     /// which the rows after it share; see `Nulls::Every`.
     names: Rc<RefCell<Option<Rc<[String]>>>>,
     /// For a lambda written without parameters, such as `|qty > 1|`, the table it is
@@ -189,17 +189,35 @@ impl RowFunction {
         })
     }
 
-    /// Calls the function as an `update`, with a table that is a copy of the row. The
-    /// table is passed on as the row once the function has changed it, unless the
-    /// function returns another table to pass on, or false to drop the row. Fields keep
-    /// the order they had in the row, at every depth; see `arrange()`.
+    /// Calls the function as an `insert`, with the row, which it cannot change. The row
+    /// is passed on, and so are the table it returns and the rows it gives to `emit`.
+    pub fn insert(&self, row: Row<'_>, emitted: &mut Vec<Value<'static>>) -> Result<Acted> {
+        let result = self.call::<mlua::Value>(row)?;
+        self.take_emitted(emitted);
+        match result {
+            mlua::Value::Nil => {}
+            mlua::Value::Table(table) => emitted.push(from_table(table, 0)?),
+            other => bail!(
+                "insert: expected the function to return a table or nothing, got {}",
+                other.type_name()
+            ),
+        }
+        Ok(Acted::Same)
+    }
+
+    /// Calls the function as a `map` or an `update`, with a table that is a copy of the
+    /// row. The table is passed on as the row once the function has changed it, unless
+    /// the function returns another table to pass on, or false to drop the row, which
+    /// only a `map`, with `dropping`, may. Fields keep the order they had in the row,
+    /// at every depth; see `arrange()`.
     ///
     /// A null field of the row has no entry in the copy, and is passed on as null. A
     /// field that held a value and has no entry afterwards was set to `nil` by the
     /// function. It is removed from a row that names its own fields, such as one read
     /// from JSON. Where the layout names the columns, as for CSV, every row has every
     /// column, and the field is passed on as null.
-    pub fn update(&self, row: Row<'_>, emitted: &mut Vec<Value<'static>>) -> Result<Acted> {
+    pub fn map(&self, row: Row<'_>, emitted: &mut Vec<Value<'static>>, dropping: bool) -> Result<Acted> {
+        let name = if dropping { "map" } else { "update" };
         let fields = row.fields();
         let width = match &fields {
             Value::Array(items) => items.len(),
@@ -217,7 +235,7 @@ impl RowFunction {
             _ => Nulls::Some(Vec::new()),
         };
         let mlua::Value::Table(copy) = row_to_lua(&self.lua, fields.borrowed())? else {
-            bail!("update: the row is not an object or an array");
+            bail!("{name}: the row is not an object or an array");
         };
         copy.set_metatable(Some(self.copy_meta(matches!(fields, Value::Array(_)))?))?;
         let (state, emit) = self.extras();
@@ -230,10 +248,15 @@ impl RowFunction {
         self.take_emitted(emitted);
         let table = match result {
             mlua::Value::Nil => copy.clone(),
-            mlua::Value::Boolean(false) => return Ok(Acted::Drop),
+            mlua::Value::Boolean(false) if dropping => return Ok(Acted::Drop),
+            mlua::Value::Boolean(false) => bail!("update: the function returned false; map() drops rows"),
             mlua::Value::Table(table) => table,
+            other if dropping => bail!(
+                "map: expected the function to return a table, false or nothing, got {}",
+                other.type_name()
+            ),
             other => bail!(
-                "update: expected the function to return a table, false or nothing, got {}",
+                "update: expected the function to return a table or nothing, got {}",
                 other.type_name()
             ),
         };
@@ -258,7 +281,7 @@ impl RowFunction {
         known.clone().expect("set above")
     }
 
-    /// The metatable of the table an `update` is given, which makes `r[0]` the whole
+    /// The metatable of the table a `map` or `update` is given, which makes `r[0]` the whole
     /// row as it arrived; see `Row::whole()`. For a row that is an array it also carries
     /// the mark of `array_meta()`.
     fn copy_meta(&self, array: bool) -> mlua::Result<Table> {
@@ -484,12 +507,12 @@ fn scope(lua: &Lua, slot: &Rc<RowSlot>) -> mlua::Result<Table> {
 }
 
 thread_local! {
-    /// The table that the `update` now running was given, as a pointer, and the fields
+    /// The table that the `map` or `update` now running was given, as a pointer, and the fields
     /// of its row that may be null and so have no entry in it. `has()` reads this.
     static UPDATING: RefCell<Option<(usize, Nulls)>> = const { RefCell::new(None) };
 }
 
-/// The fields of a row given to an `update` that may be null, and so have no entry in
+/// The fields of a row given to a `map` or `update` that may be null, and so have no entry in
 /// the table it is given.
 enum Nulls {
     /// Every field of the row, as for a CSV row. The layout names the columns, so every
@@ -509,7 +532,7 @@ impl Nulls {
 }
 
 /// `has(row, key)`: whether a row or a table has the field `key`, even if it holds a
-/// null. For the table an `update` was given, a field that is null in the row counts.
+/// null. For the table a `map` or `update` was given, a field that is null in the row counts.
 pub(super) fn has(row: mlua::Value, key: mlua::Value) -> mlua::Result<bool> {
     match row {
         mlua::Value::UserData(data) => {
@@ -566,7 +589,7 @@ pub(super) fn to_lua(lua: &Lua, value: Value<'_>) -> mlua::Result<mlua::Value> {
     })
 }
 
-/// The Lua table for a whole row, as `update` gives it. A null field has no entry.
+/// The Lua table for a whole row, as `map` and `update` give it. A null field has no entry.
 fn row_to_lua(lua: &Lua, row: Value<'_>) -> mlua::Result<mlua::Value> {
     convert(lua, row, to_lua)
 }
@@ -719,7 +742,7 @@ fn arrange(updated: &mut Value<'static>, original: &Value<'_>) {
     }
 }
 
-/// Gives `updated`, the copy of a row that an `update` changed, the fields that it
+/// Gives `updated`, the copy of a row that a `map` or `update` changed, the fields that it
 /// has no entry for because they were null in the row. `named` says whether the row
 /// was an object, and `width` is the length of one that was an array.
 fn restored(updated: Value<'static>, named: bool, nulls: &Nulls, width: usize) -> Value<'static> {

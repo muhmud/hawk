@@ -8,7 +8,7 @@
 //!   output   a stream registered with `write()`, and where it is written
 //!   state    what the function given to `begin` returned, which the functions of later
 //!            steps of that stream are passed after the row
-//!   emit     the function that `update`, `finish` and `match` actions are passed after
+//!   emit     the function that `map`, `finish` and `match` actions are passed after
 //!            the state, which adds a row to the stream, e.g. `emit { total = 7 }`
 //!   aggregate  what `sum("qty")` and the like return. A `select` with one among its
 //!            columns gives a row for each group of rows, not for each row
@@ -477,8 +477,12 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     });
     forward!(env, lua, input, stream, "begin", move |lua, function: Function| stream
         .begin(lua, function));
+    forward!(env, lua, input, stream, "map", move |lua, change: Value| stream
+        .map(lua, change));
     forward!(env, lua, input, stream, "update", move |lua, change: Value| stream
-        .updated(lua, change));
+        .update(lua, change));
+    forward!(env, lua, input, stream, "insert", move |lua, rows: Value| stream
+        .insert(lua, rows));
     forward!(env, lua, input, stream, "drop", move |_lua, columns: Table| stream
         .drop(columns));
     forward!(env, lua, input, stream, "finish", move |lua, function: Function| stream

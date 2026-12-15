@@ -1011,13 +1011,48 @@ fn update_changes_a_copy_of_the_row() {
 }
 
 #[test]
-fn update_may_drop_replace_or_add_rows() {
-    let program = r#"where '#r == 3':update(function(r, _, emit)
+fn insert_adds_rows_a_stream_or_what_a_function_gives() {
+    let csv = "id,n\n1,2\n2,0\n";
+    let run = hawk(&["-i", "csv", "insert { { id = 9, n = 9 } }"], csv);
+    assert_eq!(run.stdout, "id,n\n1,2\n2,0\n9,9\n");
+    let run = hawk(&["-i", "csv", "insert(from { { id = 7, n = 1 } })"], csv);
+    assert_eq!(run.stdout, "id,n\n1,2\n2,0\n7,1\n");
+    let program = "insert(function(r, _, emit) for i = 1, r.n do emit { id = r.id * 10 + i, n = 0 } end end)";
+    let run = hawk(&["-i", "csv", program], csv);
+    assert_eq!(run.stdout, "id,n\n11,0\n12,0\n1,2\n2,0\n");
+    let run = hawk(
+        &["-i", "csv", "insert |n > 0 and { id = id + 100, n = 0 } or nil|"],
+        csv,
+    );
+    assert_eq!(run.stdout, "id,n\n101,0\n1,2\n2,0\n");
+    let error = failure(&["-i", "csv", "insert(5)"], csv);
+    assert!(
+        error.contains("insert: expected a list of rows, a stream or a function, got integer"),
+        "{error}"
+    );
+}
+
+#[test]
+fn map_may_drop_replace_or_add_rows() {
+    let program = r#"where '#r == 3':map(function(r, _, emit)
         if r[1] == "ann" then return false end
         if r[1] == "bob" then emit { "before", "bob" } return { "new", r[3] } end
     end)"#;
     assert_eq!(log(program), "before bob\nnew y\ncat 3 z\n");
-    assert!(failure(&["update(function() return 5 end)"], LOG).contains("expected the function to return a table"));
+    assert!(failure(&["map(function() return 5 end)"], LOG).contains("expected the function to return a table"));
+    assert_eq!(
+        log("map |r => #r == 3 and r[1] ~= 'ann' and { r[1] } or false|"),
+        "bob\ncat\n"
+    );
+    let error = failure(&["update(function() return false end)"], LOG);
+    assert!(
+        error.contains("update: the function returned false; map() drops rows"),
+        "{error}"
+    );
+    let error = failure(&["update(function(r, _, emit) emit { 1 } end)"], LOG);
+    assert!(error.contains("emit"), "{error}");
+    assert!(failure(&["map { x = 1 }"], LOG)
+        .contains("map: expected a function, got table; update { ... } changes columns"));
 }
 
 #[test]

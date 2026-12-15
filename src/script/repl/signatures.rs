@@ -17,7 +17,9 @@ const SIGNATURES: &[(&str, &str)] = &[
     // Methods of a stream.
     ("select", "{ column, name = expression, matching \"regex\", ... }"),
     ("where", "(condition)"),
+    ("map", "(function(r, state, emit) ... end)"),
     ("update", "{ name = expression, ... }"),
+    ("insert", "({ row, ... } or stream or function(r, state, emit) ... end)"),
     ("drop", "{ column, ... }"),
     ("sort", "{ column, desc \"column\", nulls_first \"column\", ... }"),
     ("head", "(n)"),

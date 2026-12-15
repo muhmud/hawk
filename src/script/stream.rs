@@ -765,21 +765,52 @@ impl Stream {
         })
     }
 
-    /// `update(function)`; see `RowFunction::update()`.
-    pub fn update(&self, lua: &Lua, function: Function) -> mlua::Result<Self> {
-        Ok(self.derive(Node::Update {
+    /// `map(function)`, which may change, drop or add rows; see `RowFunction::map()`.
+    pub fn map(&self, lua: &Lua, change: Value) -> mlua::Result<Self> {
+        let Value::Function(function) = change else {
+            return Err(Error::runtime(format!(
+                "map: expected a function, got {}; update {{ ... }} changes columns",
+                change.type_name()
+            )));
+        };
+        Ok(self.derive(Node::Map {
             parent: self.node.clone(),
             function: self.function(lua, function)?.with_emit()?,
+            dropping: true,
         }))
     }
 
-    /// `update(function)` or `update { ... }`. The table gives columns as the named
-    /// entries of a `select` do, and every row keeps the columns it has. A column in
-    /// the table replaces one of the same name in place, and is otherwise added after
-    /// the last, e.g. `update { total = |qty * price| }`.
-    pub fn updated(&self, lua: &Lua, change: Value) -> mlua::Result<Self> {
+    /// `insert(rows)`, `insert(stream)` or `insert(function)`: the rows of this stream,
+    /// and then the rows given, or those the function adds for each row.
+    pub fn insert(&self, lua: &Lua, rows: Value) -> mlua::Result<Self> {
+        match rows {
+            Value::Function(function) => Ok(self.derive(Node::Insert {
+                parent: self.node.clone(),
+                function: self.function(lua, function)?.with_emit()?,
+            })),
+            Value::Table(rows) => Ok(self.combine(&Stream::from(&self.session, rows)?, SetOp::Concat)),
+            Value::UserData(data) if data.is::<Stream>() => Ok(self.combine(&*data.borrow::<Stream>()?, SetOp::Concat)),
+            other => Err(Error::runtime(format!(
+                "insert: expected a list of rows, a stream or a function, got {}",
+                other.type_name()
+            ))),
+        }
+    }
+
+    /// `update(function)` or `update { ... }`, which change each row and pass on one
+    /// row for each. The table gives columns as the named entries of a `select` do, and
+    /// every row keeps the columns it has. A column in the table replaces one of the
+    /// same name in place, and is otherwise added after the last, e.g.
+    /// `update { total = |qty * price| }`.
+    pub fn update(&self, lua: &Lua, change: Value) -> mlua::Result<Self> {
         let table = match change {
-            Value::Function(function) => return self.update(lua, function),
+            Value::Function(function) => {
+                return Ok(self.derive(Node::Map {
+                    parent: self.node.clone(),
+                    function: self.function(lua, function)?,
+                    dropping: false,
+                }))
+            }
             Value::Table(table) => table,
             other => {
                 return Err(Error::runtime(format!(
@@ -1541,7 +1572,9 @@ impl UserData for Stream {
             this.matched(lua, condition, true)
         });
         methods.add_method("begin", |lua, this, function: Function| this.begin(lua, function));
-        methods.add_method("update", |lua, this, change: Value| this.updated(lua, change));
+        methods.add_method("map", |lua, this, change: Value| this.map(lua, change));
+        methods.add_method("update", |lua, this, change: Value| this.update(lua, change));
+        methods.add_method("insert", |lua, this, rows: Value| this.insert(lua, rows));
         methods.add_method("drop", |_, this, columns: Table| this.drop(columns));
         methods.add_method("format", |lua, this, arguments: mlua::MultiValue| {
             this.format(lua, arguments)

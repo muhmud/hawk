@@ -856,31 +856,35 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
   - `response { status = 404, headers = { ... }, body = ... }` sets the status and
     headers, with a body that is any of the above. Each option is optional, and the
     status is 200 unless given.
-- `api:view("/orders", orders, { key = "id", limit = 100 })` serves a stream with no
-  handler to write. `GET /orders` gives its rows, which the query string narrows as
-  PostgREST does, and with `key`, `GET /orders/42` gives the row whose `id` is 42, or
-  404. The row is one JSON object unless `Accept` asks for another format.
+- `api:model("/data", { orders = orders, customers = customers })` lets clients
+  query streams with hawk itself. `POST /data` runs the body as a program that sees
+  the model's streams by name, and answers with what it returns, as a handler's
+  answer is sent:
 
   ```sh
-  curl 'localhost:8080/orders?customer=ann'                 # equal
-  curl 'localhost:8080/orders?qty=gt.5&order=qty.desc'      # compare, then sort
-  curl 'localhost:8080/orders?customer=in.(ann,bob)&select=id,qty'
-  curl 'localhost:8080/orders?note=not.is.null&limit=10&offset=20'
+  curl localhost:8080/data -d 'orders:where |qty > 5|:sort { desc "qty" }:head(10)'
+  curl localhost:8080/data -H 'Accept: text/csv' \
+    -d 'orders:select { "customer", total = sum("qty") }'
   ```
 
-  - A filter is `column=op.value`, where `op` is `eq`, `neq`, `gt`, `gte`, `lt`,
-    `lte`, `in`, `is` (`null`, `true` or `false`), `like` or `ilike`, whose `*`
-    stands for any text. A value with no op is `eq`, and `not.` before the op
-    negates it. Filters on several columns, or on one column twice, must all pass.
-  - Values are read as `-v` reads them, so `5` is a number and `007` is text.
-  - `select=id,qty` chooses columns, `order=qty.desc,id` sorts, and `limit` and
-    `offset` page. The view's `limit` is the most a request gets, and what it gets
-    without asking.
-  - A column is named as in a program, e.g. `customer.name`. A filter on a column the
-    rows lack matches no row, and a name that is not one gets 400.
-- A handler that fails gets 500 with `{"error": ...}`, and its error and traceback
-  go to standard error. A path with no route gets 404, and one whose route takes
-  other methods gets 405.
+  - A query sees its streams, `from()`, hawk's functions for values, text,
+    aggregates and windows, and the parts of Lua's library that have no effect:
+    `string`, `math`, `table`, `utf8`, and `os.time`, `os.date`, `os.clock` and
+    `os.difftime`. It cannot read files, see the program's other globals, or call
+    `write()`, `snapshot()` or `threads()`.
+  - The options `timeout` (`"30s"` unless given), `memory` (the most Lua may use for a
+    query, `"256M"` unless given) and `limit` (the most rows an answer has) bound a
+    query. A query that breaks one, or fails, gets 400 with the reason. `memory`
+    counts what Lua holds, not the rows hawk sorts or groups.
+  - `GET /data/orders?limit=10&offset=20` pages a stream of the model. It takes no
+    other parameter.
+- An error is answered as JSON, e.g.
+  `{"code":"not_found","message":"no route matches the path","details":null,"hint":null}`.
+  The code follows the status: `bad_request` (400), `not_found` (404),
+  `method_not_allowed` (405), `not_acceptable` (406), `too_large` (413),
+  `unavailable` (503) and `failed` (500).
+- A handler that fails gets 500, and its error and traceback go to standard error. A
+  path with no route gets 404, and one whose route takes other methods gets 405.
 - `every("5m", f)` runs `f` every five minutes; `ms`, `s`, `h` and `d` work too, and
   a number is seconds. A run that would start while the one before is still going is
   left out.
@@ -888,7 +892,7 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
 - Handlers and timers run one at a time, on the thread that runs the program, so a
   slow one holds up the rest.
 - Each request is logged on standard error with its query string, e.g.
-  `2026-12-15T14:02:11Z GET /orders?customer=ann 200 12ms 3.4KB`.
+  `2026-12-15T14:02:11Z GET /data/orders?limit=10 200 12ms 3.4KB`.
 - The first Ctrl-C or SIGTERM stops taking requests, which then get 503, lets those
   in flight finish, and exits. A second exits at once.
 - The REPL does not serve; run the program with `-f`.

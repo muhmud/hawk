@@ -154,15 +154,15 @@ impl Reply {
         (replying.status, replying.sent)
     }
 
-    /// Ends the response after a failure: with status 500 and `message` if nothing is
+    /// Ends the response after a failure: with `status` and `message` if nothing is
     /// sent yet, and otherwise by breaking the connection, so the client sees that the
     /// body is cut short.
-    pub fn fail(&self, message: &str) -> (u16, usize) {
+    pub fn fail(&self, status: u16, message: &str) -> (u16, usize) {
         let mut replying = self.lock();
         if replying.head.is_some() {
-            replying.status = 500;
+            replying.status = status;
             replying.headers = vec![("content-type".to_string(), "application/json".to_string())];
-            replying.buffer = format!("{}\n", serde_json::json!({ "error": message })).into_bytes();
+            replying.buffer = error_body(status, message, None).into_bytes();
             let _ = replying.send();
         } else if let Some(body) = &replying.body {
             let _ = body.blocking_send(Err(io::Error::other(message.to_string())));
@@ -170,6 +170,26 @@ impl Reply {
         replying.body = None;
         (replying.status, replying.sent)
     }
+}
+
+/// The body of an error response, as PostgREST writes one: a `code` that the status
+/// gives, e.g. `not_found`, with the `message`, `details` and `hint`.
+pub fn error_body(status: u16, message: &str, hint: Option<&str>) -> String {
+    let code = match status {
+        400 => "bad_request",
+        404 => "not_found",
+        405 => "method_not_allowed",
+        406 => "not_acceptable",
+        413 => "too_large",
+        503 => "unavailable",
+        _ => "failed",
+    };
+    let text = |text: &str| serde_json::Value::from(text).to_string();
+    let hint = hint.map_or("null".to_string(), text);
+    format!(
+        "{{\"code\":\"{code}\",\"message\":{},\"details\":null,\"hint\":{hint}}}\n",
+        text(message)
+    )
 }
 
 /// A response body that arrives over a channel from the Lua thread.
@@ -225,10 +245,7 @@ impl Body for Channel {
 /// not answer.
 fn plain(status: u16, message: &str) -> hyper::Response<Channel> {
     let (sender, receiver) = mpsc::channel(1);
-    let _ = sender.try_send(Ok(Bytes::from(format!(
-        "{}\n",
-        serde_json::json!({ "error": message })
-    ))));
+    let _ = sender.try_send(Ok(Bytes::from(error_body(status, message, None))));
     hyper::Response::builder()
         .status(status)
         .header("content-type", "application/json")

@@ -240,7 +240,7 @@ fn variable(text: &str) -> Result<(String, String), String> {
 }
 
 /// A number of bytes written as digits and a unit: `512M`, `4G`, `100KB`, `1000`.
-fn size(text: &str) -> Result<usize, String> {
+pub(crate) fn size(text: &str) -> Result<usize, String> {
     let upper = text.trim().to_ascii_uppercase();
     let upper = upper.strip_suffix('B').unwrap_or(&upper);
     let (digits, unit) = match upper.char_indices().find(|(_, c)| !c.is_ascii_digit()) {

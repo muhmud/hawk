@@ -16,6 +16,7 @@
 //!            `lag("qty")`. A `select` with one gives a row for each row
 //!   at       the global that describes the row being processed, e.g. `at.row`
 
+mod model;
 mod plan;
 pub mod repl;
 mod row;
@@ -24,7 +25,6 @@ mod stream;
 mod text;
 mod typed;
 mod values;
-mod view;
 
 use std::rc::Rc;
 
@@ -82,7 +82,7 @@ pub fn run(
 /// `input` together, so `return sum("qty"), count()` gives one row. Other values are
 /// printed as `print()` prints them, tab-separated, and count as a row for
 /// `--exit-status`: a lone `false` gives status 1. A server is not shown, so that
-/// `serve(address):view(...)` can be a whole program.
+/// `serve(address):model(...)` can be a whole program.
 fn show(lua: &Lua, input: &Stream, values: MultiValue) -> Result<()> {
     let stream = |value: &Value| {
         matches!(value, Value::Table(_)) || matches!(value, Value::UserData(data) if data.is::<Stream>())
@@ -223,20 +223,13 @@ macro_rules! forward {
     }};
 }
 
-/// Fills the program's environment. NOTE: `select` is defined here and not as a
-/// global, as replacing Lua's own `select()` would break libraries the program loads.
-fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua::Result<()> {
-    let opened = session.clone();
-    env.set(
-        "source",
-        lua.create_function(move |_, (path, options): (String, Option<Table>)| Stream::open(&opened, path, options))?,
-    )?;
-    let session_of_from = session.clone();
-    env.set(
-        "from",
-        lua.create_function(move |_, rows: Table| Stream::from(&session_of_from, rows))?,
-    )?;
-    env.set("input", input.clone())?;
+/// Gives `env` hawk's functions that have no effect but their result, such as the
+/// aggregates, `desc()`, `like()` and `json`. A query sent to a model sees only these;
+/// see `model`.
+///
+/// NOTE: a function added here can be called by any client of a model, so it must not
+/// read or write files, the network, the process or the program's globals.
+pub(super) fn pure(lua: &Lua, env: &Table) -> mlua::Result<()> {
     for kind in [
         Kind::Count,
         Kind::Sum,
@@ -292,7 +285,6 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
             Aggregate::neighbour(lua, WindowFunction::Lead, column, rows, default)
         })?,
     )?;
-    lua.set_named_registry_value(ENVIRONMENT, env)?;
     for function in [WindowFunction::Nth(1), WindowFunction::LastValue] {
         env.set(
             function.name(),
@@ -323,8 +315,105 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
         )?;
     }
     env.set("unbounded", f64::INFINITY)?;
-    lua.set_named_registry_value(row::GLOBALS, env)?;
     env.set("null", Value::NULL)?;
+    env.set(
+        "has",
+        lua.create_function(|_, (row, key): (Value, Value)| row::has(row, key))?,
+    )?;
+    env.set(
+        "array",
+        lua.create_function(|lua, items: Option<Table>| {
+            let items = match items {
+                Some(items) => items,
+                None => lua.create_table()?,
+            };
+            items.set_metatable(Some(row::array_meta(lua)?))?;
+            Ok(items)
+        })?,
+    )?;
+    env.set(
+        "nulls_first",
+        lua.create_function(|lua, column: Value| {
+            Descending::new(lua, "nulls_first", column, |direction| direction.nulls_first = true)
+        })?,
+    )?;
+    text::define(lua, env)?;
+    typed::define(lua, env)?;
+    env.set("matching", Pattern::new(Value::Nil)?)?;
+    env.set(
+        "desc",
+        lua.create_function(|lua, column: Value| {
+            Descending::new(lua, "desc", column, |direction| direction.descending = true)
+        })?,
+    )?;
+    values::define(lua, env)
+}
+
+/// Fills the env of `session`, a query's, with the names a query sees besides the
+/// model's streams: `from()` and `at` of its own, `pure()`, and Lua's functions that
+/// have no effect. Each library is a copy, so a query that changes one changes only
+/// its own.
+///
+/// NOTE: a name added here can be used by any client of a model. Lua's `load`,
+/// `require`, `pcall`, `getmetatable`, `rawset`, `io`, `os.execute` and the like stay
+/// out, as they would let a query reach the program's names or outlive its limits.
+pub(super) fn sandbox(lua: &Lua, session: &Rc<Session>) -> mlua::Result<()> {
+    let env = &session.env;
+    let from = session.clone();
+    env.set(
+        "from",
+        lua.create_function(move |_, rows: Table| Stream::from(&from, rows))?,
+    )?;
+    env.set("at", At(session.cursor.clone()))?;
+    pure(lua, env)?;
+    let globals = lua.globals();
+    for name in [
+        "assert", "error", "ipairs", "next", "pairs", "rawequal", "rawlen", "select", "tonumber", "tostring", "type",
+    ] {
+        env.set(name, globals.get::<Value>(name)?)?;
+    }
+    let libraries: [(&str, &[&str]); 5] = [
+        ("math", &["randomseed"]),
+        ("string", &["dump"]),
+        ("table", &[]),
+        ("utf8", &[]),
+        ("os", &[]),
+    ];
+    for (name, left_out) in libraries {
+        let library: Table = globals.get(name)?;
+        let copy = lua.create_table()?;
+        for pair in library.pairs::<String, Value>() {
+            let (key, value) = pair?;
+            let kept = match name {
+                "os" => matches!(key.as_str(), "clock" | "date" | "difftime" | "time"),
+                _ => !left_out.contains(&key.as_str()),
+            };
+            if kept {
+                copy.set(key, value)?;
+            }
+        }
+        env.set(name, copy)?;
+    }
+    Ok(())
+}
+
+/// Fills the program's environment. NOTE: `select` is defined here and not as a
+/// global, as replacing Lua's own `select()` would break libraries the program loads.
+fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua::Result<()> {
+    let opened = session.clone();
+    env.set(
+        "source",
+        lua.create_function(move |_, (path, options): (String, Option<Table>)| Stream::open(&opened, path, options))?,
+    )?;
+    let session_of_from = session.clone();
+    env.set(
+        "from",
+        lua.create_function(move |_, rows: Table| Stream::from(&session_of_from, rows))?,
+    )?;
+    env.set("input", input.clone())?;
+    pure(lua, env)?;
+    lua.set_named_registry_value(ENVIRONMENT, env)?;
+    lua.set_named_registry_value(row::GLOBALS, env)?;
     let tostring: Function = lua.globals().get("tostring")?;
     let print = lua.create_function(move |_, values: MultiValue| {
         let mut line = Vec::new();
@@ -363,36 +452,6 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     })?;
     lua.globals().get::<Table>("io")?.set("write", write)?;
     lua.globals().get::<Table>("os")?.set("exit", exit)?;
-    env.set(
-        "has",
-        lua.create_function(|_, (row, key): (Value, Value)| row::has(row, key))?,
-    )?;
-    env.set(
-        "array",
-        lua.create_function(|lua, items: Option<Table>| {
-            let items = match items {
-                Some(items) => items,
-                None => lua.create_table()?,
-            };
-            items.set_metatable(Some(row::array_meta(lua)?))?;
-            Ok(items)
-        })?,
-    )?;
-    env.set(
-        "nulls_first",
-        lua.create_function(|lua, column: Value| {
-            Descending::new(lua, "nulls_first", column, |direction| direction.nulls_first = true)
-        })?,
-    )?;
-    text::define(lua, env)?;
-    typed::define(lua, env)?;
-    env.set("matching", Pattern::new(Value::Nil)?)?;
-    env.set(
-        "desc",
-        lua.create_function(|lua, column: Value| {
-            Descending::new(lua, "desc", column, |direction| direction.descending = true)
-        })?,
-    )?;
     env.set("at", At(session.cursor.clone()))?;
     env.set("env", Environment)?;
     // The stream functions as globals, which work on `input`, e.g. `where |qty > 1|`
@@ -497,7 +556,6 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     let meta = lua.create_table()?;
     meta.set("__index", lua.globals())?;
     env.set_metatable(Some(meta))?;
-    values::define(lua, env)?;
     serve::define(lua, env)?;
     lua.set_named_registry_value(FUNCTIONS, functions(lua, env)?)
 }

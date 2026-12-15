@@ -149,6 +149,25 @@ impl Stream {
         })
     }
 
+    /// The same rows as a stream of `session`, so that the steps a query adds to a
+    /// model's stream belong to the query.
+    pub fn rebound(&self, session: &Rc<Session>) -> Self {
+        Stream {
+            node: self.node.clone(),
+            session: session.clone(),
+            matching: None,
+            state: self.state.clone(),
+        }
+    }
+
+    /// Fails if the stream belongs to a query, which cannot use `method`.
+    fn unconfined(&self, method: &str) -> mlua::Result<()> {
+        match self.session.confined {
+            true => Err(Error::runtime(format!("{method}: a query cannot use {method}()"))),
+            false => Ok(()),
+        }
+    }
+
     fn derive(&self, node: Node) -> Self {
         self.session.derived.set(true);
         Stream {
@@ -1486,6 +1505,7 @@ impl UserData for Stream {
         });
         methods.add_method("select", |lua, this, columns: Table| this.select(lua, columns));
         methods.add_method("write", |lua, this, (path, options): (Value, Option<Table>)| {
+            this.unconfined("write")?;
             this.write(lua, path, options)
         });
         methods.add_method("match", |lua, this, condition: Value| {
@@ -1528,7 +1548,10 @@ impl UserData for Stream {
             this.unnest(column, options)
         });
         methods.add_method("skip", |_, this, count: u64| Ok(this.skip(count)));
-        methods.add_method("snapshot", |_, this, ()| Ok(this.snapshot()));
+        methods.add_method("snapshot", |_, this, ()| {
+            this.unconfined("snapshot")?;
+            Ok(this.snapshot())
+        });
         methods.add_method("tail", |_, this, count: usize| Ok(this.tail(count)));
         methods.add_method("sample", |_, this, (amount, seed): (Value, Option<u64>)| {
             this.sample(amount, seed)
@@ -1547,7 +1570,10 @@ impl UserData for Stream {
             this.subtotals("grouping_sets", Sets::Named(named))
         });
         methods.add_method("head", |_, this, count: u64| Ok(this.head(count)));
-        methods.add_method("threads", |_, this, count: i64| this.threads(count));
+        methods.add_method("threads", |_, this, count: i64| {
+            this.unconfined("threads")?;
+            this.threads(count)
+        });
         methods.add_method("reduce", |lua, this, (start, function): (Value, Function)| {
             this.reduce(lua, start, function)
         });

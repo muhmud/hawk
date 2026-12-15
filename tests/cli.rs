@@ -2127,6 +2127,11 @@ fn a_program_serves_its_streams_over_http() {
         let (status, headers, _) = request(address, "DELETE /orders HTTP/1.1", "");
         assert_eq!(status, 405);
         assert!(headers.contains("allow: get"), "{headers}");
+        let (_, _, body) = request(address, "GET /nowhere HTTP/1.1", "");
+        assert_eq!(
+            body,
+            "{\"code\":\"not_found\",\"message\":\"no route matches the path\",\"details\":null,\"hint\":null}\n"
+        );
     });
     assert!(run.success, "{}", run.stderr);
     assert!(run.stderr.contains(" GET /orders/bob 200 "), "{}", run.stderr);
@@ -2135,53 +2140,82 @@ fn a_program_serves_its_streams_over_http() {
 }
 
 #[test]
-fn a_view_is_filtered_sorted_and_paged_by_its_query_string() {
+fn a_model_answers_queries_and_pages_its_streams() {
     let program = r#"
         local orders = from {
           { id = 1, customer = "ann", qty = 2 }, { id = 2, customer = "bob", qty = 1, note = "rush" },
           { id = 3, customer = "cy", qty = 4 }, { id = 4, customer = "ann", qty = 7, note = "gift" },
         }
-        serve("http://127.0.0.1:0"):view("/orders", orders, { key = "id", limit = 3 })
+        local secret = "kept"
+        serve("http://127.0.0.1:0"):model("/data", { orders = orders }, { limit = 3, timeout = "1s", memory = "32M" })
     "#;
-    let run = serving("serve_view", program, |address| {
-        let get = |path: &str| request(address, &format!("GET {path} HTTP/1.1"), "");
-        let ids = |path: &str| {
-            let (status, _, body) = get(path);
-            assert_eq!(status, 200, "{path}: {body}");
-            body.match_indices("\"id\":")
-                .map(|(at, _)| body[at + 5..].split([',', '}']).next().unwrap().to_string())
-                .collect::<Vec<_>>()
-                .join(" ")
+    let run = serving("serve_model", program, |address| {
+        let post = |query: &str| request(address, "POST /data HTTP/1.1", query);
+        let refused = |query: &str, message: &str| {
+            let (status, _, body) = post(query);
+            assert_eq!(status, 400, "{query}: {body}");
+            assert!(body.starts_with("{\"code\":\"bad_request\",\"message\":"), "{body}");
+            assert!(body.contains(message), "{query}: {body}");
         };
-        assert_eq!(ids("/orders"), "1 2 3");
-        assert_eq!(ids("/orders?limit=10&offset=1"), "2 3 4");
-        assert_eq!(ids("/orders?customer=ann"), "1 4");
-        assert_eq!(ids("/orders?qty=gte.2&order=qty.desc"), "4 3 1");
-        assert_eq!(ids("/orders?customer=in.(bob,cy)"), "2 3");
-        assert_eq!(ids("/orders?note=not.is.null"), "2 4");
-        assert_eq!(ids("/orders?customer=like.a*&qty=lt.5"), "1");
-        assert_eq!(ids("/orders?customer=eq.%22)%20or%20true%20or%20(%22"), "");
-        assert_eq!(ids("/orders?missing=1"), "");
-        assert_eq!(get("/orders?select=customer&limit=1").2, "[{\"customer\":\"ann\"}]\n");
         assert_eq!(
-            get("/orders/2").2,
-            "{\"id\":2,\"customer\":\"bob\",\"qty\":1,\"note\":\"rush\"}\n"
+            post("orders:where |qty > 1|:select { \"id\" }").2,
+            "[{\"id\":1},\n{\"id\":3},\n{\"id\":4}]\n"
         );
-        assert_eq!(get("/orders/9").0, 404);
-        let (_, headers, body) = request(address, "GET /orders/2 HTTP/1.1\r\naccept: text/csv", "");
+        assert_eq!(
+            post("orders:select { \"customer\", total = sum(\"qty\") }:sort { desc \"total\" }:head(1)").2,
+            "[{\"customer\":\"ann\",\"total\":9}]\n"
+        );
+        let (_, headers, body) = request(
+            address,
+            "POST /data HTTP/1.1\r\naccept: text/csv",
+            "local big = orders:where \"qty >= 2\"\nreturn big:select { \"customer\" }",
+        );
         assert!(headers.contains("content-type: text/csv"), "{headers}");
-        assert_eq!(body, "id,customer,qty,note\n2,bob,1,rush\n");
-        assert_eq!(
-            request(address, "GET /orders/9 HTTP/1.1\r\naccept: text/csv", "").0,
-            404
+        assert_eq!(body, "customer\nann\ncy\nann\n");
+        assert_eq!(post("orders").2.matches("\"id\"").count(), 3);
+        assert_eq!(post("from { { a = 1 } }").2, "[{\"a\":1}]\n");
+        assert_eq!(post("1 + 2").2, "3\n");
+        refused("orders:write \"out.csv\"", "a query cannot use write()");
+        refused("orders:snapshot()", "a query cannot use snapshot()");
+        refused("source \"serve.lua\"", "global 'source'");
+        refused("io.open \"serve.lua\"", "field 'open'");
+        refused("os.execute \"true\"", "field 'execute'");
+        refused("orders:where \"os.execute('true')\"", "field 'execute'");
+        refused("orders:where |getmetatable('')|", "global 'getmetatable'");
+        refused("secret .. \"\"", "global 'secret'");
+        refused("load \"return 1\"", "global 'load'");
+        refused("orders:where(function(row) os.exit(1) end)", "field 'exit'");
+        refused("orders:where(|exit(1)|)", "global 'exit'");
+        refused("orders:begin(function() exit(1) end)", "global 'exit'");
+        refused("orders:update(function(row) io.write(\"x\") end)", "field 'write'");
+        refused("orders:finish(function() print(\"x\") end)", "global 'print'");
+        refused(
+            "orders:reduce(0, function(sum, row) return require(\"os\") end)",
+            "global 'require'",
         );
-        let (status, _, body) = get("/orders?qty)=1");
-        assert_eq!(status, 400);
-        assert!(body.contains("is not a column that can be named here"), "{body}");
-        assert_eq!(get("/orders?limit=many").0, 400);
+        assert_eq!(post("orders:where(|_ENV.io or _G|)").2, "[]\n");
+        refused("while true do end", "the query ran past its limit of 1s");
+        refused(
+            "string.rep(\"x\", 1 << 30)",
+            "the query used more than its 32 MB of memory",
+        );
+        refused("sum \"qty\"", "an aggregate goes in a select");
+        refused("orders:wher \"qty\"", "method 'wher'");
+        assert_eq!(post("orders:head(1):select { \"id\" }").2, "[{\"id\":1}]\n");
+        let get = |path: &str| request(address, &format!("GET {path} HTTP/1.1"), "");
+        assert_eq!(
+            get("/data/orders?offset=1&limit=1").2,
+            "[{\"id\":2,\"customer\":\"bob\",\"qty\":1,\"note\":\"rush\"}]\n"
+        );
+        assert_eq!(get("/data/orders").2.matches("\"id\"").count(), 3);
+        assert_eq!(get("/data/orders?customer=ann").0, 400);
+        assert_eq!(get("/data/orders?limit=many").0, 400);
+        assert_eq!(get("/data/nothing").0, 404);
+        assert_eq!(get("/data").0, 405);
     });
     assert!(run.success, "{}", run.stderr);
-    assert!(run.stderr.contains(" GET /orders?customer=ann 200 "), "{}", run.stderr);
+    assert!(run.stderr.contains(" POST /data 200 "), "{}", run.stderr);
+    assert!(run.stderr.contains(" POST /data 400 "), "{}", run.stderr);
 }
 
 #[test]

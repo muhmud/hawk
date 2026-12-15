@@ -377,6 +377,9 @@ pub struct Session {
     /// The format of standard output when the program does not say.
     output: Cell<Option<Format>>,
     outputs: RefCell<Vec<Written>>,
+    /// Set for the session of a query sent to a model, whose streams cannot `write()`,
+    /// `snapshot()` or take `threads()`; see `model`.
+    pub confined: bool,
 }
 
 /// A stream registered with `write()`.
@@ -406,6 +409,15 @@ impl Session {
             derived: Cell::new(false),
             cursor: Rc::new(Cursor::default()),
             outputs: RefCell::new(Vec::new()),
+            confined: false,
+        }
+    }
+
+    /// The session of a query sent to a model, whose names are those of `env`.
+    pub fn confined(env: Table, header: Option<bool>) -> Self {
+        Session {
+            confined: true,
+            ..Session::new(env, header, None)
         }
     }
 

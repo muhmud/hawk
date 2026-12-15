@@ -7,6 +7,8 @@
 //!   param    the part of a path that a `{name}` of its route matched, e.g. `ann`
 //!   handler  the function of a route, which is passed the request as `req`
 //!   timer    a function that `every()` runs at an interval; see `server::every()`
+//!   model    streams that clients query with hawk, added by `server:model()`; see
+//!            `model`
 //!
 //! NOTE: handlers and timers run on the thread that runs the program, one at a time,
 //! with the program's session. Outputs they register with `write()` run when they end.
@@ -17,12 +19,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
-use mlua::{AnyUserData, Function, Lua, MultiValue, Table, UserData, UserDataMethods, UserDataRef, Value};
+use mlua::{AnyUserData, Function, Lua, MultiValue, Table, UserData, UserDataMethods, Value};
 
+use super::model::Model;
 use super::plan::Session;
 use super::row;
 use super::stream::Stream;
-use super::view::View;
 use crate::format::{Format, Look};
 use crate::http::{self, Reply};
 use crate::io::{Input, Output};
@@ -43,13 +45,13 @@ struct Route {
     handler: Handler,
 }
 
-/// What answers a route: a function of the program, or a view's rows, or the one
-/// row of a view that the last param of the path is the key of.
+/// What answers a route: a function of the program, or a model, which runs the query
+/// sent as the body or pages the stream that the last param of the path names.
 #[derive(Clone)]
 enum Handler {
     Function(Function),
-    Rows(Rc<View>),
-    One(Rc<View>),
+    Query(Rc<Model>),
+    Page(Rc<Model>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -145,31 +147,29 @@ impl UserData for Server {
             );
         }
         methods.add_function(
-            "view",
-            |lua, (this, path, stream, options): (AnyUserData, String, UserDataRef<Stream>, Option<Table>)| {
+            "model",
+            |lua, (this, path, streams, options): (AnyUserData, String, Table, Option<Table>)| {
                 let number = this.borrow::<Server>()?.0;
-                let failed = |error: String| mlua::Error::runtime(format!("view: {error}"));
-                let rows = pattern(&path).map_err(failed)?;
-                if rows.iter().any(|part| matches!(part, Part::Param(_))) {
-                    return Err(failed(format!("a view's path has no {{name}}, unlike \"{path}\"")));
+                let failed = |error: String| mlua::Error::runtime(format!("model: {error}"));
+                let queried = pattern(&path).map_err(failed)?;
+                if queried.iter().any(|part| matches!(part, Part::Param(_))) {
+                    return Err(failed(format!("a model's path has no {{name}}, unlike \"{path}\"")));
                 }
-                let view = Rc::new(View::new(stream.clone(), options)?);
+                let model = Rc::new(Model::new(streams, options)?);
+                let mut paged = queried.clone();
+                paged.push(Part::Param("stream".to_string()));
                 let serving = serving(lua);
                 let mut serving = serving.borrow_mut();
                 let routes = &mut serving.servers[number];
-                if let Some(key) = &view.key {
-                    let mut one = rows.clone();
-                    one.push(Part::Param(key.clone()));
-                    routes.push(Route {
-                        method: "GET",
-                        pattern: one,
-                        handler: Handler::One(view.clone()),
-                    });
-                }
+                routes.push(Route {
+                    method: "POST",
+                    pattern: queried,
+                    handler: Handler::Query(model.clone()),
+                });
                 routes.push(Route {
                     method: "GET",
-                    pattern: rows,
-                    handler: Handler::Rows(view),
+                    pattern: paged,
+                    handler: Handler::Page(model),
                 });
                 Ok(this)
             },
@@ -404,35 +404,54 @@ fn answer(lua: &Lua, session: &Rc<Session>, serving: &Shared, request: http::Req
     };
     let outcome = match found {
         Ok((Handler::Function(handler), params)) => handle(lua, session, &request, handler, params),
-        Ok((Handler::Rows(view), _)) => match view.rows(lua, &query(&request.query)) {
-            Ok(Ok(stream)) => lua
+        Ok((Handler::Query(model), _)) => queried(lua, session, &request, &model),
+        Ok((Handler::Page(model), params)) => match model.page(&params[params.len() - 1].1, &query(&request.query)) {
+            Some(Ok(stream)) => lua
                 .create_userdata(stream)
                 .map_err(anyhow::Error::from)
                 .and_then(|stream| reply(session, &request, Value::UserData(stream), 200, Vec::new())),
-            Ok(Err(refused)) => {
-                failed(&request.reply, 400, Vec::new(), &refused);
+            Some(Err(refused)) => {
+                failed(&request.reply, 400, Vec::new(), &refused, None);
                 Ok(())
             }
-            Err(error) => Err(error.into()),
+            None => {
+                failed(
+                    &request.reply,
+                    404,
+                    Vec::new(),
+                    "the model has no stream of this name",
+                    None,
+                );
+                Ok(())
+            }
         },
-        Ok((Handler::One(view), params)) => one(lua, session, &request, &view, &params[params.len() - 1].1),
         Err(allowed) if allowed.is_empty() => {
-            failed(&request.reply, 404, Vec::new(), "no route matches the path");
+            failed(&request.reply, 404, Vec::new(), "no route matches the path", None);
             Ok(())
         }
         Err(allowed) => {
+            let hint = format!("the route takes {allowed}");
             let allow = vec![("allow".to_string(), allowed)];
-            failed(&request.reply, 405, allow, "the route does not take this method");
+            failed(
+                &request.reply,
+                405,
+                allow,
+                "the route does not take this method",
+                Some(&hint),
+            );
             Ok(())
         }
     };
     session.forget();
     let (status, sent) = match outcome {
         Ok(()) => request.reply.finish(),
-        Err(error) => {
-            eprintln!("hawk: {} {}: {error:#}", request.method, request.path);
-            request.reply.fail(&root(&error))
-        }
+        Err(error) => match error.downcast_ref::<Refused>() {
+            Some(Refused(message)) => request.reply.fail(400, message),
+            None => {
+                eprintln!("hawk: {} {}: {error:#}", request.method, request.path);
+                request.reply.fail(500, &root(&error))
+            }
+        },
     };
     let asked = match request.query.is_empty() {
         true => request.path.clone(),
@@ -461,65 +480,56 @@ fn written(reply: &Reply, bytes: &[u8]) {
     let _ = reply.writer().write_all(bytes);
 }
 
-/// Answers with `status` and a JSON body that gives `message` as its `error`.
-fn failed(reply: &Reply, status: u16, mut headers: Vec<(String, String)>, message: &str) {
+/// Answers with `status` and an error body; see `http::error_body()`.
+fn failed(reply: &Reply, status: u16, mut headers: Vec<(String, String)>, message: &str, hint: Option<&str>) {
     headers.push(("content-type".to_string(), "application/json".to_string()));
     reply.set_head(status, headers);
-    written(
-        reply,
-        format!("{}\n", serde_json::json!({ "error": message })).as_bytes(),
-    );
+    written(reply, http::error_body(status, message, hint).as_bytes());
 }
 
-/// Answers `request` with the row of `view` whose key is `value` as a JSON object, or
-/// with 404 if there is none.
-fn one(lua: &Lua, session: &Rc<Session>, request: &http::Request, view: &View, value: &str) -> Result<()> {
-    let Some(chosen) = accepted(request) else {
+/// A failure that is the client's, such as a query that does not run, with what the
+/// client is told. It is answered with 400.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Answers `request` with what the query in its body gives, run within the limits of
+/// `model`; see `model`.
+fn queried(lua: &Lua, session: &Rc<Session>, request: &http::Request, model: &Model) -> Result<()> {
+    let Ok(text) = std::str::from_utf8(&request.body) else {
+        failed(&request.reply, 400, Vec::new(), "a query is UTF-8 text", None);
         return Ok(());
     };
-    let node = view.one(lua, value)?.node();
-    let buffer = || Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let taken = |buffer: &Arc<std::sync::Mutex<Vec<u8>>>| {
-        std::mem::take(&mut *buffer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
-    };
-    // The row as JSON says whether there is one. Another format, such as CSV with its
-    // header, is written beside it in the same pass.
-    let (found, sent) = (buffer(), buffer());
-    let look = Written::JsonLines.look(false);
-    session.write(
-        node.clone(),
-        Output::Writer(crate::io::Shared(found.clone())),
-        Some(Format::Json),
-        look,
-    );
-    if chosen != Written::JsonArray {
-        let output = Output::Writer(crate::io::Shared(sent.clone()));
-        session.write(node, output, Some(chosen.format()), chosen.look(false));
+    let query = model.enter(lua, session)?;
+    let refused = |error: anyhow::Error| anyhow::Error::new(Refused(query.explained(&error)));
+    let returned = query.run(text).map_err(|error| refused(error.into()))?;
+    if matches!(&returned, Value::UserData(data) if !data.is::<Stream>()) {
+        let message = "a query returns a stream, a table or a value; an aggregate goes in a select, e.g. \
+                       orders:select { \"customer\", total = sum(\"qty\") }";
+        return Err(Refused(message.to_string()).into());
     }
-    session.execute()?;
-    let found = taken(&found);
-    if found.is_empty() {
-        failed(&request.reply, 404, Vec::new(), "no row has this key");
-        return Ok(());
-    }
-    let headers = vec![("content-type".to_string(), chosen.content_type().to_string())];
-    request.reply.set_head(200, headers);
-    match chosen {
-        Written::JsonArray => written(&request.reply, &found),
-        _ => written(&request.reply, &taken(&sent)),
-    }
-    Ok(())
+    reply(&query.session, request, returned, 200, Vec::new()).map_err(refused)
 }
 
 /// The format that `request` accepts rows in, or `None` once it is answered with 406.
 fn accepted(request: &http::Request) -> Option<Written> {
     let chosen = Written::accepted(request.header("accept"));
     if chosen.is_none() {
+        let hint = "ask for application/json, application/x-ndjson, text/csv, text/tab-separated-values or \
+                    application/vnd.apache.parquet";
         failed(
             &request.reply,
             406,
             Vec::new(),
-            "rows are sent as JSON, NDJSON, CSV, TSV or Parquet; the Accept header names none of them",
+            "the Accept header names no format that rows are sent in",
+            Some(hint),
         );
     }
     chosen

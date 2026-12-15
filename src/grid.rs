@@ -90,6 +90,10 @@ fn pager() -> Option<String> {
     }
 }
 
+/// The colour of the header row of a table on a terminal, as an index into the 256
+/// colours of xterm (`#005f87`). The REPL's tables use it too.
+pub const HEADER_COLOUR: u8 = 24;
+
 /// The size in columns and lines of the terminal that a table is written to.
 #[derive(Clone, Copy)]
 pub struct Screen {
@@ -265,6 +269,9 @@ pub struct Grid {
     /// table is written as text.
     lone: Option<String>,
     lone_as_text: bool,
+    /// Whether the header row is drawn on `HEADER_COLOUR`: on a terminal, and unless
+    /// `NO_COLOR` is set.
+    colour: bool,
     columns: Columns,
     rows: Vec<Vec<Cell>>,
     /// When the batch before this one was drawn.
@@ -284,6 +291,7 @@ impl Grid {
             screen,
             lone: None,
             lone_as_text: look.lone_as_text,
+            colour: screen.is_some() && std::env::var_os("NO_COLOR").is_none(),
             columns: Columns::Positional,
             rows: Vec::new(),
             drawn: Instant::now(),
@@ -307,8 +315,8 @@ impl Grid {
     }
 
     /// Writes one row of `cells`, each cut and padded to its width. `right` says which
-    /// columns are set to the right.
-    fn row(&mut self, cells: &[&str], widths: &[usize], right: &[bool]) -> Result<()> {
+    /// columns are set to the right, and `header` whether it is the header row.
+    fn row(&mut self, cells: &[&str], widths: &[usize], right: &[bool], header: bool) -> Result<()> {
         let mut line = String::new();
         for ((cell, width), right) in cells.iter().zip(widths).zip(right) {
             let cell = match self.style.markdown {
@@ -326,7 +334,10 @@ impl Grid {
             line.push(' ');
         }
         line.push(self.style.vertical);
-        writeln!(self.writer, "{line}")?;
+        match header && self.colour {
+            true => writeln!(self.writer, "\x1b[1;97;48;5;{HEADER_COLOUR}m{line}\x1b[0m")?,
+            false => writeln!(self.writer, "{line}")?,
+        }
         Ok(())
     }
 }
@@ -596,12 +607,12 @@ impl Grid {
             }
             if let Some(header) = &header {
                 let cells: Vec<&str> = header.iter().map(String::as_str).take(shown).chain(dropped).collect();
-                self.row(&cells, &widths, &right)?;
+                self.row(&cells, &widths, &right, true)?;
                 self.rule(&widths, self.style.middle, &right)?;
             }
             for row in &rows {
                 let cells: Vec<&str> = (0..shown).map(|column| cell(row, column)).chain(dropped).collect();
-                self.row(&cells, &widths, &right)?;
+                self.row(&cells, &widths, &right, false)?;
             }
             if outer && (!rows.is_empty() || header.is_none()) {
                 self.rule(&widths, self.style.bottom, &right)?;

@@ -132,10 +132,15 @@ impl Table {
         Line::styled(text, Style::default().fg(Color::DarkGray))
     }
 
-    /// A row of `texts`, one for each of the columns `fitted`, in `style`.
+    /// A row of `texts`, one for each of the columns `fitted`, in `style`. The borders
+    /// take its background.
     fn row(&self, fitted: &[(usize, usize)], texts: &[&str], style: Style) -> Line<'static> {
         let numbers = self.numbers.borrow();
         let border = Style::default().fg(Color::DarkGray);
+        let border = match style.bg {
+            Some(background) => border.bg(background).fg(Color::Gray),
+            None => border,
+        };
         let vertical = self.style.vertical.to_string();
         let mut spans = vec![Span::styled(vertical.clone(), border)];
         for ((column, width), text) in fitted.iter().zip(texts) {
@@ -158,7 +163,13 @@ impl Table {
         }
         if let Some(names) = &self.names {
             let texts: Vec<&str> = fitted.iter().map(|(column, _)| names[*column].as_str()).collect();
-            lines.push(self.row(&fitted, &texts, Style::default().add_modifier(Modifier::BOLD)));
+            let header = match std::env::var_os("NO_COLOR") {
+                Some(_) => Style::default(),
+                None => Style::default()
+                    .bg(Color::Indexed(grid::HEADER_COLOUR))
+                    .fg(Color::White),
+            };
+            lines.push(self.row(&fitted, &texts, header.add_modifier(Modifier::BOLD)));
             lines.push(self.rule(&fitted, self.style.middle));
         }
         lines

@@ -6,6 +6,7 @@
 //!              scrolled with PageUp and PageDown.
 //! ghost        the rest of the newest entry in the history that starts with what is
 //!              typed, shown dimmed after the cursor. Right or End takes it.
+//! vi           vi keys for the entry, with a normal and an insert mode; see `vi.rs`
 //! pager        a table shown on the whole screen, with its header fixed, scrolled by
 //!              rows and columns; Ctrl-O opens it on the last table.
 //!
@@ -18,6 +19,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event as Key, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
@@ -34,7 +36,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::history::History;
 use super::input::Input;
+use super::signatures;
 use super::syntax::{self, Kind};
+use super::vi::{self, Vi};
 use super::view::Table;
 use super::{Event, Request};
 use crate::io::Shown;
@@ -108,6 +112,9 @@ struct App {
     /// The number of the last request for choices, and the text before the cursor then.
     asked: Option<(u64, String)>,
     asking: u64,
+    vi: Vi,
+    /// The cursor's shape as last set, block in normal mode and a bar otherwise.
+    block_cursor: bool,
     checker: mlua::Lua,
     /// The names of hawk's functions and methods, for colouring them.
     hawk: HashSet<String>,
@@ -139,6 +146,8 @@ pub fn run(requests: Sender<Request>, events: Receiver<Event>) -> Result<()> {
         menu: None,
         asked: None,
         asking: 0,
+        vi: Vi::new(Vi::wanted()),
+        block_cursor: false,
         checker: mlua::Lua::new(),
         hawk: HashSet::new(),
         quit: false,
@@ -165,6 +174,7 @@ fn enter() -> Result<Screen> {
 
 fn leave() {
     let mut out = io::stdout();
+    let _ = execute!(out, SetCursorStyle::DefaultUserShape);
     if terminal::supports_keyboard_enhancement().unwrap_or(false) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
@@ -184,6 +194,16 @@ impl App {
             if dirty || self.running.is_some() {
                 screen.draw(|frame| self.draw(frame))?;
                 dirty = false;
+                let block = self.vi.on && self.vi.normal && matches!(self.mode, Mode::Typing);
+                if block != self.block_cursor {
+                    self.block_cursor = block;
+                    let shape = if block {
+                        SetCursorStyle::SteadyBlock
+                    } else {
+                        SetCursorStyle::SteadyBar
+                    };
+                    execute!(io::stdout(), shape)?;
+                }
             }
             if event::poll(Duration::from_millis(50))? {
                 match event::read()? {
@@ -291,6 +311,36 @@ impl App {
                 _ => self.menu = None,
             }
         }
+        if self.vi.on && self.vi.normal {
+            let older = !matches!(key.code, KeyCode::Up | KeyCode::Char('k' | 'j') | KeyCode::Down);
+            if older {
+                self.history.stop();
+            }
+            match self.vi.key(key, &mut self.input) {
+                vi::Outcome::Done => return Ok(()),
+                vi::Outcome::Submit => {
+                    self.submit(requests);
+                    return Ok(());
+                }
+                vi::Outcome::Older => {
+                    if let Some(older) = self.history.older(&self.input.text()) {
+                        self.input.set_at(&older, 0);
+                    }
+                    return Ok(());
+                }
+                vi::Outcome::Newer => {
+                    if let Some(newer) = self.history.newer(&self.input.text()) {
+                        self.input.set_at(&newer, 0);
+                    }
+                    return Ok(());
+                }
+                vi::Outcome::Pass => {}
+            }
+        }
+        if self.vi.on && !self.vi.normal && key.code == KeyCode::Esc {
+            self.vi.escape(&mut self.input);
+            return Ok(());
+        }
         if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
             self.history.stop();
         }
@@ -301,6 +351,7 @@ impl App {
                     self.cancelling = true;
                 } else if !self.input.is_empty() {
                     self.input.clear();
+                    self.vi.start();
                 } else {
                     self.note("Ctrl-D leaves");
                 }
@@ -453,6 +504,16 @@ impl App {
         if text.trim().is_empty() {
             return;
         }
+        if text.trim() == ".vi" {
+            self.vi = Vi::new(!self.vi.on);
+            self.input.clear();
+            let note = match self.vi.on {
+                true => "vi keys on: Esc for normal mode; `set editing-mode vi` in ~/.inputrc keeps them on",
+                false => "vi keys off",
+            };
+            self.note(note);
+            return;
+        }
         if !text.trim_start().starts_with('.') && !self.whole(&text) {
             self.input.newline();
             return;
@@ -466,6 +527,7 @@ impl App {
         self.close_text();
         self.items.push(Item::Entry(entry.clone()));
         self.input.clear();
+        self.vi.start();
         self.scroll = 0;
         self.running = Some(Instant::now());
         if requests.send(Request::Run(entry)).is_err() {
@@ -644,9 +706,20 @@ impl App {
             Some(_) => Color::DarkGray,
             None => Color::Cyan,
         };
-        let block = Block::bordered()
+        let before = self.input.before();
+        let mut block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(border));
+        if let Some((name, _)) = signatures::call(&before) {
+            let signature = signatures::of(name).unwrap_or_default();
+            block = block.title_bottom(Line::styled(
+                match signature.starts_with('{') {
+                    true => format!(" {name} {signature} "),
+                    false => format!(" {name}{signature} "),
+                },
+                Style::default().fg(Color::Gray),
+            ));
+        }
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let lines = self.input.lines();
@@ -654,6 +727,12 @@ impl App {
         let first = row.saturating_sub(INPUT_LINES - 1);
         let pieces = syntax::pieces(lines, &self.hawk);
         let ghost = self.ghost();
+        // A signature follows the cursor when there is no ghost from the history.
+        let at_line_end = column == lines[row].chars().count();
+        let hint = match (&ghost, at_line_end) {
+            (None, true) => signatures::ghost(&before),
+            _ => None,
+        };
         let mut shown = Vec::new();
         for (place, line) in lines.iter().enumerate().skip(first).take(INPUT_LINES) {
             let prompt = if place == 0 { "› " } else { "  " };
@@ -662,6 +741,14 @@ impl App {
             for (start, end, kind) in &pieces[place] {
                 let text: String = letters[*start..*end].iter().collect();
                 spans.push(Span::styled(text, colour(*kind)));
+            }
+            if place == row {
+                if let Some(hint) = &hint {
+                    spans.push(Span::styled(
+                        hint.clone(),
+                        Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+                    ));
+                }
             }
             if place + 1 == lines.len() {
                 if let Some(ghost) = &ghost {
@@ -710,12 +797,30 @@ impl App {
                 dim,
             ),
         };
+        let left = match (self.vi.on, self.vi.normal) {
+            (false, _) => left,
+            (true, normal) => {
+                let mode = if normal { "NORMAL" } else { "INSERT" };
+                let mut text = format!(" {mode} {}", self.vi.pending());
+                text.push_str(&left.content);
+                Span::styled(text, left.style)
+            }
+        };
         let (held, budget) = self.held;
-        let right = format!(
-            "snapshots {} of {} · Shift-Enter new line · Ctrl-R search · Ctrl-E editor · Ctrl-O page ",
-            bytes(held),
-            bytes(budget)
-        );
+        // Hints are left out from the last while the line is too long.
+        let mut hints = vec!["Shift-Enter new line", "Ctrl-R search", "Ctrl-E editor", "Ctrl-O page"];
+        let right = loop {
+            let mut right = format!("snapshots {} of {}", bytes(held), bytes(budget));
+            for hint in &hints {
+                right.push_str(" · ");
+                right.push_str(hint);
+            }
+            right.push(' ');
+            if hints.is_empty() || left.content.width() + right.width() < area.width as usize {
+                break right;
+            }
+            hints.pop();
+        };
         let room = (area.width as usize).saturating_sub(left.content.width() + right.width());
         let line = Line::from(vec![left, Span::raw(" ".repeat(room)), Span::styled(right, dim)]);
         frame.render_widget(Paragraph::new(line), area);

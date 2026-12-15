@@ -10,7 +10,9 @@ mod complete;
 mod history;
 mod input;
 mod screen;
+mod signatures;
 mod syntax;
+mod vi;
 mod view;
 
 use std::io::IsTerminal;
@@ -47,7 +49,8 @@ names, methods, columns and paths. Up and Down
 go through earlier entries, Ctrl-R searches them, and Ctrl-E edits the entry in
 $EDITOR. Ctrl-O shows the last table on the whole screen. Ctrl-C stops an entry.
 
-  .format NAME     show results as table, box, csv, json or text
+  .format NAME     show results as table, csv, json, text or another format
+  .vi              vi keys on or off; `set editing-mode vi` in ~/.inputrc keeps them on
   .help            this text
   .quit            leave, as does Ctrl-D";
 
@@ -93,6 +96,9 @@ fn command(session: &Session, command: &str) -> Result<Done> {
                 Done::Nothing
             }
         },
+        (Some(".vi"), None) => {
+            Done::Show("vi keys follow `set editing-mode vi` in ~/.inputrc when input is not a terminal\n".to_string())
+        }
         _ => anyhow::bail!("unknown command; see .help"),
     })
 }
@@ -233,7 +239,11 @@ fn full_screen(lua: &Lua, env: &Table, session: &Session, input: &Stream) -> Res
 
 /// Reads entries a line at a time, as when they are piped in.
 fn lines(lua: &Lua, env: &Table, session: &Session, input: &Stream) -> Result<()> {
-    let mut editor = DefaultEditor::new()?;
+    let mode = match vi::Vi::wanted() {
+        true => rustyline::EditMode::Vi,
+        false => rustyline::EditMode::Emacs,
+    };
+    let mut editor = DefaultEditor::with_config(rustyline::Config::builder().edit_mode(mode).build())?;
     if let Some(history) = history() {
         let _ = editor.load_history(&history);
     }

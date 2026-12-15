@@ -23,7 +23,7 @@ pub struct Choices {
     pub choices: Vec<String>,
 }
 
-const COMMANDS: [&str; 4] = [".format", ".help", ".quit", ".exit"];
+const COMMANDS: [&str; 5] = [".format", ".help", ".vi", ".quit", ".exit"];
 
 const FORMATS: [&str; 12] = [
     "csv",

@@ -47,6 +47,27 @@ impl Input {
         text
     }
 
+    /// The place of the cursor in `text()`, in characters.
+    pub fn offset(&self) -> usize {
+        self.lines[..self.row]
+            .iter()
+            .map(|line| line.chars().count() + 1)
+            .sum::<usize>()
+            + self.column
+    }
+
+    /// Puts `text` in place of the entry, with the cursor at `offset` characters into it.
+    pub fn set_at(&mut self, text: &str, offset: usize) {
+        self.lines = text.split('\n').map(str::to_string).collect();
+        let mut left = offset;
+        self.row = 0;
+        while self.row + 1 < self.lines.len() && left > self.length(self.row) {
+            left -= self.length(self.row) + 1;
+            self.row += 1;
+        }
+        self.column = left.min(self.length(self.row));
+    }
+
     pub fn is_empty(&self) -> bool {
         self.lines.len() == 1 && self.lines[0].is_empty()
     }

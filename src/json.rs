@@ -271,6 +271,12 @@ mod lines {
         fn lines(&self) -> usize {
             self.lines
         }
+
+        /// Keeps `rows`, which `len()` counts.
+        fn release(&mut self) {
+            self.text = String::new();
+            self.fields = Vec::new();
+        }
     }
 
     /// The rows of a chunk as a batch, whose column at a position is the field of each

@@ -458,6 +458,12 @@ mod parallel {
                 seen.fetch_add(self.ragged, Ordering::Relaxed);
             }
         }
+
+        /// Keeps `rows`, which `len()` counts.
+        fn release(&mut self) {
+            self.text = String::new();
+            self.ends = Vec::new();
+        }
     }
 
     impl chunks::Format for Csv {

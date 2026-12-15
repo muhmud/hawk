@@ -153,6 +153,7 @@ impl Cache {
 
     fn evict(&self, state: &mut State) -> Result<()> {
         let budget = self.budget.load(Ordering::Relaxed);
+        let over = state.resident > budget;
         while state.resident > budget {
             let Some((_, &key)) = state.order.first_key_value() else {
                 break;
@@ -177,11 +178,30 @@ impl Cache {
             state.order.remove(&entry.used);
             state.resident -= entry.bytes;
         }
+        if over {
+            give_back();
+        }
         Ok(())
     }
 
     #[cfg(test)]
     pub(super) fn holds(&self, block: u64, position: usize) -> bool {
         lock(&self.state).entries.contains_key(&(block, position))
+    }
+}
+
+/// Gives memory that was freed back to the system, as the budget is reached. glibc
+/// keeps what a thread frees in that thread's arena, so a snapshot built on threads
+/// holds about its chunks in flight on each thread, past the budget, without this.
+fn give_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: `malloc_trim()` only returns free memory of the heap to the system.
+        unsafe {
+            malloc_trim(0);
+        }
     }
 }

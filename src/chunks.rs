@@ -67,6 +67,10 @@ pub trait Rows: Send + Default {
     /// be read again.
     fn taken(&self) {}
 
+    /// Frees what the rows hold once a thread has made blocks of them. `len()`,
+    /// `lines()` and `taken()` still give what they gave.
+    fn release(&mut self) {}
+
     /// How many lines the chunk holds, for a format whose errors give the line they are
     /// on.
     fn lines(&self) -> usize {
@@ -270,6 +274,18 @@ fn held_chunk(start: &[u8]) -> usize {
     (bytes - bytes / 16).clamp(CHUNK, 64 * CHUNK)
 }
 
+/// How many chunks of `size` bytes are out on threads at once. One more than there
+/// are threads keeps each thread busy. A chunk whose rows a thread `holds` takes
+/// about twice its size with its blocks, and those out are kept to a quarter of the
+/// `--memory` budget, but at least one.
+fn in_flight(holds: bool, size: usize, threads: usize) -> usize {
+    let most = threads + 1;
+    match holds {
+        true => (crate::blocks::held().1 / 4 / (2 * size)).clamp(1, most),
+        false => most,
+    }
+}
+
 struct Parsed<R> {
     number: usize,
     bytes: Vec<u8>,
@@ -319,10 +335,11 @@ pub fn read<F: Format>(
                 // NOTE: a thread that panicked would leave the reading thread waiting for
                 // its chunk, so a panic reads the chunk again.
                 let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| format.parse(&bytes)));
-                let (rows, mut outcome) = parsed.unwrap_or_else(|_| (F::Rows::default(), Outcome::Again));
+                let (mut rows, mut outcome) = parsed.unwrap_or_else(|_| (F::Rows::default(), Outcome::Again));
                 if holds && matches!(outcome, Outcome::All) {
                     if let Ok(blocks) = Blocks::of(&rows) {
                         outcome = Outcome::Held(blocks);
+                        rows.release();
                     }
                 }
                 if results
@@ -340,11 +357,10 @@ pub fn read<F: Format>(
         }
         drop(results);
         let (mut sent, mut next) = (0, 0);
+        let out = in_flight(holds, size, threads);
         let mut early: HashMap<usize, Parsed<F::Rows>> = HashMap::new();
         loop {
-            // One chunk more than there are threads is kept out, so that a thread has the
-            // next as soon as it is done.
-            while !ended && sent - next < threads + 1 {
+            while !ended && sent - next < out {
                 let read = reader.by_ref().take(size as u64).read_to_end(&mut held)?;
                 ended = read == 0;
                 let end = match ended {

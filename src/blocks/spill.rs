@@ -22,7 +22,7 @@ use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::Type;
 
-use super::{Column, Texts, Typing, Values, Words, NONE};
+use super::{Column, Texts, Typing, Values, Words};
 use crate::bits::Bits;
 
 /// The number of the next file.
@@ -66,9 +66,9 @@ pub(super) fn write(directory: &Path, columns: &[Arc<Column>], rows: usize) -> R
             let Some(mut writer) = group.next_column()? else {
                 bail!("the Parquet writer has fewer columns than were declared");
             };
-            let present: Vec<i16> = match &column.places {
+            let present: Vec<i16> = match &column.nulls {
                 None => vec![1; rows],
-                Some(places) => places.iter().map(|place| i16::from(*place != NONE)).collect(),
+                Some(nulls) => (0..rows).map(|row| i16::from(!nulls.get(row))).collect(),
             };
             let levels = Some(&present[..]);
             match &column.values {
@@ -239,7 +239,8 @@ fn column(reader: ColumnReader, kept: Kept, rows: usize) -> Result<Column> {
                                 code
                             }
                         };
-                        codes.push(code);
+                        // A spilled block holds at most `MOST_WORDS` words.
+                        codes.push(code as u16);
                     }
                     Values::Coded {
                         typing,
@@ -268,19 +269,6 @@ fn column(reader: ColumnReader, kept: Kept, rows: usize) -> Result<Column> {
         _ => return Err(unexpected()),
     };
     let nullable = levels.contains(&0);
-    let places = nullable.then(|| {
-        let mut next = 0;
-        levels
-            .iter()
-            .map(|level| match *level {
-                0 => NONE,
-                _ => {
-                    next += 1;
-                    next - 1
-                }
-            })
-            .collect::<Vec<u32>>()
-    });
     let nulls = nullable.then(|| Bits::of(rows, |row| levels[row] == 0));
-    Ok(Column { values, places, nulls })
+    Ok(Column::new(values, nulls))
 }

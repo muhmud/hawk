@@ -9,7 +9,8 @@
 //!   encoding   how one column of one block holds its values, chosen from them as they
 //!              arrive, e.g. `Values::Int` for a column of whole numbers
 //!   dense      holding a value for each row that is not null, as `Slice` does. A
-//!              column with nulls maps each row to its value with `places`
+//!              column with nulls finds a row's value by the nulls before it; see
+//!              `Column::place()`
 //!   untyped    holding `Value::Text`, as a CSV field is. Such a column is held as
 //!              numbers only when each value prints back as the text it was, e.g.
 //!              `7` but not `007` or `+7`
@@ -48,9 +49,6 @@ pub const BLOCK: usize = 65_536;
 /// A block with fewer is held as rows, so that rows whose shapes keep changing do not
 /// make many small blocks.
 const SMALL: usize = 256;
-
-/// The place in `places` of a null.
-const NONE: u32 = u32::MAX;
 
 /// Rows held in blocks, in the order they arrived.
 pub struct Blocks {
@@ -571,11 +569,7 @@ impl Builder {
         let rows = self.rows;
         let mut columns: Vec<Column> = self.columns.into_iter().map(|column| column.finish(rows)).collect();
         if self.shape.lined {
-            columns.push(Column {
-                values: Values::Plain(self.lines, Typing::Typed),
-                places: None,
-                nulls: None,
-            });
+            columns.push(Column::new(Values::Plain(self.lines, Typing::Typed), None));
         }
         Built {
             shape: self.shape,
@@ -727,7 +721,8 @@ struct ColumnBuilder {
     encoding: Encoding,
     /// How many values the column holds, which is the rows that are not null.
     values: usize,
-    places: Option<Vec<u32>>,
+    /// The rows that are null, once one is.
+    nulls: Option<Bits>,
 }
 
 /// What untyped text reads as, when it prints back as it was.
@@ -776,11 +771,11 @@ pub(crate) fn read(text: &str) -> Option<Read> {
 impl ColumnBuilder {
     fn push(&mut self, value: Value<'_>, row: usize, labels: &mut Labels) {
         if value == Value::Null {
-            self.places.get_or_insert_with(|| (0..row as u32).collect()).push(NONE);
+            self.nulls.get_or_insert_with(|| Bits::zeros(row)).push_run(true, 1);
             return;
         }
-        if let Some(places) = &mut self.places {
-            places.push(self.values as u32);
+        if let Some(nulls) = &mut self.nulls {
+            nulls.push_run(false, 1);
         }
         self.values += 1;
         if !self.add(&value, labels) {
@@ -952,7 +947,7 @@ impl ColumnBuilder {
                 Values::Coded {
                     typing,
                     words: ordered,
-                    codes: kept(codes),
+                    codes: codes.iter().map(|code| *code as u16).collect(),
                 }
             }
             Encoding::Plain(mut texts, typing) => {
@@ -962,15 +957,11 @@ impl ColumnBuilder {
             }
             Encoding::Encoded(bytes, ends) => Values::Encoded(kept(bytes), kept(ends)),
         };
-        let nulls = self
-            .places
-            .as_ref()
-            .map(|places| Bits::of(rows, |row| places[row] == NONE));
-        Column {
-            values,
-            places: self.places.map(kept),
-            nulls,
-        }
+        let nulls = self.nulls.map(|mut nulls| {
+            nulls.push_run(false, rows - nulls.len());
+            nulls
+        });
+        Column::new(values, nulls)
     }
 }
 
@@ -1018,10 +1009,12 @@ enum Values {
     Float(Vec<f64>),
     Decimal(Vec<i64>, u8, Typing),
     Bool(Vec<bool>),
+    /// Text by the code of each value among `words`, which are at most
+    /// `MOST_WORDS`.
     Coded {
         typing: Typing,
         words: Vec<String>,
-        codes: Vec<u32>,
+        codes: Vec<u16>,
     },
     Plain(Texts, Typing),
     Encoded(Vec<u8>, Vec<u32>),
@@ -1029,20 +1022,45 @@ enum Values {
 
 struct Column {
     values: Values,
-    /// The place of each row's value among `values`, or `NONE` for a null, when the
-    /// column has a null.
-    places: Option<Vec<u32>>,
+    /// The rows that are null, when the column has a null.
     nulls: Option<Bits>,
+    /// The nulls before each word of `nulls`; see `place()`.
+    ranks: Vec<u32>,
 }
 
 impl Column {
+    fn new(values: Values, nulls: Option<Bits>) -> Column {
+        let ranks = nulls.as_ref().map_or_else(Vec::new, |nulls| {
+            let mut before = 0;
+            nulls
+                .words()
+                .iter()
+                .map(|word| {
+                    let rank = before;
+                    before += word.count_ones();
+                    rank
+                })
+                .collect()
+        });
+        Column { values, nulls, ranks }
+    }
+
     /// A column of `rows` nulls.
     fn nulls(rows: usize) -> Column {
-        Column {
-            values: Values::Empty,
-            places: Some(vec![NONE; rows]),
-            nulls: Some(Bits::ones(rows)),
+        Column::new(Values::Empty, Some(Bits::ones(rows)))
+    }
+
+    /// The place of the value of `row` among `values`, or `None` for a null. It is
+    /// the row less the nulls before it.
+    fn place(&self, row: usize) -> Option<usize> {
+        let Some(nulls) = &self.nulls else {
+            return Some(row);
+        };
+        if nulls.get(row) {
+            return None;
         }
+        let before = nulls.words()[row / 64] & ((1u64 << (row % 64)) - 1);
+        Some(row - self.ranks[row / 64] as usize - before.count_ones() as usize)
     }
 }
 
@@ -1072,7 +1090,7 @@ fn bytes(column: &Column) -> usize {
         Values::Plain(texts, _) => texts.bytes.capacity() + of(&texts.ends),
         Values::Encoded(bytes, ends) => of(bytes) + of(ends),
     };
-    values + column.places.as_ref().map_or(0, of) + column.nulls.as_ref().map_or(0, |nulls| nulls.words().len() * 8)
+    values + of(&column.ranks) + column.nulls.as_ref().map_or(0, |nulls| nulls.words().len() * 8)
 }
 
 impl Columns {
@@ -1160,17 +1178,6 @@ impl Columns {
         RowOf { block: self, row }
     }
 
-    /// The place of the value of `row` among those of `column`, or `None` for a null.
-    fn place(column: &Column, row: usize) -> Option<usize> {
-        match &column.places {
-            None => Some(row),
-            Some(places) => match places[row] {
-                NONE => None,
-                place => Some(place as usize),
-            },
-        }
-    }
-
     fn get(&self, position: usize, row: usize) -> Value<'_> {
         if position >= self.block.shape.width {
             return Value::Null;
@@ -1178,7 +1185,7 @@ impl Columns {
         let Some(column) = self.held(position) else {
             return Value::Null;
         };
-        let Some(place) = Self::place(column, row) else {
+        let Some(place) = column.place(row) else {
             return Value::Null;
         };
         match &column.values {
@@ -1262,7 +1269,7 @@ impl Batch for Columns {
 
     fn is_null(&self, position: usize, row: usize) -> bool {
         match self.held(position) {
-            Some(column) => Self::place(column, row).is_none(),
+            Some(column) => column.nulls.as_ref().is_some_and(|nulls| nulls.get(row)),
             None => true,
         }
     }
@@ -1294,14 +1301,10 @@ impl Batch for Columns {
         {
             return None;
         }
-        let codes = match &column.places {
-            None => Cow::Borrowed(&codes[..]),
-            Some(places) => places
-                .iter()
-                .map(|place| match *place {
-                    NONE => NULL_CODE,
-                    place => codes[place as usize],
-                })
+        let codes = match &column.nulls {
+            None => codes.iter().map(|code| u32::from(*code)).collect(),
+            Some(_) => (0..self.block.rows)
+                .map(|row| column.place(row).map_or(NULL_CODE, |place| u32::from(codes[place])))
                 .collect(),
         };
         Some(Coded {

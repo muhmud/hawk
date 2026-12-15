@@ -76,6 +76,21 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
   add rows, or a stream's, after the last row, and `insert(function)` adds what the
   function returns for each row, and the rows it gives to `emit`. It is given the
   row, and does not change it. Where the rows are added is not fixed.
+- `a:merge(b, { key = "id" })` is the rows of `a`, each changed by the rows of `b`
+  with its key, and then the rows of `b` whose keys `a` lacks. `key` is a column or a
+  list of them, and a null key matches nothing.
+  - `matched` says what a row of `b` does to the row of `a` with its key. `true`, the
+    default, replaces the fields it has and keeps the rest. A function is given the
+    old row and the new, and returns the fields to change, or `nil` to change
+    nothing: `matched = |old, new => { qty = old.qty + new.qty }|`. `false` changes
+    nothing.
+  - `unmatched` says what a row of `b` whose key `a` lacks does. `true`, the default,
+    adds it. A function is given it and returns the row to add, or `nil`. `false`
+    adds nothing.
+  - Rows of `b` apply in their order, so of two with one key the first is added and
+    the second changes it.
+- `stream:each(function)` runs the stream now and calls the function with each row,
+  where `write()` runs it once the program ends. Use it to act on rows before then.
 - `map(function)` is `update` with a function that may also drop rows and add them,
   as described under state below. It takes a lambda too:
   `map |qty > 0 and { id = id, half = qty / 2 } or false|`.
@@ -993,11 +1008,18 @@ orders:rows():where |qty > 2|:write()
   them in and checks them as [Schemas](#schemas) says. A field added to the schema
   is filled in on the stored rows, by its default. A stored field the schema lacks
   is an error, so a field is not dropped by mistake. A `serial` field goes on from
-  the largest value stored.
+  the largest value stored or written.
 - `t:insert(row)` adds a row, and fails if its key is there. `t:upsert(row)` adds it
   or replaces the row with its key. `t:update(row)` changes the fields `row` gives of
   the row with its key, and fails if there is none. Each gives the row as stored. A
   row that does not fit fails with its problems, which a handler answers with 422.
+- `t:insert` and `t:upsert` also take a stream or a list of rows, which they write
+  in one transaction, and give how many rows there were. A stream is read first, and
+  its null fields count as missing, so defaults fill them in.
+- `t:merge(rows, options)` merges a stream or a list of rows into the table, as
+  `merge()` of streams does, in one transaction, and gives how many rows it wrote.
+  `key` is the table's key unless given; any other key reads the whole table. A
+  merge that would change a row's key fails.
 - `t:get(key)` gives the row with `key`, or `nil`, and `t:delete(key)` removes it and
   gives whether there was one. A key is the key field's value, such as `5` or `"5"`,
   a list of the values of several key fields, or a row that has them.

@@ -111,6 +111,21 @@ pub enum Node {
         /// Whether the function may drop a row, as `map()`'s may.
         dropping: bool,
     },
+    /// Gives each row to `each`, and passes none on; see `Stream::each()`.
+    Each {
+        parent: Rc<Node>,
+        each: Each,
+    },
+    /// `merge(other, options)`: the rows of the parent, changed by the rows of `other`
+    /// with their keys, and then the rows of `other` with keys the parent lacks; see
+    /// `merge::Merge`.
+    Merge {
+        parent: Rc<Node>,
+        other: Rc<Node>,
+        key: Vec<SelectExpr>,
+        matched: super::merge::Policy,
+        unmatched: super::merge::Policy,
+    },
     /// `insert(function)`: the rows of the parent and those the function adds; see
     /// `RowFunction::insert()`.
     Insert {
@@ -230,6 +245,8 @@ impl Node {
             | Node::Begin { parent, .. }
             | Node::Map { parent, .. }
             | Node::Insert { parent, .. }
+            | Node::Each { parent, .. }
+            | Node::Merge { parent, .. }
             | Node::Extend { parent, .. }
             | Node::Format { parent, .. }
             | Node::Drop { parent, .. }
@@ -256,7 +273,7 @@ impl Node {
     /// The node whose rows are the right side of this one, if it takes two streams.
     pub(super) fn other(&self) -> Option<&Rc<Node>> {
         match self {
-            Node::Join { other, .. } | Node::Combine { other, .. } => Some(other),
+            Node::Join { other, .. } | Node::Combine { other, .. } | Node::Merge { other, .. } => Some(other),
             _ => None,
         }
     }
@@ -381,6 +398,9 @@ pub struct Frame {
     pub ignore_nulls: bool,
     pub default: Value<'static>,
 }
+
+/// What `Node::Each` gives each row to.
+pub type Each = Rc<RefCell<dyn FnMut(crate::record::Row<'_>) -> Result<()>>>;
 
 /// What a running program shares between its streams.
 pub struct Session {
@@ -831,6 +851,16 @@ fn pair_of(
             suffix: suffix.clone(),
         }),
         Node::Combine { op, .. } => Box::new(*op),
+        Node::Merge {
+            key,
+            matched,
+            unmatched,
+            ..
+        } => Box::new(super::merge::Merge::new(
+            [key.iter().map(expr).collect(), key.iter().map(expr).collect()],
+            matched.clone(),
+            unmatched.clone(),
+        )),
         _ => unreachable!("only a node that takes two streams has a pair"),
     };
     let pair = Pair::new(combine, next);
@@ -866,7 +896,11 @@ fn stage_after(
                 };
                 let next = stage_after(&child, cursor, consumers, pairs)?;
                 match &*child {
-                    Node::Source(_) | Node::Stored { .. } | Node::Join { .. } | Node::Combine { .. } => {
+                    Node::Source(_)
+                    | Node::Stored { .. }
+                    | Node::Join { .. }
+                    | Node::Combine { .. }
+                    | Node::Merge { .. } => {
                         unreachable!("a source or a node that takes two streams is handled before this")
                     }
                     Node::Snapshot { held, .. } => Box::new(Snapshot {
@@ -953,6 +987,16 @@ fn stage_after(
                         let (function, dropping) = (function.clone(), *dropping);
                         Box::new(Act::new(
                             Box::new(move |row, emitted| function.map(row, emitted, dropping)),
+                            next,
+                        ))
+                    }
+                    Node::Each { each, .. } => {
+                        let each = each.clone();
+                        Box::new(Act::new(
+                            Box::new(move |row, _| {
+                                (each.borrow_mut())(row)?;
+                                Ok(Acted::Drop)
+                            }),
                             next,
                         ))
                     }

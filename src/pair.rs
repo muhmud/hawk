@@ -60,7 +60,7 @@ impl Side {
 
     /// The number in `known` of the key of each row by `columns`, or `None` for a row
     /// where one of them is null.
-    fn keys(&self, columns: Vec<Expr>, known: &mut Keys) -> Result<Vec<Option<usize>>> {
+    pub(crate) fn keys(&self, columns: Vec<Expr>, known: &mut Keys) -> Result<Vec<Option<usize>>> {
         let mut readers = Vec::new();
         for column in columns {
             readers.push(Reader::new(column, &self.layout)?.0);

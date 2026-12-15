@@ -5833,3 +5833,77 @@ fn a_failed_transaction_within_one_undoes_only_its_own_writes() {
     assert!(run.success, "{}", run.stderr);
     assert_eq!(run.stdout, "{\"name\":\"kept\"}\n");
 }
+
+#[test]
+fn merge_changes_rows_with_a_key_and_adds_the_rest() {
+    let dir = dir("merge_streams");
+    file(&dir, "old.csv", "id,name,qty\n1,ann,2\n2,bob,5\n3,cy,1\n");
+    let new = file(&dir, "new.csv", "id,qty\n2,9\n4,7\n4,8\n");
+    let old = dir.join("old.csv").display().to_string();
+    let merged = |options: &str| {
+        let program = format!("input:merge(source '{new}', {{ key = 'id'{options} }})");
+        let run = hawk(&["-o", "json", &program, &old], "");
+        assert!(run.success, "{}", run.stderr);
+        run.stdout
+    };
+    assert_eq!(
+        merged(""),
+        "{\"id\":1,\"name\":\"ann\",\"qty\":2}\n{\"id\":2,\"name\":\"bob\",\"qty\":9}\n\
+         {\"id\":3,\"name\":\"cy\",\"qty\":1}\n{\"id\":4,\"qty\":8}\n"
+    );
+    assert_eq!(
+        merged(", unmatched = false, matched = |o, n => { qty = o.qty + n.qty }|"),
+        "{\"id\":1,\"name\":\"ann\",\"qty\":2}\n{\"id\":2,\"name\":\"bob\",\"qty\":14}\n\
+         {\"id\":3,\"name\":\"cy\",\"qty\":1}\n"
+    );
+    assert_eq!(
+        merged(", matched = false, unmatched = |n => { id = n.id, name = 'new' }|"),
+        "{\"id\":1,\"name\":\"ann\",\"qty\":2}\n{\"id\":2,\"name\":\"bob\",\"qty\":5}\n\
+         {\"id\":3,\"name\":\"cy\",\"qty\":1}\n{\"id\":4,\"name\":\"new\"}\n"
+    );
+    let error = failure(&[&format!("input:merge(source '{new}', {{}})"), &old], "");
+    assert!(error.contains("merge: needs the key columns"), "{error}");
+}
+
+#[test]
+fn each_runs_a_stream_now() {
+    let program = "local n = 0 from({ { q = 2 }, { q = 3 } }):each(function(r) n = n + r.q end) print(n)";
+    let run = hawk(&[program], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "5\n");
+}
+
+#[test]
+fn a_store_table_merges_and_inserts_streams_of_rows() {
+    let dir = dir("store_merge");
+    let program = format!(
+        r#"{ORDER}
+        local orders = store(DIR):table("orders", order)
+        print(orders:insert(from {{ {{ name = "ann" }}, {{ name = "bob", qty = 2 }} }}))
+        print(orders:merge {{ {{ id = 2, qty = 5 }}, {{ id = 3, name = "cy" }} }})
+        print(orders:merge({{ {{ id = 1, qty = 4 }}, {{ id = 7, name = "no" }} }}, {{
+          matched = |old, new => {{ qty = old.qty + new.qty }}|, unmatched = false }}))
+        print(orders:merge({{ {{ name = "cy", qty = 9 }}, {{ name = "dee" }} }}, {{ key = "name" }}))
+        print(pcall(orders.merge, orders, {{ {{ id = 1, qty = 0 }} }}))
+        orders:rows():select {{ "id", "name", "qty" }}:write()
+        "#
+    );
+    let run = stored(&dir, &program);
+    assert!(run.success, "{}", run.stderr);
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    assert_eq!(lines[..4], ["2", "2", "1", "2"]);
+    assert!(
+        lines[4].starts_with("false\tthe rows do not fit the schema: qty: is below 1"),
+        "{}",
+        lines[4]
+    );
+    assert_eq!(
+        lines[lines.len() - 4..],
+        [
+            "{\"id\":1,\"name\":\"ann\",\"qty\":5}",
+            "{\"id\":2,\"name\":\"bob\",\"qty\":5}",
+            "{\"id\":3,\"name\":\"cy\",\"qty\":9}",
+            "{\"id\":4,\"name\":\"dee\",\"qty\":1}",
+        ][..]
+    );
+}

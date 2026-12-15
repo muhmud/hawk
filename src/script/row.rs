@@ -827,7 +827,7 @@ pub(super) fn from_lua(value: mlua::Value, depth: usize) -> Result<Value<'static
 }
 
 /// `row` without its null fields, as `pairs()` of a row gives them.
-fn present(row: Value<'static>) -> Value<'static> {
+pub(super) fn present(row: Value<'static>) -> Value<'static> {
     match row {
         Value::Object(fields) => Value::Object(Cow::Owned(
             fields

@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use mlua::{Error, Function, Lua, MetaMethod, Table, UserData, UserDataMethods, Value};
 
+use super::merge::{policy, Policy};
 use super::plan::{Frame, Held, MatchOutput, MatchRule, Node, PathPart, SelectColumn, SelectExpr, Session, Unpivoted};
 use super::row::{self, RowFunction, State, Template};
 use crate::blocks::Blocks;
@@ -753,6 +754,60 @@ impl Stream {
             shared,
             suffix,
         }))
+    }
+
+    /// `merge(other, { key = ..., matched = ..., unmatched = ... })`; see
+    /// `merge::Merge`. `matched` and `unmatched` are true unless given.
+    pub fn merge(&self, lua: &Lua, other: &Stream, options: Table) -> mlua::Result<Self> {
+        let mut key = None;
+        let mut policies = [Policy::Take, Policy::Take];
+        for pair in options.pairs::<String, Value>() {
+            let (name, value) = pair?;
+            let place = match name.as_str() {
+                "key" => {
+                    key = Some(value);
+                    continue;
+                }
+                "matched" => 0,
+                "unmatched" => 1,
+                _ => return Err(Error::runtime(format!("merge: unknown option \"{name}\""))),
+            };
+            policies[place] = policy(lua, &name, value)?;
+        }
+        let Some(key) = key else {
+            return Err(Error::runtime(
+                "merge: needs the key columns, e.g. merge(other, { key = \"id\" })",
+            ));
+        };
+        let mut columns = Vec::new();
+        for column in listed(lua, key)?.sequence_values::<Value>() {
+            columns.push(self.key(lua, "merge", column?)?);
+        }
+        if columns.is_empty() {
+            return Err(Error::runtime(
+                "merge: needs the key columns, e.g. merge(other, { key = \"id\" })",
+            ));
+        }
+        let [matched, unmatched] = policies;
+        Ok(self.derive(Node::Merge {
+            parent: self.node.clone(),
+            other: other.node.clone(),
+            key: columns,
+            matched,
+            unmatched,
+        }))
+    }
+
+    /// Runs the stream now, and calls `each` with each of its rows.
+    pub fn each(&self, each: super::plan::Each) -> anyhow::Result<()> {
+        let run = Rc::new(Session::new(self.session.env.clone(), self.session.header, None));
+        let node = Rc::new(Node::Each {
+            parent: self.node.clone(),
+            each,
+        });
+        let nowhere = crate::io::Shared(std::sync::Arc::new(std::sync::Mutex::new(std::io::sink())));
+        run.write(node, Output::Writer(nowhere), Some(Format::Json), Look::default());
+        run.execute()
     }
 
     /// `concat(other)`, `union(other)`, `intersect(other)` and `except(other)`; see
@@ -1575,6 +1630,29 @@ impl UserData for Stream {
         methods.add_method("map", |lua, this, change: Value| this.map(lua, change));
         methods.add_method("update", |lua, this, change: Value| this.update(lua, change));
         methods.add_method("insert", |lua, this, rows: Value| this.insert(lua, rows));
+        methods.add_method(
+            "merge",
+            |lua, this, (other, options): (mlua::UserDataRef<Stream>, Table)| this.merge(lua, &other, options),
+        );
+        // `each(function)` runs the stream now, and calls the function with each row.
+        methods.add_method("each", |lua, this, function: mlua::Function| {
+            this.unconfined("each")?;
+            let function = this.function(lua, function)?;
+            let raised = Rc::new(RefCell::new(None));
+            let kept = raised.clone();
+            let each: super::plan::Each = Rc::new(RefCell::new(move |row: crate::record::Row<'_>| {
+                function.call::<()>(row).map_err(|error| {
+                    *kept.borrow_mut() = Some(error.clone());
+                    anyhow::anyhow!("{error}")
+                })
+            }));
+            let result = this.each(each);
+            match (result, raised.take()) {
+                (Ok(()), _) => Ok(()),
+                (Err(_), Some(error)) => Err(error),
+                (Err(error), None) => Err(Error::runtime(format!("each: {error:#}"))),
+            }
+        });
         methods.add_method("drop", |_, this, columns: Table| this.drop(columns));
         methods.add_method("format", |lua, this, arguments: mlua::MultiValue| {
             this.format(lua, arguments)

@@ -622,10 +622,16 @@ impl Store {
     }
 
     /// Puts `row` into `table` as `put` says, as a commit of its own or as part of the
-    /// transaction running.
+    /// transaction running. A serial field's sequence goes on after the value `row`
+    /// gives it.
     pub fn put(&self, table: &Rc<Table>, row: Row, put: Put) -> Result<()> {
         let key = table.key(&row)?;
         let old = table.put(key.clone(), row.clone(), put)?;
+        for ((_, kind), value) in table.schema.fields.iter().zip(row.iter()) {
+            if let (Some(Fill::Serial(next)), Value::Int(value)) = (&kind.default, value) {
+                next.set(next.get().max(value + 1));
+            }
+        }
         let op = Op::Put {
             table: table.name.clone(),
             row: object(table, &row),

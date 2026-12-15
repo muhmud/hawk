@@ -16,6 +16,7 @@
 //!            `lag("qty")`. A `select` with one gives a row for each row
 //!   at       the global that describes the row being processed, e.g. `at.row`
 
+mod merge;
 mod model;
 mod plan;
 pub mod repl;

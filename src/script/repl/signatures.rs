@@ -20,6 +20,7 @@ const SIGNATURES: &[(&str, &str)] = &[
     ("map", "(function(r, state, emit) ... end)"),
     ("update", "{ name = expression, ... }"),
     ("insert", "({ row, ... } or stream or function(r, state, emit) ... end)"),
+    ("each", "(function(r, state) ... end)"),
     ("drop", "{ column, ... }"),
     ("sort", "{ column, desc \"column\", nulls_first \"column\", ... }"),
     ("head", "(n)"),

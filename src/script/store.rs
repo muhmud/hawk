@@ -14,8 +14,9 @@ use std::rc::Rc;
 
 use mlua::{AnyUserData, Function, Lua, MultiValue, Table, UserData, UserDataMethods, Value};
 
+use super::merge::{policy, Policy};
 use super::plan::Session;
-use super::row::{from_lua, to_lua};
+use super::row::{from_lua, present, to_lua};
 use super::stream::Stream;
 use crate::schema::Invalid;
 use crate::store::{self, Durability, Put, Row, Store};
@@ -107,6 +108,11 @@ impl LuaTable {
     fn row(&self, value: Value, stored: Option<&Row>) -> mlua::Result<Row> {
         let given =
             from_lua(value, 0).map_err(|error| mlua::Error::runtime(format!("{}: {error}", self.table.name)))?;
+        self.filled(given, stored)
+    }
+
+    /// `given`, a row as an object, converted as `row()` converts a row of Lua.
+    fn filled(&self, given: Field<'static>, stored: Option<&Row>) -> mlua::Result<Row> {
         let given = match given {
             Field::Object(fields) => fields.into_owned(),
             Field::Array(items) if items.is_empty() => Vec::new(),
@@ -138,12 +144,18 @@ impl LuaTable {
 
     /// The key that `value` gives; see the glossary.
     fn key(&self, value: Value) -> mlua::Result<Vec<u8>> {
+        let given =
+            from_lua(value, 0).map_err(|error| mlua::Error::runtime(format!("{}: {error}", self.table.name)))?;
+        self.key_of(given, &self.table.schema.key)
+    }
+
+    /// The bytes of the fields `names` of `given`, a key or a row as the glossary says,
+    /// each converted to the type of its field.
+    fn key_of(&self, given: Field<'static>, names: &[String]) -> mlua::Result<Vec<u8>> {
         let schema = &self.table.schema;
         let fail = |message: String| mlua::Error::runtime(format!("{}: {message}", self.table.name));
-        let given = from_lua(value, 0).map_err(|error| fail(error.to_string()))?;
         let values: Vec<Field<'static>> = match given {
-            Field::Object(fields) => schema
-                .key
+            Field::Object(fields) => names
                 .iter()
                 .map(|name| {
                     fields
@@ -156,15 +168,15 @@ impl LuaTable {
             Field::Array(items) => items.into_owned(),
             value => vec![value],
         };
-        if values.len() != schema.key.len() {
+        if values.len() != names.len() {
             return Err(fail(format!(
                 "the key is {} value(s), of {}",
-                schema.key.len(),
-                schema.key.join(", ")
+                names.len(),
+                names.join(", ")
             )));
         }
         let mut key = Vec::new();
-        for (name, value) in schema.key.iter().zip(values) {
+        for (name, value) in names.iter().zip(values) {
             let (_, kind) = schema
                 .fields
                 .iter()
@@ -178,6 +190,202 @@ impl LuaTable {
         Ok(key)
     }
 
+    /// Runs `body` as one transaction of the store; see `Store::transaction()`.
+    fn atomically<T>(&self, body: impl FnOnce() -> mlua::Result<T>) -> mlua::Result<T> {
+        let raised = RefCell::new(None);
+        let result = self.store.transaction(|| {
+            body().map_err(|error| {
+                *raised.borrow_mut() = Some(error);
+                anyhow::anyhow!("the transaction failed")
+            })
+        });
+        match (result, raised.into_inner()) {
+            (Ok(value), _) => Ok(value),
+            (Err(_), Some(error)) => Err(error),
+            (Err(error), None) => Err(failed(&self.table.name)(error)),
+        }
+    }
+
+    /// Adds each row of `rows`, a stream or a list of rows, as `put` says, in one
+    /// transaction, and gives how many there were.
+    fn put_all(&self, rows: Value, put: Put) -> mlua::Result<usize> {
+        let rows = incoming(rows)?;
+        let count = rows.len();
+        self.atomically(|| {
+            for row in rows {
+                let row = self.filled(row, None)?;
+                self.store
+                    .put(&self.table, row, put)
+                    .map_err(failed(&self.table.name))?;
+            }
+            Ok(count)
+        })
+    }
+
+    /// `t:merge(rows, options)`; see `merge()` of the guide.
+    fn merge(&self, lua: &Lua, rows: Value, options: Option<Table>) -> mlua::Result<usize> {
+        let (mut names, mut matched, mut unmatched) = (self.table.schema.key.clone(), Policy::Take, Policy::Take);
+        let options = options.map_or_else(|| lua.create_table(), Ok)?;
+        for pair in options.pairs::<String, Value>() {
+            let (name, value) = pair?;
+            match name.as_str() {
+                "key" => {
+                    names = match value {
+                        Value::String(name) => vec![name.to_str()?.to_string()],
+                        Value::Table(names) => names.sequence_values::<String>().collect::<mlua::Result<_>>()?,
+                        other => {
+                            return Err(mlua::Error::runtime(format!(
+                                "merge: key is a field or a list of fields, got {}",
+                                other.type_name()
+                            )))
+                        }
+                    }
+                }
+                "matched" => matched = policy(lua, &name, value)?,
+                "unmatched" => unmatched = policy(lua, &name, value)?,
+                _ => return Err(mlua::Error::runtime(format!("merge: unknown option \"{name}\""))),
+            }
+        }
+        for name in &names {
+            if !self.table.schema.fields.iter().any(|(field, _)| field == name) {
+                return Err(mlua::Error::runtime(format!(
+                    "merge: {} has no field \"{name}\"",
+                    self.table.name
+                )));
+            }
+        }
+        let rows = incoming(rows)?;
+        // The new rows by their key, in the order each key first comes.
+        let mut order: Vec<Vec<u8>> = Vec::new();
+        let mut by_key: std::collections::HashMap<Vec<u8>, Vec<Field<'static>>> = Default::default();
+        for row in rows {
+            let key = self.key_of(row.clone(), &names)?;
+            let news = by_key.entry(key.clone()).or_default();
+            if news.is_empty() {
+                order.push(key);
+            }
+            news.push(row);
+        }
+        self.atomically(|| {
+            let mut written = 0;
+            if names == self.table.schema.key {
+                for key in &order {
+                    let stored = self.table.get(key).map_err(failed(&self.table.name))?;
+                    let news = by_key.remove(key).expect("each key has its rows");
+                    written += self.merged(lua, stored, news, &matched, &unmatched)?;
+                }
+                return Ok(written);
+            }
+            let positions: Vec<usize> = names
+                .iter()
+                .map(|name| {
+                    self.table
+                        .schema
+                        .fields
+                        .iter()
+                        .position(|(field, _)| field == name)
+                        .expect("checked above")
+                })
+                .collect();
+            let mut found = Vec::new();
+            self.table
+                .scan(|_, row| {
+                    let mut key = Vec::new();
+                    for position in &positions {
+                        if store::codec::key(&mut key, &row[*position]).is_err() {
+                            return Ok(true);
+                        }
+                    }
+                    if by_key.contains_key(&key) {
+                        found.push((key, row.clone()));
+                    }
+                    Ok(true)
+                })
+                .map_err(failed(&self.table.name))?;
+            let mut matched_keys = std::collections::HashSet::new();
+            for (key, stored) in found {
+                let news = by_key[&key].clone();
+                matched_keys.insert(key);
+                written += self.merged(lua, Some(stored), news, &matched, &unmatched)?;
+            }
+            for key in order.iter().filter(|key| !matched_keys.contains(*key)) {
+                let news = by_key.remove(key).expect("each key has its rows");
+                written += self.merged(lua, None, news, &matched, &unmatched)?;
+            }
+            Ok(written)
+        })
+    }
+
+    /// Applies `news`, in turn, to `stored` or, without it, to the row the first of
+    /// them adds, and writes the result. Gives 1 if a row was written.
+    fn merged(
+        &self,
+        lua: &Lua,
+        stored: Option<Row>,
+        news: Vec<Field<'static>>,
+        matched: &Policy,
+        unmatched: &Policy,
+    ) -> mlua::Result<usize> {
+        let existed = stored
+            .as_ref()
+            .map(|row| self.table.key(row))
+            .transpose()
+            .map_err(failed(&self.table.name))?;
+        let mut current = stored;
+        let mut changed = false;
+        for new in news {
+            let next = match (&current, matched, unmatched) {
+                (Some(_), Policy::Skip, _) | (None, _, Policy::Skip) => None,
+                (Some(row), Policy::Take, _) => Some(self.filled(new, Some(row))?),
+                (None, _, Policy::Take) => Some(self.filled(new, None)?),
+                (Some(row), Policy::Function(_, function), _) => {
+                    let old = to_lua(lua, store::object(&self.table, row))?;
+                    match function.call::<Value>((old, to_lua(lua, new)?))? {
+                        Value::Nil | Value::Boolean(false) => None,
+                        changes @ Value::Table(_) => Some(self.row(changes, Some(row))?),
+                        other => {
+                            return Err(mlua::Error::runtime(format!(
+                                "merge: expected matched to return a table, false or nothing, got {}",
+                                other.type_name()
+                            )))
+                        }
+                    }
+                }
+                (None, _, Policy::Function(_, function)) => match function.call::<Value>(to_lua(lua, new)?)? {
+                    Value::Nil | Value::Boolean(false) => None,
+                    row @ Value::Table(_) => Some(self.row(row, None)?),
+                    other => {
+                        return Err(mlua::Error::runtime(format!(
+                            "merge: expected unmatched to return a table, false or nothing, got {}",
+                            other.type_name()
+                        )))
+                    }
+                },
+            };
+            if let Some(next) = next {
+                current = Some(next);
+                changed = true;
+            }
+        }
+        let (Some(row), true) = (current, changed) else {
+            return Ok(0);
+        };
+        let put = match existed {
+            Some(key) if self.table.key(&row).map_err(failed(&self.table.name))? != key => {
+                return Err(mlua::Error::runtime(format!(
+                    "{}: merge cannot change a row's key",
+                    self.table.name
+                )))
+            }
+            Some(_) => Put::Update,
+            None => Put::Insert,
+        };
+        self.store
+            .put(&self.table, row, put)
+            .map_err(failed(&self.table.name))?;
+        Ok(1)
+    }
+
     fn put(&self, lua: &Lua, row: Row, put: Put) -> mlua::Result<Value> {
         self.store
             .put(&self.table, row.clone(), put)
@@ -186,18 +394,74 @@ impl LuaTable {
     }
 }
 
+/// Whether `rows` is a stream or a list of rows, and not one row.
+fn many(rows: &Value) -> bool {
+    match rows {
+        Value::UserData(data) => data.is::<Stream>(),
+        Value::Table(table) => {
+            table.raw_len() > 0 && matches!(table.raw_get::<Value>(1), Ok(Value::Table(_) | Value::UserData(_)))
+        }
+        _ => false,
+    }
+}
+
+/// The rows of `rows`, a stream or a list of rows, each as an object. A stream is run
+/// now, and its null fields are left out, so that defaults fill them in.
+fn incoming(rows: Value) -> mlua::Result<Vec<Field<'static>>> {
+    match rows {
+        Value::UserData(data) if data.is::<Stream>() => {
+            let stream = data.borrow::<Stream>()?;
+            let read = Rc::new(RefCell::new(Vec::new()));
+            let kept = read.clone();
+            let each: super::plan::Each = Rc::new(RefCell::new(move |row: crate::record::Row<'_>| {
+                kept.borrow_mut().push(present(row.fields()));
+                Ok(())
+            }));
+            stream
+                .each(each)
+                .map_err(|error| match crate::schema::invalid(&error) {
+                    Some(invalid) => mlua::Error::external(Invalid(invalid.0.clone())),
+                    None => mlua::Error::runtime(format!("{error:#}")),
+                })?;
+            Ok(read.take())
+        }
+        Value::Table(rows) => rows
+            .sequence_values::<Value>()
+            .map(|row| from_lua(row?, 0).map_err(|error| mlua::Error::runtime(error.to_string())))
+            .collect(),
+        other => Err(mlua::Error::runtime(format!(
+            "expected a stream or a list of rows, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
 impl UserData for LuaTable {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         // `t:insert(row)`: adds the row, which fails if its key is there, and gives it
         // as stored, with its defaults and generated fields.
+        // `t:insert(stream)` or `t:insert { row, ... }` adds each row, in one
+        // transaction, and gives how many.
         methods.add_method("insert", |lua, this, row: Value| {
+            if many(&row) {
+                return this.put_all(row, Put::Insert).map(|count| Value::Integer(count as i64));
+            }
             let row = this.row(row, None)?;
             this.put(lua, row, Put::Insert)
         });
         // `t:upsert(row)`: adds the row, or replaces the one with its key.
         methods.add_method("upsert", |lua, this, row: Value| {
+            if many(&row) {
+                return this.put_all(row, Put::Upsert).map(|count| Value::Integer(count as i64));
+            }
             let row = this.row(row, None)?;
             this.put(lua, row, Put::Upsert)
+        });
+        // `t:merge(rows, { key, matched, unmatched })` updates the rows whose keys the
+        // new rows have, and adds the rest, in one transaction. Gives how many rows it
+        // wrote.
+        methods.add_method("merge", |lua, this, (rows, options): (Value, Option<Table>)| {
+            this.merge(lua, rows, options)
         });
         // `t:update(row)`: changes the fields that `row` gives of the row with its key,
         // and fails if there is none.

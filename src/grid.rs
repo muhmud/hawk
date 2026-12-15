@@ -75,18 +75,23 @@ pub fn allow_pager(allow: bool) {
     PAGING.store(allow, Ordering::Relaxed);
 }
 
-/// The command that shows a table too large for the terminal: `$HAWK_PAGER`, or
-/// `$PAGER`, or `less`. There is none if paging is off or `$HAWK_PAGER` is empty.
-fn pager() -> Option<String> {
+/// What shows a table too large for the terminal.
+enum Pager {
+    /// hawk's own; see `page`.
+    Own,
+    /// A program such as `less`, which the table is written to.
+    Command(String),
+}
+
+/// The pager for a table too large for the terminal: the command `$HAWK_PAGER`, or
+/// hawk's own. There is none if paging is off or `$HAWK_PAGER` is empty.
+fn pager() -> Option<Pager> {
     if !PAGING.load(Ordering::Relaxed) {
         return None;
     }
     match std::env::var("HAWK_PAGER") {
-        Ok(command) => (!command.trim().is_empty()).then_some(command),
-        Err(_) => match std::env::var("PAGER") {
-            Ok(command) if !command.trim().is_empty() => Some(command),
-            _ => Some("less".to_string()),
-        },
+        Ok(command) => (!command.trim().is_empty()).then_some(Pager::Command(command)),
+        Err(_) => Some(Pager::Own),
     }
 }
 
@@ -526,10 +531,10 @@ impl Grid {
     /// Shows the rows held in the pager, if there is one and the table is taller or
     /// wider than the screen. Returns whether it did.
     ///
-    /// The pager is run by `sh`, with `LESS` set to `SFRX` unless the user has set it:
+    /// A command is run by `sh`, with `LESS` set to `SFRX` unless the user has set it:
     /// long lines are not wrapped, and a table that fits after all is left on screen.
     fn paged(&mut self) -> Result<bool> {
-        let (Some(screen), Some(command)) = (self.screen, pager()) else {
+        let (Some(screen), Some(pager)) = (self.screen, pager()) else {
             return Ok(false);
         };
         let header = self.header();
@@ -552,6 +557,14 @@ impl Grid {
         if !wide && !tall {
             return Ok(false);
         }
+        let command = match pager {
+            Pager::Own => {
+                let rows = std::mem::take(&mut self.rows);
+                crate::page::show(crate::page::Table::of_cells(header, rows, self.style))?;
+                return Ok(true);
+            }
+            Pager::Command(command) => command,
+        };
         let mut shell = Command::new("sh");
         shell.args(["-c", &command]).stdin(Stdio::piped());
         if std::env::var_os("LESS").is_none() {

@@ -13,7 +13,6 @@ mod screen;
 mod signatures;
 mod syntax;
 mod vi;
-mod view;
 
 use std::io::IsTerminal;
 use std::path::PathBuf;

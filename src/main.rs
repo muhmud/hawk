@@ -12,6 +12,7 @@ mod keyed;
 mod listen;
 mod matching;
 mod native;
+mod page;
 mod pair;
 mod parquet;
 mod partial;

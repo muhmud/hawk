@@ -413,10 +413,13 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
     drawn as a table. A result of one row with one value is then written as that
     value alone, so `hawk '{ n = count() }' orders.csv` prints `10`. Piped or
     redirected output keeps the format of the input.
-  - On a terminal, a table taller or wider than the screen is shown whole in a
-    pager: `$HAWK_PAGER`, or `$PAGER`, or `less`. `LESS` is set to `SFRX` unless it
-    is already set, so long lines scroll sideways. `--no-pager`, or an empty
-    `$HAWK_PAGER`, turns this off.
+  - On a terminal, a table taller or wider than the screen is shown whole in hawk's
+    pager, the one Ctrl-X opens in the REPL: the header stays put, the arrow keys
+    scroll by rows and columns, `/` searches, `y` and `Y` copy, and `q` leaves. Keys
+    come from the terminal, so it works when the input is piped in too.
+    `$HAWK_PAGER` names a program to use in its place, such as `less`, which then
+    has `LESS` set to `SFRX` unless it is already set. `--no-pager`, or an empty
+    `$HAWK_PAGER`, turns paging off.
   - A column of numbers is set to the right. A missing value is an empty cell.
   - Widths count what the terminal shows, so `日本語` takes six columns.
   - A cell is one line. A line break, a tab or any other control character in a value

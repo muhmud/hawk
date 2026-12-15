@@ -1,5 +1,5 @@
-//! A table that an entry gave, drawn from its rows as they are needed, so that a table
-//! of millions of rows is drawn as quickly as one of ten.
+//! A table for the pager and the REPL, drawn from its rows as they are needed, so that
+//! a table of millions of rows is drawn as quickly as one of ten.
 //!
 //! width    how many terminal columns a cell's text takes; see `grid`
 //! sample   the rows a column's width is first worked out from, `SAMPLE` of them. A
@@ -21,10 +21,18 @@ const SAMPLE: usize = 500;
 /// The widest a column is drawn. A longer cell is cut, ending with `…`.
 pub const WIDEST: usize = 48;
 
+/// Where a table's rows are held.
+enum Rows {
+    /// Records in blocks, as a snapshot holds them; `by_name` if each record names its
+    /// fields.
+    Blocks { rows: Blocks, by_name: bool },
+    /// The cells of each row, as `grid::Grid` holds them.
+    Cells(Vec<Vec<Cell>>),
+}
+
 pub struct Table {
     names: Option<Vec<String>>,
-    by_name: bool,
-    rows: Blocks,
+    rows: Rows,
     count: usize,
     columns: usize,
     /// The width of each column, and whether it holds numbers only.
@@ -50,8 +58,38 @@ impl Table {
             numbers: RefCell::new(vec![true; columns]),
             style: grid::Style::chosen(),
             names,
-            by_name,
-            rows,
+            rows: Rows::Blocks { rows, by_name },
+            count,
+            columns,
+        };
+        table.cells(0, SAMPLE);
+        table
+    }
+
+    /// A table of `rows` of cells, under `names`, drawn in `style`.
+    pub fn of_cells(names: Option<Vec<String>>, rows: Vec<Vec<Cell>>, style: grid::Style) -> Table {
+        let count = rows.len();
+        let columns = rows
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0)
+            .max(names.as_ref().map_or(0, Vec::len));
+        let table = Table {
+            widths: RefCell::new(
+                (0..columns)
+                    .map(|column| {
+                        names
+                            .as_ref()
+                            .and_then(|names| names.get(column))
+                            .map_or(0, |name| name.width().min(WIDEST))
+                    })
+                    .collect(),
+            ),
+            numbers: RefCell::new(vec![true; columns]),
+            style,
+            names,
+            rows: Rows::Cells(rows),
             count,
             columns,
         };
@@ -121,19 +159,28 @@ impl Table {
     fn cells_unwidened(&self, start: usize, count: usize) -> Vec<Vec<Cell>> {
         let count = count.min(self.count.saturating_sub(start));
         let mut out = Vec::with_capacity(count);
-        self.rows.visit(start, count, &mut |record| {
-            out.push(
-                (0..self.columns)
-                    .map(|column| {
-                        let value = match (&self.names, self.by_name) {
-                            (Some(names), true) => record.field(&names[column]).unwrap_or(Value::Null),
-                            _ => record.get(column),
-                        };
-                        Cell::of(value)
-                    })
-                    .collect(),
-            );
-        });
+        match &self.rows {
+            Rows::Blocks { rows, by_name } => rows.visit(start, count, &mut |record| {
+                out.push(
+                    (0..self.columns)
+                        .map(|column| {
+                            let value = match (&self.names, by_name) {
+                                (Some(names), true) => record.field(&names[column]).unwrap_or(Value::Null),
+                                _ => record.get(column),
+                            };
+                            Cell::of(value)
+                        })
+                        .collect(),
+                );
+            }),
+            Rows::Cells(rows) => {
+                for row in &rows[start..start + count] {
+                    let mut row = row.clone();
+                    row.resize(self.columns, Cell::default());
+                    out.push(row);
+                }
+            }
+        }
         out
     }
 

@@ -10,9 +10,9 @@ hawk -o table 'where |qty > 1| { "customer", total = |qty * price| }' orders.csv
 ```
 
 ```
-┏━━━━━━━━━━┳━━━━━━━┓
-┃ customer ┃ total ┃
-┡━━━━━━━━━━╇━━━━━━━┩
+╭──────────┬───────╮
+│ customer │ total │
+┝━━━━━━━━━━┿━━━━━━━┥
 │ ann      │ 19.00 │
 │ ann      │ 21.25 │
 │ cyd      │ 45.00 │

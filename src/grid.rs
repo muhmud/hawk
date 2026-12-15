@@ -1,12 +1,14 @@
 //! Writes rows as a table drawn for a person to read, for `Format::Table`, in the
 //! styles `box`, `ascii` and `markdown`:
 //!
-//!   ┏━━━━┳━━━━━━━━━━┓       +----+----------+       | id | customer |
-//!   ┃ id ┃ customer ┃       | id | customer |       |---:|----------|
-//!   ┡━━━━╇━━━━━━━━━━┩       +----+----------+       |  1 | ann      |
+//!   ╭────┬──────────╮       +----+----------+       | id | customer |
+//!   │ id │ customer │       | id | customer |       |---:|----------|
+//!   ┝━━━━┿━━━━━━━━━━┥       +----+----------+       |  1 | ann      |
 //!   │  1 │ ann      │       |  1 | ann      |
 //!   ╰────┴──────────╯       +----+----------+
 //!
+//! header  the names of the columns, in bold green on a terminal unless `NO_COLOR`
+//!         is set; see `HEADER`.
 //! cell    the text of one value, on one line: a line break, a tab or another control
 //!         character is written as an escape, e.g. `\n`.
 //! width   how many terminal columns text takes, where a wide character such as `字`
@@ -95,6 +97,14 @@ fn pager() -> Option<Pager> {
     }
 }
 
+/// What starts the text of a column's name on a terminal: bold green.
+const HEADER: &str = "\x1b[1;32m";
+
+/// Whether colour is left out, as `NO_COLOR` asks when it is set and not empty.
+pub fn no_colour() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+}
+
 /// The size in columns and lines of the terminal that a table is written to.
 #[derive(Clone, Copy)]
 pub struct Screen {
@@ -110,12 +120,9 @@ pub struct Style {
     pub markdown: bool,
     pub horizontal: char,
     pub vertical: char,
-    /// The lines of the header and the rules around it, which `box` draws heavier.
-    pub heavy_horizontal: char,
-    pub heavy_vertical: char,
-    /// The corners and joints of the top rule over a header, and of the top rule of a
-    /// table without one, the rule under the header and the bottom rule, left to right.
-    pub head: [char; 3],
+    /// The line of the rule under the header, which `box` draws heavy.
+    pub under_header: char,
+    /// The corners and joints of the top, middle and bottom rules, left to right.
     pub top: [char; 3],
     pub middle: [char; 3],
     pub bottom: [char; 3],
@@ -128,9 +135,7 @@ impl Style {
         markdown: true,
         horizontal: '-',
         vertical: '|',
-        heavy_horizontal: '-',
-        heavy_vertical: '|',
-        head: ['|', '|', '|'],
+        under_header: '-',
         top: ['|', '|', '|'],
         middle: ['|', '|', '|'],
         bottom: ['|', '|', '|'],
@@ -140,9 +145,7 @@ impl Style {
         markdown: false,
         horizontal: '-',
         vertical: '|',
-        heavy_horizontal: '-',
-        heavy_vertical: '|',
-        head: ['+', '+', '+'],
+        under_header: '-',
         top: ['+', '+', '+'],
         middle: ['+', '+', '+'],
         bottom: ['+', '+', '+'],
@@ -152,11 +155,9 @@ impl Style {
         markdown: false,
         horizontal: '─',
         vertical: '│',
-        heavy_horizontal: '━',
-        heavy_vertical: '┃',
-        head: ['┏', '┳', '┓'],
+        under_header: '━',
         top: ['╭', '┬', '╮'],
-        middle: ['┡', '╇', '┩'],
+        middle: ['┝', '┿', '┥'],
         bottom: ['╰', '┴', '╯'],
         more: "…",
     };
@@ -284,6 +285,8 @@ pub struct Grid {
     /// table is written as text.
     lone: Option<String>,
     lone_as_text: bool,
+    /// Whether the header is coloured: on a terminal, unless `no_colour()`.
+    colour: bool,
     columns: Columns,
     rows: Vec<Vec<Cell>>,
     /// When the batch before this one was drawn.
@@ -303,6 +306,7 @@ impl Grid {
             screen,
             lone: None,
             lone_as_text: look.lone_as_text,
+            colour: screen.is_some() && !no_colour(),
             columns: Columns::Positional,
             rows: Vec::new(),
             drawn: Instant::now(),
@@ -310,14 +314,15 @@ impl Grid {
         }
     }
 
-    /// Writes a rule. `ends` says which columns are set to the right, for a style that
-    /// marks them in the rule.
-    /// `heavy` is whether it is drawn with the heavier line, as next to the header.
-    fn rule(&mut self, widths: &[usize], [left, joint, right]: [char; 3], ends: &[bool], heavy: bool) -> Result<()> {
-        let horizontal = match heavy {
-            true => self.style.heavy_horizontal,
-            false => self.style.horizontal,
-        };
+    /// Writes a rule of `horizontal`. `ends` says which columns are set to the right,
+    /// for a style that marks them in the rule.
+    fn rule(
+        &mut self,
+        widths: &[usize],
+        [left, joint, right]: [char; 3],
+        horizontal: char,
+        ends: &[bool],
+    ) -> Result<()> {
         let mut line = String::new();
         for (place, width) in widths.iter().enumerate() {
             line.push(if place == 0 { left } else { joint });
@@ -333,10 +338,7 @@ impl Grid {
     /// Writes one row of `cells`, each cut and padded to its width. `right` says which
     /// columns are set to the right, and `header` whether it is the header row.
     fn row(&mut self, cells: &[&str], widths: &[usize], right: &[bool], header: bool) -> Result<()> {
-        let vertical = match header {
-            true => self.style.heavy_vertical,
-            false => self.style.vertical,
-        };
+        let vertical = self.style.vertical;
         let mut line = String::new();
         for ((cell, width), right) in cells.iter().zip(widths).zip(right) {
             let cell = match self.style.markdown {
@@ -347,6 +349,10 @@ impl Grid {
             let padding = " ".repeat(width.saturating_sub(text.width()));
             line.push(vertical);
             line.push(' ');
+            let text = match header && self.colour {
+                true => format!("{HEADER}{text}\x1b[0m"),
+                false => text,
+            };
             match right {
                 true => line.extend([padding.as_str(), text.as_str()]),
                 false => line.extend([text.as_str(), padding.as_str()]),
@@ -628,22 +634,19 @@ impl Grid {
             let dropped = (shown < count).then_some(more);
             let outer = !self.style.markdown;
             if outer {
-                match header {
-                    Some(_) => self.rule(&widths, self.style.head, &right, true)?,
-                    None => self.rule(&widths, self.style.top, &right, false)?,
-                }
+                self.rule(&widths, self.style.top, self.style.horizontal, &right)?;
             }
             if let Some(header) = &header {
                 let cells: Vec<&str> = header.iter().map(String::as_str).take(shown).chain(dropped).collect();
                 self.row(&cells, &widths, &right, true)?;
-                self.rule(&widths, self.style.middle, &right, true)?;
+                self.rule(&widths, self.style.middle, self.style.under_header, &right)?;
             }
             for row in &rows {
                 let cells: Vec<&str> = (0..shown).map(|column| cell(row, column)).chain(dropped).collect();
                 self.row(&cells, &widths, &right, false)?;
             }
             if outer && (!rows.is_empty() || header.is_none()) {
-                self.rule(&widths, self.style.bottom, &right, false)?;
+                self.rule(&widths, self.style.bottom, self.style.horizontal, &right)?;
             }
         }
         self.written += rows.len();

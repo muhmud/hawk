@@ -2035,7 +2035,7 @@ fn a_table_is_drawn_for_a_person_to_read() {
     );
     assert_eq!(
         run.stdout,
-        "┏━━━━┳━━━━━━━┳━━━┓\n┃  a ┃ b     ┃ c ┃\n┡━━━━╇━━━━━━━╇━━━┩\n│  1 │ [1,2] │   │\n│ 22 │       │ x │\n╰────┴───────┴───╯\n",
+        "╭────┬───────┬───╮\n│  a │ b     │ c │\n┝━━━━┿━━━━━━━┿━━━┥\n│  1 │ [1,2] │   │\n│ 22 │       │ x │\n╰────┴───────┴───╯\n",
         "{}",
         run.stderr
     );
@@ -2098,7 +2098,7 @@ fn the_repl_shows_what_each_entry_gives() {
         "ann = where 'customer == \"ann\"'\nann {\n 'id' }\n1 + 2\n",
     );
     assert_eq!(
-        run.stdout, "┏━━━━┓\n┃ id ┃\n┡━━━━┩\n│  1 │\n│  4 │\n╰────╯\n(2 rows)\n3\n",
+        run.stdout, "╭────╮\n│ id │\n┝━━━━┥\n│  1 │\n│  4 │\n╰────╯\n(2 rows)\n3\n",
         "{}",
         run.stderr
     );
@@ -3049,7 +3049,7 @@ fn a_table_is_drawn_in_the_style_asked_for() {
     let run = hawk(&["-i", "csv", "-o", "table", "where 'id'"], input);
     assert_eq!(
         run.stdout,
-        "┏━━━━┳━━━━━━┓\n┃ id ┃ name ┃\n┡━━━━╇━━━━━━┩\n│  1 │ ann  │\n╰────┴──────╯\n"
+        "╭────┬──────╮\n│ id │ name │\n┝━━━━┿━━━━━━┥\n│  1 │ ann  │\n╰────┴──────╯\n"
     );
     let run = hawk(
         &["-i", "csv", "-o", "table", "--table-style", "markdown", "where 'id'"],

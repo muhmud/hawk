@@ -401,9 +401,9 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
   `markdown`. `write { format = "table", style = "ascii" }` does so for one output.
 
   ```
-  ┏━━━━┳━━━━━━━━━━┳━━━━━━━━┓    +----+----------+--------+    | id | customer | amount |
-  ┃ id ┃ customer ┃ amount ┃    | id | customer | amount |    |---:|----------|-------:|
-  ┡━━━━╇━━━━━━━━━━╇━━━━━━━━┩    +----+----------+--------+    |  1 | ann      |   12.5 |
+  ╭────┬──────────┬────────╮    +----+----------+--------+    | id | customer | amount |
+  │ id │ customer │ amount │    | id | customer | amount |    |---:|----------|-------:|
+  ┝━━━━┿━━━━━━━━━━┿━━━━━━━━┥    +----+----------+--------+    |  1 | ann      |   12.5 |
   │  1 │ ann      │   12.5 │    |  1 | ann      |   12.5 |    |  2 | bob      |        |
   │  2 │ bob      │        │    |  2 | bob      |        |
   ╰────┴──────────┴────────╯    +----+----------+--------+

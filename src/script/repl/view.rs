@@ -12,7 +12,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::blocks::Blocks;
-use crate::grid::Cell;
+use crate::grid::{self, Cell};
 use crate::value::Value;
 
 /// The rows whose cells set the widths of columns at first.
@@ -30,6 +30,8 @@ pub struct Table {
     /// The width of each column, and whether it holds numbers only.
     widths: RefCell<Vec<usize>>,
     numbers: RefCell<Vec<bool>>,
+    /// The characters the table is drawn with, as `--table-style` chose.
+    style: grid::Style,
 }
 
 impl Table {
@@ -46,6 +48,7 @@ impl Table {
                     .collect(),
             ),
             numbers: RefCell::new(vec![true; columns]),
+            style: grid::Style::chosen(),
             names,
             by_name,
             rows,
@@ -91,67 +94,102 @@ impl Table {
         out
     }
 
-    /// The lines of the header and the rule under it, drawn from column `first`, to fit
-    /// `room` terminal columns. Empty when the columns have no names.
-    pub fn header(&self, first: usize, room: usize) -> Vec<Line<'static>> {
-        let Some(names) = &self.names else {
-            return Vec::new();
-        };
+    /// The columns from `first` that fit in `room` terminal columns with their borders,
+    /// and the width each is drawn at. The first is cut to fit if it alone does not.
+    fn fitted(&self, first: usize, room: usize) -> Vec<(usize, usize)> {
         let widths = self.widths.borrow();
-        let numbers = self.numbers.borrow();
-        let bold = Style::default().add_modifier(Modifier::BOLD);
-        let dim = Style::default().fg(Color::DarkGray);
-        let mut header = Vec::new();
-        let mut rule = Vec::new();
-        let mut used = 0;
-        for column in first..self.columns {
-            let width = widths[column];
-            if used > 0 {
-                if used + 3 > room {
-                    break;
+        let mut fitted = Vec::new();
+        // A row is drawn as `│ a │ b │`: one column for the left border, and three more
+        // for each cell's border and spaces.
+        let mut used = 1;
+        for (column, width) in widths.iter().enumerate().skip(first) {
+            if used + width + 3 > room {
+                if fitted.is_empty() && room > used + 3 {
+                    fitted.push((column, room - used - 3));
                 }
-                header.push(Span::styled(" │ ", dim));
-                rule.push(Span::styled("─┼─", dim));
-                used += 3;
-            }
-            let width = width.min(room.saturating_sub(used));
-            if width == 0 {
                 break;
             }
-            header.push(Span::styled(padded(&names[column], width, numbers[column]), bold));
-            rule.push(Span::styled("─".repeat(width), dim));
-            used += width;
+            fitted.push((column, *width));
+            used += width + 3;
         }
-        vec![Line::from(header), Line::from(rule)]
+        fitted
+    }
+
+    /// A rule across the columns `fitted`, with `joints` at its ends and between cells.
+    fn rule(&self, fitted: &[(usize, usize)], joints: [char; 3]) -> Line<'static> {
+        let numbers = self.numbers.borrow();
+        let mut text = String::from(joints[0]);
+        for (place, (column, width)) in fitted.iter().enumerate() {
+            if place > 0 {
+                text.push(joints[1]);
+            }
+            match self.style.markdown && numbers[*column] {
+                true => text.extend(std::iter::repeat_n(self.style.horizontal, width + 1).chain([':'])),
+                false => text.extend(std::iter::repeat_n(self.style.horizontal, width + 2)),
+            }
+        }
+        text.push(joints[2]);
+        Line::styled(text, Style::default().fg(Color::DarkGray))
+    }
+
+    /// A row of `texts`, one for each of the columns `fitted`, in `style`.
+    fn row(&self, fitted: &[(usize, usize)], texts: &[&str], style: Style) -> Line<'static> {
+        let numbers = self.numbers.borrow();
+        let border = Style::default().fg(Color::DarkGray);
+        let vertical = self.style.vertical.to_string();
+        let mut spans = vec![Span::styled(vertical.clone(), border)];
+        for ((column, width), text) in fitted.iter().zip(texts) {
+            spans.push(Span::styled(
+                format!(" {} ", padded(text, *width, numbers[*column])),
+                style,
+            ));
+            spans.push(Span::styled(vertical.clone(), border));
+        }
+        Line::from(spans)
+    }
+
+    /// The lines above the rows, drawn from column `first` to fit `room`: the top rule,
+    /// and the names with the rule under them when the columns have names.
+    pub fn header(&self, first: usize, room: usize) -> Vec<Line<'static>> {
+        let fitted = self.fitted(first, room);
+        let mut lines = Vec::new();
+        if !self.style.markdown {
+            lines.push(self.rule(&fitted, self.style.top));
+        }
+        if let Some(names) = &self.names {
+            let texts: Vec<&str> = fitted.iter().map(|(column, _)| names[*column].as_str()).collect();
+            lines.push(self.row(&fitted, &texts, Style::default().add_modifier(Modifier::BOLD)));
+            lines.push(self.rule(&fitted, self.style.middle));
+        }
+        lines
+    }
+
+    /// The rule under the rows, if the style has one.
+    pub fn footer(&self, first: usize, room: usize) -> Option<Line<'static>> {
+        (!self.style.markdown).then(|| self.rule(&self.fitted(first, room), self.style.bottom))
+    }
+
+    /// How many lines a table takes besides its rows.
+    pub fn frame_lines(&self) -> usize {
+        match (self.style.markdown, self.names.is_some()) {
+            (true, true) => 2,
+            (true, false) => 0,
+            (false, true) => 4,
+            (false, false) => 2,
+        }
     }
 
     /// The line of each row of `cells`, drawn from column `first` to fit `room`.
     pub fn lines(&self, cells: &[Vec<Cell>], first: usize, room: usize) -> Vec<Line<'static>> {
-        let widths = self.widths.borrow();
-        let numbers = self.numbers.borrow();
-        let dim = Style::default().fg(Color::DarkGray);
+        let fitted = self.fitted(first, room);
         cells
             .iter()
             .map(|row| {
-                let mut spans = Vec::new();
-                let mut used = 0;
-                for column in first..self.columns {
-                    if used > 0 {
-                        if used + 3 > room {
-                            break;
-                        }
-                        spans.push(Span::styled(" │ ", dim));
-                        used += 3;
-                    }
-                    let width = widths[column].min(room.saturating_sub(used));
-                    if width == 0 {
-                        break;
-                    }
-                    let cell = row.get(column).map_or("", |cell| cell.text.as_str());
-                    spans.push(Span::raw(padded(cell, width, numbers[column])));
-                    used += width;
-                }
-                Line::from(spans)
+                let texts: Vec<&str> = fitted
+                    .iter()
+                    .map(|(column, _)| row.get(*column).map_or("", |cell| cell.text.as_str()))
+                    .collect();
+                self.row(&fitted, &texts, Style::default())
             })
             .collect()
     }

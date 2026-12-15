@@ -539,7 +539,7 @@ impl App {
             self.mode = Mode::Typing;
             return;
         };
-        let page = self.height.saturating_sub(3).max(1);
+        let page = self.height.saturating_sub(1 + table.frame_lines()).max(1);
         let last = table.rows().saturating_sub(page);
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.mode = Mode::Typing,
@@ -790,10 +790,7 @@ fn height(item: &Item, width: usize) -> usize {
         Item::Entry(text) => wrapped(text, width.saturating_sub(2).max(1)).len() + 1,
         Item::Text(lines) => lines.len(),
         Item::Error(text) | Item::Note(text) => wrapped(text, width.max(1)).len(),
-        Item::Table(table) => {
-            let header = if table.header(0, width).is_empty() { 0 } else { 2 };
-            header + table.rows().min(INLINE) + usize::from(table.rows() > INLINE) + 1
-        }
+        Item::Table(table) => table.frame_lines() + table.rows().min(INLINE) + usize::from(table.rows() > INLINE) + 1,
     }
 }
 
@@ -833,6 +830,7 @@ fn render(item: &Item, from: usize, to: usize, width: usize) -> Vec<Line<'static
             let cells = table.cells(0, INLINE);
             let mut lines = table.header(0, width);
             lines.extend(table.lines(&cells, 0, width));
+            lines.extend(table.footer(0, width));
             if table.rows() > INLINE {
                 lines.push(Line::styled(
                     format!("… {} rows in all · Ctrl-O pages them", count(table.rows())),
@@ -869,9 +867,10 @@ fn count(number: usize) -> String {
 fn draw_pager(frame: &mut Frame, area: Rect, table: &Table, row: usize, column: usize) {
     let width = area.width as usize;
     let mut lines = table.header(column, width);
-    let page = (area.height as usize).saturating_sub(1 + lines.len());
+    let page = (area.height as usize).saturating_sub(1 + table.frame_lines());
     let cells = table.cells(row, page);
     lines.extend(table.lines(&cells, column, width));
+    lines.extend(table.footer(column, width));
     let body = Rect {
         height: area.height.saturating_sub(1),
         ..area

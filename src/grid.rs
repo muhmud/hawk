@@ -102,15 +102,15 @@ pub struct Screen {
 pub struct Style {
     /// Whether the table is Markdown: it has no top or bottom rule, always has a header,
     /// and marks a column set to the right with a `:` in the rule under the header.
-    markdown: bool,
-    horizontal: char,
-    vertical: char,
+    pub markdown: bool,
+    pub horizontal: char,
+    pub vertical: char,
     /// The corners and joints of the top, middle and bottom rules, left to right.
-    top: [char; 3],
-    middle: [char; 3],
-    bottom: [char; 3],
+    pub top: [char; 3],
+    pub middle: [char; 3],
+    pub bottom: [char; 3],
     /// What stands for text that was cut off, and for dropped columns.
-    more: &'static str,
+    pub more: &'static str,
 }
 
 impl Style {
@@ -141,6 +141,11 @@ impl Style {
         bottom: ['╰', '┴', '╯'],
         more: "…",
     };
+
+    /// The style of a table whose output does not choose one; see `set_style()`.
+    pub fn chosen() -> Style {
+        STYLES[STYLE.load(Ordering::Relaxed) as usize].1
+    }
 
     /// The style called `name`, e.g. `ascii`.
     pub fn named(name: &str) -> Option<Style> {

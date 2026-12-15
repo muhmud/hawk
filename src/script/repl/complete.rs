@@ -25,7 +25,20 @@ pub struct Choices {
 
 const COMMANDS: [&str; 4] = [".format", ".help", ".quit", ".exit"];
 
-const FORMATS: [&str; 6] = ["table", "box", "csv", "json", "text", "yaml"];
+const FORMATS: [&str; 12] = [
+    "csv",
+    "tsv",
+    "json",
+    "yaml",
+    "toml",
+    "xml",
+    "logfmt",
+    "env",
+    "properties",
+    "text",
+    "parquet",
+    "table",
+];
 
 const KEYWORDS: [&str; 22] = [
     "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if", "in", "local", "nil",

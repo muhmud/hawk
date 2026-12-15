@@ -3,8 +3,11 @@
 //!
 //! Glossary:
 //!   body       the text of a lambda's expression, e.g. `price * qty > 100`
-//!   native     an expression hawk can work out: columns, numbers and text joined by
-//!              `+ - * /`, the comparisons, `and`, `or`, `not` and brackets
+//!   native     an expression hawk can work out: columns, numbers, text, `true`,
+//!              `false` and `nil` joined by `+ - * / // % ^ ..`, the comparisons,
+//!              `and`, `or`, `not`, `#` and brackets, and the calls of `Function`
+//!   function   one of Lua's own, e.g. `math.abs(qty)` or `name:lower()`, which is
+//!              native only while the program has not replaced it; see `Function`
 //!   vector     the values of one column, or of part of an expression, for every row
 //!              of a batch
 //!   give up    to return `None`, which leaves the rows to Lua. Every case whose
@@ -38,9 +41,82 @@ pub enum Expr {
     Int(i64),
     Float(f64),
     Text(String),
+    Bool(bool),
+    Nil,
     Not(Box<Expr>),
     Negate(Box<Expr>),
     Binary(Op, Box<Expr>, Box<Expr>),
+    Call(Function, Vec<Expr>),
+}
+
+/// A function of Lua's that hawk works out itself, with what it is called with.
+///
+/// NOTE: a call is native only while the function is the one Lua's library made.
+/// `RowFunction::native()` checks that with `replaced()`, and `gather()` and
+/// `single()` give up where a column has the name of the library, e.g. `math`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Function {
+    /// `#text`, which needs no library.
+    Size,
+    Abs,
+    Floor,
+    Ceil,
+    Sqrt,
+    Max,
+    Min,
+    Lower,
+    Upper,
+    Len,
+    /// `string.sub(text, i, j)`, where `i` and `j` are written as integers.
+    Sub,
+}
+
+impl Function {
+    /// The library and name the function is found by, e.g. `("math", "abs")`.
+    pub fn library(self) -> Option<(&'static str, &'static str)> {
+        Some(match self {
+            Function::Size => return None,
+            Function::Abs => ("math", "abs"),
+            Function::Floor => ("math", "floor"),
+            Function::Ceil => ("math", "ceil"),
+            Function::Sqrt => ("math", "sqrt"),
+            Function::Max => ("math", "max"),
+            Function::Min => ("math", "min"),
+            Function::Lower => ("string", "lower"),
+            Function::Upper => ("string", "upper"),
+            Function::Len => ("string", "len"),
+            Function::Sub => ("string", "sub"),
+        })
+    }
+
+    fn named(library: &str, name: &str) -> Option<Function> {
+        [
+            Function::Abs,
+            Function::Floor,
+            Function::Ceil,
+            Function::Sqrt,
+            Function::Max,
+            Function::Min,
+            Function::Lower,
+            Function::Upper,
+            Function::Len,
+            Function::Sub,
+        ]
+        .into_iter()
+        .find(|function| function.library() == Some((library, name)))
+    }
+
+    /// Whether `arguments` are ones the function is worked out for.
+    fn takes(self, arguments: &[Expr]) -> bool {
+        match self {
+            Function::Max | Function::Min => !arguments.is_empty(),
+            Function::Sub => {
+                matches!(arguments.len(), 2 | 3)
+                    && arguments[1..].iter().all(|argument| matches!(argument, Expr::Int(_)))
+            }
+            _ => arguments.len() == 1,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,6 +125,11 @@ pub enum Op {
     Sub,
     Mul,
     Div,
+    /// `//`, which rounds down.
+    IntDiv,
+    Mod,
+    Pow,
+    Concat,
     Eq,
     Ne,
     Lt,
@@ -60,15 +141,25 @@ pub enum Op {
 }
 
 impl Op {
-    /// How tightly the operator binds, as in Lua, where all of these join from the
-    /// left.
+    /// How tightly the operator binds, as in Lua.
     fn priority(self) -> u8 {
         match self {
             Op::Or => 1,
             Op::And => 2,
             Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => 3,
+            Op::Concat => 9,
             Op::Add | Op::Sub => 10,
-            Op::Mul | Op::Div => 11,
+            Op::Mul | Op::Div | Op::IntDiv | Op::Mod => 11,
+            Op::Pow => 14,
+        }
+    }
+
+    /// The priority the right side is read with, which is lower for `..` and `^`,
+    /// as they join from the right.
+    fn right(self) -> u8 {
+        match self {
+            Op::Concat | Op::Pow => self.priority() - 1,
+            _ => self.priority(),
         }
     }
 }
@@ -84,21 +175,34 @@ enum Token {
     Text(String),
     Op(Op),
     Not,
+    True,
+    False,
+    Nil,
+    Hash,
     Open,
     Close,
     Dot,
+    Colon,
+    Comma,
     OpenIndex,
     CloseIndex,
 }
 
 /// The tokens of `body`, or `None` if it holds anything this module does not read.
 fn tokens(body: &str) -> Option<Vec<Token>> {
-    const KEYWORDS: [&str; 19] = [
-        "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if", "in", "local", "nil",
-        "repeat", "return", "then", "true", "until", "while",
+    located(body).ok().map(|(tokens, _)| tokens)
+}
+
+/// The tokens of `body` and the byte each starts at, or the byte of the first thing
+/// this module does not read.
+fn located(body: &str) -> Result<(Vec<Token>, Vec<usize>), usize> {
+    const KEYWORDS: [&str; 16] = [
+        "break", "do", "else", "elseif", "end", "for", "function", "goto", "if", "in", "local", "repeat", "return",
+        "then", "until", "while",
     ];
     let bytes = body.as_bytes();
     let mut tokens = Vec::new();
+    let mut starts = Vec::new();
     let mut at = 0;
     while at < bytes.len() {
         let byte = bytes[at];
@@ -118,7 +222,10 @@ fn tokens(body: &str) -> Option<Vec<Token>> {
                     "and" => Token::Op(Op::And),
                     "or" => Token::Op(Op::Or),
                     "not" => Token::Not,
-                    name if KEYWORDS.contains(&name) => return None,
+                    "true" => Token::True,
+                    "false" => Token::False,
+                    "nil" => Token::Nil,
+                    name if KEYWORDS.contains(&name) => return Err(at),
                     name => Token::Name(name.to_string()),
                 };
                 (token, end - at)
@@ -130,7 +237,7 @@ fn tokens(body: &str) -> Option<Vec<Token>> {
                 if bytes.get(end) == Some(&b'.') {
                     let fraction = digits(end + 1);
                     if fraction == 0 {
-                        return None;
+                        return Err(at);
                     }
                     end += 1 + fraction;
                     whole = false;
@@ -139,26 +246,26 @@ fn tokens(body: &str) -> Option<Vec<Token>> {
                     let sign = usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
                     let exponent = digits(end + 1 + sign);
                     if exponent == 0 {
-                        return None;
+                        return Err(at);
                     }
                     end += 1 + sign + exponent;
                     whole = false;
                 }
                 // `0x10`, `1..2` and `12abc` are left to Lua.
                 if matches!(bytes.get(end), Some(byte) if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.')) {
-                    return None;
+                    return Err(at);
                 }
                 let token = match whole {
-                    true => Token::Int(body[at..end].parse().ok()?),
-                    false => Token::Float(body[at..end].parse().ok()?),
+                    true => Token::Int(body[at..end].parse().map_err(|_| at)?),
+                    false => Token::Float(body[at..end].parse().map_err(|_| at)?),
                 };
                 (token, end - at)
             }
             b'"' | b'\'' => {
-                let length = bytes[at + 1..].iter().position(|other| *other == byte)?;
+                let length = bytes[at + 1..].iter().position(|other| *other == byte).ok_or(at)?;
                 let text = &body[at + 1..at + 1 + length];
                 if text.contains(['\\', '\n']) {
-                    return None;
+                    return Err(at);
                 }
                 (Token::Text(text.to_string()), length + 2)
             }
@@ -166,6 +273,13 @@ fn tokens(body: &str) -> Option<Vec<Token>> {
             b'-' if next != Some(b'-') => (Token::Op(Op::Sub), 1),
             b'*' => (Token::Op(Op::Mul), 1),
             b'/' if next != Some(b'/') => (Token::Op(Op::Div), 1),
+            b'/' => (Token::Op(Op::IntDiv), 2),
+            b'%' => (Token::Op(Op::Mod), 1),
+            b'^' => (Token::Op(Op::Pow), 1),
+            b'#' => (Token::Hash, 1),
+            b',' => (Token::Comma, 1),
+            b':' if next != Some(b':') => (Token::Colon, 1),
+            b'.' if next == Some(b'.') && bytes.get(at + 2) != Some(&b'.') => (Token::Op(Op::Concat), 2),
             b'=' if next == Some(b'=') => (Token::Op(Op::Eq), 2),
             b'~' if next == Some(b'=') => (Token::Op(Op::Ne), 2),
             b'<' if next == Some(b'=') => (Token::Op(Op::Le), 2),
@@ -177,17 +291,20 @@ fn tokens(body: &str) -> Option<Vec<Token>> {
             b'.' if next != Some(b'.') => (Token::Dot, 1),
             b'[' if !matches!(next, Some(b'[' | b'=')) => (Token::OpenIndex, 1),
             b']' => (Token::CloseIndex, 1),
-            _ => return None,
+            _ => return Err(at),
         };
         tokens.push(token);
+        starts.push(at);
         at += length;
     }
-    Some(tokens)
+    Ok((tokens, starts))
 }
 
 struct Parser<'a> {
     tokens: Vec<Token>,
     at: usize,
+    /// The furthest token read, where a body that is not native stops being so.
+    furthest: usize,
     /// The name of the lambda's parameter, of which a column is a field, e.g. `r` of
     /// `|r => r.qty * 2|`. Without one a name is a column.
     row: Option<&'a str>,
@@ -198,12 +315,31 @@ struct Parser<'a> {
 impl Parser<'_> {
     fn next(&mut self) -> Option<Token> {
         let token = self.tokens.get(self.at).cloned();
+        self.furthest = self.furthest.max(self.at);
         self.at += 1;
         token
     }
 
     fn expect(&mut self, token: Token) -> Option<()> {
         (self.next()? == token).then_some(())
+    }
+
+    /// The arguments of a call, from its `(` to its `)`.
+    fn arguments(&mut self) -> Option<Vec<Expr>> {
+        self.expect(Token::Open)?;
+        let mut arguments = Vec::new();
+        if self.tokens.get(self.at) == Some(&Token::Close) {
+            self.at += 1;
+            return Some(arguments);
+        }
+        loop {
+            arguments.push(self.expr(0)?);
+            match self.next()? {
+                Token::Comma => {}
+                Token::Close => return Some(arguments),
+                _ => return None,
+            }
+        }
     }
 
     /// An expression of operators that bind more tightly than `limit`.
@@ -223,6 +359,24 @@ impl Parser<'_> {
             Token::Int(value) => Expr::Int(value),
             Token::Float(value) => Expr::Float(value),
             Token::Text(text) => Expr::Text(text),
+            Token::True => Expr::Bool(true),
+            Token::False => Expr::Bool(false),
+            Token::Nil => Expr::Nil,
+            Token::Hash => Expr::Call(Function::Size, vec![self.expr(UNARY)?]),
+            Token::Name(name)
+                if self.row != Some(name.as_str())
+                    && !self.reserved.contains(&name.as_str())
+                    && self.tokens.get(self.at) == Some(&Token::Dot) =>
+            {
+                self.at += 1;
+                let Some(Token::Name(field)) = self.next() else {
+                    return None;
+                };
+                let function = Function::named(&name, &field)?;
+                let arguments = self.arguments()?;
+                function.takes(&arguments).then_some(())?;
+                Expr::Call(function, arguments)
+            }
             Token::Name(name) => match self.row {
                 None if self.reserved.contains(&name.as_str()) => return None,
                 None => Expr::Column(name),
@@ -241,6 +395,18 @@ impl Parser<'_> {
             },
             _ => return None,
         };
+        // `text:lower()` calls a function of the string library.
+        while self.tokens.get(self.at) == Some(&Token::Colon) {
+            self.at += 1;
+            let Some(Token::Name(name)) = self.next() else {
+                return None;
+            };
+            let function = Function::named("string", &name)?;
+            let mut arguments = vec![left];
+            arguments.extend(self.arguments()?);
+            function.takes(&arguments).then_some(())?;
+            left = Expr::Call(function, arguments);
+        }
         // A column followed by `.`, `[` or `(` is a path or a call.
         if matches!(
             self.tokens.get(self.at),
@@ -253,7 +419,7 @@ impl Parser<'_> {
                 break;
             }
             self.at += 1;
-            let right = self.expr(op.priority())?;
+            let right = self.expr(op.right())?;
             left = folded(op, &left, &right).unwrap_or_else(|| Expr::Binary(op, Box::new(left), Box::new(right)));
         }
         Some(left)
@@ -276,8 +442,57 @@ fn folded(op: Op, left: &Expr, right: &Expr) -> Option<Expr> {
         (Op::Sub, a, b) => Expr::Float(float(a)? - float(b)?),
         (Op::Mul, a, b) => Expr::Float(float(a)? * float(b)?),
         (Op::Div, a, b) => Expr::Float(float(a)? / float(b)?),
+        // Lua leaves a division by zero, and a float that is 0 or not a number, to be
+        // worked out as the program runs.
+        (Op::IntDiv | Op::Mod, Expr::Int(a), Expr::Int(b)) if *b != 0 => Expr::Int(whole(op, *a, *b)),
+        (Op::IntDiv | Op::Mod | Op::Pow, a, b) => {
+            let (a, b) = (float(a)?, float(b)?);
+            if b == 0.0 && op != Op::Pow {
+                return None;
+            }
+            let worked = fractional(op, a, b);
+            if worked.is_nan() || worked == 0.0 {
+                return None;
+            }
+            Expr::Float(worked)
+        }
         _ => return None,
     })
+}
+
+/// `a // b` or `a % b` for integers, as Lua works them out, where `b` is not 0. The
+/// quotient rounds down, and the remainder has the sign of `b`.
+fn whole(op: Op, a: i64, b: i64) -> i64 {
+    match (op, b) {
+        (Op::IntDiv, -1) => a.wrapping_neg(),
+        (_, -1) => 0,
+        (Op::IntDiv, _) => a / b - i64::from((a ^ b) < 0 && a % b != 0),
+        _ => {
+            let remainder = a % b;
+            match remainder != 0 && (remainder ^ b) < 0 {
+                true => remainder + b,
+                false => remainder,
+            }
+        }
+    }
+}
+
+/// `a // b`, `a % b` or `a ^ b` for floats, as Lua works them out.
+fn fractional(op: Op, a: f64, b: f64) -> f64 {
+    match op {
+        Op::IntDiv => (a / b).floor(),
+        Op::Mod => {
+            let remainder = a % b;
+            // NOTE: as `luai_nummod` in `llimits.h`, which adds `b` when the remainder
+            // and `b` have opposite signs.
+            match (remainder > 0.0 && b < 0.0) || (remainder < 0.0 && b > 0.0) {
+                true => remainder + b,
+                false => remainder,
+            }
+        }
+        _ if b == 2.0 => a * a,
+        _ => a.powf(b),
+    }
 }
 
 /// The names of the columns that `expr` reads, each once.
@@ -290,12 +505,36 @@ pub fn columns(expr: &Expr) -> Vec<String> {
                 gather(left, names);
                 gather(right, names);
             }
+            Expr::Call(_, arguments) => arguments.iter().for_each(|argument| gather(argument, names)),
             _ => {}
         }
     }
     let mut names = Vec::new();
     gather(expr, &mut names);
     names
+}
+
+/// The functions that `expr` calls, each once.
+pub fn functions(expr: &Expr) -> Vec<Function> {
+    fn gather(expr: &Expr, found: &mut Vec<Function>) {
+        match expr {
+            Expr::Not(inner) | Expr::Negate(inner) => gather(inner, found),
+            Expr::Binary(_, left, right) => {
+                gather(left, found);
+                gather(right, found);
+            }
+            Expr::Call(function, arguments) => {
+                if !found.contains(function) {
+                    found.push(*function);
+                }
+                arguments.iter().for_each(|argument| gather(argument, found));
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    gather(expr, &mut found);
+    found
 }
 
 /// The expression that `body` writes, if it is native. `row` is the name of the
@@ -305,11 +544,38 @@ pub fn parse(body: &str, row: Option<&str>, reserved: &[&str]) -> Option<Expr> {
     let mut parser = Parser {
         tokens: tokens(body)?,
         at: 0,
+        furthest: 0,
         row,
         reserved,
     };
     let expr = parser.expr(0)?;
     (parser.at == parser.tokens.len()).then_some(expr)
+}
+
+/// Whether `--explain` asks for the lambdas that Lua runs to be named.
+pub static EXPLAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The part of `body` from where `parse()` stops reading it as native, e.g. `f(a)`
+/// of `a > 1 and f(a)`, or `None` if it is native.
+pub fn unread<'b>(body: &'b str, row: Option<&str>, reserved: &[&str]) -> Option<&'b str> {
+    let (tokens, starts) = match located(body) {
+        Ok(located) => located,
+        Err(at) => return Some(&body[at..]),
+    };
+    let mut parser = Parser {
+        tokens,
+        at: 0,
+        furthest: 0,
+        row,
+        reserved,
+    };
+    let stop = match parser.expr(0) {
+        Some(_) if parser.at == parser.tokens.len() => return None,
+        Some(_) => parser.at,
+        None => parser.furthest,
+    };
+    let start = starts.get(stop).or(starts.last()).copied().unwrap_or(0);
+    Some(body[start..].trim())
 }
 
 /// The values of an expression for some rows of a batch.
@@ -757,6 +1023,13 @@ fn compare(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'stat
         (Vector::Text(a), Vector::Text(b)) => zipped(&|row| Some(a[row].as_bytes().cmp(b[row].as_bytes())), a.len()),
         (Vector::Bool(a), Vector::Bool(b)) if op == Op::Eq => Vector::Bool(a.xor(b).not()),
         (Vector::Bool(a), Vector::Bool(b)) if op == Op::Ne => Vector::Bool(a.xor(b)),
+        // A boolean is equal only to a boolean.
+        (Vector::Bool(_), other) | (other, Vector::Bool(_)) if matches!(op, Op::Eq | Op::Ne) => {
+            Vector::Bool(match op {
+                Op::Ne => Bits::ones(other.len()),
+                _ => Bits::zeros(other.len()),
+            })
+        }
         // A number is never equal to text, and Lua refuses to order them.
         (Vector::Text(values), Vector::Int(_) | Vector::Float(_) | Vector::Decimal(..))
         | (Vector::Int(_) | Vector::Float(_) | Vector::Decimal(..), Vector::Text(values))
@@ -774,6 +1047,9 @@ fn compare(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'stat
 /// `left op right` for an arithmetic `op`. A decimal result that is not small is
 /// unsure.
 fn arithmetic(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Evaluated<'static>> {
+    if matches!(op, Op::IntDiv | Op::Mod | Op::Pow) {
+        return rounded(op, left, right);
+    }
     let work = match op {
         Op::Add => Work::Add,
         Op::Sub => Work::Sub,
@@ -836,6 +1112,246 @@ fn arithmetic(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Evaluated
     }
 }
 
+/// `left op right` for `//`, `%` or `^`. An integer divided by 0 fails in Lua, so its
+/// row is unsure.
+fn rounded(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Evaluated<'static>> {
+    match (left, right) {
+        (Vector::Int(a), Vector::Int(b)) if op != Op::Pow => {
+            let zeros = b.contains(&0).then(|| Bits::of(b.len(), |row| b[row] == 0));
+            let values = a
+                .iter()
+                .zip(b.iter())
+                .map(|(a, b)| if *b == 0 { 0 } else { whole(op, *a, *b) })
+                .collect();
+            Some(Evaluated {
+                vector: Vector::Int(Cow::Owned(values)),
+                nulls: None,
+                unsure: zeros,
+            })
+        }
+        (a, b) => {
+            let float = |values: &Vector<'_>, row: usize| match values {
+                Vector::Int(values) => Some(values[row] as f64),
+                Vector::Float(values) => Some(values[row]),
+                _ => None,
+            };
+            matches!(a, Vector::Int(_) | Vector::Float(_)).then_some(())?;
+            matches!(b, Vector::Int(_) | Vector::Float(_)).then_some(())?;
+            let values = (0..a.len())
+                .map(|row| fractional(op, float(a, row).unwrap_or(0.0), float(b, row).unwrap_or(0.0)))
+                .collect();
+            Some(Evaluated::sure(Vector::Float(Cow::Owned(values))))
+        }
+    }
+}
+
+/// The rows of `evaluated` that Lua takes as true: all but nil and `false`.
+fn truthy(evaluated: &Evaluated<'_>, rows: usize) -> Bits {
+    let truths = match &evaluated.vector {
+        Vector::Bool(values) => values.clone(),
+        _ => Bits::ones(rows),
+    };
+    match &evaluated.nulls {
+        None => truths,
+        Some(nulls) => truths.and_not(nulls),
+    }
+}
+
+/// `a` in the rows of `take` and `b` in the rest, if they are of one kind. A side
+/// that is nil in every row takes the kind of the other.
+fn picked(take: &Bits, a: Evaluated<'_>, b: Evaluated<'_>, rows: usize) -> Option<Evaluated<'static>> {
+    let nil = |side: &Evaluated<'_>| side.nulls.clone().unwrap_or_else(|| Bits::zeros(rows));
+    let all_nil = |side: &Evaluated<'_>| side.nulls.as_ref().is_some_and(|nulls| nulls.count() == rows);
+    let (a_nil, b_nil) = (nil(&a), nil(&b));
+    let unsure = either(a.unsure.as_ref(), b.unsure.as_ref());
+    let nulls = (a.nulls.is_some() || b.nulls.is_some()).then(|| Bits::select(take, &a_nil, &b_nil));
+    let vector = match (all_nil(&a), all_nil(&b)) {
+        (true, _) => b.vector.into_owned(),
+        (_, true) => a.vector.into_owned(),
+        _ => {
+            fn chosen<T: Clone>(take: &Bits, a: &[T], b: &[T]) -> Vec<T> {
+                (0..a.len())
+                    .map(|row| if take.get(row) { a[row].clone() } else { b[row].clone() })
+                    .collect()
+            }
+            match (a.vector.decoded(), b.vector.decoded()) {
+                (Vector::Int(a), Vector::Int(b)) => Vector::Int(chosen(take, &a, &b).into()),
+                (Vector::Float(a), Vector::Float(b)) => Vector::Float(chosen(take, &a, &b).into()),
+                (Vector::Decimal(a, scale), Vector::Decimal(b, other)) if scale == other => {
+                    Vector::Decimal(chosen(take, &a, &b).into(), scale)
+                }
+                (Vector::Bool(a), Vector::Bool(b)) => Vector::Bool(Bits::select(take, &a, &b)),
+                (Vector::Text(a), Vector::Text(b)) => Vector::Text(
+                    chosen(take, &a, &b)
+                        .into_iter()
+                        .map(|text| Cow::Owned(text.into_owned()))
+                        .collect(),
+                ),
+                _ => return None,
+            }
+        }
+    };
+    Some(Evaluated { vector, nulls, unsure })
+}
+
+/// What `function` gives for `values`, the values of `arguments`. A row whose
+/// argument is nil fails in Lua, or is left to it, so it is unsure.
+fn called(
+    function: Function,
+    values: Vec<Evaluated<'_>>,
+    arguments: &[Expr],
+    rows: usize,
+) -> Option<Evaluated<'static>> {
+    let mut unsure = None;
+    for value in &values {
+        unsure = either(unsure.as_ref(), value.unsure.as_ref());
+        unsure = either(unsure.as_ref(), value.nulls.as_ref());
+    }
+    let first = decoded(&values[0].vector);
+    let vector = match (function, &first) {
+        (Function::Size | Function::Len, Vector::Text(texts)) => {
+            Vector::Int(texts.iter().map(|text| text.len() as i64).collect())
+        }
+        (Function::Lower | Function::Upper, Vector::Text(texts)) => Vector::Text(
+            texts
+                .iter()
+                .map(|text| {
+                    Cow::Owned(match function {
+                        Function::Lower => text.to_ascii_lowercase(),
+                        _ => text.to_ascii_uppercase(),
+                    })
+                })
+                .collect(),
+        ),
+        (Function::Sub, Vector::Text(texts)) => {
+            let bound = |at: usize| match arguments.get(at) {
+                Some(Expr::Int(value)) => Some(*value),
+                _ => None,
+            };
+            let (from, to) = (bound(1)?, bound(2).unwrap_or(-1));
+            let mut parts = Vec::with_capacity(rows);
+            for (row, text) in texts.iter().enumerate() {
+                match substring(text, from, to) {
+                    Some(part) => parts.push(Cow::Owned(part.to_string())),
+                    None => {
+                        unsure.get_or_insert_with(|| Bits::zeros(rows)).set(row);
+                        parts.push(Cow::Borrowed(""));
+                    }
+                }
+            }
+            Vector::Text(parts)
+        }
+        (Function::Abs, Vector::Int(values)) => Vector::Int(values.iter().map(|value| value.wrapping_abs()).collect()),
+        (Function::Abs, Vector::Float(values)) => Vector::Float(values.iter().map(|value| value.abs()).collect()),
+        (Function::Floor | Function::Ceil, Vector::Int(values)) => Vector::Int(Cow::Owned(values.to_vec())),
+        (Function::Floor | Function::Ceil, Vector::Float(values)) => {
+            let mut wholes = Vec::with_capacity(rows);
+            for (row, value) in values.iter().enumerate() {
+                let rounded = if function == Function::Floor {
+                    value.floor()
+                } else {
+                    value.ceil()
+                };
+                match integral(rounded) {
+                    Some(whole) => wholes.push(whole),
+                    // A float too large for an integer stays a float.
+                    None => {
+                        unsure.get_or_insert_with(|| Bits::zeros(rows)).set(row);
+                        wholes.push(0);
+                    }
+                }
+            }
+            Vector::Int(wholes.into())
+        }
+        (Function::Sqrt, Vector::Int(values)) => {
+            Vector::Float(values.iter().map(|value| (*value as f64).sqrt()).collect())
+        }
+        (Function::Sqrt, Vector::Float(values)) => Vector::Float(values.iter().map(|value| value.sqrt()).collect()),
+        (Function::Max | Function::Min, _) => {
+            let mut best = first.into_owned();
+            for value in &values[1..] {
+                let other = decoded(&value.vector);
+                // Lua keeps the first of equal values: `math.max` takes a later one only
+                // if the best so far is less than it.
+                let later = |best: &dyn Fn(usize) -> Option<Ordering>, rows: usize| {
+                    Bits::of(rows, |row| match function {
+                        Function::Max => best(row) == Some(Ordering::Less),
+                        _ => best(row) == Some(Ordering::Greater),
+                    })
+                };
+                best = match (&best, &other) {
+                    (Vector::Int(a), Vector::Int(b)) => {
+                        let take = later(&|row| Some(a[row].cmp(&b[row])), rows);
+                        Vector::Int(
+                            (0..rows)
+                                .map(|row| if take.get(row) { b[row] } else { a[row] })
+                                .collect(),
+                        )
+                    }
+                    (Vector::Float(a), Vector::Float(b)) => {
+                        let take = later(&|row| a[row].partial_cmp(&b[row]), rows);
+                        Vector::Float(
+                            (0..rows)
+                                .map(|row| if take.get(row) { b[row] } else { a[row] })
+                                .collect(),
+                        )
+                    }
+                    (Vector::Text(a), Vector::Text(b)) => {
+                        let take = later(&|row| Some(a[row].as_bytes().cmp(b[row].as_bytes())), rows);
+                        Vector::Text(
+                            (0..rows)
+                                .map(|row| {
+                                    Cow::Owned(if take.get(row) {
+                                        b[row].to_string()
+                                    } else {
+                                        a[row].to_string()
+                                    })
+                                })
+                                .collect(),
+                        )
+                    }
+                    _ => return None,
+                };
+            }
+            best
+        }
+        _ => return None,
+    };
+    Some(Evaluated {
+        vector: vector.into_owned(),
+        nulls: None,
+        unsure,
+    })
+}
+
+/// `string.sub(text, from, to)` as Lua works it out on bytes, or `None` where that
+/// would split a character.
+fn substring(text: &str, from: i64, to: i64) -> Option<&str> {
+    let length = text.len() as i64;
+    let start = match from {
+        from if from > 0 => from,
+        0 => 1,
+        from if from < -length => 1,
+        from => length + from + 1,
+    };
+    let end = match to {
+        to if to > length => length,
+        to if to >= 0 => to,
+        to if to < -length => 0,
+        to => length + to + 1,
+    };
+    if start > end {
+        return Some("");
+    }
+    text.get(start as usize - 1..end as usize)
+}
+
+/// `float` as an integer, if Lua makes it one: it has no fraction and is in range.
+fn integral(float: f64) -> Option<i64> {
+    ((-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&float) && float.fract() == 0.0)
+        .then_some(float as i64)
+}
+
 /// A float written in the program as the small decimal it prints as, which is what it
 /// becomes when it meets a decimal; see `scalar::arithmetic()`.
 fn printed(float: f64) -> Option<(i64, u8)> {
@@ -865,9 +1381,25 @@ fn gather<'e, 'a>(expr: &'e Expr, batch: &'a dyn Batch, layout: &Layout, leaves:
             }
             true
         }
-        Expr::Int(_) | Expr::Float(_) | Expr::Text(_) => true,
+        Expr::Int(_) | Expr::Float(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Nil => true,
         Expr::Not(inner) | Expr::Negate(inner) => gather(inner, batch, layout, leaves)?,
         Expr::Binary(_, left, right) => gather(left, batch, layout, leaves)? && gather(right, batch, layout, leaves)?,
+        // A column with the name of the library hides it from a lambda without
+        // parameters.
+        Expr::Call(function, arguments) => {
+            if function
+                .library()
+                .is_some_and(|(library, _)| layout.position(library).is_some())
+            {
+                return Ok(false);
+            }
+            for argument in arguments {
+                if !gather(argument, batch, layout, leaves)? {
+                    return Ok(false);
+                }
+            }
+            true
+        }
     })
 }
 
@@ -892,21 +1424,41 @@ fn chunk<'s>(expr: &Expr, leaves: &'s Leaves<'_, '_>, range: Span<usize>) -> Opt
         Expr::Int(value) => Evaluated::sure(Vector::Int(vec![*value; rows].into())),
         Expr::Float(value) => Evaluated::sure(Vector::Float(vec![*value; rows].into())),
         Expr::Text(text) => Evaluated::sure(Vector::Text(vec![Cow::Owned(text.clone()); rows])),
-        Expr::Not(inner) => match chunk(inner, leaves, range)? {
-            Evaluated {
-                vector: Vector::Bool(values),
-                nulls,
-                unsure,
-            } => Evaluated {
-                vector: Vector::Bool(match &nulls {
-                    None => values.not(),
-                    Some(nulls) => values.not().or(nulls),
-                }),
-                nulls: None,
-                unsure,
-            },
-            _ => return None,
+        Expr::Bool(value) => Evaluated::sure(Vector::Bool(match value {
+            true => Bits::ones(rows),
+            false => Bits::zeros(rows),
+        })),
+        Expr::Nil => Evaluated {
+            vector: Vector::Int(vec![0; rows].into()),
+            nulls: Some(Bits::ones(rows)),
+            unsure: None,
         },
+        Expr::Not(inner) => {
+            let inner = chunk(inner, leaves, range)?;
+            Evaluated {
+                vector: Vector::Bool(truthy(&inner, rows).not()),
+                nulls: None,
+                unsure: inner.unsure,
+            }
+        }
+        Expr::Call(function, arguments) => {
+            let values = arguments
+                .iter()
+                .map(|argument| chunk(argument, leaves, range.clone()))
+                .collect::<Option<Vec<_>>>()?;
+            called(*function, values, arguments, rows)?
+        }
+        // `test and then or otherwise` is `then` where `test` and `then` are true, and
+        // `otherwise` elsewhere.
+        Expr::Binary(Op::Or, left, otherwise) if let Expr::Binary(Op::And, test, then) = &**left => {
+            let test = chunk(test, leaves, range.clone())?;
+            let then = chunk(then, leaves, range.clone())?;
+            let otherwise = chunk(otherwise, leaves, range)?;
+            let take = truthy(&test, rows).and(&truthy(&then, rows));
+            let mut chosen = picked(&take, then, otherwise, rows)?;
+            chosen.unsure = either(chosen.unsure.as_ref(), test.unsure.as_ref());
+            chosen
+        }
         Expr::Negate(inner) => {
             let Evaluated { vector, nulls, unsure } = chunk(inner, leaves, range)?;
             let vector = match vector {
@@ -947,9 +1499,45 @@ fn chunk<'s>(expr: &Expr, leaves: &'s Leaves<'_, '_>, range: Span<usize>) -> Opt
                             unsure: None,
                         }
                     }
-                    _ => return None,
+                    _ => {
+                        let a = Evaluated {
+                            vector: a,
+                            nulls: a_nulls,
+                            unsure: None,
+                        };
+                        let b = Evaluated {
+                            vector: b,
+                            nulls: b_nulls,
+                            unsure: None,
+                        };
+                        let keeps_a = match op {
+                            Op::And => truthy(&a, rows).not(),
+                            _ => truthy(&a, rows),
+                        };
+                        picked(&keeps_a, a, b, rows)?
+                    }
                 },
-                Op::Add | Op::Sub | Op::Mul | Op::Div => {
+                Op::Concat => {
+                    let (a, b) = (decoded(&a), decoded(&b));
+                    let joined = |row: usize| -> Option<String> {
+                        let text = |side: &Vector<'_>| match side {
+                            Vector::Text(values) => Some(values[row].to_string()),
+                            Vector::Int(values) => Some(values[row].to_string()),
+                            _ => None,
+                        };
+                        Some(text(&a)? + &text(&b)?)
+                    };
+                    let texts = (0..rows)
+                        .map(|row| joined(row).map(Cow::Owned))
+                        .collect::<Option<Vec<_>>>()?;
+                    // A nil fails in Lua.
+                    Evaluated {
+                        vector: Vector::Text(texts),
+                        nulls: None,
+                        unsure: either(a_nulls.as_ref(), b_nulls.as_ref()),
+                    }
+                }
+                Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IntDiv | Op::Mod | Op::Pow => {
                     // A float meets a decimal only as a number written in the program.
                     let written = |side: &Vector<'_>, other: &Vector<'_>, written: &Expr| match (side, other, written) {
                         (Vector::Float(_), Vector::Decimal(..), Expr::Float(float)) => Some(printed(*float)),
@@ -1153,21 +1741,49 @@ fn single<'r>(expr: &Expr, row: Row<'r>) -> Option<One<'r>> {
         Expr::Int(value) => One::Int(*value),
         Expr::Float(value) => One::Float(*value),
         Expr::Text(text) => One::Text(Cow::Owned(text.clone())),
-        Expr::Not(inner) => match single(inner, row)? {
-            One::Bool(value) => One::Bool(!value),
-            _ => return None,
-        },
+        Expr::Bool(value) => One::Bool(*value),
+        Expr::Nil => One::Nil,
+        Expr::Not(inner) => One::Bool(!single(inner, row)?.truthy()),
+        Expr::Call(function, arguments) => {
+            if let Some((library, _)) = function.library() {
+                let hidden = match row.layout.names_in_records() {
+                    true => row.record.field(library).is_some(),
+                    false => row.layout.position(library).is_some(),
+                };
+                if hidden {
+                    return None;
+                }
+            }
+            let values = arguments
+                .iter()
+                .map(|argument| single(argument, row))
+                .collect::<Option<Vec<_>>>()?;
+            single_call(*function, values, arguments)?
+        }
         Expr::Negate(inner) => match single(inner, row)? {
             One::Int(value) => One::Int(value.wrapping_neg()),
             One::Float(value) => One::Float(-value),
             One::Decimal(mantissa, scale) => One::Decimal(-mantissa, scale),
             _ => return None,
         },
-        Expr::Binary(op @ (Op::And | Op::Or), left, right) => match (single(left, row)?, single(right, row)?) {
-            (One::Bool(a), One::Bool(b)) => One::Bool(if *op == Op::And { a && b } else { a || b }),
-            _ => return None,
-        },
-        Expr::Binary(op @ (Op::Add | Op::Sub | Op::Mul | Op::Div), left, right) => {
+        // `a and b` is `a` if it is false or nil, and else `b`. `a or b` is `a` if it is
+        // true, and else `b`.
+        Expr::Binary(op @ (Op::And | Op::Or), left, right) => {
+            let a = single(left, row)?;
+            match a.truthy() == (*op == Op::And) {
+                true => single(right, row)?,
+                false => a,
+            }
+        }
+        Expr::Binary(Op::Concat, left, right) => {
+            let text = |value: One<'_>| match value {
+                One::Text(text) => Some(text.into_owned()),
+                One::Int(value) => Some(value.to_string()),
+                _ => None,
+            };
+            One::Text(Cow::Owned(text(single(left, row)?)? + &text(single(right, row)?)?))
+        }
+        Expr::Binary(op @ (Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IntDiv | Op::Mod | Op::Pow), left, right) => {
             let (mut a, mut b) = (single(left, row)?, single(right, row)?);
             // A float meets a decimal only as a number written in the program.
             match (&a, &b, &**left, &**right) {
@@ -1197,6 +1813,61 @@ fn single<'r>(expr: &Expr, row: Row<'r>) -> Option<One<'r>> {
     })
 }
 
+impl One<'_> {
+    /// Whether Lua takes the value as true: all but nil and `false` are.
+    fn truthy(&self) -> bool {
+        !matches!(self, One::Nil | One::Bool(false))
+    }
+}
+
+/// What `function` gives for `values`, as `called()` works it out, or `None` to leave
+/// the row to Lua.
+fn single_call<'r>(function: Function, values: Vec<One<'r>>, arguments: &[Expr]) -> Option<One<'r>> {
+    let mut values = values.into_iter();
+    let first = values.next()?;
+    Some(match (function, first) {
+        (Function::Size | Function::Len, One::Text(text)) => One::Int(text.len() as i64),
+        (Function::Lower, One::Text(text)) => One::Text(Cow::Owned(text.to_ascii_lowercase())),
+        (Function::Upper, One::Text(text)) => One::Text(Cow::Owned(text.to_ascii_uppercase())),
+        (Function::Sub, One::Text(text)) => {
+            let bound = |at: usize| match arguments.get(at) {
+                Some(Expr::Int(value)) => Some(*value),
+                _ => None,
+            };
+            One::Text(Cow::Owned(
+                substring(&text, bound(1)?, bound(2).unwrap_or(-1))?.to_string(),
+            ))
+        }
+        (Function::Abs, One::Int(value)) => One::Int(value.wrapping_abs()),
+        (Function::Abs, One::Float(value)) => One::Float(value.abs()),
+        (Function::Floor | Function::Ceil, One::Int(value)) => One::Int(value),
+        (Function::Floor, One::Float(value)) => One::Int(integral(value.floor())?),
+        (Function::Ceil, One::Float(value)) => One::Int(integral(value.ceil())?),
+        (Function::Sqrt, One::Int(value)) => One::Float((value as f64).sqrt()),
+        (Function::Sqrt, One::Float(value)) => One::Float(value.sqrt()),
+        (Function::Max | Function::Min, first @ (One::Int(_) | One::Float(_) | One::Text(_))) => {
+            let mut best = first;
+            for other in values {
+                let order = match (&best, &other) {
+                    (One::Int(a), One::Int(b)) => Some(a.cmp(b)),
+                    (One::Float(a), One::Float(b)) => a.partial_cmp(b),
+                    (One::Text(a), One::Text(b)) => Some(a.as_bytes().cmp(b.as_bytes())),
+                    _ => return None,
+                };
+                let later = match function {
+                    Function::Max => order == Some(Ordering::Less),
+                    _ => order == Some(Ordering::Greater),
+                };
+                if later {
+                    best = other;
+                }
+            }
+            best
+        }
+        _ => return None,
+    })
+}
+
 /// `a op b` for an arithmetic `op`, as `arithmetic()` works it out. A nil fails in
 /// Lua, and a decimal that is not small is left to Lua, so both give up.
 fn single_arithmetic<'r>(op: Op, a: One<'r>, b: One<'r>) -> Option<One<'r>> {
@@ -1219,6 +1890,11 @@ fn single_arithmetic<'r>(op: Op, a: One<'r>, b: One<'r>) -> Option<One<'r>> {
     };
     match (&a, &b) {
         (One::Nil, _) | (_, One::Nil) => None,
+        (One::Int(_), One::Int(0)) if matches!(op, Op::IntDiv | Op::Mod) => None,
+        (One::Int(a), One::Int(b)) if matches!(op, Op::IntDiv | Op::Mod) => Some(One::Int(whole(op, *a, *b))),
+        (_, _) if matches!(op, Op::IntDiv | Op::Mod | Op::Pow) => {
+            Some(One::Float(fractional(op, float(&a)?, float(&b)?)))
+        }
         (One::Int(a), One::Int(b)) if op != Op::Div => Some(One::Int(match op {
             Op::Add => a.wrapping_add(*b),
             Op::Sub => a.wrapping_sub(*b),
@@ -1264,6 +1940,7 @@ fn single_compare(op: Op, a: &One<'_>, b: &One<'_>) -> Option<bool> {
         (One::Float(a), One::Decimal(b, scale)) => decimal_float(b, scale, a).map(Ordering::reverse),
         (One::Text(a), One::Text(b)) => Some(a.as_bytes().cmp(b.as_bytes())),
         (One::Bool(a), One::Bool(b)) if matches!(op, Op::Eq | Op::Ne) => return Some((a == b) == (op == Op::Eq)),
+        (One::Bool(_), _) | (_, One::Bool(_)) if matches!(op, Op::Eq | Op::Ne) => return Some(op == Op::Ne),
         (One::Text(_), One::Int(_) | One::Float(_) | One::Decimal(..))
         | (One::Int(_) | One::Float(_) | One::Decimal(..), One::Text(_))
             if matches!(op, Op::Eq | Op::Ne) =>
@@ -1449,6 +2126,7 @@ fn range(expr: &Expr, summary: &dyn Summary, layout: &Layout) -> Option<Range> {
             .map(|range| widen(range, value.unsigned_abs() as f64)),
         Expr::Float(value) => number(*value, *value, false, false, false),
         Expr::Text(text) => Some(Range::Text(text.as_bytes().to_vec(), text.as_bytes().to_vec())),
+        Expr::Bool(_) | Expr::Nil | Expr::Call(..) => None,
         Expr::Negate(inner) => match range(inner, summary, layout)? {
             Range::Number {
                 low,
@@ -1509,6 +2187,7 @@ fn range(expr: &Expr, summary: &dyn Summary, layout: &Layout) -> Option<Range> {
                     let decimal = (a_decimal || b_decimal) && *op != Op::Div;
                     number(low, high, whole, decimal, a_nan || b_nan)
                 }
+                Op::IntDiv | Op::Mod | Op::Pow | Op::Concat => None,
                 _ => range(expr, summary, layout),
             }
         }
@@ -1690,28 +2369,55 @@ mod tests {
         );
         assert_eq!(parse("-3 + 1", None, &[]), Some(Expr::Int(-2)));
         assert_eq!(parse("7 / 2", None, &[]), Some(Expr::Float(3.5)));
-        for left in [
+        for read in [
             "a // 2",
             "a % 2",
             "a ^ 2",
             "a .. b",
             "#a",
+            "a == nil",
+            "true",
+            "a:upper()",
+            "math.abs(a) + 1",
+            "string.sub(a, 2, -1)",
+            "a > 1 and 'x' or 'y'",
+        ] {
+            assert!(parse(read, None, &["r"]).is_some(), "{read}");
+        }
+        assert_eq!(parse("2 ^ 3", None, &[]), Some(Expr::Float(8.0)));
+        assert_eq!(parse("-2 ^ 2", None, &[]), Some(Expr::Float(-4.0)));
+        assert_eq!(parse("7 // 2", None, &[]), Some(Expr::Int(3)));
+        assert_eq!(parse("-7 % 3", None, &[]), Some(Expr::Int(2)));
+        assert_eq!(
+            parse("a .. b .. c", None, &[]),
+            Some(Expr::Binary(
+                Op::Concat,
+                column("a"),
+                Box::new(Expr::Binary(Op::Concat, column("b"), column("c")))
+            ))
+        );
+        for left in [
             "f(a)",
+            "math.abs",
+            "math.abs(a, 1)",
+            "math.log(a)",
+            "string.sub(a, b)",
+            "a:b()",
+            "a ... b",
+            "a::b",
+            "r.math.abs(a)",
             "a.b",
             "a[1]",
             "a -- b",
             "0x10",
             "1e",
             "5.",
-            "a == nil",
-            "true",
             "a and",
             "(a",
             "'a\\n'",
             "[[a]]",
             "a b",
             "r",
-            "a:b()",
             "{}",
             "a | b",
             "a ~ b",
@@ -1831,7 +2537,8 @@ mod tests {
         }
     }
 
-    /// `value()` gives what `evaluate()` gives for a batch of the same one row.
+    /// `value()` gives what `evaluate()` gives for a batch of the same one row, where
+    /// the batch does not give up.
     #[test]
     fn one_row_is_worked_out_as_a_batch_of_one() {
         let layout = Layout::named(["a", "b"].map(String::from));
@@ -1876,6 +2583,22 @@ mod tests {
             "a * 3 > b - 1",
             "(a + b) * 2",
             "a .. b",
+            "a // b",
+            "a % b",
+            "a ^ b",
+            "a .. 'x'",
+            "#a",
+            "a and b",
+            "a or b",
+            "a > 1 and a or b",
+            "not a",
+            "a == nil",
+            "a == true",
+            "math.abs(a)",
+            "math.floor(a)",
+            "math.max(a, b)",
+            "a:upper()",
+            "a:sub(2)",
         ];
         for body in bodies {
             let Some(expr) = parse(body, None, &[]) else {
@@ -1898,11 +2621,13 @@ mod tests {
                         layout: &layout,
                         record: &record,
                     };
-                    let batch = evaluate(&expr, &OneRow(&record), &layout)
-                        .ok()
-                        .flatten()
-                        .filter(|evaluated| !evaluated.is_unsure(0))
-                        .map(|evaluated| evaluated.value(0));
+                    // A batch gives up where its columns are of kinds it does not
+                    // join, as for `a or b` of text and a number.
+                    let one = OneRow(&record);
+                    let Some(batch) = evaluate(&expr, &one, &layout).ok().flatten() else {
+                        continue;
+                    };
+                    let batch = (!batch.is_unsure(0)).then(|| batch.value(0));
                     // As text, so that a float that is not a number equals itself.
                     let (single, batch) = (format!("{:?}", value(&expr, row)), format!("{batch:?}"));
                     assert_eq!(single, batch, "{body} with a = {a:?}, b = {b:?}");

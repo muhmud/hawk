@@ -203,6 +203,11 @@ struct Args {
     #[arg(long = "no-pager")]
     no_pager: bool,
 
+    /// Name on standard error each lambda that Lua runs, because hawk cannot work it
+    /// out itself, and why
+    #[arg(long)]
+    explain: bool,
+
     /// Set a name the program can read, e.g. -v min=5; a value that looks like a
     /// number is one
     #[arg(short = 'v', long = "var", value_name = "NAME=VALUE", value_parser = variable)]
@@ -342,6 +347,7 @@ fn run(args: Args) -> Result<()> {
     if inputs.is_empty() && !args.repl {
         inputs.push(Input::Stdin);
     }
+    native::EXPLAIN.store(args.explain, std::sync::atomic::Ordering::Relaxed);
     if let Some(threads) = args.threads {
         format::THREADS.store(threads as usize, std::sync::atomic::Ordering::Relaxed);
     }

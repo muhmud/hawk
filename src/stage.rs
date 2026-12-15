@@ -396,6 +396,9 @@ pub struct Filter {
     test: Test,
     /// What `test` works out, where hawk can work it out itself; see `native.rs`.
     native: Option<native::Expr>,
+    /// Set when `batch()` gave up on a batch, whose rows then come to `push()`, where
+    /// `native` would give up again, as their columns are of the same kinds.
+    given_up: bool,
     layout: Layout,
     next: Box<dyn Stage>,
 }
@@ -405,6 +408,7 @@ impl Filter {
         Filter {
             test,
             native,
+            given_up: false,
             layout: Layout::unknown(),
             next,
         }
@@ -422,7 +426,8 @@ impl Stage for Filter {
             layout: &self.layout,
             record,
         };
-        let passed = match self.native.as_ref().and_then(|native| native::value(native, row)) {
+        let native = self.native.as_ref().filter(|_| !self.given_up);
+        let passed = match native.and_then(|native| native::value(native, row)) {
             Some(value) => !matches!(value, Value::Bool(false) | Value::Null),
             None => (self.test)(row)?,
         };
@@ -504,8 +509,10 @@ impl Stage for Filter {
             return Ok(false);
         };
         let Some(choice) = native::choose(native, batch, &self.layout)? else {
+            self.given_up = true;
             return Ok(false);
         };
+        self.given_up = false;
         let mut rows = choice.chosen;
         if !choice.unsure.is_empty() {
             let (test, layout) = (&mut self.test, &self.layout);

@@ -4680,6 +4680,97 @@ fn native_expressions_match_lua() {
     let shadowed = both("local i = 100\nreturn where(|i > 50|):select { n = count() }");
     assert_eq!(shadowed, "{\"n\":5}\n");
     assert_eq!(both("where(|i > 2|):select { n = count() }"), "{\"n\":2}\n");
+    // Operators, literals and calls of Lua's library, some of which give up on a
+    // decimal, a nil or a division by 0.
+    let more = [
+        "i // 2",
+        "i // 0",
+        "-i // 3",
+        "i % 3",
+        "i % -3",
+        "-i % 3",
+        "i % 0",
+        "f % 2",
+        "f // 0.5",
+        "f % -1.5",
+        "f ^ 2",
+        "i ^ 0.5",
+        "2 ^ i",
+        "-i ^ 2",
+        "d % 2",
+        "d // 1",
+        "d ^ 2",
+        "#s",
+        "s .. 'x'",
+        "s .. i",
+        "i .. s",
+        "f .. s",
+        "d .. s",
+        "i .. 1",
+        "math.abs(i)",
+        "math.abs(f)",
+        "math.abs(d)",
+        "math.floor(f)",
+        "math.ceil(f)",
+        "math.floor(i / 2)",
+        "math.ceil(i)",
+        "math.floor(d)",
+        "math.sqrt(i)",
+        "math.max(i, 2)",
+        "math.min(i, 2, 3)",
+        "math.max(f, 1.0)",
+        "math.min(f, i)",
+        "math.max(s, 'b')",
+        "math.max(n, 2)",
+        "s:upper()",
+        "string.lower(s)",
+        "s:len()",
+        "string.len(s)",
+        "s:sub(1, 1)",
+        "s:sub(-1)",
+        "s:sub(2)",
+        "s:upper():sub(1, 1) .. '!'",
+        "i > 1 and 'big' or 'small'",
+        "i > 1 and n or f",
+        "n or 0",
+        "s or 'none'",
+        "n and n * 2",
+        "s and #s > 0",
+        "not s",
+        "not n",
+        "true",
+        "false",
+        "nil",
+        "i == nil",
+        "n == nil",
+        "n ~= nil",
+        "s == true",
+        "(i > 1) == true",
+        "f / i % 2",
+        "math.abs(i) % 3 == 1 and math.floor(f) >= 1",
+    ];
+    let field = regex::Regex::new(r"\b([ifdsn])\b").unwrap();
+    for expression in more {
+        let function = format!("function(r) return {} end", column.replace_all(expression, "r.$1"));
+        lua(
+            &format!("select {{ x = |{expression}| }}"),
+            &format!("select {{ x = {function} }}"),
+        );
+        lua(
+            &format!("where(|{expression}|):select {{ 's', n = count() }}"),
+            &format!("where({function}):select {{ 's', n = count() }}"),
+        );
+        both(&format!("select {{ x = |{expression}| }}"));
+        both(&format!(
+            "select {{ x = |r => {}| }}",
+            field.replace_all(expression, "r.$1")
+        ));
+        both(&format!("where(|{expression}|):select {{ 's', n = count() }}"));
+    }
+    // A function the program replaced, or a column with the name of its library, is
+    // left to Lua.
+    let replaced = both("math.abs = function(x) return 7 end\nreturn select { x = |math.abs(i)| }");
+    assert_eq!(replaced.matches("7").count(), 5, "{replaced}");
 }
 
 /// A Parquet file of several row groups gives the same results whatever number of
@@ -6211,6 +6302,68 @@ fn a_filtered_update_takes_values_lambdas_functions_and_a_changing_function() {
             r#"{"id":3,"qty":8,"note":"three","total":80}"#,
         ]
     );
+}
+
+/// `--explain` names each lambda that Lua runs, once, and why, in the order the
+/// stages are planned, from the last.
+#[test]
+fn explain_names_the_lambdas_that_lua_runs() {
+    let program = "local lim = 1\n\
+                   return where(|a > lim|):select { x = |a % 2|, y = |tostring(a)|, z = |r => r.a .. r.s| }\
+                   :where(|tostring(a) ~= nil|):where('x > 0')";
+    let run = hawk(&["--explain", "-i", "csv", "-o", "json", program], "a,s\n1,p\n3,q\n");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "{\"x\":1,\"y\":\"3\",\"z\":\"3q\"}\n");
+    assert_eq!(
+        run.stderr,
+        "hawk: explain: |tostring(a) ~= nil| runs in Lua, as hawk does not work out `tostring(a) ~= nil`\n\
+         hawk: explain: |tostring(a)| runs in Lua, as hawk does not work out `tostring(a)`\n\
+         hawk: explain: |a > lim| runs in Lua, as it reads `lim`, a local of the program\n"
+    );
+    let quiet = hawk(&["-i", "csv", "-o", "json", program], "a,s\n1,p\n3,q\n");
+    assert_eq!(quiet.stderr, "");
+}
+
+/// An update's lambdas that hawk works out itself change rows as the same functions
+/// in Lua do, including a null, a decimal, and a row a lambda gives up on. A function
+/// sees a null as `null`, where a lambda without parameters sees nil.
+#[test]
+fn an_update_works_out_lambdas_as_lua_does() {
+    let changed = |lambdas: bool| {
+        let changes = match lambdas {
+            true => {
+                "{ qty = |qty % 4 + 1|, name = |name and name:upper() or 'none'|, price = |price * 2|, \
+                      ratio = |r => r.qty / 2| }"
+            }
+            false => {
+                "{ qty = function(r) return r.qty % 4 + 1 end, \
+                      name = function(r) return r.name ~= null and r.name:upper() or 'none' end, \
+                      price = function(r) return r.price * 2 end, ratio = function(r) return r.qty / 2 end }"
+            }
+        };
+        let program = format!(
+            r#"
+            local s = schema({{
+              id = types.integer, qty = types.integer, name = types.optional(types.text),
+              price = types.decimal, ratio = types.optional(types.number),
+            }}, {{ key = "id" }})
+            local t = store():table("t", s)
+            t:insert {{
+              {{ id = 1, qty = 7, name = "ann", price = 1.25 }},
+              {{ id = 2, qty = -3, price = 123456789012345678.5 }},
+              {{ id = 3, qty = 9, name = "Bo", price = 0.1 }},
+            }}
+            print(t:update(|id >= 2 or name == "ann"|, {changes}))
+            t:rows():write()
+        "#
+        );
+        let run = hawk(&[&program], "");
+        assert!(run.success, "{}", run.stderr);
+        run.stdout
+    };
+    let by_lambdas = changed(true);
+    assert_eq!(by_lambdas, changed(false));
+    assert!(by_lambdas.contains(r#"{"id":2,"qty":2,"name":"none""#), "{by_lambdas}");
 }
 
 #[test]

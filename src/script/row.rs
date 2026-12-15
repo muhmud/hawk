@@ -44,6 +44,9 @@ pub struct RowFunction {
     scope: Option<Table>,
     /// The text of a function compiled by `expression()`.
     text: Option<String>,
+    /// The names that a function compiled by `expression()` reads when the row has no
+    /// such field.
+    globals: Option<Table>,
 }
 
 /// What `begin` returned for a stream. It is nil until the stream starts.
@@ -88,6 +91,7 @@ impl RowFunction {
             names: Default::default(),
             scope,
             text: None,
+            globals: None,
         })
     }
 
@@ -128,6 +132,7 @@ impl RowFunction {
         let mut function = RowFunction::new(lua, lua.create_function(|_, ()| Ok(()))?)?;
         let slot = function.slot.clone();
         let at = globals.get::<mlua::Value>("at")?;
+        function.globals = Some(globals.clone());
         let index = lua.create_function(
             move |lua, (_, key): (Table, mlua::Value)| match slot.field(lua, &key)? {
                 Passed::Value(mlua::Value::Nil) => globals.get::<mlua::Value>(key).map(Passed::Value),
@@ -322,41 +327,113 @@ impl RowFunction {
     }
 
     /// What the function works out, where hawk can work it out itself. That needs a
-    /// lambda whose text Lua kept and which reads nothing but the row: one with an
-    /// upvalue reads a local of the program, which may have the name of a column.
+    /// lambda whose text Lua kept and which reads nothing but the row and Lua's own
+    /// functions. Its one upvalue may be `_ENV`, through which it finds them. Any other
+    /// is a local of the program, which may have the name of a column.
     pub fn native(&self) -> Option<native::Expr> {
         if let Some(text) = &self.text {
-            return native::parse(text, None, &["r", "at"]);
+            let shown = format!("'{text}'");
+            let Some(expr) = native::parse(text, None, &["r", "at"]) else {
+                explain(&shown, &unread(text, None, &["r", "at"]));
+                return None;
+            };
+            return match self.replaced(&expr, self.globals.clone()) {
+                Some(replaced) => {
+                    explain(&shown, &replaced);
+                    None
+                }
+                None => Some(expr),
+            };
         }
         if self.emitter.is_some() {
             return None;
         }
-        // SAFETY: the closure reads the function on the stack and leaves two strings
-        // or nils above it, none of which can raise an error but for memory.
-        let (body, row) = unsafe {
+        // SAFETY: the closure reads the function on the stack and leaves its `_ENV`
+        // upvalue or nil, then three strings or nils, none of which can raise an error
+        // but for memory.
+        let (env, body, row, local) = unsafe {
             self.lua
-                .exec_raw::<(Option<String>, Option<String>)>(&self.function, |state| {
-                    let closed = !mlua::ffi::lua_getupvalue(state, -1, 1).is_null();
-                    if closed {
-                        mlua::ffi::lua_pop(state, 1);
-                    }
+                .exec_raw::<(mlua::Value, Option<String>, Option<String>, Option<String>)>(&self.function, |state| {
                     let name = mlua::ffi::lua_getlocal(state, std::ptr::null(), 1);
-                    match closed {
-                        true => mlua::ffi::lua_pushnil(state),
-                        false => lua_lambdabody(state, -1),
+                    let first = mlua::ffi::lua_getupvalue(state, -1, 1);
+                    let local = match first.is_null() {
+                        true => {
+                            mlua::ffi::lua_pushnil(state);
+                            std::ptr::null()
+                        }
+                        false if std::ffi::CStr::from_ptr(first).to_bytes() == b"_ENV" => {
+                            let second = mlua::ffi::lua_getupvalue(state, -2, 2);
+                            if !second.is_null() {
+                                mlua::ffi::lua_pop(state, 1);
+                            }
+                            second
+                        }
+                        false => first,
+                    };
+                    lua_lambdabody(state, -2);
+                    for text in [name, local] {
+                        match text.is_null() {
+                            true => mlua::ffi::lua_pushnil(state),
+                            false => drop(mlua::ffi::lua_pushstring(state, text)),
+                        }
                     }
-                    match name.is_null() {
-                        true => mlua::ffi::lua_pushnil(state),
-                        false => drop(mlua::ffi::lua_pushstring(state, name)),
-                    }
-                    mlua::ffi::lua_remove(state, -3);
+                    mlua::ffi::lua_remove(state, -5);
                 })
                 .ok()?
         };
-        match row?.as_str() {
-            "_ENV" => native::parse(&body?, None, &[]),
-            row => native::parse(&body?, Some(row), &[]),
+        let (body, row) = (body?, row?);
+        let (parameter, shown) = match row.as_str() {
+            "_ENV" => (None, format!("|{body}|")),
+            row => (Some(row), format!("|{row} => {body}|")),
+        };
+        if let Some(local) = local {
+            explain(&shown, &format!("it reads `{local}`, a local of the program"));
+            return None;
         }
+        let Some(expr) = native::parse(&body, parameter, &[]) else {
+            explain(&shown, &unread(&body, parameter, &[]));
+            return None;
+        };
+        let env = match (parameter, env) {
+            (None, _) => self.lua.named_registry_value::<Table>(GLOBALS).ok(),
+            (Some(_), mlua::Value::Table(env)) => Some(env),
+            (Some(_), _) => None,
+        };
+        match self.replaced(&expr, env) {
+            Some(replaced) => {
+                explain(&shown, &replaced);
+                None
+            }
+            None => Some(expr),
+        }
+    }
+
+    /// Why a function of a library that `expr` calls is not, in `env`, the one Lua
+    /// made, or `None` if each is. Lua's own are C functions, which no program makes.
+    fn replaced(&self, expr: &native::Expr, env: Option<Table>) -> Option<String> {
+        let called: Vec<_> = native::functions(expr)
+            .into_iter()
+            .filter_map(native::Function::library)
+            .collect();
+        if called.is_empty() {
+            return None;
+        }
+        let Some(env) = env else {
+            return Some("it cannot tell which functions it calls".to_string());
+        };
+        // `text:lower()` finds the function in the strings' metatable.
+        let strings = self.lua.load("return getmetatable('').__index").eval::<Table>().ok();
+        let own = |table: Option<Table>, name: &str| {
+            table
+                .and_then(|table| table.get::<Function>(name).ok())
+                .is_some_and(|function| function.info().what == "C")
+        };
+        called
+            .into_iter()
+            .find(|(library, name)| {
+                !own(env.get::<Table>(*library).ok(), name) || (*library == "string" && !own(strings.clone(), name))
+            })
+            .map(|(library, name)| format!("`{library}.{name}` is not Lua's own"))
     }
 
     pub fn compute(&self, row: Row<'_>) -> Result<Value<'static>> {
@@ -504,6 +581,28 @@ fn scope(lua: &Lua, slot: &Rc<RowSlot>) -> mlua::Result<Table> {
     let scope = lua.create_table()?;
     scope.set_metatable(Some(meta))?;
     Ok(scope)
+}
+
+/// Why `body` is not native, from where `native::parse()` stops reading it.
+fn unread(body: &str, row: Option<&str>, reserved: &[&str]) -> String {
+    match native::unread(body, row, reserved) {
+        Some(part) => format!("hawk does not work out `{part}`"),
+        None => "hawk does not work it out".to_string(),
+    }
+}
+
+/// Names `shown`, a lambda or expression that Lua runs, and why, on standard error,
+/// once, when `--explain` asks.
+fn explain(shown: &str, why: &str) {
+    thread_local! {
+        static EXPLAINED: RefCell<std::collections::HashSet<String>> = RefCell::default();
+    }
+    if !native::EXPLAIN.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if EXPLAINED.with_borrow_mut(|explained| explained.insert(shown.to_string())) {
+        eprintln!("hawk: explain: {shown} runs in Lua, as {why}");
+    }
 }
 
 thread_local! {

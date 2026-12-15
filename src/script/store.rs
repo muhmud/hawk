@@ -362,7 +362,7 @@ impl LuaTable {
                         }
                     }
                     if by_key.contains_key(&key) {
-                        found.push((key, row.clone()));
+                        found.push((key, row.iter().map(Field::owned).collect::<Row>()));
                     }
                     Ok(true)
                 })
@@ -645,11 +645,14 @@ impl UserData for LuaTable {
 /// What `t:update(filter, changes)` does to each row, prepared once for all of them.
 enum Changes {
     /// A table of changes: the values given, converted, and the functions that compute
-    /// one, each with the position of its field and whether it is scoped.
+    /// one, each with the position of its field, whether it is scoped, and what it
+    /// works out where hawk can work that out itself; see `native.rs`. `layout` names
+    /// the fields of a stored row for those.
     Fields {
         values: Vec<(usize, Field<'static>)>,
-        functions: Vec<(usize, Function, bool)>,
+        functions: Vec<(usize, Function, bool, Option<crate::native::Expr>)>,
         scope: Option<Scope>,
+        layout: crate::record::Layout,
     },
     /// A function that changes a copy of the row or gives the changes.
     Function { function: Function, scope: Option<Scope> },
@@ -718,7 +721,14 @@ impl Changes {
                     match value {
                         Value::Function(function) => {
                             let scoped = super::row::scoped(lua, &function)?;
-                            functions.push((at, function, scoped));
+                            // NOTE: a function with a parameter is given a copy of the row,
+                            // where a null is `null` and not nil, so only a scoped one can be
+                            // native.
+                            let native = match scoped {
+                                true => super::row::RowFunction::new(lua, function.clone())?.native(),
+                                false => None,
+                            };
+                            functions.push((at, function, scoped, native));
                         }
                         value => values.push((at, from_lua(value, 1).map_err(fail)?)),
                     }
@@ -726,14 +736,16 @@ impl Changes {
                 if !problems.is_empty() {
                     return Err(mlua::Error::external(Invalid(problems)));
                 }
-                let scope = match functions.iter().any(|(_, _, scoped)| *scoped) {
+                let scope = match functions.iter().any(|(_, _, scoped, _)| *scoped) {
                     true => Some(Scope::new(lua, this)?),
                     false => None,
                 };
+                let layout = crate::record::Layout::named(schema.fields.iter().map(|(name, _)| name.clone()));
                 Ok(Changes::Fields {
                     values,
                     functions,
                     scope,
+                    layout,
                 })
             }
             other => Err(mlua::Error::runtime(format!(
@@ -758,6 +770,7 @@ impl Changes {
                 values,
                 functions,
                 scope,
+                layout,
             } => {
                 let mut given: Vec<Option<Field<'static>>> = schema
                     .fields
@@ -768,9 +781,25 @@ impl Changes {
                 for (at, value) in values {
                     given[*at] = Some(value.clone());
                 }
-                let scope = scope.as_ref().map(|scope| scope.fill(lua, stored)).transpose()?;
+                let row = crate::record::Row { layout, record: stored };
+                let mut scope = scope.as_ref().map(|scope| (scope, false));
                 let mut fields = None;
-                for (at, function, scoped) in functions {
+                for (at, function, scoped, native) in functions {
+                    if let Some(value) = native.as_ref().and_then(|native| crate::native::value(native, row)) {
+                        given[*at] = Some(value);
+                        continue;
+                    }
+                    // The scope is filled once, for the first function Lua runs.
+                    let scope = match &mut scope {
+                        Some((scope, filled)) => {
+                            if !*filled {
+                                scope.fill(lua, stored)?;
+                                *filled = true;
+                            }
+                            Some(&scope.table)
+                        }
+                        None => None,
+                    };
                     let value: Value = match (scoped, scope) {
                         (true, Some(scope)) => function.call(scope)?,
                         _ => {

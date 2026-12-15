@@ -624,12 +624,19 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
       :select { "customer", n = count(), total = sum(|price * qty|), last = max("day") }
     ```
 
-    That is a test or an aggregate of columns, numbers and text joined by `+`, `-`,
-    `*`, `/`, the comparisons, `and`, `or`, `not` and brackets, written as a lambda
-    or as text, and key columns given by name. Anything else, such as a call of a
-    function or a local of the program, is worked out row by row as for any other
-    format. A row with a null in a column that is read, or a decimal too long
-    for a number, is left to Lua on its own. The results are the same either way.
+    That is a test or an aggregate of columns, numbers, text, `true`, `false` and
+    `nil` joined by `+`, `-`, `*`, `/`, `//`, `%`, `^`, `..`, the comparisons, `and`,
+    `or`, `not`, `#` and brackets, written as a lambda or as text, and key columns
+    given by name. So is a call of `math.abs`, `math.floor`, `math.ceil`,
+    `math.sqrt`, `math.max`, `math.min`, `string.lower`, `string.upper`,
+    `string.len` or `string.sub`, as in `name:lower()`, unless the program has
+    replaced the function or a column is called `math` or `string`. Anything else,
+    such as a call of another function or a local of the program, is worked out row
+    by row as for any other format. A row with a null in a column that is read, or a
+    decimal too long for a number, is left to Lua on its own, as is a decimal that
+    meets `//`, `%`, `^`, `..` or one of those functions. The results are the same
+    either way. `--explain` names on standard error each lambda that Lua runs, and
+    why, e.g. ``|a > lim| runs in Lua, as it reads `lim`, a local of the program``.
   - For a format read a row at a time, such as CSV, such an expression is worked
     out for each row without calling Lua, which Lua does instead for a row it
     cannot be sure of, such as one with a null.
@@ -1050,7 +1057,10 @@ orders:rows():where |qty > 2|:write()
 - `t:update(filter, changes)` changes every row that passes `filter`, which is what
   `where` takes, and gives how many. `changes` is a table of fields, where a function
   is called with the row, as in `t:update(|qty > 2|, { status = "paid", qty = |qty + 1| })`,
-  or a function that changes a copy of the row or returns the fields to change.
+  or a function that changes a copy of the row or returns the fields to change. A
+  lambda without parameters, such as `|qty + 1|`, is worked out without Lua where
+  a `where` lambda would be. A function with a parameter is given a copy of the row,
+  where a null is `null`, so Lua runs it.
   `t:delete(filter)` removes every row a function passes, and gives how many. Each is
   one transaction, over the table as it was when it began.
 - `t:get(key)` gives the row with `key`, or `nil`, and `t:delete(key)` removes it and

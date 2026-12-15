@@ -1,13 +1,22 @@
-"""DML benchmark: hawk stores against SQLite, PostgreSQL and DuckDB.
+"""DML benchmark: hawk stores against SQLite, PostgreSQL, DuckDB and QuestDB.
 
 Every system runs the same phases on the same table, on the same disk:
   orders(id integer primary key, name text, qty integer, price float)
+
+QuestDB has no primary key and no DELETE. Its table is a WAL table that dedups on
+(ts, id), with one constant ts, so an insert of an id there replaces it. A phase
+ends once the WAL is applied, when its rows can be read. Point updates scan the
+table, so they run for `QUESTDB_BUDGET` seconds and the rest is extrapolated,
+marked `~`. QUESTDB names its questdb.sh.
 """
-import os, shutil, subprocess, sys, time
+import os, shutil, socket, subprocess, sys, time
 
 ROOT = sys.argv[1]  # a directory on the disk under test
 HAWK = sys.argv[2]
-SYSTEMS = sys.argv[3].split(",") if len(sys.argv) > 3 else ["hawk", "sqlite", "postgres", "duckdb"]
+SYSTEMS = sys.argv[3].split(",") if len(sys.argv) > 3 else ["hawk", "sqlite", "postgres", "duckdb", "questdb"]
+QUESTDB_BUDGET = 10
+ESTIMATED = set()   # (system, phase) whose time is extrapolated
+MISSING = {}        # (system, phase) -> why the system cannot run it
 N = 200_000         # rows of the bulk insert
 P = 20_000          # rows of each point phase
 D = 1_000           # durable single-row commits
@@ -182,7 +191,82 @@ def duckdb():
     conn.close()
     return results
 
-RUN = {"hawk": hawk, "sqlite": sqlite, "postgres": postgres, "duckdb": duckdb}
+def questdb():
+    import psycopg
+    script = os.environ.get("QUESTDB") or shutil.which("questdb.sh")
+    directory = os.path.join(ROOT, "questdb")
+    fresh(directory)
+    os.makedirs(os.path.join(directory, "conf"))
+    def start(commit):
+        with open(os.path.join(directory, "conf", "server.conf"), "w") as conf:
+            conf.write("http.enabled=false\nhttp.min.enabled=false\nline.tcp.enabled=false\n"
+                       "line.udp.enabled=false\ntelemetry.enabled=false\n"
+                       f"pg.net.bind.to=127.0.0.1:8812\ncairo.commit.mode={commit}\n")
+        subprocess.run([script, "start", "-d", directory], check=True, capture_output=True)
+        for _ in range(600):
+            try:
+                socket.create_connection(("127.0.0.1", 8812), 0.1).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        return psycopg.connect("host=127.0.0.1 port=8812 user=admin password=quest dbname=qdb", autocommit=True)
+    def stop():
+        subprocess.run([script, "stop", "-d", directory], capture_output=True)
+        time.sleep(2)
+    insert = "insert into orders values (%s, %s, %s, %s, 0::timestamp)"
+    conn = start("sync")
+    try:
+        x = conn.execute
+        x("create table orders (id long, name varchar, qty int, price double, ts timestamp) "
+          "timestamp(ts) partition by day wal dedup upsert keys(ts, id)")
+        def applied():
+            while True:
+                sequenced, written, suspended = x(
+                    "select sequencerTxn, writerTxn, suspended from wal_tables() where name = 'orders'").fetchone()
+                if suspended:
+                    raise RuntimeError("the WAL of orders is suspended")
+                if sequenced == written:
+                    return
+                time.sleep(0.001)
+        results = {}
+        def timed(name, work):
+            start_time = time.perf_counter()
+            work()
+            applied()
+            results[name] = time.perf_counter() - start_time
+        def many(rows):
+            with conn.transaction(), conn.cursor() as cur:
+                cur.executemany(insert, rows)
+        timed("bulk insert", lambda: many([row(i) for i in range(1, N + 1)]))
+        def point_updates():
+            start_time = time.perf_counter()
+            for done, i in enumerate(POINT_UPDATES, 1):
+                x("update orders set qty = 99 where id = %s", (i,))
+                if time.perf_counter() - start_time > QUESTDB_BUDGET:
+                    applied()
+                    results["point update"] = (time.perf_counter() - start_time) * len(POINT_UPDATES) / done
+                    ESTIMATED.add(("questdb", "point update"))
+                    return
+            applied()
+            results["point update"] = time.perf_counter() - start_time
+        point_updates()
+        timed("filtered update", lambda: x("update orders set qty = qty + 1 where qty % 10 = 0"))
+        timed("upsert", lambda: many([(i, f"customer {i % 977}", 7, (i % 1000) / 10) for i in UPSERTS]))
+        for name in ("point delete", "filtered delete"):
+            MISSING[("questdb", name)] = "n/a"
+        timed("durable commits", lambda: [x(insert, row(i)) for i in COMMITS])
+        conn.close()
+        stop()
+        conn = start("nosync")
+        x = conn.execute
+        timed("unsynced commits", lambda: [x(insert, row(i)) for i in UNSYNCED])
+        print("questdb final (no deletes):", x("select count(), sum(qty) from orders").fetchone(), file=sys.stderr)
+        conn.close()
+        return results
+    finally:
+        stop()
+
+RUN = {"hawk": hawk, "sqlite": sqlite, "postgres": postgres, "duckdb": duckdb, "questdb": questdb}
 
 def main():
     os.makedirs(ROOT, exist_ok=True)
@@ -197,7 +281,12 @@ def main():
     print("| phase | " + " | ".join(systems) + " |")
     print("| --- | " + " | ".join("---:" for _ in systems) + " |")
     for name, what in PHASES:
-        cells = [f"{table[s][name] * 1000:,.0f} ms" if name in table[s] else "-" for s in systems]
+        def cell(system):
+            if name not in table[system]:
+                return MISSING.get((system, name), "-")
+            mark = "~" if (system, name) in ESTIMATED else ""
+            return f"{mark}{table[system][name] * 1000:,.0f} ms"
+        cells = [cell(s) for s in systems]
         print(f"| {name}: {what} | " + " | ".join(cells) + " |")
 
 main()

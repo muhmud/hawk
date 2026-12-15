@@ -133,6 +133,52 @@ impl<'a> Reader<'a> {
         Ok(std::str::from_utf8(self.bytes()?)?)
     }
 
+    /// The next value, whose text, if it is text, is borrowed from the bytes read.
+    pub fn borrowed(&mut self) -> Result<Value<'a>> {
+        match self.bytes.first() {
+            Some(5) => {
+                self.take(1)?;
+                Ok(Value::Str(Cow::Borrowed(self.text()?)))
+            }
+            _ => self.value(),
+        }
+    }
+
+    /// Passes over the next value.
+    pub fn skip(&mut self) -> Result<()> {
+        match self.byte()? {
+            0..=2 => {}
+            3 | 4 => {
+                self.take(8)?;
+            }
+            5 => {
+                self.bytes()?;
+            }
+            6 => {
+                for _ in 0..self.varint()? {
+                    self.skip()?;
+                }
+            }
+            7 => {
+                for _ in 0..self.varint()? {
+                    self.bytes()?;
+                    self.skip()?;
+                }
+            }
+            8 => {
+                self.bytes()?;
+                self.bytes()?;
+            }
+            tag => bail!("no value has the tag {tag}"),
+        }
+        Ok(())
+    }
+
+    /// The bytes not yet read.
+    pub fn rest(&self) -> &'a [u8] {
+        self.bytes
+    }
+
     pub fn value(&mut self) -> Result<Value<'static>> {
         Ok(match self.byte()? {
             0 => Value::Null,

@@ -6,6 +6,9 @@
 //!   store       the directory: `manifest`, the data file it names, `log` and `lock`
 //!   table       rows of one schema, ordered by the schema's key
 //!   page        rows of a table with neighbouring keys, at most `PAGE_BYTES` written
+//!   entry       a row in a page as the data file holds it: its key's length as a
+//!               varint, the key, the count of fields as a varint, then each field
+//!               as `codec::put()` writes it
 //!   slot        a page's place in its table: in the data file, or dirty in memory
 //!   dirty       changed since it was written. A dirty page is held by its slot until a
 //!               checkpoint writes it; a clean one is held by the run's cache, which
@@ -49,8 +52,7 @@ use crate::value::Value;
 /// A row of a table, with the fields of its schema in their order.
 pub type Row = Arc<[Value<'static>]>;
 
-/// The most bytes of memory the rows of a page take before it is split; see
-/// `footprint()`.
+/// The most bytes of entries a page holds before it is split.
 const PAGE_BYTES: usize = 32 << 10;
 
 /// The size of the log, and of the dirty pages, past which a commit is followed by a
@@ -67,30 +69,165 @@ fn dirty_limit() -> usize {
 
 const MAGIC: &[u8; 8] = b"HAWKST01";
 
-#[derive(Clone, Debug)]
+/// The entries of a page in one buffer, and the place of each in key order.
+///
+/// A change adds the new entry at the end of `data` and moves `slots`, leaving a gap
+/// where an entry was replaced or removed; see `closed()`. The data file is written
+/// the entries in key order, with no gaps.
+#[derive(Clone, Debug, Default)]
 pub struct Page {
-    rows: Vec<(Vec<u8>, Row)>,
-    /// The bytes of memory the rows take; see `footprint()`.
-    bytes: usize,
+    data: Vec<u8>,
+    /// The start and length in `data` of each entry, in key order.
+    slots: Vec<(u32, u32)>,
+    /// The bytes of `data` that no slot holds.
+    gaps: usize,
 }
 
-/// About the bytes of memory that the key and row take in a page, which the run's
-/// cache counts against `--memory`.
-fn footprint(key: &[u8], row: &[Value<'static>]) -> usize {
-    fn heap(value: &Value<'static>) -> usize {
-        match value {
-            Value::Str(text) | Value::Text(text) => text.len(),
-            Value::Array(items) => items.iter().map(|item| size_of::<Value>() + heap(item)).sum(),
-            Value::Object(fields) => fields
-                .iter()
-                .map(|(name, value)| size_of::<(String, Value)>() + name.len() + heap(value))
-                .sum(),
-            Value::Scalar(_) => 16,
-            _ => 0,
+impl Page {
+    /// The page that the data file holds as `payload`: the count of entries as a
+    /// varint, then the entries in key order.
+    fn parsed(payload: Vec<u8>) -> Result<Page> {
+        let mut reader = Reader::new(&payload);
+        let count = reader.varint()? as usize;
+        let mut slots = Vec::with_capacity(count);
+        let mut start = payload.len() - reader.rest().len();
+        for _ in 0..count {
+            reader.bytes()?;
+            for _ in 0..reader.varint()? {
+                reader.skip()?;
+            }
+            let end = payload.len() - reader.rest().len();
+            slots.push((start as u32, (end - start) as u32));
+            start = end;
+        }
+        let gaps = payload.len() - slots.iter().map(|(_, length)| *length as usize).sum::<usize>();
+        Ok(Page {
+            data: payload,
+            slots,
+            gaps,
+        })
+    }
+
+    /// The page as the data file holds it; see `parsed()`.
+    fn encoded(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.data.len() - self.gaps + 8);
+        codec::varint(&mut out, self.slots.len() as u64);
+        for at in 0..self.slots.len() {
+            out.extend_from_slice(self.entry(at));
+        }
+        out
+    }
+
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// The bytes of memory the page holds, which the run's cache counts against
+    /// `--memory`.
+    fn bytes(&self) -> usize {
+        size_of::<Page>() + self.data.capacity() + self.slots.capacity() * size_of::<(u32, u32)>()
+    }
+
+    fn entry(&self, at: usize) -> &[u8] {
+        let (start, length) = self.slots[at];
+        &self.data[start as usize..(start + length) as usize]
+    }
+
+    fn key(&self, at: usize) -> &[u8] {
+        entry_key(self.entry(at))
+    }
+
+    /// Where the entry with `key` is, or where it would go.
+    fn find(&self, key: &[u8]) -> std::result::Result<usize, usize> {
+        // A key past the last, as appends are, needs one comparison.
+        match self.slots.len() {
+            0 => Err(0),
+            count if self.key(count - 1) < key => Err(count),
+            _ => self.slots.binary_search_by(|(start, length)| {
+                entry_key(&self.data[*start as usize..(start + length) as usize]).cmp(key)
+            }),
         }
     }
-    let values: usize = row.iter().map(|value| size_of::<Value>() + heap(value)).sum();
-    size_of::<(Vec<u8>, Row)>() + key.len() + 16 + values
+
+    /// Adds `entry` to the end of `data`, and gives its slot.
+    fn append(&mut self, entry: &[u8]) -> (u32, u32) {
+        let start = self.data.len() as u32;
+        self.data.extend_from_slice(entry);
+        (start, entry.len() as u32)
+    }
+
+    fn insert(&mut self, at: usize, entry: &[u8]) {
+        let slot = self.append(entry);
+        self.slots.insert(at, slot);
+    }
+
+    /// Puts `entry` in place of the entry at `at`, and gives that one.
+    fn replace(&mut self, at: usize, entry: &[u8]) -> Vec<u8> {
+        let old = self.entry(at).to_vec();
+        self.gaps += old.len();
+        let slot = self.append(entry);
+        self.slots[at] = slot;
+        self.closed();
+        old
+    }
+
+    /// Removes the entry at `at`, and gives it.
+    fn remove(&mut self, at: usize) -> Vec<u8> {
+        let old = self.entry(at).to_vec();
+        self.gaps += old.len();
+        self.slots.remove(at);
+        self.closed();
+        old
+    }
+
+    /// Closes the gaps once they pass 4 KB and half of `data`.
+    fn closed(&mut self) {
+        if self.gaps > 4096 && self.gaps * 2 > self.data.len() {
+            *self = self.part(0..self.slots.len());
+        }
+    }
+
+    /// The entries `range`, as a page with no gaps.
+    fn part(&self, range: std::ops::Range<usize>) -> Page {
+        let mut page = Page {
+            data: Vec::with_capacity(range.clone().map(|at| self.slots[at].1 as usize).sum()),
+            slots: Vec::with_capacity(range.len()),
+            gaps: 0,
+        };
+        for at in range {
+            let slot = page.append(self.entry(at));
+            page.slots.push(slot);
+        }
+        page
+    }
+
+    /// The second half of the page once its entries pass `PAGE_BYTES`, which this
+    /// one then no longer holds.
+    fn split(&mut self) -> Option<Page> {
+        if self.data.len() - self.gaps <= PAGE_BYTES || self.slots.len() < 2 {
+            return None;
+        }
+        let half = self.slots.len() / 2;
+        let second = self.part(half..self.slots.len());
+        *self = self.part(0..half);
+        Some(second)
+    }
+}
+
+fn entry_key(entry: &[u8]) -> &[u8] {
+    Reader::new(entry).bytes().expect("a page's entry starts with its key")
+}
+
+/// The entry of `row`, whose key is `key`; see the glossary.
+pub fn entry(key: &[u8], row: &[Value<'_>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(key.len() + 16 * row.len() + 8);
+    codec::varint(&mut out, key.len() as u64);
+    out.extend_from_slice(key);
+    codec::varint(&mut out, row.len() as u64);
+    for value in row {
+        codec::put(&mut out, value);
+    }
+    out
 }
 
 /// Where a page is in the data file.
@@ -174,19 +311,22 @@ impl Table {
     /// The row whose key is `key`.
     pub fn get(&self, key: &[u8]) -> Result<Option<Row>> {
         let index = self.index.borrow().clone();
-        let Some((_, slot)) = index.range(..=key.to_vec()).next_back() else {
+        let Some((_, slot)) = index
+            .range::<[u8], _>((Bound::Unbounded, Bound::Included(key)))
+            .next_back()
+        else {
             return Ok(None);
         };
         let page = self.page(slot)?;
-        Ok(page
-            .rows
-            .binary_search_by(|(known, _)| known.as_slice().cmp(key))
-            .ok()
-            .map(|at| page.rows[at].1.clone()))
+        match page.find(key) {
+            Ok(at) => Ok(Some(self.row(page.entry(at))?)),
+            Err(_) => Ok(None),
+        }
     }
 
-    /// Calls `each` with every row in key order, as the table is when the call begins.
-    pub fn scan(&self, mut each: impl FnMut(&[u8], &Row) -> Result<bool>) -> Result<()> {
+    /// Calls `each` with the key and fields of every row in key order, as the table is
+    /// when the call begins. Text is borrowed from the page.
+    pub fn scan(&self, mut each: impl FnMut(&[u8], &[Value<'_>]) -> Result<bool>) -> Result<()> {
         struct Reading<'a>(&'a Cell<usize>);
         impl Drop for Reading<'_> {
             fn drop(&mut self) {
@@ -198,13 +338,43 @@ impl Table {
         let index = self.index.borrow().clone();
         for slot in index.values() {
             let page = self.page(slot)?;
-            for (key, row) in &page.rows {
-                if !each(key, row)? {
+            let mut values = Vec::with_capacity(self.schema.fields.len());
+            for at in 0..page.len() {
+                let key = self.values(page.entry(at), &mut values)?;
+                if !each(key, &values)? {
                     return Ok(());
                 }
             }
         }
         Ok(())
+    }
+
+    /// Reads the fields of `entry` into `values`, and gives its key. A stored enum,
+    /// list or object is made one again by the schema.
+    fn values<'e>(&self, entry: &'e [u8], values: &mut Vec<Value<'e>>) -> Result<&'e [u8]> {
+        values.clear();
+        let mut reader = Reader::new(entry);
+        let key = reader.bytes()?;
+        let width = reader.varint()? as usize;
+        for (_, kind) in self.schema.fields.iter().take(width) {
+            let value = reader.borrowed()?;
+            values.push(match (&kind.kind, value) {
+                (
+                    Kind::Enum(_) | Kind::List(_) | Kind::Object(_),
+                    value @ (Value::Str(_) | Value::Array(_) | Value::Object(_)),
+                ) => kind
+                    .converted(value.owned())
+                    .map_err(|message| anyhow!("{}: a stored value {message}", self.name))?,
+                (_, value) => value,
+            });
+        }
+        Ok(key)
+    }
+
+    fn row(&self, entry: &[u8]) -> Result<Row> {
+        let mut values = Vec::new();
+        self.values(entry, &mut values)?;
+        Ok(values.iter().map(Value::owned).collect())
     }
 
     /// The page of `slot`, read from the data file if the cache has let it go.
@@ -218,40 +388,14 @@ impl Table {
         let place = slot.place.get().expect("a clean page has a place");
         let files = self.files.as_ref().expect("a clean page has a data file");
         let payload = read(&files.data.borrow().1, place)?;
-        let page = Arc::new(self.decode(&payload)?);
-        cache::hold_page(slot.id, page.clone() as Arc<dyn Any + Send + Sync>, page.bytes)?;
+        let page = Arc::new(Page::parsed(payload).with_context(|| format!("{}: a page is damaged", self.name))?);
+        cache::hold_page(slot.id, page.clone() as Arc<dyn Any + Send + Sync>, page.bytes())?;
         Ok(page)
     }
 
-    fn decode(&self, payload: &[u8]) -> Result<Page> {
-        let mut reader = Reader::new(payload);
-        let count = reader.varint()? as usize;
-        let mut rows = Vec::with_capacity(count);
-        let mut bytes = 0;
-        for _ in 0..count {
-            let key = reader.bytes()?.to_vec();
-            let width = reader.varint()? as usize;
-            let mut row = Vec::with_capacity(width);
-            for (_, kind) in self.schema.fields.iter().take(width) {
-                let value = reader.value()?;
-                row.push(match (&kind.kind, value) {
-                    (
-                        Kind::Enum(_) | Kind::List(_) | Kind::Object(_),
-                        value @ (Value::Str(_) | Value::Array(_) | Value::Object(_)),
-                    ) => kind
-                        .converted(value)
-                        .map_err(|message| anyhow!("{}: a stored value {message}", self.name))?,
-                    (_, value) => value,
-                });
-            }
-            bytes += footprint(&key, &row);
-            rows.push((key, Row::from(row)));
-        }
-        Ok(Page { rows, bytes })
-    }
-
-    /// Puts `row`, whose key is `key`, as `put` says, and gives the row it replaced.
-    fn put(&self, key: Vec<u8>, row: Row, put: Put) -> Result<Option<Row>> {
+    /// Puts `entry`, whose key is `key`, as `put` says, and gives the entry it
+    /// replaced.
+    fn put(&self, key: Vec<u8>, entry: Vec<u8>, put: Put) -> Result<Option<Vec<u8>>> {
         let mut index = self.index.borrow_mut();
         let index = Rc::make_mut(&mut index);
         // A key at or past the first of the last page, as appends are, needs one
@@ -269,24 +413,13 @@ impl Table {
                 if put == Put::Update {
                     bail!("no row has this key");
                 }
-                let bytes = footprint(&key, &row);
-                index.insert(
-                    key.clone(),
-                    Slot::dirty(Page {
-                        rows: vec![(key, row)],
-                        bytes,
-                    }),
-                );
+                let mut page = Page::default();
+                page.insert(0, &entry);
+                index.insert(key, Slot::dirty(page));
                 return Ok(None);
             }
         };
-        let found = {
-            let page = self.page(&slot)?;
-            match page.rows.last() {
-                Some((last, _)) if *last < key => Err(page.rows.len()),
-                _ => page.rows.binary_search_by(|(known, _)| known.cmp(&key)),
-            }
-        };
+        let found = self.page(&slot)?.find(&key);
         match (found, put) {
             (Ok(_), Put::Insert) => bail!("a row has this key"),
             (Err(_), Put::Update) => bail!("no row has this key"),
@@ -294,39 +427,29 @@ impl Table {
         }
         let (mut page, slot) = self.writable(index, &first, slot)?;
         let old = match found {
-            Ok(at) => {
-                page.bytes -= footprint(&key, &page.rows[at].1);
-                page.bytes += footprint(&key, &row);
-                Some(std::mem::replace(&mut page.rows[at].1, row))
-            }
+            Ok(at) => Some(page.replace(at, &entry)),
             Err(at) => {
-                page.bytes += footprint(&key, &row);
-                page.rows.insert(at, (key.clone(), row));
+                page.insert(at, &entry);
                 None
             }
         };
-        let split = (page.bytes > PAGE_BYTES && page.rows.len() > 1).then(|| {
-            let rows = page.rows.split_off(page.rows.len() / 2);
-            let bytes = rows.iter().map(|(key, row)| footprint(key, row)).sum();
-            page.bytes -= bytes;
-            Page { rows, bytes }
-        });
-        if page.rows[0].0 == first {
+        let split = page.split();
+        let starts = page.key(0).to_vec();
+        if starts == first {
             *slot.dirty.borrow_mut() = Some(Arc::new(page));
         } else {
-            let starts = page.rows[0].0.clone();
             index.remove(&first);
             *slot.dirty.borrow_mut() = Some(Arc::new(page));
             index.insert(starts, slot);
         }
         if let Some(page) = split {
-            index.insert(page.rows[0].0.clone(), Slot::dirty(page));
+            index.insert(page.key(0).to_vec(), Slot::dirty(page));
         }
         Ok(old)
     }
 
-    /// Removes the row whose key is `key`, and gives it.
-    fn remove(&self, key: &[u8]) -> Result<Option<Row>> {
+    /// Removes the row whose key is `key`, and gives its entry.
+    fn remove(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let mut index = self.index.borrow_mut();
         let index = Rc::make_mut(&mut index);
         let Some((first, slot)) = index
@@ -336,29 +459,24 @@ impl Table {
         else {
             return Ok(None);
         };
-        let Ok(at) = self
-            .page(&slot)?
-            .rows
-            .binary_search_by(|(known, _)| known.as_slice().cmp(key))
-        else {
+        let Ok(at) = self.page(&slot)?.find(key) else {
             return Ok(None);
         };
         let (mut page, slot) = self.writable(index, &first, slot)?;
-        let (key, row) = page.rows.remove(at);
-        page.bytes -= footprint(&key, &row);
-        match page.rows.first() {
-            Some((starts, _)) if *starts == first => *slot.dirty.borrow_mut() = Some(Arc::new(page)),
-            Some((starts, _)) => {
-                let starts = starts.clone();
+        let old = page.remove(at);
+        match page.len() {
+            0 => {
+                index.remove(&first);
+            }
+            _ if page.key(0) == first.as_slice() => *slot.dirty.borrow_mut() = Some(Arc::new(page)),
+            _ => {
+                let starts = page.key(0).to_vec();
                 index.remove(&first);
                 *slot.dirty.borrow_mut() = Some(Arc::new(page));
                 index.insert(starts, slot);
             }
-            None => {
-                index.remove(&first);
-            }
         }
-        Ok(Some(row))
+        Ok(Some(old))
     }
 
     /// The page of `slot`, which starts at `first`, taken to be changed, and the slot
@@ -396,7 +514,7 @@ impl Table {
         self.index
             .borrow()
             .values()
-            .filter_map(|slot| slot.dirty.borrow().as_ref().map(|page| page.bytes))
+            .filter_map(|slot| slot.dirty.borrow().as_ref().map(|page| page.bytes()))
             .sum()
     }
 
@@ -445,7 +563,7 @@ pub fn object(table: &Table, row: &[Value<'static>]) -> Value<'static> {
 }
 
 /// A row as the record of a stream.
-pub struct Fields<'a>(pub &'a [Value<'static>]);
+pub struct Fields<'a>(pub &'a [Value<'a>]);
 
 impl crate::record::Record for Fields<'_> {
     fn len(&self) -> usize {
@@ -473,10 +591,13 @@ pub enum Durability {
     None,
 }
 
+/// A change's table and key, and the entry it replaced, if any.
+type Undo = (Rc<Table>, Vec<u8>, Option<Vec<u8>>);
+
 struct Transaction {
     ops: Vec<Op>,
-    /// What each change replaced, to put back if the transaction fails.
-    undo: Vec<(Rc<Table>, Vec<u8>, Option<Row>)>,
+    /// The entry each change replaced, to put back if the transaction fails.
+    undo: Vec<Undo>,
 }
 
 pub struct Store {
@@ -602,13 +723,15 @@ impl Store {
             match op {
                 Op::Put { row, .. } => {
                     let row = self.filled(&table, &row)?;
-                    table.put(table.key(&row)?, row, Put::Upsert)?;
+                    let key = table.key(&row)?;
+                    table.put(key.clone(), entry(&key, &row), Put::Upsert)?;
                 }
                 Op::Delete { key, .. } => {
                     table.remove(&key)?;
                 }
                 Op::Row { row, .. } => {
-                    table.put(table.key(&row)?, row, Put::Upsert)?;
+                    let key = table.key(&row)?;
+                    table.put(key.clone(), entry(&key, &row), Put::Upsert)?;
                 }
             }
         }
@@ -640,7 +763,8 @@ impl Store {
         *table.index.borrow_mut() = Rc::default();
         for row in rows {
             let row = self.filled(table, &row)?;
-            table.put(table.key(&row)?, row, Put::Upsert)?;
+            let key = table.key(&row)?;
+            table.put(key.clone(), entry(&key, &row), Put::Upsert)?;
         }
         Ok(())
     }
@@ -704,7 +828,7 @@ impl Store {
     /// gives it.
     pub fn put(&self, table: &Rc<Table>, row: Row, put: Put) -> Result<()> {
         let key = table.key(&row)?;
-        let old = table.put(key.clone(), row.clone(), put)?;
+        let old = table.put(key.clone(), entry(&key, &row), put)?;
         for ((_, kind), value) in table.schema.fields.iter().zip(row.iter()) {
             if let (Some(Fill::Serial(next)), Value::Int(value)) = (&kind.default, value) {
                 next.set(next.get().max(value + 1));
@@ -730,7 +854,7 @@ impl Store {
         Ok(true)
     }
 
-    fn changed(&self, table: &Rc<Table>, key: Vec<u8>, old: Option<Row>, op: Op) -> Result<()> {
+    fn changed(&self, table: &Rc<Table>, key: Vec<u8>, old: Option<Vec<u8>>, op: Op) -> Result<()> {
         if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
             transaction.ops.push(op);
             transaction.undo.push((table.clone(), key, old));
@@ -846,7 +970,7 @@ impl Store {
                     live += u64::from(slot.place.get().map_or(0, |place| place.length));
                     continue;
                 };
-                let payload = encoded(&page);
+                let payload = page.encoded();
                 let framed = log::frame(&payload);
                 file.write_all_at(&framed, end)?;
                 slot.place.set(Some(Place {
@@ -855,7 +979,7 @@ impl Store {
                 }));
                 end += framed.len() as u64;
                 live += framed.len() as u64;
-                cache::hold_page(slot.id, page.clone() as Arc<dyn Any + Send + Sync>, page.bytes)?;
+                cache::hold_page(slot.id, page.clone() as Arc<dyn Any + Send + Sync>, page.bytes())?;
             }
         }
         for kept in self.kept.borrow().values() {
@@ -992,11 +1116,11 @@ impl Drop for Store {
     }
 }
 
-/// Puts back what `undo` says each change replaced, last first.
-fn undo(undo: Vec<(Rc<Table>, Vec<u8>, Option<Row>)>) {
+/// Puts back the entry `undo` says each change replaced, last first.
+fn undo(undo: Vec<Undo>) {
     for (table, key, old) in undo.into_iter().rev() {
         let _ = match old {
-            Some(row) => table.put(key, row, Put::Upsert).map(|_| ()),
+            Some(entry) => table.put(key, entry, Put::Upsert).map(|_| ()),
             None => table.remove(&key).map(|_| ()),
         };
     }
@@ -1010,21 +1134,6 @@ fn read(file: &File, place: Place) -> Result<Vec<u8>> {
         Some((payload, _)) => Ok(payload.to_vec()),
         None => bail!("a page at byte {} of the data file is damaged", place.offset),
     }
-}
-
-/// A page as the data file holds it.
-fn encoded(page: &Page) -> Vec<u8> {
-    let mut out = Vec::with_capacity(page.bytes + 8);
-    codec::varint(&mut out, page.rows.len() as u64);
-    for (key, row) in &page.rows {
-        codec::varint(&mut out, key.len() as u64);
-        out.extend_from_slice(key);
-        codec::varint(&mut out, row.len() as u64);
-        for value in row.iter() {
-            codec::put(&mut out, value);
-        }
-    }
-    out
 }
 
 /// The LSN, the data file's name and the tables of a manifest.
@@ -1054,4 +1163,69 @@ fn manifested(bytes: &[u8]) -> Result<(u64, String, BTreeMap<String, Kept>)> {
         tables.insert(name, Kept { fields, pages });
     }
     Ok((lsn, data, tables))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A page changed at random holds what a map changed the same way holds, in key
+    /// order, through closed gaps, splits and the data file's form.
+    #[test]
+    fn a_page_holds_what_it_was_given() {
+        let mut model = BTreeMap::new();
+        let mut pages = vec![Page::default()];
+        let mut seed = 7u64;
+        let mut random = |below: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % below
+        };
+        for step in 0..20_000 {
+            let id = random(3000) as i64;
+            let mut key = Vec::new();
+            codec::key(&mut key, &Value::Int(id)).unwrap();
+            let page = pages
+                .iter()
+                .rposition(|page| page.len() > 0 && page.key(0) <= key.as_slice())
+                .unwrap_or(0);
+            let row = [
+                Value::Int(id),
+                Value::Str(format!("row {step} {}", "x".repeat(random(200) as usize)).into()),
+            ];
+            match (random(3), pages[page].find(&key)) {
+                (0, Ok(at)) => {
+                    pages[page].remove(at);
+                    model.remove(&key);
+                }
+                (_, Ok(at)) => {
+                    pages[page].replace(at, &entry(&key, &row));
+                    model.insert(key, row.to_vec());
+                }
+                (_, Err(at)) => {
+                    pages[page].insert(at, &entry(&key, &row));
+                    model.insert(key, row.to_vec());
+                }
+            }
+            if let Some(second) = pages[page].split() {
+                pages.insert(page + 1, second);
+            }
+            if pages.len() > 1 && pages[page].len() == 0 {
+                pages.remove(page);
+            }
+        }
+        assert!(pages.len() > 4);
+        let mut held = Vec::new();
+        for page in &pages {
+            assert!(page.gaps * 2 <= page.data.len() || page.gaps <= 4096);
+            let page = Page::parsed(page.encoded()).unwrap();
+            for at in 0..page.len() {
+                let mut reader = Reader::new(page.entry(at));
+                let key = reader.bytes().unwrap().to_vec();
+                let width = reader.varint().unwrap();
+                let row: Vec<_> = (0..width).map(|_| reader.value().unwrap()).collect();
+                held.push((key, row));
+            }
+        }
+        assert_eq!(held, model.into_iter().collect::<Vec<_>>());
+    }
 }

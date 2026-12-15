@@ -45,6 +45,16 @@ impl Record for Vec<Value<'_>> {
     }
 }
 
+impl Record for std::sync::Arc<[Value<'_>]> {
+    fn len(&self) -> usize {
+        <[Value<'_>]>::len(self)
+    }
+
+    fn get(&self, position: usize) -> Value<'_> {
+        self.as_ref().get(position).map_or(Value::Null, Value::borrowed)
+    }
+}
+
 /// An object is a record that names its own fields, and an array is one that does not.
 /// Any other value is an empty record.
 impl Record for Value<'_> {

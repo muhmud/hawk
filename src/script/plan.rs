@@ -413,6 +413,9 @@ pub struct Session {
     /// Set once the program derives any stream, to tell a program that forgot to write
     /// its result from one that never built one.
     pub derived: Cell<bool>,
+    /// Set once the program runs a stream itself, as `stream:each()` does, which uses
+    /// what it derived.
+    pub ran: Cell<bool>,
     /// Where the source being read has got to, which the program reads through `at`.
     pub cursor: Rc<Cursor>,
     /// The format of standard output when the program does not say.
@@ -448,6 +451,7 @@ impl Session {
             header,
             output: Cell::new(output),
             derived: Cell::new(false),
+            ran: Cell::new(false),
             cursor: Rc::new(Cursor::default()),
             outputs: RefCell::new(Vec::new()),
             confined: false,

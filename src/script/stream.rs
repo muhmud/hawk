@@ -1647,6 +1647,7 @@ impl UserData for Stream {
                 })
             }));
             let result = this.each(each);
+            this.session.ran.set(true);
             match (result, raised.take()) {
                 (Ok(()), _) => Ok(()),
                 (Err(_), Some(error)) => Err(error),

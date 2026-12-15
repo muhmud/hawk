@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hawk console</title>
+<style>
+  :root {
+    --bg: #fbfbfa; --panel: #ffffff; --ink: #1d1d1f; --muted: #6e6e73; --line: #e3e3e0;
+    --accent: #2457c5; --accent-ink: #ffffff; --bad: #b42318; --bad-bg: #fef3f2; --stripe: #f6f6f4;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161618; --panel: #1e1e21; --ink: #ececef; --muted: #9a9aa2; --line: #2e2e33;
+      --accent: #6e9bff; --accent-ink: #0b1020; --bad: #ff8a80; --bad-bg: #2a1716; --stripe: #232327;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--ink); font: 14px/1.45 var(--sans); display: grid;
+         grid-template-columns: 220px 1fr; grid-template-rows: auto 1fr; }
+  header { grid-column: 1 / 3; display: flex; align-items: baseline; gap: 12px; padding: 10px 16px;
+           border-bottom: 1px solid var(--line); background: var(--panel); }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  header .model { color: var(--muted); font-family: var(--mono); font-size: 13px; }
+  aside { border-right: 1px solid var(--line); padding: 12px; overflow: auto; background: var(--panel); }
+  aside h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted);
+             margin: 8px 0 6px; font-weight: 600; }
+  aside button.item { display: block; width: 100%; text-align: left; border: 0; background: none;
+                      color: var(--ink); padding: 4px 6px; border-radius: 4px; cursor: pointer;
+                      font: 13px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  aside button.item:hover, aside button.item:focus-visible { background: var(--stripe); outline: none; }
+  aside .fields { margin: 2px 0 8px 14px; color: var(--muted); font: 12px var(--mono); }
+  main { display: grid; grid-template-rows: auto auto 1fr; min-width: 0; min-height: 0; }
+  .editor { padding: 12px 16px 8px; }
+  textarea { width: 100%; min-height: 110px; resize: vertical; padding: 10px; border: 1px solid var(--line);
+             border-radius: 6px; background: var(--panel); color: var(--ink); font: 13px/1.5 var(--mono); }
+  textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  .bar { display: flex; align-items: center; gap: 10px; padding: 0 16px 10px; }
+  .bar button.run { background: var(--accent); color: var(--accent-ink); border: 0; border-radius: 6px;
+                    padding: 6px 14px; font-weight: 600; cursor: pointer; }
+  .bar button.run:disabled { opacity: .6; cursor: default; }
+  .bar select { background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 6px;
+                padding: 5px 8px; font: inherit; }
+  .bar .hint { color: var(--muted); font-size: 12px; }
+  .bar .status { margin-left: auto; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .results { overflow: auto; border-top: 1px solid var(--line); background: var(--panel); min-height: 0; }
+  table { border-collapse: collapse; font: 13px var(--mono); }
+  th, td { padding: 4px 12px; border-bottom: 1px solid var(--line); text-align: left; white-space: pre;
+           max-width: 480px; overflow: hidden; text-overflow: ellipsis; vertical-align: top; }
+  th { position: sticky; top: 0; background: var(--panel); font-weight: 600; z-index: 1; }
+  tbody tr:nth-child(even) td { background: var(--stripe); }
+  td.number { text-align: right; font-variant-numeric: tabular-nums; }
+  td.null { color: var(--muted); font-style: italic; }
+  pre.raw { margin: 0; padding: 12px 16px; font: 13px/1.5 var(--mono); white-space: pre; }
+  .error { margin: 12px 16px; padding: 10px 12px; border-radius: 6px; background: var(--bad-bg);
+           color: var(--bad); white-space: pre-wrap; font: 13px/1.5 var(--mono); }
+  .empty { padding: 16px; color: var(--muted); }
+  .note { padding: 8px 16px; color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>hawk console</h1>
+  <span class="model" id="model"></span>
+</header>
+<aside>
+  <h2>Streams</h2>
+  <div id="streams"></div>
+  <h2>History</h2>
+  <div id="history"></div>
+</aside>
+<main>
+  <div class="editor">
+    <textarea id="query" spellcheck="false" aria-label="Query"
+      placeholder="orders:where |qty > 5|:sort { desc &quot;qty&quot; }:head(10)"></textarea>
+  </div>
+  <div class="bar">
+    <button class="run" id="run">Run</button>
+    <select id="format" aria-label="Format">
+      <option value="application/json">Table</option>
+      <option value="text/csv">CSV</option>
+      <option value="application/x-ndjson">NDJSON</option>
+    </select>
+    <span class="hint">Ctrl+Enter runs the query</span>
+    <span class="status" id="status"></span>
+  </div>
+  <div class="results" id="results"><div class="empty">Pick a stream or write a query.</div></div>
+</main>
+<script id="hawk" type="application/json">{{CONFIG}}</script>
+<script>
+"use strict";
+const config = JSON.parse(document.getElementById("hawk").textContent);
+const $ = (id) => document.getElementById(id);
+const SHOWN = 1000;
+const HISTORY = "hawk-console:" + config.model;
+
+$("model").textContent = config.model;
+
+function element(tag, props, children) {
+  const node = document.createElement(tag);
+  Object.assign(node, props || {});
+  for (const child of children || []) node.append(child);
+  return node;
+}
+
+function show(...nodes) {
+  $("results").replaceChildren(...nodes);
+}
+
+function failure(status, text) {
+  let message = text;
+  try {
+    const body = JSON.parse(text);
+    message = body.message || text;
+    if (body.hint) message += "\n" + body.hint;
+    if (body.details) message += "\n" + JSON.stringify(body.details, null, 2);
+  } catch (_) {}
+  show(element("div", { className: "error", textContent: status + ": " + message }));
+}
+
+function cell(value) {
+  if (value === null || value === undefined) return element("td", { className: "null", textContent: "null" });
+  if (typeof value === "number") return element("td", { className: "number", textContent: String(value) });
+  if (typeof value === "object") return element("td", { textContent: JSON.stringify(value) });
+  return element("td", { textContent: String(value) });
+}
+
+function table(rows) {
+  if (!Array.isArray(rows)) rows = [rows];
+  if (rows.length === 0) return [element("div", { className: "empty", textContent: "No rows." })];
+  const names = [];
+  for (const row of rows.slice(0, SHOWN)) {
+    if (row && typeof row === "object" && !Array.isArray(row)) {
+      for (const name of Object.keys(row)) if (!names.includes(name)) names.push(name);
+    }
+  }
+  const head = element("tr", {}, names.map((name) => element("th", { textContent: name, scope: "col" })));
+  const body = rows.slice(0, SHOWN).map((row) =>
+    element("tr", {}, names.length ? names.map((name) => cell(row[name])) : [cell(row)]));
+  const shown = [element("table", {}, [element("thead", {}, [head]), element("tbody", {}, body)])];
+  if (rows.length > SHOWN) {
+    shown.push(element("div", { className: "note", textContent: `Showing ${SHOWN} of ${rows.length} rows.` }));
+  }
+  return shown;
+}
+
+async function fetched(url, options, accept) {
+  const started = performance.now();
+  $("status").textContent = "Running…";
+  $("run").disabled = true;
+  try {
+    const response = await fetch(url, { ...options, headers: { ...(options.headers || {}), accept } });
+    const text = await response.text();
+    const took = Math.round(performance.now() - started);
+    if (!response.ok) {
+      $("status").textContent = `${response.status} · ${took} ms`;
+      failure(response.status, text);
+      return;
+    }
+    if (accept === "application/json") {
+      const rows = text.trim() ? JSON.parse(text) : [];
+      const count = Array.isArray(rows) ? rows.length : 1;
+      $("status").textContent = `${count} row${count === 1 ? "" : "s"} · ${took} ms`;
+      show(...table(rows));
+    } else {
+      $("status").textContent = `${text.length} bytes · ${took} ms`;
+      show(element("pre", { className: "raw", textContent: text }));
+    }
+  } catch (error) {
+    $("status").textContent = "";
+    show(element("div", { className: "error", textContent: String(error) }));
+  } finally {
+    $("run").disabled = false;
+  }
+}
+
+function remembered() {
+  try { return JSON.parse(localStorage.getItem(HISTORY)) || []; } catch (_) { return []; }
+}
+
+function remember(query) {
+  const kept = [query, ...remembered().filter((known) => known !== query)].slice(0, 20);
+  try { localStorage.setItem(HISTORY, JSON.stringify(kept)); } catch (_) {}
+  drawHistory();
+}
+
+function drawHistory() {
+  $("history").replaceChildren(...remembered().map((query) =>
+    element("button", { className: "item", textContent: query, title: query, onclick: () => {
+      $("query").value = query;
+      $("query").focus();
+    } })));
+}
+
+function run() {
+  const query = $("query").value.trim();
+  if (!query) return;
+  remember(query);
+  fetched(config.model, { method: "POST", body: query, headers: { "content-type": "text/plain" } }, $("format").value);
+}
+
+async function preview(name, fields) {
+  $("query").value = name + ":head(20)";
+  await fetched(config.model + "/" + encodeURIComponent(name) + "?limit=20", {}, $("format").value);
+  if (fields.childElementCount === 0) {
+    try {
+      const response = await fetch(config.model + "/" + encodeURIComponent(name) + "?limit=1",
+        { headers: { accept: "application/json" } });
+      const rows = await response.json();
+      if (rows.length && typeof rows[0] === "object") fields.textContent = Object.keys(rows[0]).join(", ");
+    } catch (_) {}
+  }
+}
+
+for (const name of config.streams) {
+  const fields = element("div", { className: "fields" });
+  $("streams").append(element("button", { className: "item", textContent: name, onclick: () => preview(name, fields) }), fields);
+}
+drawHistory();
+$("run").addEventListener("click", run);
+$("query").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+    event.preventDefault();
+    run();
+  }
+});
+</script>
+</body>
+</html>

@@ -887,6 +887,15 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
 - `api:openapi("/openapi.json", { title = "shop", version = "1" })` serves an
   OpenAPI 3.1 document of the server's routes. It describes the rows of each crud
   table by its schema.
+- `api:docs("/docs")` serves a page that lists the routes of the server's OpenAPI
+  document and sends requests to them, using [Scalar](https://scalar.com). The
+  browser loads Scalar from jsDelivr, or from the URL that `{ script = ... }` gives,
+  e.g. a copy that the server serves itself. The page sends nothing to Scalar's
+  services. Call `api:openapi()` first.
+- `api:console("/console")` serves a page that runs queries of the server's model,
+  shows the first rows of each of its streams, and keeps a history of the queries
+  run. A server with more than one model names one, as in `{ model = "/data" }`.
+  Call `api:model()` first.
 - `api:model("/data", { orders = orders, customers = customers })` lets clients
   query streams with hawk itself. `POST /data` runs the body as a program that sees
   the model's streams by name, and answers with what it returns, as a handler's

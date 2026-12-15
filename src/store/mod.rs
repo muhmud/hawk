@@ -254,39 +254,45 @@ impl Table {
     fn put(&self, key: Vec<u8>, row: Row, put: Put) -> Result<Option<Row>> {
         let mut index = self.index.borrow_mut();
         let index = Rc::make_mut(&mut index);
-        let first = match index
-            .range::<[u8], _>((Bound::Unbounded, Bound::Included(key.as_slice())))
-            .next_back()
-        {
-            Some((first, _)) => first.clone(),
-            None => match index.keys().next() {
-                Some(first) => first.clone(),
-                None => {
-                    if put == Put::Update {
-                        bail!("no row has this key");
-                    }
-                    let bytes = footprint(&key, &row);
-                    index.insert(
-                        key.clone(),
-                        Slot::dirty(Page {
-                            rows: vec![(key, row)],
-                            bytes,
-                        }),
-                    );
-                    return Ok(None);
-                }
-            },
+        // A key at or past the first of the last page, as appends are, needs one
+        // comparison here and no search.
+        let placed = match index.last_key_value() {
+            Some((first, slot)) if key.as_slice() >= first.as_slice() => Some((first, slot)),
+            _ => index
+                .range::<[u8], _>((Bound::Unbounded, Bound::Included(key.as_slice())))
+                .next_back()
+                .or_else(|| index.iter().next()),
         };
-        let found = self
-            .page(&index[&first])?
-            .rows
-            .binary_search_by(|(known, _)| known.cmp(&key));
+        let (first, slot) = match placed {
+            Some((first, slot)) => (first.clone(), slot.clone()),
+            None => {
+                if put == Put::Update {
+                    bail!("no row has this key");
+                }
+                let bytes = footprint(&key, &row);
+                index.insert(
+                    key.clone(),
+                    Slot::dirty(Page {
+                        rows: vec![(key, row)],
+                        bytes,
+                    }),
+                );
+                return Ok(None);
+            }
+        };
+        let found = {
+            let page = self.page(&slot)?;
+            match page.rows.last() {
+                Some((last, _)) if *last < key => Err(page.rows.len()),
+                _ => page.rows.binary_search_by(|(known, _)| known.cmp(&key)),
+            }
+        };
         match (found, put) {
             (Ok(_), Put::Insert) => bail!("a row has this key"),
             (Err(_), Put::Update) => bail!("no row has this key"),
             _ => {}
         }
-        let mut page = self.writable(index, &first)?;
+        let (mut page, slot) = self.writable(index, &first, slot)?;
         let old = match found {
             Ok(at) => {
                 page.bytes -= footprint(&key, &page.rows[at].1);
@@ -306,10 +312,10 @@ impl Table {
             Page { rows, bytes }
         });
         if page.rows[0].0 == first {
-            *index[&first].dirty.borrow_mut() = Some(Arc::new(page));
+            *slot.dirty.borrow_mut() = Some(Arc::new(page));
         } else {
             let starts = page.rows[0].0.clone();
-            let slot = index.remove(&first).expect("the page being written is in the index");
+            index.remove(&first);
             *slot.dirty.borrow_mut() = Some(Arc::new(page));
             index.insert(starts, slot);
         }
@@ -323,28 +329,28 @@ impl Table {
     fn remove(&self, key: &[u8]) -> Result<Option<Row>> {
         let mut index = self.index.borrow_mut();
         let index = Rc::make_mut(&mut index);
-        let Some(first) = index
+        let Some((first, slot)) = index
             .range::<[u8], _>((Bound::Unbounded, Bound::Included(key)))
             .next_back()
-            .map(|(first, _)| first.clone())
+            .map(|(first, slot)| (first.clone(), slot.clone()))
         else {
             return Ok(None);
         };
         let Ok(at) = self
-            .page(&index[&first])?
+            .page(&slot)?
             .rows
             .binary_search_by(|(known, _)| known.as_slice().cmp(key))
         else {
             return Ok(None);
         };
-        let mut page = self.writable(index, &first)?;
+        let (mut page, slot) = self.writable(index, &first, slot)?;
         let (key, row) = page.rows.remove(at);
         page.bytes -= footprint(&key, &row);
         match page.rows.first() {
-            Some((starts, _)) if *starts == first => *index[&first].dirty.borrow_mut() = Some(Arc::new(page)),
+            Some((starts, _)) if *starts == first => *slot.dirty.borrow_mut() = Some(Arc::new(page)),
             Some((starts, _)) => {
                 let starts = starts.clone();
-                let slot = index.remove(&first).expect("the page being written is in the index");
+                index.remove(&first);
                 *slot.dirty.borrow_mut() = Some(Arc::new(page));
                 index.insert(starts, slot);
             }
@@ -355,14 +361,14 @@ impl Table {
         Ok(Some(row))
     }
 
-    /// The page that starts at `first`, taken from its slot to be changed and given
-    /// back. A slot that a version holds too is replaced by a new one, so that the
+    /// The page of `slot`, which starts at `first`, taken to be changed, and the slot
+    /// to give it back to. `slot` is the index's, cloned once, so a slot that a version
+    /// holds too has more than two owners: it is replaced by a new one, so that the
     /// version keeps its page. A page that a reader holds is copied.
     ///
     /// NOTE: the slot holds no page until the caller gives it back, so a caller fails
     /// before it calls this, not after.
-    fn writable(&self, index: &mut Index, first: &[u8]) -> Result<Page> {
-        let slot = index.get(first).expect("the page is in the index").clone();
+    fn writable(&self, index: &mut Index, first: &[u8], slot: Rc<Slot>) -> Result<(Page, Rc<Slot>)> {
         if Rc::strong_count(&slot) > 2 {
             let page = (*self.page(&slot)?).clone();
             let fresh = Rc::new(Slot {
@@ -370,8 +376,8 @@ impl Table {
                 place: Cell::new(None),
                 dirty: RefCell::new(None),
             });
-            index.insert(first.to_vec(), fresh);
-            return Ok(page);
+            index.insert(first.to_vec(), fresh.clone());
+            return Ok((page, fresh));
         }
         let taken = slot.dirty.borrow_mut().take();
         let page = match taken {
@@ -382,7 +388,7 @@ impl Table {
                 page
             }
         };
-        Ok(Arc::try_unwrap(page).unwrap_or_else(|page| (*page).clone()))
+        Ok((Arc::try_unwrap(page).unwrap_or_else(|page| (*page).clone()), slot))
     }
 
     /// The bytes of dirty pages.

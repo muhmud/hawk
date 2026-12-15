@@ -62,6 +62,8 @@ enum About {
     /// The pages of a model's streams, which the last param names.
     Page(Vec<String>),
     OpenApi,
+    /// A page for a person, which the OpenAPI document leaves out.
+    Html,
 }
 
 /// The origins a server lets browsers read its responses from: any, as
@@ -79,6 +81,8 @@ enum Handler {
     Function(Function),
     Query(Rc<Model>),
     Page(Rc<Model>),
+    /// A page for a person, as `server:docs()` and `server:console()` serve.
+    Html(Rc<String>),
     /// The OpenAPI document of the server whose number it is.
     OpenApi {
         server: usize,
@@ -293,6 +297,118 @@ impl UserData for Server {
                 Ok(this)
             },
         );
+        // `server:docs(path, { title, script })` serves Scalar's API reference of the
+        // server's OpenAPI document, its script from `SCALAR` unless `script` says.
+        // NOTE: the configuration turns off what Scalar would send to its own services:
+        // telemetry, its AI agent and MCP, and its developer tools.
+        methods.add_function(
+            "docs",
+            |lua, (this, path, options): (AnyUserData, String, Option<Table>)| {
+                let number = this.borrow::<Server>()?.0;
+                let failed = |error: String| mlua::Error::runtime(format!("docs: {error}"));
+                let pattern = pattern(&path).map_err(failed)?;
+                let mut title = "API".to_string();
+                let mut script = SCALAR.to_string();
+                for pair in options
+                    .into_iter()
+                    .flat_map(|options| options.pairs::<String, String>().collect::<Vec<_>>())
+                {
+                    let (name, value) = pair?;
+                    match name.as_str() {
+                        "title" => title = value,
+                        "script" => script = value,
+                        name => return Err(failed(format!("no option is called \"{name}\""))),
+                    }
+                }
+                let serving = serving(lua);
+                let mut serving = serving.borrow_mut();
+                let document = serving.servers[number]
+                    .iter()
+                    .find(|route| matches!(route.about, About::OpenApi))
+                    .map(|route| shown(&route.pattern))
+                    .ok_or_else(|| {
+                        failed("the server has no OpenAPI document; call api:openapi(path) first".to_string())
+                    })?;
+                let page = DOCS
+                    .replace("{{TITLE}}", &escaped(&title))
+                    .replace("{{SCRIPT}}", &escaped(&script))
+                    .replace(
+                        "{{CONFIG}}",
+                        &embedded(&serde_json::json!({
+                            "url": document,
+                            "showDeveloperTools": "never",
+                            "telemetry": false,
+                            "agent": { "disabled": true },
+                            "mcp": { "disabled": true },
+                        })),
+                    );
+                serving.servers[number].push(Route {
+                    method: "GET",
+                    pattern,
+                    handler: Handler::Html(Rc::new(page)),
+                    about: About::Html,
+                });
+                Ok(this)
+            },
+        );
+        // `server:console(path, { model })` serves a page that runs queries of a model
+        // of the server; see `console.html`.
+        methods.add_function(
+            "console",
+            |lua, (this, path, options): (AnyUserData, String, Option<Table>)| {
+                let number = this.borrow::<Server>()?.0;
+                let failed = |error: String| mlua::Error::runtime(format!("console: {error}"));
+                let pattern = pattern(&path).map_err(failed)?;
+                let mut wanted = None;
+                for pair in options
+                    .into_iter()
+                    .flat_map(|options| options.pairs::<String, String>().collect::<Vec<_>>())
+                {
+                    let (name, value) = pair?;
+                    match name.as_str() {
+                        "model" => wanted = Some(value),
+                        name => return Err(failed(format!("no option is called \"{name}\""))),
+                    }
+                }
+                let serving = serving(lua);
+                let mut serving = serving.borrow_mut();
+                let models: Vec<(String, Vec<String>)> = serving.servers[number]
+                    .iter()
+                    .filter_map(|route| match &route.handler {
+                        Handler::Query(model) => Some((shown(&route.pattern), model.names())),
+                        _ => None,
+                    })
+                    .collect();
+                let (model, streams) = match (wanted, models.len()) {
+                    (Some(wanted), _) => models
+                        .into_iter()
+                        .find(|(known, _)| known.trim_end_matches('/') == wanted.trim_end_matches('/'))
+                        .ok_or_else(|| failed(format!("the server has no model at \"{wanted}\"")))?,
+                    (None, 1) => models.into_iter().next().expect("there is one"),
+                    (None, 0) => {
+                        return Err(failed(
+                            "the server has no model; call api:model(path, streams) first".to_string(),
+                        ))
+                    }
+                    (None, _) => {
+                        return Err(failed(
+                            "the server has more than one model; name one, e.g. { model = \"/data\" }".to_string(),
+                        ))
+                    }
+                };
+                let page = CONSOLE.replace(
+                    "{{CONFIG}}",
+                    &embedded(&serde_json::json!({ "model": model, "streams": streams })),
+                );
+                serving.servers[number].push(Route {
+                    method: "GET",
+                    pattern,
+                    handler: Handler::Html(Rc::new(page)),
+                    about: About::Html,
+                });
+                Ok(this)
+            },
+        );
         methods.add_function(
             "model",
             |lua, (this, path, streams, options): (AnyUserData, String, Table, Option<Table>)| {
@@ -378,6 +494,60 @@ pub(super) fn counted(stream: &Stream) -> mlua::Result<u64> {
         .each(each)
         .map_err(|error| mlua::Error::runtime(format!("{error:#}")))?;
     Ok(count.get())
+}
+
+/// The page `server:docs()` serves, whose `{{TITLE}}`, `{{SCRIPT}}` and `{{CONFIG}}`
+/// are filled in.
+const DOCS: &str = r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+</head>
+<body>
+<div id="app"></div>
+<script id="hawk" type="application/json">{{CONFIG}}</script>
+<script src="{{SCRIPT}}"></script>
+<script>
+Scalar.createApiReference("#app", JSON.parse(document.getElementById("hawk").textContent));
+</script>
+</body>
+</html>
+"##;
+
+/// Where `server:docs()` loads Scalar from unless its `script` option says.
+const SCALAR: &str = "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1";
+
+/// The page `server:console()` serves, whose `{{CONFIG}}` is filled in.
+const CONSOLE: &str = include_str!("console.html");
+
+/// `text` with the characters that HTML gives a meaning escaped.
+fn escaped(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// `json` as text that a `<script>` element can hold.
+fn embedded(json: &serde_json::Value) -> String {
+    json.to_string().replace("</", "<\\/")
+}
+
+/// The path that `pattern` matches, with `{name}` for each param, e.g. `/orders/{id}`.
+fn shown(pattern: &[Part]) -> String {
+    let path: String = pattern
+        .iter()
+        .map(|part| match part {
+            Part::Text(text) => format!("/{text}"),
+            Part::Param(name) => format!("/{{{name}}}"),
+        })
+        .collect();
+    match path.is_empty() {
+        true => "/".to_string(),
+        false => path,
+    }
 }
 
 /// Whether `value` is what `serve()` gives.
@@ -662,8 +832,9 @@ fn cors(serving: &Shared, request: &http::Request) -> bool {
     true
 }
 
-/// The OpenAPI document of `routes`, the routes of one server.
-fn openapi(routes: &[Route], title: &str, version: &str) -> serde_json::Value {
+/// The OpenAPI document of `routes`, the routes of one server, which `host`, the
+/// request's `Host` header, serves if it is given.
+fn openapi(routes: &[Route], title: &str, version: &str, host: Option<&str>) -> serde_json::Value {
     use serde_json::json;
     let error = json!({ "$ref": "#/components/schemas/error" });
     let failure = |description: &str| json!({ "description": description, "content": { "application/json": { "schema": error } } });
@@ -684,17 +855,10 @@ fn openapi(routes: &[Route], title: &str, version: &str) -> serde_json::Value {
         }),
     );
     for route in routes {
-        let mut path: String = route
-            .pattern
-            .iter()
-            .map(|part| match part {
-                Part::Text(text) => format!("/{text}"),
-                Part::Param(name) => format!("/{{{name}}}"),
-            })
-            .collect();
-        if path.is_empty() {
-            path.push('/');
+        if matches!(route.about, About::Html) {
+            continue;
         }
+        let path = shown(&route.pattern);
         let param = |name: &str, schema: serde_json::Value| json!({ "name": name, "in": "path", "required": true, "schema": schema });
         let mut parameters: Vec<serde_json::Value> = Vec::new();
         let operation = match &route.about {
@@ -768,20 +932,34 @@ fn openapi(routes: &[Route], title: &str, version: &str) -> serde_json::Value {
             About::OpenApi => {
                 json!({ "summary": "this document", "responses": { "200": { "description": "the OpenAPI document" } } })
             }
+            About::Html => unreachable!("pages are left out above"),
         };
         let mut operation = operation;
         if !parameters.is_empty() {
             operation["parameters"] = parameters.into();
         }
+        let tag = match &route.about {
+            About::Crud { name, .. } => Some(name.clone()),
+            About::Query => Some(format!("model {}", shown(&route.pattern))),
+            About::Page(_) => Some(format!("model {}", shown(&route.pattern[..route.pattern.len() - 1]))),
+            _ => None,
+        };
+        if let Some(tag) = tag {
+            operation["tags"] = json!([tag]);
+        }
         let entry = paths.entry(path).or_insert_with(|| json!({}));
         entry[route.method.to_ascii_lowercase()] = operation;
     }
-    json!({
+    let mut document = json!({
         "openapi": "3.1.0",
         "info": { "title": title, "version": version },
         "paths": paths,
         "components": { "schemas": schemas },
-    })
+    });
+    if let Some(host) = host {
+        document["servers"] = json!([{ "url": format!("http://{host}") }]);
+    }
+    document
 }
 
 /// Answers `request` with the handler of the route that matches it. The reply is
@@ -809,8 +987,19 @@ fn answer(lua: &Lua, session: &Rc<Session>, serving: &Shared, request: &http::Re
     let outcome = match found {
         Ok((Handler::Function(handler), params)) => handle(lua, session, request, handler, params),
         Ok((Handler::Query(model), _)) => queried(lua, session, request, &model),
+        Ok((Handler::Html(page), _)) => {
+            let headers = vec![("content-type".to_string(), "text/html; charset=utf-8".to_string())];
+            reply(
+                session,
+                request,
+                Value::String(lua.create_string(page.as_bytes())?),
+                200,
+                headers,
+            )
+        }
         Ok((Handler::OpenApi { server, title, version }, _)) => {
-            let document = openapi(&serving.borrow().servers[server], &title, &version).to_string();
+            let routes = &serving.borrow().servers[server];
+            let document = openapi(routes, &title, &version, request.header("host")).to_string();
             let headers = vec![("content-type".to_string(), "application/json".to_string())];
             reply(
                 session,

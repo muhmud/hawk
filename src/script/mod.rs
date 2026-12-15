@@ -72,7 +72,7 @@ pub fn run(
     define(&lua, &env, &session, &input)?;
     assign(&lua, &env, vars)?;
     show(&lua, &input, compile(&lua, program, &env)?.call::<MultiValue>(())?)?;
-    if !session.has_outputs() && session.derived.get() {
+    if !session.has_outputs() && session.derived.get() && !session.ran.get() {
         eprintln!("hawk: warning: the program built a stream but did not return it or call write()");
     }
     session.execute()?;

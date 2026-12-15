@@ -106,9 +106,62 @@ impl LuaTable {
     /// `value`, a row of Lua, converted by the table's schema. With `stored`, fields
     /// that `value` lacks keep the values of `stored`.
     fn row(&self, value: Value, stored: Option<&Row>) -> mlua::Result<Row> {
+        if let Value::Table(given) = value {
+            return self.lua_row(&given, stored);
+        }
         let given =
             from_lua(value, 0).map_err(|error| mlua::Error::runtime(format!("{}: {error}", self.table.name)))?;
         self.filled(given, stored)
+    }
+
+    /// `given`, a table of fields, converted as `filled()` converts a row, read field
+    /// by field into the schema's order.
+    fn lua_row(&self, given: &Table, stored: Option<&Row>) -> mlua::Result<Row> {
+        self.lua_row_from(given, stored, false)
+    }
+
+    /// `lua_row()`, which with `copied` drops the generated fields of `given`, as a
+    /// copy of a stored row has them.
+    fn lua_row_from(&self, given: &Table, stored: Option<&Row>, copied: bool) -> mlua::Result<Row> {
+        let schema = &self.table.schema;
+        let fail = |message: String| mlua::Error::runtime(format!("{}: {message}", self.table.name));
+        let mut values: Vec<Option<Field<'static>>> = vec![None; schema.fields.len()];
+        let mut problems = Vec::new();
+        for pair in given.pairs::<Value, Value>() {
+            let (name, value) = pair?;
+            let Value::String(name) = name else {
+                return Err(fail("a row is a table of fields".to_string()));
+            };
+            let name = name.as_bytes();
+            match schema
+                .fields
+                .iter()
+                .position(|(known, _)| known.as_bytes() == &name[..])
+            {
+                Some(at) if copied && schema.fields[at].1.generated.is_some() => {}
+                Some(at) => values[at] = Some(from_lua(value, 1).map_err(|error| fail(error.to_string()))?),
+                None => problems.push(crate::schema::Problem {
+                    row: None,
+                    field: String::from_utf8_lossy(&name).into_owned(),
+                    message: "is not in the schema".to_string(),
+                }),
+            }
+        }
+        if let Some(stored) = stored {
+            for (((_, kind), value), old) in schema.fields.iter().zip(values.iter_mut()).zip(stored.iter()) {
+                if kind.generated.is_none() && value.is_none() {
+                    *value = Some(old.clone());
+                }
+            }
+        }
+        match schema.values(values) {
+            Ok(row) if problems.is_empty() => Ok(row.into()),
+            Ok(_) => Err(mlua::Error::external(Invalid(problems))),
+            Err(more) => {
+                problems.extend(more);
+                Err(mlua::Error::external(Invalid(problems)))
+            }
+        }
     }
 
     /// `given`, a row as an object, converted as `row()` converts a row of Lua.
@@ -209,6 +262,18 @@ impl LuaTable {
     /// Adds each row of `rows`, a stream or a list of rows, as `put` says, in one
     /// transaction, and gives how many there were.
     fn put_all(&self, rows: Value, put: Put) -> mlua::Result<usize> {
+        if let Value::Table(list) = &rows {
+            let count = list.raw_len();
+            return self.atomically(|| {
+                for row in list.sequence_values::<Value>() {
+                    let row = self.row(row?, None)?;
+                    self.store
+                        .put(&self.table, row, put)
+                        .map_err(failed(&self.table.name))?;
+                }
+                Ok(count)
+            });
+        }
         let rows = incoming(rows)?;
         let count = rows.len();
         self.atomically(|| {
@@ -388,23 +453,32 @@ impl LuaTable {
 
     /// The keys of the rows that pass `filter`, as `where` takes it, as the table is
     /// now.
-    fn passing(&self, lua: &Lua, filter: Value) -> mlua::Result<Vec<Vec<u8>>> {
+    /// The rows that `filter` passes, each with its key, read in one scan.
+    fn passing(&self, lua: &Lua, filter: Value) -> mlua::Result<Vec<(Vec<u8>, Row)>> {
         // NOTE: the filter runs here, so it is not a stream that the program built and
         // left unused; see `Session::derived`.
         let derived = self.session.derived.get();
         let passed = Stream::stored(&self.session, self.table.clone()).filter(lua, filter)?;
         self.session.derived.set(derived);
-        let rows = incoming(Value::UserData(lua.create_userdata(passed)?))?;
-        rows.into_iter()
-            .map(|row| self.key_of(row, &self.table.schema.key))
-            .collect()
+        let read = Rc::new(RefCell::new(Vec::new()));
+        let kept = read.clone();
+        let table = self.table.clone();
+        let each: super::plan::Each = Rc::new(RefCell::new(move |row: crate::record::Row<'_>| {
+            let values: Row = (0..row.record.len()).map(|at| row.at(at).owned()).collect();
+            kept.borrow_mut().push((table.key(&values)?, values));
+            Ok(())
+        }));
+        passed
+            .each(each)
+            .map_err(|error| mlua::Error::runtime(format!("{error:#}")))?;
+        Ok(read.take())
     }
 
     fn delete_where(&self, lua: &Lua, filter: Value) -> mlua::Result<usize> {
-        let keys = self.passing(lua, filter)?;
+        let rows = self.passing(lua, filter)?;
         self.atomically(|| {
             let mut deleted = 0;
-            for key in keys {
+            for (key, _) in rows {
                 deleted += self.store.delete(&self.table, key).map_err(failed(&self.table.name))? as usize;
             }
             Ok(deleted)
@@ -412,14 +486,12 @@ impl LuaTable {
     }
 
     fn update_where(&self, lua: &Lua, filter: Value, changes: Value) -> mlua::Result<usize> {
-        let keys = self.passing(lua, filter)?;
+        let changes = Changes::new(lua, self, changes)?;
+        let rows = self.passing(lua, filter)?;
         self.atomically(|| {
             let mut updated = 0;
-            for key in keys {
-                let Some(stored) = self.table.get(&key).map_err(failed(&self.table.name))? else {
-                    continue;
-                };
-                let row = self.changed(lua, &stored, &changes)?;
+            for (key, stored) in rows {
+                let row = changes.apply(lua, self, &stored)?;
                 if self.table.key(&row).map_err(failed(&self.table.name))? != key {
                     return Err(mlua::Error::runtime(format!(
                         "{}: update cannot change a key",
@@ -433,81 +505,6 @@ impl LuaTable {
             }
             Ok(updated)
         })
-    }
-
-    /// `stored` with `changes` made; see `update` of a table.
-    fn changed(&self, lua: &Lua, stored: &Row, changes: &Value) -> mlua::Result<Row> {
-        let fields = to_lua(lua, store::object(&self.table, stored))?;
-        let Value::Table(fields) = fields else {
-            unreachable!("a row is an object")
-        };
-        // A lambda without parameters sees the row's fields by name, and the program's
-        // other names.
-        let scope = lua.create_table()?;
-        for pair in fields.pairs::<Value, Value>() {
-            let (name, value) = pair?;
-            scope.raw_set(name, value)?;
-        }
-        let meta = lua.create_table()?;
-        meta.set("__index", self.session.env.clone())?;
-        scope.set_metatable(Some(meta))?;
-        let call = |function: &Function| -> mlua::Result<Value> {
-            match super::row::scoped(lua, function)? {
-                true => function.call(&scope),
-                false => function.call(&fields),
-            }
-        };
-        let given = match changes {
-            Value::Function(function) => match call(function)? {
-                Value::Nil => Value::Table(fields.clone()),
-                changes @ Value::Table(_) => changes,
-                other => {
-                    return Err(mlua::Error::runtime(format!(
-                        "update: expected the function to return a table or nothing, got {}",
-                        other.type_name()
-                    )))
-                }
-            },
-            Value::Table(changes) => {
-                let given = lua.create_table()?;
-                for pair in changes.pairs::<Value, Value>() {
-                    let (name, value) = pair?;
-                    let value = match &value {
-                        Value::Function(function) => call(function)?,
-                        _ => value,
-                    };
-                    given.raw_set(name, value)?;
-                }
-                Value::Table(given)
-            }
-            other => {
-                return Err(mlua::Error::runtime(format!(
-                    "update: expected a table of changes or a function, got {}",
-                    other.type_name()
-                )))
-            }
-        };
-        let given =
-            from_lua(given, 0).map_err(|error| mlua::Error::runtime(format!("{}: {error}", self.table.name)))?;
-        let given = match given {
-            Field::Object(fields) => Field::Object(
-                fields
-                    .into_owned()
-                    .into_iter()
-                    .filter(|(name, _)| {
-                        !self
-                            .table
-                            .schema
-                            .fields
-                            .iter()
-                            .any(|(field, kind)| field == name && kind.generated.is_some())
-                    })
-                    .collect::<Vec<_>>()
-                    .into(),
-            ),
-            given => given,
-        };
-        self.filled(given, Some(stored))
     }
 
     fn put(&self, lua: &Lua, row: Row, put: Put) -> mlua::Result<Value> {
@@ -642,5 +639,169 @@ impl UserData for LuaTable {
         methods.add_meta_method(mlua::MetaMethod::ToString, |_, this, ()| {
             Ok(format!("table {}", this.table.name))
         });
+    }
+}
+
+/// What `t:update(filter, changes)` does to each row, prepared once for all of them.
+enum Changes {
+    /// A table of changes: the values given, converted, and the functions that compute
+    /// one, each with the position of its field and whether it is scoped.
+    Fields {
+        values: Vec<(usize, Field<'static>)>,
+        functions: Vec<(usize, Function, bool)>,
+        scope: Option<Scope>,
+    },
+    /// A function that changes a copy of the row or gives the changes.
+    Function { function: Function, scope: Option<Scope> },
+}
+
+/// The table a lambda without parameters sees, whose fields are those of the row it
+/// is called for and whose other names are the program's. It is made once and
+/// refilled for each row.
+struct Scope {
+    table: Table,
+    /// The names of the schema's fields, in its order.
+    names: Vec<mlua::LuaString>,
+}
+
+impl Scope {
+    fn new(lua: &Lua, this: &LuaTable) -> mlua::Result<Scope> {
+        let table = lua.create_table()?;
+        let meta = lua.create_table()?;
+        meta.set("__index", this.session.env.clone())?;
+        table.set_metatable(Some(meta))?;
+        let names = this
+            .table
+            .schema
+            .fields
+            .iter()
+            .map(|(name, _)| lua.create_string(name))
+            .collect::<mlua::Result<_>>()?;
+        Ok(Scope { table, names })
+    }
+
+    fn fill(&self, lua: &Lua, row: &Row) -> mlua::Result<&Table> {
+        for (name, value) in self.names.iter().zip(row.iter()) {
+            self.table.raw_set(name, to_lua(lua, value.clone())?)?;
+        }
+        Ok(&self.table)
+    }
+}
+
+impl Changes {
+    fn new(lua: &Lua, this: &LuaTable, changes: Value) -> mlua::Result<Changes> {
+        let schema = &this.table.schema;
+        let fail = |error: anyhow::Error| mlua::Error::runtime(format!("{}: {error}", this.table.name));
+        match changes {
+            Value::Function(function) => {
+                let scope = match super::row::scoped(lua, &function)? {
+                    true => Some(Scope::new(lua, this)?),
+                    false => None,
+                };
+                Ok(Changes::Function { function, scope })
+            }
+            Value::Table(changes) => {
+                let (mut values, mut functions, mut problems) = (Vec::new(), Vec::new(), Vec::new());
+                for pair in changes.pairs::<String, Value>() {
+                    let (name, value) = pair?;
+                    let Some(at) = schema.fields.iter().position(|(known, _)| *known == name) else {
+                        problems.push(crate::schema::Problem {
+                            row: None,
+                            field: name,
+                            message: "is not in the schema".to_string(),
+                        });
+                        continue;
+                    };
+                    if schema.fields[at].1.generated.is_some() {
+                        continue;
+                    }
+                    match value {
+                        Value::Function(function) => {
+                            let scoped = super::row::scoped(lua, &function)?;
+                            functions.push((at, function, scoped));
+                        }
+                        value => values.push((at, from_lua(value, 1).map_err(fail)?)),
+                    }
+                }
+                if !problems.is_empty() {
+                    return Err(mlua::Error::external(Invalid(problems)));
+                }
+                let scope = match functions.iter().any(|(_, _, scoped)| *scoped) {
+                    true => Some(Scope::new(lua, this)?),
+                    false => None,
+                };
+                Ok(Changes::Fields {
+                    values,
+                    functions,
+                    scope,
+                })
+            }
+            other => Err(mlua::Error::runtime(format!(
+                "update: expected a table of changes or a function, got {}",
+                other.type_name()
+            ))),
+        }
+    }
+
+    /// `stored` with the changes made, converted as a write converts a row.
+    fn apply(&self, lua: &Lua, this: &LuaTable, stored: &Row) -> mlua::Result<Row> {
+        let schema = &this.table.schema;
+        let fail = |error: anyhow::Error| mlua::Error::runtime(format!("{}: {error}", this.table.name));
+        let copy = || -> mlua::Result<Table> {
+            match to_lua(lua, store::object(&this.table, stored))? {
+                Value::Table(copy) => Ok(copy),
+                _ => unreachable!("a row is an object"),
+            }
+        };
+        match self {
+            Changes::Fields {
+                values,
+                functions,
+                scope,
+            } => {
+                let mut given: Vec<Option<Field<'static>>> = schema
+                    .fields
+                    .iter()
+                    .zip(stored.iter())
+                    .map(|((_, kind), value)| kind.generated.is_none().then(|| value.clone()))
+                    .collect();
+                for (at, value) in values {
+                    given[*at] = Some(value.clone());
+                }
+                let scope = scope.as_ref().map(|scope| scope.fill(lua, stored)).transpose()?;
+                let mut fields = None;
+                for (at, function, scoped) in functions {
+                    let value: Value = match (scoped, scope) {
+                        (true, Some(scope)) => function.call(scope)?,
+                        _ => {
+                            if fields.is_none() {
+                                fields = Some(copy()?);
+                            }
+                            function.call(fields.as_ref())?
+                        }
+                    };
+                    given[*at] = Some(from_lua(value, 1).map_err(fail)?);
+                }
+                schema
+                    .values(given)
+                    .map(Row::from)
+                    .map_err(|problems| mlua::Error::external(Invalid(problems)))
+            }
+            Changes::Function { function, scope } => {
+                let fields = copy()?;
+                let returned = match scope {
+                    Some(scope) => function.call(scope.fill(lua, stored)?)?,
+                    None => function.call(&fields)?,
+                };
+                match returned {
+                    Value::Nil => this.lua_row_from(&fields, Some(stored), true),
+                    Value::Table(changes) => this.lua_row_from(&changes, Some(stored), true),
+                    other => Err(mlua::Error::runtime(format!(
+                        "update: expected the function to return a table or nothing, got {}",
+                        other.type_name()
+                    ))),
+                }
+            }
+        }
     }
 }

@@ -469,7 +469,7 @@ impl Schema {
             if !self.fields.iter().any(|(known, _)| known == name) {
                 problems.push(Problem {
                     row: None,
-                    field: joined(path, name),
+                    field: joined(path, name).into_owned(),
                     message: "is not in the schema".to_string(),
                 });
             }
@@ -486,6 +486,42 @@ impl Schema {
             .collect();
         let row = self.fill(values, path, problems)?;
         (problems.len() == before).then_some(Value::Object(Cow::Owned(row)))
+    }
+
+    /// The values of the row whose fields have `values`, in the schema's order,
+    /// converted as `fill()` converts them. A schema without generated fields or checks,
+    /// which see the row by name, makes no names.
+    pub fn values(&self, values: Vec<Option<Value<'_>>>) -> Result<Vec<Value<'static>>, Vec<Problem>> {
+        let mut problems = Vec::new();
+        let named = !self.checks.is_empty()
+            || self
+                .fields
+                .iter()
+                .any(|(_, kind)| kind.generated.is_some() || !kind.checks.is_empty());
+        if named {
+            return match self.fill(values, "", &mut problems) {
+                Some(row) if problems.is_empty() => Ok(row.into_iter().map(|(_, value)| value).collect()),
+                _ => Err(problems),
+            };
+        }
+        let mut row = Vec::with_capacity(self.fields.len());
+        for ((name, kind), value) in self.fields.iter().zip(values) {
+            let value = match value {
+                Some(Value::Text(text)) if text.is_empty() => None,
+                value => value,
+            };
+            let value = match value {
+                Some(value) => Some(value),
+                None => kind.fallback(name, &mut problems),
+            };
+            if let Some(value) = kind.convert(value, self.strict, name, &mut problems) {
+                row.push(value);
+            }
+        }
+        match problems.is_empty() {
+            true => Ok(row),
+            false => Err(problems),
+        }
     }
 
     /// The row whose fields have `values`, in the schema's order, converted, or `None`
@@ -852,10 +888,10 @@ fn noted(problems: &mut Vec<Problem>, path: &str, message: String) {
     });
 }
 
-fn joined(path: &str, name: &str) -> String {
+fn joined<'a>(path: &str, name: &'a str) -> Cow<'a, str> {
     match path {
-        "" => name.to_string(),
-        path => format!("{path}.{name}"),
+        "" => Cow::Borrowed(name),
+        path => Cow::Owned(format!("{path}.{name}")),
     }
 }
 

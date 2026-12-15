@@ -6151,3 +6151,73 @@ fn openapi_describes_the_routes_and_schemas() {
     });
     assert!(run.success, "{}", run.stderr);
 }
+
+#[test]
+fn a_filtered_update_takes_values_lambdas_functions_and_a_changing_function() {
+    let program = r#"
+        local s = schema({
+          id = types.integer, qty = types.integer { min = 1 }, note = types.optional(types.text),
+          total = types.integer { generated = |qty * 10| },
+        }, { key = "id" })
+        local t = store():table("t", s)
+        t:insert { { id = 1, qty = 1 }, { id = 2, qty = 2 }, { id = 3, qty = 3 } }
+        local bump = 5
+        print(t:update(|qty >= 2|, { qty = |qty + bump|, note = "big" }))
+        print(t:update(|id == 1|, { qty = function(r) return r.qty + r.id end }))
+        print(t:update(|id == 3|, function(r) r.note = "three" end))
+        print(t:update(|id == 2|, function(r) return { note = "two" } end))
+        print(pcall(function() return t:update(|id == 2|, { colour = "red" }) end))
+        print(pcall(function() return t:update(|id >= 2|, { qty = |qty - 10| }) end))
+        t:rows():write()
+    "#;
+    let run = hawk(&[program], "");
+    assert!(run.success, "{}", run.stderr);
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    assert_eq!(&lines[..4], ["2", "1", "1", "1"]);
+    assert!(run
+        .stdout
+        .contains("false\tthe rows do not fit the schema: colour: is not in the schema"));
+    assert!(run
+        .stdout
+        .contains("false\tthe rows do not fit the schema: qty: is below 1"));
+    assert_eq!(
+        &lines[lines.len() - 3..],
+        [
+            r#"{"id":1,"qty":2,"note":null,"total":20}"#,
+            r#"{"id":2,"qty":7,"note":"two","total":70}"#,
+            r#"{"id":3,"qty":8,"note":"three","total":80}"#,
+        ]
+    );
+}
+
+#[test]
+fn docs_and_console_serve_pages_for_the_servers_openapi_and_model() {
+    let program = r#"
+        serve("http://127.0.0.1:0")
+          :model("/data", { people = from({ { name = "</script>" } }) })
+          :openapi("/openapi.json")
+          :docs("/docs", { title = "A <shop>" })
+          :console("/console")
+    "#;
+    let run = serving("pages", program, |address| {
+        let (status, headers, body) = request(address, "GET /docs HTTP/1.1", "");
+        assert_eq!(status, 200);
+        assert!(headers.contains("content-type: text/html"), "{headers}");
+        assert!(body.contains("<title>A &lt;shop&gt;</title>"), "{body}");
+        assert!(body.contains(r#""url":"/openapi.json""#), "{body}");
+        assert!(body.contains(r#""telemetry":false"#), "{body}");
+        let (_, _, body) = request(address, "GET /console HTTP/1.1", "");
+        assert!(body.contains(r#"{"model":"/data","streams":["people"]}"#), "{body}");
+        let (_, _, body) = request(address, "GET /openapi.json HTTP/1.1", "");
+        let document: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(document["paths"].get("/docs").is_none());
+        assert!(document["paths"].get("/console").is_none());
+        assert_eq!(document["servers"][0]["url"], "http://hawk");
+        assert_eq!(document["paths"]["/data"]["post"]["tags"][0], "model /data");
+    });
+    assert!(run.success, "{}", run.stderr);
+    let run = hawk(&[r#"serve("http://127.0.0.1:0"):docs("/docs")"#], "");
+    assert!(run.stderr.contains("call api:openapi(path) first"), "{}", run.stderr);
+    let run = hawk(&[r#"serve("http://127.0.0.1:0"):console("/console")"#], "");
+    assert!(run.stderr.contains("the server has no model"), "{}", run.stderr);
+}

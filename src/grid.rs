@@ -22,6 +22,9 @@
 //!         terminal. The table is then drawn whole, without the limit.
 //! lone    a table of one row and one column, which a `Grid` with `Look::lone_as_text`
 //!         writes as the text of its value and a line break.
+//! hidden  columns left out to fit the limit. A column of `more` stands for those to
+//!         the right, and the top rule counts them, e.g. `╭──┬── +13 → ╮`; see
+//!         `labelled()`.
 
 use std::io::{BufWriter, Write};
 use std::process::{Command, Stdio};
@@ -128,6 +131,8 @@ pub struct Style {
     pub bottom: [char; 3],
     /// What stands for text that was cut off, and for dropped columns.
     pub more: &'static str,
+    /// The arrows that point to hidden columns on the left and the right.
+    pub arrows: [&'static str; 2],
 }
 
 impl Style {
@@ -140,6 +145,7 @@ impl Style {
         middle: ['|', '|', '|'],
         bottom: ['|', '|', '|'],
         more: "...",
+        arrows: ["<-", "->"],
     };
     pub const ASCII: Style = Style {
         markdown: false,
@@ -150,6 +156,7 @@ impl Style {
         middle: ['+', '+', '+'],
         bottom: ['+', '+', '+'],
         more: "...",
+        arrows: ["<-", "->"],
     };
     pub const BOX: Style = Style {
         markdown: false,
@@ -160,6 +167,7 @@ impl Style {
         middle: ['┝', '┿', '┥'],
         bottom: ['╰', '┴', '╯'],
         more: "…",
+        arrows: ["←", "→"],
     };
 
     /// The style of a table whose output does not choose one; see `set_style()`.
@@ -225,6 +233,46 @@ fn fitted(text: &str, width: usize, more: &str) -> String {
         kept.push(letter);
     }
     kept + more
+}
+
+/// The pieces of a top `rule` with the counts of hidden columns written over it:
+/// `left` after its left corner and `right` before its right corner, e.g.
+/// `╭─ ← 3 ──┬──── +13 → ─╮`. Each piece says whether it is a count. A count that does
+/// not fit is left out, the left one first.
+pub fn labelled(rule: &str, left: Option<String>, right: Option<String>) -> Vec<(String, bool)> {
+    let chars: Vec<char> = rule.chars().collect();
+    let room = chars.len();
+    let padded = |count: Option<String>| count.map(|count| format!(" {count} "));
+    let (mut left, mut right) = (padded(left), padded(right));
+    let taken = |label: &Option<String>| label.as_ref().map_or(0, |label| label.chars().count());
+    // A count leaves two characters of the rule at the corner it is by, and two
+    // between it and the other count.
+    let fits = |left: &Option<String>, right: &Option<String>| 2 + taken(left) + 2 + taken(right) + 2 <= room;
+    if !fits(&left, &right) {
+        left = None;
+    }
+    if !fits(&left, &right) {
+        right = None;
+    }
+    let text = |from: usize, to: usize| (chars[from..to].iter().collect::<String>(), false);
+    let mut pieces = Vec::new();
+    let mut at = 0;
+    if let Some(left) = left {
+        pieces.push(text(0, 2));
+        at = 2 + left.chars().count();
+        pieces.push((left, true));
+    }
+    match right {
+        Some(right) => {
+            let end = room - 2 - right.chars().count();
+            pieces.push(text(at, end));
+            pieces.push((right, true));
+            pieces.push(text(room - 2, room));
+        }
+        None => pieces.push(text(at, room)),
+    }
+    pieces.retain(|(piece, _)| !piece.is_empty());
+    pieces
 }
 
 /// The widths to give columns of the `natural` widths so that the table fits `limit`,
@@ -323,6 +371,18 @@ impl Grid {
         horizontal: char,
         ends: &[bool],
     ) -> Result<()> {
+        self.counted_rule(widths, [left, joint, right], horizontal, ends, 0)
+    }
+
+    /// Writes a rule as `rule()` does, with the count of `hidden` columns over it.
+    fn counted_rule(
+        &mut self,
+        widths: &[usize],
+        [left, joint, right]: [char; 3],
+        horizontal: char,
+        ends: &[bool],
+        hidden: usize,
+    ) -> Result<()> {
         let mut line = String::new();
         for (place, width) in widths.iter().enumerate() {
             line.push(if place == 0 { left } else { joint });
@@ -331,6 +391,13 @@ impl Grid {
             line.extend(marked.then_some(':'));
         }
         line.push(right);
+        if hidden > 0 {
+            let count = format!("+{hidden} {}", self.style.arrows[1]);
+            line = labelled(&line, None, Some(count))
+                .into_iter()
+                .map(|(piece, _)| piece)
+                .collect();
+        }
         writeln!(self.writer, "{line}")?;
         Ok(())
     }
@@ -634,7 +701,7 @@ impl Grid {
             let dropped = (shown < count).then_some(more);
             let outer = !self.style.markdown;
             if outer {
-                self.rule(&widths, self.style.top, self.style.horizontal, &right)?;
+                self.counted_rule(&widths, self.style.top, self.style.horizontal, &right, count - shown)?;
             }
             if let Some(header) = &header {
                 let cells: Vec<&str> = header.iter().map(String::as_str).take(shown).chain(dropped).collect();
@@ -729,6 +796,26 @@ mod tests {
         // 2 + 40 + 30 + 10 of rules is 82, which is 22 over.
         assert_eq!(fit(&[2, 40, 30], Some(60), 3), (vec![2, 24, 24], 3));
         assert_eq!(fit(&[2, 40, 30], Some(70), 3), (vec![2, 29, 29], 3));
+    }
+
+    #[test]
+    fn hidden_columns_are_counted_over_the_top_rule() {
+        let text = |pieces: Vec<(String, bool)>| pieces.into_iter().map(|(piece, _)| piece).collect::<String>();
+        let rule = format!("╭{}╮", "─".repeat(20));
+        let both = labelled(&rule, Some("← 3".into()), Some("+13 →".into()));
+        assert_eq!(text(both.clone()), "╭─ ← 3 ────── +13 → ─╮");
+        assert_eq!(both.iter().filter(|(_, count)| *count).count(), 2);
+        assert_eq!(
+            text(labelled(&rule, None, Some("+13 →".into()))),
+            "╭──────────── +13 → ─╮"
+        );
+        // Too narrow for both, the left count is left out.
+        let narrow = format!("╭{}╮", "─".repeat(12));
+        assert_eq!(
+            text(labelled(&narrow, Some("← 3".into()), Some("+13 →".into()))),
+            "╭──── +13 → ─╮"
+        );
+        assert_eq!(text(labelled("╭──╮", None, Some("+13 →".into()))), "╭──╮");
     }
 
     #[test]

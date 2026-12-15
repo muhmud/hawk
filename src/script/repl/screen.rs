@@ -897,7 +897,7 @@ impl App {
         };
         let (held, budget) = self.held;
         // Hints are left out from the last while the line is too long.
-        let mut hints = vec!["Shift-Enter new line", "Ctrl-R search", "Ctrl-E editor", "Ctrl-X page"];
+        let mut hints = vec!["Shift-Enter new line", "Ctrl-R search", "Ctrl-E editor"];
         let right = loop {
             let format = self.format.unwrap_or("table");
             let mut right = format!("{format} · snapshots {} of {}", bytes(held), bytes(budget));
@@ -1019,18 +1019,24 @@ fn render(item: &Item, from: usize, to: usize, width: usize) -> Vec<Line<'static
             lines.extend(table.footer(0, width));
             if table.rows() > INLINE {
                 lines.push(Line::styled(
-                    format!("… {} rows in all · Ctrl-X pages them", count(table.rows())),
+                    format!("… {} rows in all · Ctrl-X page results", count(table.rows())),
                     dim,
                 ));
             }
-            lines.push(Line::styled(
-                format!(
-                    "({} row{})",
-                    count(table.rows()),
-                    if table.rows() == 1 { "" } else { "s" }
-                ),
-                dim,
-            ));
+            let shown = table.columns_fitting(0, width);
+            let mut summary = format!(
+                "({} row{}",
+                count(table.rows()),
+                if table.rows() == 1 { "" } else { "s" }
+            );
+            if shown < table.columns() {
+                summary.push_str(&format!(" · {shown} of {} columns", table.columns()));
+                if table.rows() <= INLINE {
+                    summary.push_str(" · Ctrl-X page results");
+                }
+            }
+            summary.push(')');
+            lines.push(Line::styled(summary, dim));
             lines
         }
     };

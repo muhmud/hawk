@@ -415,7 +415,9 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
     redirected output keeps the format of the input.
   - On a terminal, a table taller or wider than the screen is shown whole in hawk's
     pager, the one Ctrl-X opens in the REPL: the header stays put, the arrow keys
-    scroll by rows and columns, `/` searches, `y` and `Y` copy, and `q` leaves. Keys
+    scroll by rows and columns, `/` searches, `y` and `Y` copy, and `q` leaves. A `…`
+    column stands for the columns to the right, and the top border counts the columns
+    hidden on each side, e.g. `← 3` and `+10 →`. Keys
     come from the terminal, so it works when the input is piped in too.
     `$HAWK_PAGER` names a program to use in its place, such as `less`, which then
     has `LESS` set to `SFRX` unless it is already set. `--no-pager`, or an empty
@@ -427,8 +429,8 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
     codes to the terminal.
   - Without a pager, a table too wide for the terminal has its widest columns cut
     short with `…` (`...` in the other styles), to no less than ten characters, and then columns dropped from the right,
-    with a `...` column in their place. A table written to a file or a pipe is never
-    cut.
+    with a `…` column in their place and their count in the top border, e.g.
+    `+13 →`. A table written to a file or a pipe is never cut.
   - JSON rows with different keys give a column for every key seen.
   - Every row is held until the input ends, as the widths depend on all of them. With
     an input that listens, a table is drawn for each second's rows, or each thousand.
@@ -474,7 +476,9 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
     | Ctrl-L | clear the screen |
     | Ctrl-D | leave, when nothing is typed |
 
-    A table shows its first 15 rows, and Ctrl-X shows the rest.
+    A table shows its first 15 rows and the columns that fit, and Ctrl-X shows the
+    rest. The line under it gives the rows and, when some are hidden, the columns,
+    e.g. `(50,000 rows · 7 of 20 columns)`.
   - When entries are piped in, as in `hawk --repl < entries.lua`, each line is read
     as typed, and an entry that is not whole Lua carries on to the next line.
   - Every entry reads its files again, so it sees a file as it is then.

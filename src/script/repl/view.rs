@@ -159,7 +159,12 @@ impl Table {
     }
 
     /// A rule across the columns `fitted`, with `joints` at its ends and between cells.
-    fn rule(&self, fitted: &[(usize, usize)], joints: [char; 3]) -> Line<'static> {
+    /// `heavy` is whether it is drawn with the heavier line, as next to the header.
+    fn rule(&self, fitted: &[(usize, usize)], joints: [char; 3], heavy: bool) -> Line<'static> {
+        let horizontal = match heavy {
+            true => self.style.heavy_horizontal,
+            false => self.style.horizontal,
+        };
         let numbers = self.numbers.borrow();
         let mut text = String::from(joints[0]);
         for (place, (column, width)) in fitted.iter().enumerate() {
@@ -167,24 +172,28 @@ impl Table {
                 text.push(joints[1]);
             }
             match self.style.markdown && numbers[*column] {
-                true => text.extend(std::iter::repeat_n(self.style.horizontal, width + 1).chain([':'])),
-                false => text.extend(std::iter::repeat_n(self.style.horizontal, width + 2)),
+                true => text.extend(std::iter::repeat_n(horizontal, width + 1).chain([':'])),
+                false => text.extend(std::iter::repeat_n(horizontal, width + 2)),
             }
         }
         text.push(joints[2]);
         Line::styled(text, Style::default().fg(Color::DarkGray))
     }
 
-    /// A row of `texts`, one for each of the columns `fitted`, in `style`. The borders
-    /// take its background. A cell that holds `mark` is highlighted.
-    fn row(&self, fitted: &[(usize, usize)], texts: &[&str], style: Style, mark: Option<&str>) -> Line<'static> {
+    /// A row of `texts`, one for each of the columns `fitted`, in bold with the
+    /// heavier lines if it is the `header`. A cell that holds `mark` is highlighted.
+    fn row(&self, fitted: &[(usize, usize)], texts: &[&str], header: bool, mark: Option<&str>) -> Line<'static> {
         let numbers = self.numbers.borrow();
         let border = Style::default().fg(Color::DarkGray);
-        let border = match style.bg {
-            Some(background) => border.bg(background).fg(Color::Gray),
-            None => border,
+        let style = match header {
+            true => Style::default().add_modifier(Modifier::BOLD),
+            false => Style::default(),
         };
-        let vertical = self.style.vertical.to_string();
+        let vertical = match header {
+            true => self.style.heavy_vertical,
+            false => self.style.vertical,
+        }
+        .to_string();
         let mut spans = vec![Span::styled(vertical.clone(), border)];
         for ((column, width), text) in fitted.iter().zip(texts) {
             let style = match mark.is_some_and(|mark| holds(text, mark)) {
@@ -206,25 +215,22 @@ impl Table {
         let fitted = self.fitted(first, room);
         let mut lines = Vec::new();
         if !self.style.markdown {
-            lines.push(self.rule(&fitted, self.style.top));
+            match self.names {
+                Some(_) => lines.push(self.rule(&fitted, self.style.head, true)),
+                None => lines.push(self.rule(&fitted, self.style.top, false)),
+            }
         }
         if let Some(names) = &self.names {
             let texts: Vec<&str> = fitted.iter().map(|(column, _)| names[*column].as_str()).collect();
-            let header = match std::env::var_os("NO_COLOR") {
-                Some(_) => Style::default(),
-                None => Style::default()
-                    .bg(Color::Indexed(grid::HEADER_COLOUR))
-                    .fg(Color::White),
-            };
-            lines.push(self.row(&fitted, &texts, header.add_modifier(Modifier::BOLD), None));
-            lines.push(self.rule(&fitted, self.style.middle));
+            lines.push(self.row(&fitted, &texts, true, None));
+            lines.push(self.rule(&fitted, self.style.middle, true));
         }
         lines
     }
 
     /// The rule under the rows, if the style has one.
     pub fn footer(&self, first: usize, room: usize) -> Option<Line<'static>> {
-        (!self.style.markdown).then(|| self.rule(&self.fitted(first, room), self.style.bottom))
+        (!self.style.markdown).then(|| self.rule(&self.fitted(first, room), self.style.bottom, false))
     }
 
     /// How many lines a table takes besides its rows.
@@ -248,7 +254,7 @@ impl Table {
                     .iter()
                     .map(|(column, _)| row.get(*column).map_or("", |cell| cell.text.as_str()))
                     .collect();
-                self.row(&fitted, &texts, Style::default(), mark)
+                self.row(&fitted, &texts, false, mark)
             })
             .collect()
     }

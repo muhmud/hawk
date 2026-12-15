@@ -43,4 +43,3 @@ base64 = "0.23.1"
 [patch.crates-io]
 lua-src = { path = "vendor/lua-src" }
 mlua = { path = "vendor/mlua" }
-crossterm = { path = "vendor/crossterm" }

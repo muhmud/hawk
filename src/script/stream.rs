@@ -160,6 +160,15 @@ impl Stream {
         }
     }
 
+    /// The rows converted to `schema`, which fail once one does not fit it; see
+    /// `crate::schema::Conform`.
+    pub fn conform(&self, schema: std::sync::Arc<crate::schema::Schema>) -> Self {
+        self.derive(Node::Conform {
+            parent: self.node.clone(),
+            schema,
+        })
+    }
+
     /// Fails if the stream belongs to a query, which cannot use `method`.
     fn unconfined(&self, method: &str) -> mlua::Result<()> {
         match self.session.confined {
@@ -1579,6 +1588,13 @@ impl UserData for Stream {
         });
         methods.add_method("stop", |lua, this, condition: Value| this.stop(lua, condition));
         methods.add_method("expect", |_, this, names: Table| this.expect(names));
+        methods.add_method(
+            "schema",
+            |_, this, schema: mlua::AnyUserData| match super::schema::schema_of(&schema) {
+                Some(schema) => Ok(this.conform(schema)),
+                None => Err(Error::runtime("schema: expected a schema, e.g. stream:schema(order)")),
+            },
+        );
         methods.add_meta_method(MetaMethod::Call, |lua, this, argument: Value| this.call(lua, argument));
     }
 }

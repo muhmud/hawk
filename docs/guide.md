@@ -845,8 +845,8 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
 - `req` has `method`, `path`, `params`, `query`, `headers` (names in lower case) and
   `body`, the text of the body. `req:rows()` reads the body as rows, in the format
   its `Content-Type` gives or the one `format` chooses; it takes the options of
-  `source()`. Params and query values are read as `-v` reads them, so `5` is a
-  number.
+  `source()`, and `schema`; see [Schemas](#schemas). Params and query values are read
+  as `-v` reads them, so `5` is a number.
 - A handler answers with what it returns:
   - A stream is sent as a JSON array, or as NDJSON, CSV, TSV or Parquet when the
     `Accept` header asks for `application/x-ndjson`, `text/csv`,
@@ -878,10 +878,13 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
     counts what Lua holds, not the rows hawk sorts or groups.
   - `GET /data/orders?limit=10&offset=20` pages a stream of the model. It takes no
     other parameter.
+- A body that does not fit the schema given to `req:rows { schema = ... }` gets 422,
+  before the handler goes on, with each problem in `details`, e.g.
+  `{"field":"qty","message":"is below 1","row":2}`.
 - An error is answered as JSON, e.g.
   `{"code":"not_found","message":"no route matches the path","details":null,"hint":null}`.
   The code follows the status: `bad_request` (400), `not_found` (404),
-  `method_not_allowed` (405), `not_acceptable` (406), `too_large` (413),
+  `method_not_allowed` (405), `not_acceptable` (406), `too_large` (413), `invalid` (422),
   `unavailable` (503) and `failed` (500).
 - A handler that fails gets 500, and its error and traceback go to standard error. A
   path with no route gets 404, and one whose route takes other methods gets 405.
@@ -896,6 +899,45 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
 - The first Ctrl-C or SIGTERM stops taking requests, which then get 503, lets those
   in flight finish, and exits. A second exits at once.
 - The REPL does not serve; run the program with `-f`.
+
+## Schemas
+
+A schema names the fields a row has and the type of each. It converts rows to those
+types, and fails on rows that do not fit:
+
+```lua
+local order = schema {
+  id       = types.integer,
+  customer = types.text { max = 80 },
+  qty      = types.integer { min = 1 },
+  price    = types.money,
+  placed   = types.date,
+  status   = types.enum { "new", "paid", "shipped" },
+  note     = types.optional(types.text),
+  lines    = types.list(schema { sku = types.text, n = types.integer }) { min = 1 },
+}
+return input:schema(order)
+```
+
+- `types` holds `integer`, `number`, `text`, `boolean`, `any`, and hawk's kinds:
+  `decimal`, `money`, `date`, `time`, `datetime`, `timestamp`, `duration`, `uuid`,
+  `ip`, `int128` and `bytes`. A name it lacks is an error where it is written, so
+  `types.intger` fails at once. `local t = types` shortens it.
+- Calling a type with options narrows it: `min` and `max` bound a number, or the length
+  of text or a list, and `matches` is a regular expression that text must match.
+- `types.optional(t)` may be missing or null; every other field is required.
+  `types.enum { ... }` is one of its labels, `types.list(t)` a list of `t`, and a
+  schema used as a type is an object.
+- A field the schema lacks is a problem, as is a missing required one.
+- Values are converted: the text `"5"` is the integer 5, and `"2026-01-02"` a date.
+  `schema({ ... }, { strict = true })` takes a typed value, as JSON has, only as its
+  own kind, so the JSON string `"5"` is not an integer. Untyped text, as CSV and
+  query strings give, is converted either way.
+- `stream:schema(order)` passes on rows that fit, with the schema's fields in its
+  order. Once a row does not fit, it reads on for up to 100 problems and fails with
+  them, e.g. `row 3: qty: is below 1`.
+- `order:check(row)` gives the row converted, or `nil` and a list of problems, each
+  with `field` and `message`.
 
 ## Formats
 

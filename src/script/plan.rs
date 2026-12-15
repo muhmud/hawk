@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use mlua::{Function, Table};
@@ -67,6 +68,11 @@ pub enum Node {
     Expect {
         parent: Rc<Node>,
         names: Vec<String>,
+    },
+    /// Converts rows to a schema; see `crate::schema::Conform`.
+    Conform {
+        parent: Rc<Node>,
+        schema: Arc<crate::schema::Schema>,
     },
     /// Calls `function` with the column names before the first row, and keeps what it
     /// returns in `state`.
@@ -207,6 +213,7 @@ impl Node {
             | Node::Select { parent, .. }
             | Node::Match { parent, .. }
             | Node::Expect { parent, .. }
+            | Node::Conform { parent, .. }
             | Node::Begin { parent, .. }
             | Node::Update { parent, .. }
             | Node::Extend { parent, .. }
@@ -867,6 +874,7 @@ fn stage_after(
                         Box::new(Match::new(rules.iter().map(rule).collect(), *all, next))
                     }
                     Node::Expect { names, .. } => Box::new(Expect::new(names.clone(), next)),
+                    Node::Conform { schema, .. } => Box::new(crate::schema::Conform::new(schema.clone(), next)),
                     Node::Begin { function, state, .. } => {
                         let (function, state) = (function.clone(), state.clone());
                         let begin = move |layout: &Layout| {

@@ -445,11 +445,24 @@ fn answer(lua: &Lua, session: &Rc<Session>, serving: &Shared, request: http::Req
     session.forget();
     let (status, sent) = match outcome {
         Ok(()) => request.reply.finish(),
-        Err(error) => match error.downcast_ref::<Refused>() {
-            Some(Refused(message)) => request.reply.fail(400, message),
-            None => {
+        Err(error) => match (error.downcast_ref::<Refused>(), crate::schema::invalid(&error)) {
+            (Some(Refused(message)), _) => request.reply.fail(400, message, None),
+            (None, Some(invalid)) => {
+                let details: Vec<serde_json::Value> = invalid
+                    .0
+                    .iter()
+                    .map(|problem| {
+                        serde_json::json!({ "row": problem.row, "field": problem.field, "message": problem.message })
+                    })
+                    .collect();
+                let details = serde_json::Value::from(details).to_string();
+                request
+                    .reply
+                    .fail(422, "the rows do not fit the schema", Some(&details))
+            }
+            (None, None) => {
                 eprintln!("hawk: {} {}: {error:#}", request.method, request.path);
-                request.reply.fail(500, &root(&error))
+                request.reply.fail(500, &root(&error), None)
             }
         },
     };
@@ -484,7 +497,7 @@ fn written(reply: &Reply, bytes: &[u8]) {
 fn failed(reply: &Reply, status: u16, mut headers: Vec<(String, String)>, message: &str, hint: Option<&str>) {
     headers.push(("content-type".to_string(), "application/json".to_string()));
     reply.set_head(status, headers);
-    written(reply, http::error_body(status, message, hint).as_bytes());
+    written(reply, http::error_body(status, message, None, hint).as_bytes());
 }
 
 /// A failure that is the client's, such as a query that does not run, with what the
@@ -508,7 +521,10 @@ fn queried(lua: &Lua, session: &Rc<Session>, request: &http::Request, model: &Mo
         return Ok(());
     };
     let query = model.enter(lua, session)?;
-    let refused = |error: anyhow::Error| anyhow::Error::new(Refused(query.explained(&error)));
+    let refused = |error: anyhow::Error| match crate::schema::invalid(&error) {
+        Some(_) => error,
+        None => anyhow::Error::new(Refused(query.explained(&error))),
+    };
     let returned = query.run(text).map_err(|error| refused(error.into()))?;
     if matches!(&returned, Value::UserData(data) if !data.is::<Stream>()) {
         let message = "a query returns a stream, a table or a value; an aggregate goes in a select, e.g. \
@@ -566,14 +582,49 @@ fn handle(
     let reader = session.clone();
     req.set(
         "rows",
-        lua.create_function(move |_, (_, options): (Value, Option<Table>)| {
+        lua.create_function(move |lua, (_, options): (Value, Option<Table>)| {
             let input = Input::Bytes("the request body".to_string(), body.clone());
-            Stream::read(&reader, input, options, format)
+            let schema = match &options {
+                Some(options) => options.get::<Option<mlua::AnyUserData>>("schema")?,
+                None => None,
+            };
+            let Some(schema) = schema else {
+                return Stream::read(&reader, input, options, format);
+            };
+            let schema = super::schema::schema_of(&schema)
+                .ok_or_else(|| mlua::Error::runtime("rows: schema is a schema, e.g. req:rows { schema = order }"))?;
+            let rest = lua.create_table()?;
+            for pair in options.iter().flat_map(|options| options.pairs::<Value, Value>()) {
+                let (key, value) = pair?;
+                if key.as_string().is_none_or(|key| key.as_bytes() != b"schema") {
+                    rest.set(key, value)?;
+                }
+            }
+            let rows = Stream::read(&reader, input, Some(rest), format)?.conform(schema);
+            checked(&reader, &rows)?;
+            Ok(rows)
         })?,
     )?;
     let returned = handler.call::<MultiValue>(req)?;
     let returned = returned.into_iter().next().unwrap_or(Value::Nil);
     reply(session, request, returned, 200, Vec::new())
+}
+
+/// Reads `rows`, a request body conformed to a schema, to the end, so that a body
+/// that does not fit fails before the handler writes any of it.
+fn checked(session: &Rc<Session>, rows: &Stream) -> mlua::Result<()> {
+    let check = Rc::new(Session::new(session.env.clone(), session.header, None));
+    let nowhere = crate::io::Shared(Arc::new(std::sync::Mutex::new(std::io::sink())));
+    check.write(
+        rows.rebound(&check).node(),
+        Output::Writer(nowhere),
+        Some(Format::Json),
+        Look::default(),
+    );
+    check.execute().map_err(|error| match crate::schema::invalid(&error) {
+        Some(invalid) => mlua::Error::external(crate::schema::Invalid(invalid.0.clone())),
+        None => mlua::Error::runtime(format!("{error:#}")),
+    })
 }
 
 /// Answers `request` with `returned`, what its handler returned.

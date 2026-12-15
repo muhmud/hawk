@@ -20,6 +20,7 @@ mod model;
 mod plan;
 pub mod repl;
 mod row;
+mod schema;
 pub(super) mod serve;
 mod stream;
 mod text;
@@ -339,6 +340,7 @@ pub(super) fn pure(lua: &Lua, env: &Table) -> mlua::Result<()> {
     )?;
     text::define(lua, env)?;
     typed::define(lua, env)?;
+    schema::define(lua, env)?;
     env.set("matching", Pattern::new(Value::Nil)?)?;
     env.set(
         "desc",

@@ -591,6 +591,61 @@ fn expect_orders_the_columns() {
 }
 
 #[test]
+fn a_schema_converts_rows_and_fails_with_every_problem() {
+    let program = r#"
+        local order = schema {
+          id = types.integer, customer = types.text { max = 3 }, qty = types.integer { min = 2 },
+          price = types.decimal, note = types.optional(types.text),
+        }
+        return input:schema(order):select { "id", "price", kind = |type(qty)| }
+    "#;
+    let run = hawk(
+        &["-i", "csv", program],
+        "id,customer,qty,price\n1,ann,2,5\n2,bob,3,1.50\n",
+    );
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "id,price,kind\n1,5,number\n2,1.50,number\n");
+    let run = hawk(&["-i", "csv", program], ORDERS);
+    assert!(!run.success);
+    assert!(
+        run.stderr
+            .contains("the rows do not fit the schema: row 2: qty: is below 2"),
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["-i", "csv", "input:schema(schema { id = types.integer })"], ORDERS);
+    assert!(run.stderr.contains("customer: is not in the schema"), "{}", run.stderr);
+    let run = hawk(&["return types.intger"], "");
+    assert!(run.stderr.contains("types has no \"intger\""), "{}", run.stderr);
+    let run = hawk(&["return types.date { min = 1 }"], "");
+    assert!(run.stderr.contains("types.date: takes no min"), "{}", run.stderr);
+}
+
+#[test]
+fn a_schema_checks_a_value_and_converts_it_unless_strict() {
+    let program = r#"
+        local s = schema { qty = types.integer, at = types.date, tags = types.list(types.text) { max = 1 } }
+        local row = s:check { qty = "5", at = "2026-01-02", tags = { "a" } }
+        print(row.qty + 1, row.at, s)
+        local _, problems = s:check { qty = 1.5, tags = { "a", "b" }, extra = 1 }
+        for _, problem in ipairs(problems) do print(problem.field, problem.message) end
+        local _, problems = schema({ qty = types.integer }, { strict = true }):check { qty = "5" }
+        print(problems[1].message)
+    "#;
+    let run = hawk(&[program], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "6\t2026-01-02\tschema { qty = integer, at = date, tags = list(text) { max = 1 } }\n\
+         extra\tis not in the schema\n\
+         qty\t1.5 is not an integer\n\
+         at\tis required\n\
+         tags\thas more than 1 items\n\
+         \"5\" is not an integer\n"
+    );
+}
+
+#[test]
 fn expect_fails_on_missing_and_extra_columns_before_any_output() {
     let run = hawk(
         &["-i", "csv", r#"expect { "id", "customer", "qty", "price", "total" }"#],
@@ -2216,6 +2271,36 @@ fn a_model_answers_queries_and_pages_its_streams() {
     assert!(run.success, "{}", run.stderr);
     assert!(run.stderr.contains(" POST /data 200 "), "{}", run.stderr);
     assert!(run.stderr.contains(" POST /data 400 "), "{}", run.stderr);
+}
+
+#[test]
+fn a_request_body_that_does_not_fit_its_schema_gets_422() {
+    let program = r#"
+        local order = schema { id = types.integer, qty = types.integer { min = 1 } }
+        local api = serve "http://127.0.0.1:0"
+        api:post("/orders", function(req)
+          req:rows { schema = order }:write("saved.csv")
+          return response { status = 201 }
+        end)
+    "#;
+    let dir = dir("serve_schema");
+    let run = serving("serve_schema", program, |address| {
+        let json = "POST /orders HTTP/1.1\r\ncontent-type: application/json";
+        let (status, _, body) = request(address, json, r#"[{"id":1,"qty":2},{"id":"x","qty":0,"more":1}]"#);
+        assert_eq!(status, 422, "{body}");
+        assert_eq!(
+            body,
+            "{\"code\":\"invalid\",\"message\":\"the rows do not fit the schema\",\"details\":[\
+             {\"field\":\"more\",\"message\":\"is not in the schema\",\"row\":2},\
+             {\"field\":\"id\",\"message\":\"\\\"x\\\" is not an integer\",\"row\":2},\
+             {\"field\":\"qty\",\"message\":\"is below 1\",\"row\":2}],\"hint\":null}\n"
+        );
+        assert!(!dir.join("saved.csv").exists());
+        let csv = "POST /orders HTTP/1.1\r\ncontent-type: text/csv";
+        assert_eq!(request(address, csv, "id,qty\n1,2\n2,3\n").0, 201);
+    });
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(fs::read_to_string(dir.join("saved.csv")).unwrap(), "id,qty\n1,2\n2,3\n");
 }
 
 #[test]

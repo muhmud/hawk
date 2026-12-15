@@ -23,6 +23,7 @@ mod path;
 mod record;
 mod rows;
 mod scalar;
+mod schema;
 mod script;
 mod server;
 mod simd;

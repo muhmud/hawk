@@ -357,6 +357,17 @@ impl App {
             }
         }
         if self.vi.on && self.vi.normal {
+            // `l`, Right or `$` on the last character takes the ghost text, as Right does
+            // in insert mode.
+            let takes = matches!(key.code, KeyCode::Char('l' | '$') | KeyCode::Right) && !control && !alt;
+            if takes && self.vi.pending().is_empty() {
+                if let Some(ghost) = self.ghost() {
+                    self.input.end();
+                    self.input.insert_str(&ghost);
+                    self.input.left();
+                    return Ok(());
+                }
+            }
             let older = !matches!(key.code, KeyCode::Up | KeyCode::Char('k' | 'j') | KeyCode::Down);
             if older {
                 self.history.stop();
@@ -606,8 +617,11 @@ impl App {
     }
 
     /// The ghost text, when the cursor is at the end of what is typed.
+    /// In vi's normal mode the cursor stands on the last character, which counts as the
+    /// end.
     fn ghost(&self) -> Option<String> {
-        match self.input.at_end() {
+        let on_last = self.vi.on && self.vi.normal && self.input.offset() + 1 >= self.input.text().chars().count();
+        match self.input.at_end() || on_last {
             true => self.history.suggest(&self.input.text()).map(str::to_string),
             false => None,
         }

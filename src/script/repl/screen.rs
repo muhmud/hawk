@@ -8,7 +8,9 @@
 //!              typed, shown dimmed after the cursor. Right or End takes it.
 //! vi           vi keys for the entry, with a normal and an insert mode; see `vi.rs`
 //! pager        a table shown on the whole screen, with its header fixed, scrolled by
-//!              rows and columns; Ctrl-O opens it on the last table.
+//!              rows and columns; Ctrl-O opens it on the last table. `/` searches it,
+//!              `y` copies rows through the terminal (OSC 52), `[` and `]` go to
+//!              other tables.
 //!
 //! NOTE: the screen thread holds a Lua state of its own only to tell whether an entry
 //! is whole Lua, so that Enter runs it or starts a new line.
@@ -43,6 +45,9 @@ use super::view::Table;
 use super::{Event, Request};
 use crate::io::Shown;
 
+/// The most text copied to the clipboard at once; terminals refuse more.
+const COPY_LIMIT: usize = 1 << 20;
+
 /// The rows of a table shown in the transcript. Ctrl-O shows the rest.
 const INLINE: usize = 15;
 
@@ -75,16 +80,40 @@ struct Menu {
     shown: String,
 }
 
+/// The pager, on the table at an index of the transcript.
+#[derive(Default)]
+struct Pager {
+    item: usize,
+    /// The first row and column shown.
+    row: usize,
+    column: usize,
+    /// What is typed after `/`, while it is typed.
+    typing: Option<String>,
+    /// The text searched for last, which `n` and `N` look for again.
+    search: Option<String>,
+    /// The row and column of the cell found last.
+    found: Option<(usize, usize)>,
+    /// The search running, which looks at some rows between frames.
+    searching: Option<Searching>,
+    /// What the status line says until the next key, e.g. that rows were copied.
+    message: Option<String>,
+}
+
+/// A search of the pager's table, going round from where it started.
+struct Searching {
+    down: bool,
+    /// The row to look at next, and how many rows are left to look at.
+    next: usize,
+    left: usize,
+}
+
+/// The rows a search looks at between frames.
+const SEARCH_STEP: usize = 50_000;
+
 /// What the keys work on.
 enum Mode {
     Typing,
-    /// The pager, on the table at an index of the transcript, with the first row and
-    /// column shown.
-    Paging {
-        item: usize,
-        row: usize,
-        column: usize,
-    },
+    Paging(Pager),
     /// A search of the history, with what is typed and which match is chosen.
     Searching {
         query: String,
@@ -119,8 +148,9 @@ struct App {
     /// The names of hawk's functions and methods, for colouring them.
     hawk: HashSet<String>,
     quit: bool,
-    /// The height of the transcript when it was last drawn.
+    /// The height of the transcript and the width of the screen when last drawn.
     height: usize,
+    width: usize,
 }
 
 /// Runs the screen until the user leaves. `requests` takes the entries to run, and
@@ -152,6 +182,7 @@ pub fn run(requests: Sender<Request>, events: Receiver<Event>) -> Result<()> {
         hawk: HashSet::new(),
         quit: false,
         height: 0,
+        width: 0,
     };
     let result = app.run(&mut screen, &requests, &events);
     leave();
@@ -205,7 +236,10 @@ impl App {
                     execute!(io::stdout(), shape)?;
                 }
             }
-            if event::poll(Duration::from_millis(50))? {
+            let searching = self.search_step();
+            dirty |= searching;
+            let wait = if searching { 0 } else { 50 };
+            if event::poll(Duration::from_millis(wait))? {
                 match event::read()? {
                     Key::Key(key) if key.kind != KeyEventKind::Release => self.key(key, screen, requests)?,
                     Key::Paste(text) => {
@@ -279,7 +313,7 @@ impl App {
 
     fn key(&mut self, key: KeyEvent, screen: &mut Screen, requests: &Sender<Request>) -> Result<()> {
         match self.mode {
-            Mode::Paging { .. } => self.page(key),
+            Mode::Paging(_) => self.page(key),
             Mode::Searching { .. } => self.search(key),
             Mode::Typing => self.type_key(key, screen, requests)?,
         }
@@ -422,6 +456,55 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Looks at the next rows for the pager's search, if one is running, and shows the
+    /// cell it finds. Returns whether a search ran.
+    fn search_step(&mut self) -> bool {
+        let (height, width) = (self.height, self.width);
+        let Mode::Paging(pager) = &mut self.mode else {
+            return false;
+        };
+        let (Some(searching), Some(Item::Table(table))) = (&mut pager.searching, self.items.get(pager.item)) else {
+            return false;
+        };
+        let count = table.rows();
+        let text = pager.search.clone().unwrap_or_default().to_lowercase();
+        let take = SEARCH_STEP.min(searching.left);
+        let (start, end) = match searching.down {
+            true => (searching.next, (searching.next + take).min(count)),
+            false => ((searching.next + 1).saturating_sub(take), searching.next + 1),
+        };
+        let found = table.find(&text, start, end, searching.down);
+        searching.left -= end - start;
+        searching.next = match searching.down {
+            true => end % count,
+            false if start == 0 => count - 1,
+            false => start - 1,
+        };
+        match found {
+            Some((row, column)) => {
+                pager.searching = None;
+                pager.found = Some((row, column));
+                let page = height.saturating_sub(1 + table.frame_lines()).max(1);
+                if row < pager.row || row >= pager.row + page {
+                    pager.row = row.saturating_sub(page / 3).min(count.saturating_sub(page));
+                }
+                if column < pager.column || column >= pager.column + table.columns_fitting(pager.column, width) {
+                    pager.column = column;
+                }
+            }
+            None if searching.left == 0 => {
+                pager.searching = None;
+                pager.found = None;
+                pager.message = Some(format!(
+                    "\"{}\" is not in the table",
+                    pager.search.as_deref().unwrap_or_default()
+                ));
+            }
+            None => {}
+        }
+        true
     }
 
     /// Asks for the choices for the word before the cursor, or indents at the start of
@@ -583,37 +666,113 @@ impl App {
     fn open_pager(&mut self) {
         match self.items.iter().rposition(|item| matches!(item, Item::Table(_))) {
             Some(item) => {
-                self.mode = Mode::Paging {
+                self.mode = Mode::Paging(Pager {
                     item,
-                    row: 0,
-                    column: 0,
-                }
+                    ..Pager::default()
+                })
             }
             None => self.note("no table to page"),
         }
     }
 
     fn page(&mut self, key: KeyEvent) {
-        let Mode::Paging { item, row, column } = &mut self.mode else {
+        let height = self.height;
+        let tables: Vec<usize> = (self.items.iter().enumerate())
+            .filter(|(_, item)| matches!(item, Item::Table(_)))
+            .map(|(place, _)| place)
+            .collect();
+        let Mode::Paging(pager) = &mut self.mode else {
             return;
         };
-        let Some(Item::Table(table)) = self.items.get(*item) else {
+        let Some(Item::Table(table)) = self.items.get(pager.item) else {
             self.mode = Mode::Typing;
             return;
         };
-        let page = self.height.saturating_sub(1 + table.frame_lines()).max(1);
+        pager.message = None;
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if pager.searching.is_some() && (key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('c'))) {
+            pager.searching = None;
+            pager.message = Some("search stopped".to_string());
+            return;
+        }
+        if let Some(typing) = &mut pager.typing {
+            match key.code {
+                KeyCode::Esc => pager.typing = None,
+                KeyCode::Char('c') if control => pager.typing = None,
+                KeyCode::Backspace => {
+                    if typing.pop().is_none() {
+                        pager.typing = None;
+                    }
+                }
+                KeyCode::Enter => {
+                    let text = pager.typing.take().unwrap_or_default();
+                    if !text.is_empty() {
+                        pager.search = Some(text);
+                        pager.found = None;
+                    }
+                    look(pager, table, pager.row, true);
+                }
+                KeyCode::Char(letter) if !control => typing.push(letter),
+                _ => {}
+            }
+            return;
+        }
+        let page = height.saturating_sub(1 + table.frame_lines()).max(1);
         let last = table.rows().saturating_sub(page);
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.mode = Mode::Typing,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.mode = Mode::Typing,
-            KeyCode::Down | KeyCode::Char('j') => *row = (*row + 1).min(last),
-            KeyCode::Up | KeyCode::Char('k') => *row = row.saturating_sub(1),
-            KeyCode::PageDown | KeyCode::Char(' ') | KeyCode::Char('f') => *row = (*row + page).min(last),
-            KeyCode::PageUp | KeyCode::Char('b') => *row = row.saturating_sub(page),
-            KeyCode::Home | KeyCode::Char('g') => *row = 0,
-            KeyCode::End | KeyCode::Char('G') => *row = last,
-            KeyCode::Right | KeyCode::Char('l') => *column = (*column + 1).min(table.columns().saturating_sub(1)),
-            KeyCode::Left | KeyCode::Char('h') => *column = column.saturating_sub(1),
+            KeyCode::Char('c') if control => self.mode = Mode::Typing,
+            KeyCode::Down | KeyCode::Char('j') => pager.row = (pager.row + 1).min(last),
+            KeyCode::Up | KeyCode::Char('k') => pager.row = pager.row.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') | KeyCode::Char('f') => pager.row = (pager.row + page).min(last),
+            KeyCode::PageUp | KeyCode::Char('b') => pager.row = pager.row.saturating_sub(page),
+            KeyCode::Home | KeyCode::Char('g') => pager.row = 0,
+            KeyCode::End | KeyCode::Char('G') => pager.row = last,
+            KeyCode::Right | KeyCode::Char('l') => {
+                pager.column = (pager.column + 1).min(table.columns().saturating_sub(1))
+            }
+            KeyCode::Left | KeyCode::Char('h') => pager.column = pager.column.saturating_sub(1),
+            KeyCode::Char('/') => pager.typing = Some(String::new()),
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                let down = key.code == KeyCode::Char('n');
+                let from = match (pager.found, down) {
+                    (Some((found, _)), true) => found + 1,
+                    (Some((found, _)), false) => found + table.rows() - 1,
+                    (None, _) => pager.row,
+                };
+                look(pager, table, from, down);
+            }
+            KeyCode::Char('y') => {
+                let shown = (pager.row + page).min(table.rows());
+                let text = table.tsv(pager.row, page);
+                pager.message = Some(copy(&text, &format!("rows {}–{}", count(pager.row + 1), count(shown))));
+            }
+            KeyCode::Char('Y') => {
+                let text = table.tsv(0, table.rows());
+                pager.message = Some(match text.len() > COPY_LIMIT {
+                    true => format!(
+                        "the table is {} as text, more than terminals take; y copies the rows shown",
+                        bytes(text.len())
+                    ),
+                    false => copy(&text, "the table"),
+                });
+            }
+            KeyCode::Char('[') | KeyCode::Char(']') => {
+                let next = match key.code {
+                    KeyCode::Char('[') => tables.iter().rev().find(|place| **place < pager.item),
+                    _ => tables.iter().find(|place| **place > pager.item),
+                };
+                match next {
+                    Some(item) => {
+                        *pager = Pager {
+                            item: *item,
+                            search: pager.search.take(),
+                            ..Pager::default()
+                        }
+                    }
+                    None => pager.message = Some("no other table that way".to_string()),
+                }
+            }
             _ => {}
         }
     }
@@ -649,10 +808,11 @@ impl App {
 
     fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
-        if let Mode::Paging { item, row, column } = self.mode {
-            if let Some(Item::Table(table)) = self.items.get(item) {
+        self.width = area.width as usize;
+        if let Mode::Paging(pager) = &self.mode {
+            if let Some(Item::Table(table)) = self.items.get(pager.item) {
                 self.height = area.height as usize;
-                draw_pager(frame, area, table, row, column);
+                draw_pager(frame, area, table, pager);
                 return;
             }
         }
@@ -827,6 +987,17 @@ impl App {
     }
 }
 
+/// Puts `text` on the clipboard through the terminal (OSC 52), and says so as `what`.
+fn copy(text: &str, what: &str) -> String {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+    let mut out = io::stdout();
+    match write!(out, "\x1b]52;c;{encoded}\x07").and_then(|_| out.flush()) {
+        Ok(()) => format!("copied {what} as tab-separated text"),
+        Err(error) => format!("cannot copy: {error}"),
+    }
+}
+
 fn colour(kind: Kind) -> Style {
     match kind {
         Kind::Plain => Style::default(),
@@ -934,7 +1105,7 @@ fn render(item: &Item, from: usize, to: usize, width: usize) -> Vec<Line<'static
         Item::Table(table) => {
             let cells = table.cells(0, INLINE);
             let mut lines = table.header(0, width);
-            lines.extend(table.lines(&cells, 0, width));
+            lines.extend(table.lines(&cells, 0, width, None));
             lines.extend(table.footer(0, width));
             if table.rows() > INLINE {
                 lines.push(Line::styled(
@@ -969,12 +1140,13 @@ fn count(number: usize) -> String {
     out
 }
 
-fn draw_pager(frame: &mut Frame, area: Rect, table: &Table, row: usize, column: usize) {
+fn draw_pager(frame: &mut Frame, area: Rect, table: &Table, pager: &Pager) {
+    let (row, column) = (pager.row, pager.column);
     let width = area.width as usize;
     let mut lines = table.header(column, width);
     let page = (area.height as usize).saturating_sub(1 + table.frame_lines());
     let cells = table.cells(row, page);
-    lines.extend(table.lines(&cells, column, width));
+    lines.extend(table.lines(&cells, column, width, pager.search.as_deref()));
     lines.extend(table.footer(column, width));
     let body = Rect {
         height: area.height.saturating_sub(1),
@@ -982,22 +1154,50 @@ fn draw_pager(frame: &mut Frame, area: Rect, table: &Table, row: usize, column: 
     };
     frame.render_widget(Paragraph::new(lines), body);
     let last = (row + page).min(table.rows());
-    let status = format!(
-        " rows {}–{} of {} · column {} of {} · arrows, PageUp, PageDown, Home, End · q returns",
-        count((row + 1).min(table.rows())),
-        count(last),
-        count(table.rows()),
-        column + 1,
-        table.columns()
-    );
+    let status = match (&pager.typing, &pager.message) {
+        (Some(typing), _) => format!(" /{typing}"),
+        _ if pager.searching.is_some() => format!(
+            " searching for \"{}\" · {} rows left · Esc stops",
+            pager.search.as_deref().unwrap_or_default(),
+            count(pager.searching.as_ref().map_or(0, |searching| searching.left))
+        ),
+        (None, Some(message)) => format!(" {message}"),
+        (None, None) => format!(
+            " rows {}–{} of {} · column {} of {} · / search · y copy rows · Y copy all · [ ] tables · q returns",
+            count((row + 1).min(table.rows())),
+            count(last),
+            count(table.rows()),
+            column + 1,
+            table.columns()
+        ),
+    };
+    let status_area = Rect {
+        y: area.y + area.height.saturating_sub(1),
+        height: 1,
+        ..area
+    };
     frame.render_widget(
         Paragraph::new(Line::styled(status, Style::default().fg(Color::Black).bg(Color::Cyan))),
-        Rect {
-            y: area.y + area.height.saturating_sub(1),
-            height: 1,
-            ..area
-        },
+        status_area,
     );
+    if let Some(typing) = &pager.typing {
+        frame.set_cursor_position((status_area.x + 2 + typing.width() as u16, status_area.y));
+    }
+}
+
+/// Starts a search of `table` from row `from` for the pager's text; see
+/// `App::search_step()`.
+fn look(pager: &mut Pager, table: &Table, from: usize, down: bool) {
+    if pager.search.is_none() {
+        pager.message = Some("/ searches".to_string());
+        return;
+    }
+    let count = table.rows();
+    pager.searching = (count > 0).then(|| Searching {
+        down,
+        next: from % count.max(1),
+        left: count,
+    });
 }
 
 /// The choices of `menu`, in columns at the bottom of `area`, the one chosen marked.

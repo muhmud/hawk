@@ -70,20 +70,7 @@ impl Table {
     /// The cells of `count` rows from row `start`, which widen the columns they are
     /// wider than.
     pub fn cells(&self, start: usize, count: usize) -> Vec<Vec<Cell>> {
-        let count = count.min(self.count.saturating_sub(start));
-        let mut out = Vec::with_capacity(count);
-        self.rows.visit(start, count, &mut |record| {
-            let row: Vec<Cell> = (0..self.columns)
-                .map(|column| {
-                    let value = match (&self.names, self.by_name) {
-                        (Some(names), true) => record.field(&names[column]).unwrap_or(Value::Null),
-                        _ => record.get(column),
-                    };
-                    Cell::of(value)
-                })
-                .collect();
-            out.push(row);
-        });
+        let out = self.cells_unwidened(start, count);
         let (mut widths, mut numbers) = (self.widths.borrow_mut(), self.numbers.borrow_mut());
         for row in &out {
             for (column, cell) in row.iter().enumerate() {
@@ -91,6 +78,62 @@ impl Table {
                 numbers[column] &= cell.number;
             }
         }
+        out
+    }
+
+    /// How many columns from `first` fit in `room`.
+    pub fn columns_fitting(&self, first: usize, room: usize) -> usize {
+        self.fitted(first, room).len()
+    }
+
+    /// The first cell of rows `start` to `end` that holds `lowered`, which is in lower
+    /// case, ignoring case: its row and column. The rows are searched from the last if
+    /// not `down`.
+    pub fn find(&self, lowered: &str, start: usize, end: usize, down: bool) -> Option<(usize, usize)> {
+        let cells = self.cells_unwidened(start, end.saturating_sub(start));
+        let found = |(place, row): (usize, &Vec<Cell>)| {
+            let column = row.iter().position(|cell| cell.text.to_lowercase().contains(lowered))?;
+            Some((start + place, column))
+        };
+        match down {
+            true => cells.iter().enumerate().find_map(found),
+            false => cells.iter().enumerate().rev().find_map(found),
+        }
+    }
+
+    /// The table as text, its cells divided by tabs and its rows by line breaks, with
+    /// the names first; the rows from `start`, `count` of them.
+    pub fn tsv(&self, start: usize, count: usize) -> String {
+        let mut out = String::new();
+        if let Some(names) = &self.names {
+            out.push_str(&names.join("\t"));
+            out.push('\n');
+        }
+        for row in self.cells_unwidened(start, count) {
+            let texts: Vec<&str> = row.iter().map(|cell| cell.text.as_str()).collect();
+            out.push_str(&texts.join("\t"));
+            out.push('\n');
+        }
+        out
+    }
+
+    /// The cells of `count` rows from `start`, leaving the widths as they are.
+    fn cells_unwidened(&self, start: usize, count: usize) -> Vec<Vec<Cell>> {
+        let count = count.min(self.count.saturating_sub(start));
+        let mut out = Vec::with_capacity(count);
+        self.rows.visit(start, count, &mut |record| {
+            out.push(
+                (0..self.columns)
+                    .map(|column| {
+                        let value = match (&self.names, self.by_name) {
+                            (Some(names), true) => record.field(&names[column]).unwrap_or(Value::Null),
+                            _ => record.get(column),
+                        };
+                        Cell::of(value)
+                    })
+                    .collect(),
+            );
+        });
         out
     }
 
@@ -133,8 +176,8 @@ impl Table {
     }
 
     /// A row of `texts`, one for each of the columns `fitted`, in `style`. The borders
-    /// take its background.
-    fn row(&self, fitted: &[(usize, usize)], texts: &[&str], style: Style) -> Line<'static> {
+    /// take its background. A cell that holds `mark` is highlighted.
+    fn row(&self, fitted: &[(usize, usize)], texts: &[&str], style: Style, mark: Option<&str>) -> Line<'static> {
         let numbers = self.numbers.borrow();
         let border = Style::default().fg(Color::DarkGray);
         let border = match style.bg {
@@ -144,6 +187,10 @@ impl Table {
         let vertical = self.style.vertical.to_string();
         let mut spans = vec![Span::styled(vertical.clone(), border)];
         for ((column, width), text) in fitted.iter().zip(texts) {
+            let style = match mark.is_some_and(|mark| holds(text, mark)) {
+                true => style.bg(Color::Yellow).fg(Color::Black),
+                false => style,
+            };
             spans.push(Span::styled(
                 format!(" {} ", padded(text, *width, numbers[*column])),
                 style,
@@ -169,7 +216,7 @@ impl Table {
                     .bg(Color::Indexed(grid::HEADER_COLOUR))
                     .fg(Color::White),
             };
-            lines.push(self.row(&fitted, &texts, header.add_modifier(Modifier::BOLD)));
+            lines.push(self.row(&fitted, &texts, header.add_modifier(Modifier::BOLD), None));
             lines.push(self.rule(&fitted, self.style.middle));
         }
         lines
@@ -190,8 +237,9 @@ impl Table {
         }
     }
 
-    /// The line of each row of `cells`, drawn from column `first` to fit `room`.
-    pub fn lines(&self, cells: &[Vec<Cell>], first: usize, room: usize) -> Vec<Line<'static>> {
+    /// The line of each row of `cells`, drawn from column `first` to fit `room`, with
+    /// cells that hold `mark` highlighted.
+    pub fn lines(&self, cells: &[Vec<Cell>], first: usize, room: usize, mark: Option<&str>) -> Vec<Line<'static>> {
         let fitted = self.fitted(first, room);
         cells
             .iter()
@@ -200,10 +248,15 @@ impl Table {
                     .iter()
                     .map(|(column, _)| row.get(*column).map_or("", |cell| cell.text.as_str()))
                     .collect();
-                self.row(&fitted, &texts, Style::default())
+                self.row(&fitted, &texts, Style::default(), mark)
             })
             .collect()
     }
+}
+
+/// Whether `text` holds `mark`, ignoring case.
+fn holds(text: &str, mark: &str) -> bool {
+    text.to_lowercase().contains(&mark.to_lowercase())
 }
 
 /// `text` cut and padded to `width`, set to the right if `right`.

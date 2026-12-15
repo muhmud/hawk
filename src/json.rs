@@ -1219,7 +1219,8 @@ pub fn text(value: &Value<'_>) -> String {
     serde_json::to_string(value).expect("a value always has a JSON form")
 }
 
-/// Writes each row pushed into it as one line of JSON.
+/// Writes each row pushed into it as one line of JSON, or as an element of one array;
+/// see `into_array()`.
 pub struct JsonSink {
     writer: BufWriter<Box<dyn Write>>,
     /// The key of each column, when the stream's layout names any.
@@ -1228,6 +1229,8 @@ pub struct JsonSink {
     pretty: bool,
     /// Whether values are coloured for a terminal; see `paint()`.
     colour: bool,
+    /// How many rows are written, when they are written as one array.
+    array: Option<usize>,
 }
 
 impl JsonSink {
@@ -1237,7 +1240,13 @@ impl JsonSink {
             names: None,
             pretty,
             colour,
+            array: None,
         }
+    }
+
+    /// The sink, writing its rows as one array.
+    pub fn into_array(self) -> Self {
+        JsonSink { array: Some(0), ..self }
     }
 }
 
@@ -1246,6 +1255,9 @@ impl Stage for JsonSink {
     /// its 1-based position as its key. This matches the header row of `TableSink`.
     fn start(&mut self, layout: &Layout) -> Result<()> {
         self.names = Line::names(layout);
+        if self.array.is_some() {
+            self.writer.write_all(b"[")?;
+        }
         Ok(())
     }
 
@@ -1254,6 +1266,12 @@ impl Stage for JsonSink {
             names: self.names.as_deref(),
             record,
         };
+        if let Some(written) = &mut self.array {
+            if *written > 0 {
+                self.writer.write_all(b",\n")?;
+            }
+            *written += 1;
+        }
         match (self.colour, format::sort_keys(), self.pretty) {
             (true, sort, pretty) => {
                 let mut value = row.value();
@@ -1275,7 +1293,9 @@ impl Stage for JsonSink {
             (false, false, true) => serde_json::to_writer_pretty(&mut self.writer, &row)?,
             (false, false, false) => serde_json::to_writer(&mut self.writer, &row)?,
         }
-        self.writer.write_all(b"\n")?;
+        if self.array.is_none() {
+            self.writer.write_all(b"\n")?;
+        }
         if listen::live() {
             self.writer.flush()?;
         }
@@ -1288,12 +1308,15 @@ impl Stage for JsonSink {
     }
 
     fn finish(&mut self) -> Result<()> {
+        if self.array.is_some() {
+            self.writer.write_all(b"]\n")?;
+        }
         self.writer.flush()?;
         Ok(())
     }
 
     fn compiled(&self) -> Option<Compiled> {
-        if self.colour || self.pretty || format::sort_keys() {
+        if self.colour || self.pretty || self.array.is_some() || format::sort_keys() {
             return None;
         }
         Some(Compiled {

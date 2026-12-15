@@ -63,32 +63,22 @@ enum Sent {
 /// `live()`.
 static LIVE: AtomicBool = AtomicBool::new(false);
 
-/// The listeners to stop at Ctrl-C.
-static STOPS: Mutex<Vec<Sender<Sent>>> = Mutex::new(Vec::new());
-
 /// Whether rows are arriving over time, so that a sink should not hold written rows in
 /// a buffer.
 pub fn live() -> bool {
     LIVE.load(Ordering::Relaxed)
 }
 
-/// Ends every listener at the first Ctrl-C, so that the program finishes with the rows
-/// it has, and exits at the second.
+/// Ends the listener that `stop` reaches at the first Ctrl-C or SIGTERM, so that the
+/// program finishes with the rows it has; see `interrupt`.
 fn stop_at_interrupt(stop: Sender<Sent>) {
-    let mut stops = STOPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if stops.is_empty() {
-        let stopped = AtomicBool::new(false);
-        // A handler that cannot be set leaves Ctrl-C ending the process.
-        let _ = ctrlc::set_handler(move || {
-            if stopped.swap(true, Ordering::SeqCst) {
-                std::process::exit(130);
-            }
-            for stop in STOPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter() {
-                let _ = stop.send(Sent::Stop);
-            }
-        });
-    }
-    stops.push(stop);
+    let stop = Mutex::new(stop);
+    crate::interrupt::on_interrupt(Box::new(move || {
+        let _ = stop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .send(Sent::Stop);
+    }));
 }
 
 /// Sends each line of `connection` to the reader. With `header`, the first line of every

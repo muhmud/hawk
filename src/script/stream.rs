@@ -64,10 +64,21 @@ impl Stream {
     /// `format`, `header`, `columns`, `separator` and `comment` for CSV and text, `ragged`
     /// for CSV, and `rows` for JSON.
     pub fn open(session: &Rc<Session>, path: String, options: Option<Table>) -> mlua::Result<Self> {
-        let input = Input::named(&path);
+        Stream::read(session, Input::named(&path), options, None)
+    }
+
+    /// The rows of `input`, read with the options that `open()` takes. `read_as` is the
+    /// format of the input when the options do not give one.
+    pub fn read(
+        session: &Rc<Session>,
+        input: Input,
+        options: Option<Table>,
+        read_as: Option<Format>,
+    ) -> mlua::Result<Self> {
         let mut source = Source {
             inputs: vec![input],
             header: session.header,
+            format: read_as,
             ..Default::default()
         };
         for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
@@ -939,6 +950,11 @@ impl Stream {
     }
 
     /// Registers the stream as written to standard output.
+    /// The last step of the stream.
+    pub fn node(&self) -> Rc<Node> {
+        self.node.clone()
+    }
+
     pub fn print(&self) {
         self.session
             .write(self.node.clone(), Output::Stdout, None, Look::default());

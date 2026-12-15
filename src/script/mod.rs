@@ -19,6 +19,7 @@
 mod plan;
 pub mod repl;
 mod row;
+pub(super) mod serve;
 mod stream;
 mod text;
 mod typed;
@@ -69,7 +70,10 @@ pub fn run(
     if !session.has_outputs() && session.derived.get() {
         eprintln!("hawk: warning: the program built a stream but did not return it or call write()");
     }
-    session.execute()
+    session.execute()?;
+    session.forget();
+    serve::run(&lua, &session)?;
+    Ok(())
 }
 
 /// Shows what a program or a REPL entry returned. A stream is written to standard
@@ -492,6 +496,7 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     meta.set("__index", lua.globals())?;
     env.set_metatable(Some(meta))?;
     values::define(lua, env)?;
+    serve::define(lua, env)?;
     lua.set_named_registry_value(FUNCTIONS, functions(lua, env)?)
 }
 

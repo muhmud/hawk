@@ -1,0 +1,345 @@
+//! An HTTP server whose requests are answered on the thread that runs Lua. The
+//! network threads read each request whole and send it on as `server::Event::Request`;
+//! the Lua thread answers through its `Reply`, whose body goes back over a channel as
+//! it is written, so a large response is never held whole.
+//!
+//! Glossary:
+//!   head    the status and headers of a response, sent once: before the first bytes
+//!           of the body, or with no body
+//!   reply   what the Lua thread answers a request with; see `Reply`
+
+use std::io::{self, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context as Wake, Poll};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use bytes::Bytes;
+use http_body::{Body, Frame, SizeHint};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::server::{self, Event};
+
+/// The largest request body that is read, in bytes.
+const LARGEST_BODY: usize = 64 << 20;
+
+/// The bytes of a response body that are gathered before they are sent.
+const SENT_AT: usize = 64 << 10;
+
+/// A request, read whole, for the server numbered `server`.
+pub struct Request {
+    pub server: usize,
+    pub method: String,
+    pub path: String,
+    /// The query string, without its `?`, as it came.
+    pub query: String,
+    /// Each header, its name in lower case.
+    pub headers: Vec<(String, String)>,
+    pub body: Bytes,
+    pub reply: Reply,
+    pub received: Instant,
+}
+
+impl Request {
+    /// The value of the header `name`, which is in lower case.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(header, _)| header == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// The status and headers of a response.
+pub struct Head {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+}
+
+type Chunk = std::result::Result<Bytes, io::Error>;
+
+/// How the Lua thread answers a request. The head is set with `set_head()` and sent
+/// with the first bytes of the body, which is written through `writer()`, or by
+/// `finish()`.
+#[derive(Clone)]
+pub struct Reply(Arc<Mutex<Replying>>);
+
+struct Replying {
+    head: Option<oneshot::Sender<Head>>,
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Option<mpsc::Sender<Chunk>>,
+    buffer: Vec<u8>,
+    /// The bytes of the body sent so far.
+    sent: usize,
+}
+
+impl Replying {
+    /// Sends the head, if it is not yet sent, and then the bytes gathered.
+    fn send(&mut self) -> io::Result<()> {
+        if let Some(head) = self.head.take() {
+            let _ = head.send(Head {
+                status: self.status,
+                headers: std::mem::take(&mut self.headers),
+            });
+        }
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let bytes = Bytes::from(std::mem::take(&mut self.buffer));
+        self.sent += bytes.len();
+        match &self.body {
+            Some(body) if body.blocking_send(Ok(bytes)).is_ok() => Ok(()),
+            _ => Err(io::Error::new(io::ErrorKind::BrokenPipe, "the client went away")),
+        }
+    }
+}
+
+impl Write for Replying {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.buffer.extend_from_slice(bytes);
+        if self.buffer.len() >= SENT_AT {
+            self.send()?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.send()
+    }
+}
+
+impl Reply {
+    fn new(head: oneshot::Sender<Head>, body: mpsc::Sender<Chunk>) -> Reply {
+        Reply(Arc::new(Mutex::new(Replying {
+            head: Some(head),
+            status: 200,
+            headers: Vec::new(),
+            body: Some(body),
+            buffer: Vec::new(),
+            sent: 0,
+        })))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Replying> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Sets the head that the response is sent with. It has no effect once the head
+    /// is sent.
+    pub fn set_head(&self, status: u16, headers: Vec<(String, String)>) {
+        let mut replying = self.lock();
+        replying.status = status;
+        replying.headers = headers;
+    }
+
+    /// What writes the body.
+    pub fn writer(&self) -> crate::io::Shared {
+        crate::io::Shared(self.0.clone())
+    }
+
+    /// Sends what is left and ends the response. Gives its status and the bytes of its
+    /// body.
+    pub fn finish(&self) -> (u16, usize) {
+        let mut replying = self.lock();
+        let _ = replying.send();
+        replying.body = None;
+        (replying.status, replying.sent)
+    }
+
+    /// Ends the response after a failure: with status 500 and `message` if nothing is
+    /// sent yet, and otherwise by breaking the connection, so the client sees that the
+    /// body is cut short.
+    pub fn fail(&self, message: &str) -> (u16, usize) {
+        let mut replying = self.lock();
+        if replying.head.is_some() {
+            replying.status = 500;
+            replying.headers = vec![("content-type".to_string(), "application/json".to_string())];
+            replying.buffer = format!("{}\n", serde_json::json!({ "error": message })).into_bytes();
+            let _ = replying.send();
+        } else if let Some(body) = &replying.body {
+            let _ = body.blocking_send(Err(io::Error::other(message.to_string())));
+        }
+        replying.body = None;
+        (replying.status, replying.sent)
+    }
+}
+
+/// A response body that arrives over a channel from the Lua thread.
+struct Channel(mpsc::Receiver<Chunk>);
+
+/// The responses whose bodies are still being sent; see `wait_for_responses()`.
+static SENDING: AtomicUsize = AtomicUsize::new(0);
+
+impl Channel {
+    fn new(receiver: mpsc::Receiver<Chunk>) -> Channel {
+        SENDING.fetch_add(1, Ordering::SeqCst);
+        Channel(receiver)
+    }
+}
+
+impl Drop for Channel {
+    fn drop(&mut self) {
+        SENDING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Waits until every response is sent, or for at most `LONGEST_WAIT`, so that hawk
+/// does not exit while a client still receives a body.
+pub fn wait_for_responses() {
+    let started = Instant::now();
+    while SENDING.load(Ordering::SeqCst) > 0 && started.elapsed() < LONGEST_WAIT {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// How long `wait_for_responses()` waits.
+const LONGEST_WAIT: Duration = Duration::from_secs(10);
+
+impl Body for Channel {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        wake: &mut Wake<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Bytes>, io::Error>>> {
+        self.0
+            .poll_recv(wake)
+            .map(|chunk| chunk.map(|chunk| chunk.map(Frame::data)))
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::default()
+    }
+}
+
+/// A whole response of `status` with a short JSON body, for one the Lua thread does
+/// not answer.
+fn plain(status: u16, message: &str) -> hyper::Response<Channel> {
+    let (sender, receiver) = mpsc::channel(1);
+    let _ = sender.try_send(Ok(Bytes::from(format!(
+        "{}\n",
+        serde_json::json!({ "error": message })
+    ))));
+    hyper::Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Channel::new(receiver))
+        .expect("a fixed response is valid")
+}
+
+/// The body of `body`, read whole, if it is no larger than `LARGEST_BODY`.
+async fn whole(mut body: Incoming) -> Result<Bytes> {
+    let mut bytes = Vec::new();
+    while let Some(frame) = std::future::poll_fn(|wake| Pin::new(&mut body).poll_frame(wake)).await {
+        if let Ok(data) = frame?.into_data() {
+            bytes.extend_from_slice(&data);
+            if bytes.len() > LARGEST_BODY {
+                bail!("the body is larger than {} MB", LARGEST_BODY >> 20);
+            }
+        }
+    }
+    Ok(Bytes::from(bytes))
+}
+
+/// Answers `request` for server `server`, by handing it to the Lua thread.
+async fn answer(server: usize, request: hyper::Request<Incoming>) -> Result<hyper::Response<Channel>, io::Error> {
+    if server::stopping() {
+        return Ok(plain(503, "the server is stopping"));
+    }
+    let received = Instant::now();
+    let (parts, body) = request.into_parts();
+    let body = match whole(body).await {
+        Ok(body) => body,
+        Err(error) => return Ok(plain(413, &error.to_string())),
+    };
+    let (head, headed) = oneshot::channel();
+    let (sender, receiver) = mpsc::channel(16);
+    let request = Request {
+        server,
+        method: parts.method.as_str().to_string(),
+        path: parts.uri.path().to_string(),
+        query: parts.uri.query().unwrap_or_default().to_string(),
+        headers: parts
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect(),
+        body,
+        reply: Reply::new(head, sender),
+        received,
+    };
+    if server::events().send(Event::Request(request)).is_err() {
+        return Ok(plain(503, "the server is stopping"));
+    }
+    let Ok(Head { status, headers }) = headed.await else {
+        return Ok(plain(503, "the server stopped before it answered"));
+    };
+    let mut response = hyper::Response::builder().status(status);
+    for (name, value) in headers {
+        response = response.header(name, value);
+    }
+    Ok(response
+        .body(Channel::new(receiver))
+        .unwrap_or_else(|error| plain(500, &format!("the response is not valid: {error}"))))
+}
+
+/// The host and port of an address such as `http://:8080`, where no host is every
+/// interface, or `http://127.0.0.1:0`, where port 0 is any free port.
+pub fn bound_to(address: &str) -> Result<String> {
+    let Some(rest) = address.strip_prefix("http://") else {
+        bail!("\"{address}\" is not an address to serve, such as http://:8080");
+    };
+    let rest = rest.trim_end_matches('/');
+    Ok(match rest.strip_prefix(':') {
+        Some(port) => format!("0.0.0.0:{port}"),
+        None => rest.to_string(),
+    })
+}
+
+/// Listens on `address` for server `number`, and gives where it listens.
+pub fn listen(number: usize, address: &str) -> Result<SocketAddr> {
+    let host = bound_to(address)?;
+    server::events();
+    let listener = TcpListener::bind(&host).with_context(|| format!("cannot listen on {address}"))?;
+    listener.set_nonblocking(true)?;
+    let local = listener.local_addr()?;
+    let runtime = server::runtime();
+    let listener = {
+        let _entered = runtime.enter();
+        tokio::net::TcpListener::from_std(listener)?
+    };
+    runtime.spawn(accept(number, listener));
+    Ok(local)
+}
+
+/// Takes connections on `listener` for server `number`, each on a task of its own.
+async fn accept(number: usize, listener: tokio::net::TcpListener) {
+    loop {
+        // A failure such as running out of file descriptors passes, so we wait a
+        // moment and try again.
+        let Ok((stream, _)) = listener.accept().await else {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            continue;
+        };
+        tokio::spawn(async move {
+            let service = service_fn(move |request| answer(number, request));
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+    }
+}

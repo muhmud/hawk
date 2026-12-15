@@ -818,6 +818,59 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
   opens another file. All options are optional. For CSV and text there are also
   `separator = ":"` and `comment = "#"`, and for CSV `ragged = "error"`.
 
+## Serving
+
+A program that calls `serve()` or `every()` stays up once it has run, and answers
+HTTP requests and runs timers until Ctrl-C or SIGTERM:
+
+```lua
+local orders = source "orders.csv"
+local api = serve "http://:8080"
+api:get("/orders", function(req) return orders end)
+api:get("/orders/{customer}", function(req)
+  return orders:where(|customer == req.params.customer|)
+end)
+api:post("/orders", function(req)
+  req:rows():write("incoming.csv")
+  return response { status = 201, body = "saved" }
+end)
+every("5m", function() orders:select { n = count() }:write("count.json") end)
+```
+
+- `serve "http://:8080"` listens on every interface, `http://127.0.0.1:8080` on
+  one, and port 0 on any free port. hawk prints where it serves on standard error.
+- `:get`, `:post`, `:put`, `:patch` and `:delete` add a route and give the server
+  back, so calls can be chained. `{name}` in a path matches one segment, which the
+  handler finds in `req.params`.
+- `req` has `method`, `path`, `params`, `query`, `headers` (names in lower case) and
+  `body`, the text of the body. `req:rows()` reads the body as rows, in the format
+  its `Content-Type` gives or the one `format` chooses; it takes the options of
+  `source()`. Params and query values are read as `-v` reads them, so `5` is a
+  number.
+- A handler answers with what it returns:
+  - A stream is sent as a JSON array, or as NDJSON, CSV, TSV or Parquet when the
+    `Accept` header asks for `application/x-ndjson`, `text/csv`,
+    `text/tab-separated-values` or `application/vnd.apache.parquet`. An `Accept`
+    that names none of them gets 406. Rows are sent as they are made.
+  - A table is sent as JSON, and text as plain text. `nil` gives 204.
+  - `response { status = 404, headers = { ... }, body = ... }` sets the status and
+    headers, with a body that is any of the above. Each option is optional, and the
+    status is 200 unless given.
+- A handler that fails gets 500 with `{"error": ...}`, and its error and traceback
+  go to standard error. A path with no route gets 404, and one whose route takes
+  other methods gets 405.
+- `every("5m", f)` runs `f` every five minutes; `ms`, `s`, `h` and `d` work too, and
+  a number is seconds. A run that would start while the one before is still going is
+  left out.
+- Outputs that a handler or timer registers with `write()` run when it ends.
+- Handlers and timers run one at a time, on the thread that runs the program, so a
+  slow one holds up the rest.
+- Each request is logged on standard error, e.g.
+  `2026-12-15T14:02:11Z GET /orders/ann 200 12ms 3.4KB`.
+- The first Ctrl-C or SIGTERM stops taking requests, which then get 503, lets those
+  in flight finish, and exits. A second exits at once.
+- The REPL does not serve; run the program with `-f`.
+
 ## Formats
 
 The format of a file comes from its extension: `.csv`, or `.json`, `.jsonl` and

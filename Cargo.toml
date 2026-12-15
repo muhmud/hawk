@@ -11,7 +11,7 @@ bigdecimal = "0.4.11"
 clap = { version = "4", features = ["derive"] }
 csv = "1"
 csv-core = "0.1"
-ctrlc = "3.5.4"
+ctrlc = { version = "3.5.4", features = ["termination"] }
 jiff = { version = "1.1.1", features = ["tzdb-bundle-always"] }
 mlua = { version = "0.12", features = ["lua54", "vendored", "anyhow"] }
 regex = "1.13.2"
@@ -38,6 +38,11 @@ foldhash = "0.2"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 crossterm = "0.29.0"
 base64 = "0.23.1"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "sync", "time"] }
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+http-body = "1.1.0"
+bytes = "1.12.2"
 
 # Lua with hawk's changes; see vendor/README.md.
 [patch.crates-io]

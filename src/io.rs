@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use serde::de::IgnoredAny;
@@ -20,6 +21,8 @@ pub enum Input {
     File(PathBuf),
     /// A socket that rows arrive on; see `listen`.
     Listen(Address),
+    /// Bytes held in memory under a name, such as the body of an HTTP request.
+    Bytes(String, Arc<[u8]>),
 }
 
 impl Input {
@@ -39,6 +42,7 @@ impl Input {
             Input::Listen(address) => bail!("{address} is not read here"),
             Input::Stdin => Box::new(io::stdin().lock()),
             Input::File(path) => Box::new(File::open(path).with_context(|| format!("cannot open {self}"))?),
+            Input::Bytes(_, bytes) => Box::new(io::Cursor::new(bytes.clone())),
         };
         let reader = decompressed(reader).with_context(|| format!("cannot read {self}"))?;
         Ok(Box::new(Lossy::new(reader, self.to_string())))
@@ -50,6 +54,7 @@ impl Input {
             Input::Stdin => "-".to_string(),
             Input::File(path) => path.display().to_string(),
             Input::Listen(address) => address.to_string(),
+            Input::Bytes(name, _) => name.clone(),
         }
     }
 
@@ -82,6 +87,7 @@ impl fmt::Display for Input {
             Input::Stdin => write!(f, "standard input"),
             Input::File(path) => write!(f, "{}", path.display()),
             Input::Listen(address) => write!(f, "{address}"),
+            Input::Bytes(name, _) => write!(f, "{name}"),
         }
     }
 }
@@ -89,6 +95,8 @@ impl fmt::Display for Input {
 #[derive(Clone, Debug)]
 pub enum Output {
     Stdout,
+    /// A writer that something else reads from, such as the body of an HTTP response.
+    Writer(Shared),
     File(PathBuf),
     /// A file that is added to, for an output that `format::Split` closed and came
     /// back to.
@@ -125,7 +133,7 @@ impl Output {
     /// The path that decides the format of the output, if it is a file.
     pub fn path(&self) -> Option<&Path> {
         match self {
-            Output::Stdout => None,
+            Output::Stdout | Output::Writer(_) => None,
             Output::File(path) | Output::Append(path) | Output::Replace { target: path, .. } => Some(path),
         }
     }
@@ -149,6 +157,7 @@ impl Output {
         Ok(match self {
             Output::Stdout if showing() => Box::new(ShownWriter),
             Output::Stdout => Box::new(io::stdout().lock()),
+            Output::Writer(shared) => Box::new(shared.clone()),
             Output::File(path) => {
                 Box::new(File::create(path).with_context(|| format!("cannot create {}", path.display()))?)
             }
@@ -166,6 +175,29 @@ impl Output {
                 Box::new(file)
             }
         })
+    }
+}
+
+/// A writer that outputs share; see `Output::Writer`.
+#[derive(Clone)]
+pub struct Shared(pub Arc<Mutex<dyn Write + Send>>);
+
+impl fmt::Debug for Shared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Shared")
+    }
+}
+
+impl Write for Shared {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).flush()
     }
 }
 

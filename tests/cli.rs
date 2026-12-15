@@ -2010,6 +2010,136 @@ fn csv_arrives_over_a_unix_socket_with_a_header_from_each_connection() {
     );
 }
 
+/// Runs `program` from a file, calls `send` with the address it serves once it says
+/// it serves, then stops it with SIGTERM and returns what it wrote.
+fn serving(test: &str, program: &str, send: impl FnOnce(&str)) -> Run {
+    use std::io::{BufRead, BufReader, Read};
+    let dir = dir(test);
+    let path = file(&dir, "serve.lua", program);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hawk"))
+        .args(["-f", &path])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    stderr.read_line(&mut line).unwrap();
+    if let Some(address) = line.trim().strip_prefix("hawk: serving http://") {
+        send(address);
+    }
+    Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    let mut rest = String::new();
+    stderr.read_to_string(&mut rest).unwrap();
+    let output = child.wait_with_output().unwrap();
+    Run {
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: line + &rest,
+        success: output.status.success(),
+        code: output.status.code(),
+    }
+}
+
+/// Sends one HTTP/1.1 request and gives the status, the headers in lower case, and the
+/// body, with chunked encoding undone.
+fn request(address: &str, head: &str, body: &str) -> (u16, String, String) {
+    use std::io::Read;
+    use std::net::TcpStream;
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "{head}\r\nhost: hawk\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (top, mut rest) = response.split_once("\r\n\r\n").unwrap();
+    let status = top.split(' ').nth(1).unwrap().parse().unwrap();
+    let headers = top.to_ascii_lowercase();
+    if !headers.contains("transfer-encoding: chunked") {
+        return (status, headers, rest.to_string());
+    }
+    let mut body = String::new();
+    loop {
+        let (size, after) = rest.split_once("\r\n").unwrap();
+        let size = usize::from_str_radix(size, 16).unwrap();
+        if size == 0 {
+            break;
+        }
+        body.push_str(&after[..size]);
+        rest = &after[size + 2..];
+    }
+    (status, headers, body)
+}
+
+#[test]
+fn a_program_serves_its_streams_over_http() {
+    let program = r#"
+        local orders = from { { id = 1, customer = "ann", qty = 2 }, { id = 2, customer = "bob", qty = 1 } }
+        local api = serve "http://127.0.0.1:0"
+        api:get("/orders", function(req) return orders end)
+        api:get("/orders/{customer}", function(req)
+          return orders:where(function(row) return row.customer == req.params.customer end)
+        end)
+        api:get("/hello", function(req) return "hello " .. req.query.name end)
+        api:get("/object", function(req) return { n = 1 } end)
+        api:post("/echo", function(req) return req:rows():select { "b" } end)
+        api:get("/teapot", function(req) return response { status = 418, headers = { ["X-Kind"] = "tea" }, body = "short" } end)
+        api:get("/status", function(req) return { status = 418 } end)
+        api:get("/bad", function(req) return response { code = 1 } end)
+        api:get("/broken", function(req) error("it broke") end)
+    "#;
+    let run = serving("serve_http", program, |address| {
+        let (status, headers, body) = request(address, "GET /orders HTTP/1.1", "");
+        assert_eq!(status, 200);
+        assert!(headers.contains("content-type: application/json"), "{headers}");
+        assert_eq!(
+            body,
+            "[{\"id\":1,\"customer\":\"ann\",\"qty\":2},\n{\"id\":2,\"customer\":\"bob\",\"qty\":1}]\n"
+        );
+        let (_, headers, body) = request(address, "GET /orders/bob HTTP/1.1\r\naccept: text/csv", "");
+        assert!(headers.contains("content-type: text/csv"), "{headers}");
+        assert_eq!(body, "id,customer,qty\n2,bob,1\n");
+        let (_, _, body) = request(address, "GET /orders/ann HTTP/1.1\r\naccept: application/x-ndjson", "");
+        assert_eq!(body, "{\"id\":1,\"customer\":\"ann\",\"qty\":2}\n");
+        assert_eq!(request(address, "GET /orders HTTP/1.1\r\naccept: image/png", "").0, 406);
+        assert_eq!(request(address, "GET /hello?name=a+b HTTP/1.1", "").2, "hello a b");
+        assert_eq!(request(address, "GET /object HTTP/1.1", "").2, "{\"n\":1}\n");
+        let echoed = request(address, "POST /echo HTTP/1.1\r\ncontent-type: text/csv", "a,b\n1,2\n");
+        assert_eq!(echoed.2, "[{\"b\":2}]\n");
+        let (status, headers, body) = request(address, "GET /teapot HTTP/1.1", "");
+        assert_eq!((status, body.as_str()), (418, "short"));
+        assert!(headers.contains("x-kind: tea"), "{headers}");
+        assert_eq!(request(address, "GET /status HTTP/1.1", "").2, "{\"status\":418}\n");
+        let (status, _, body) = request(address, "GET /bad HTTP/1.1", "");
+        assert_eq!(status, 500);
+        assert!(body.contains("response: unknown option \\\"code\\\""), "{body}");
+        let (status, _, body) = request(address, "GET /broken HTTP/1.1", "");
+        assert_eq!(status, 500);
+        assert!(body.contains("it broke"), "{body}");
+        assert_eq!(request(address, "GET /nowhere HTTP/1.1", "").0, 404);
+        let (status, headers, _) = request(address, "DELETE /orders HTTP/1.1", "");
+        assert_eq!(status, 405);
+        assert!(headers.contains("allow: get"), "{headers}");
+    });
+    assert!(run.success, "{}", run.stderr);
+    assert!(run.stderr.contains(" GET /orders/bob 200 "), "{}", run.stderr);
+    assert!(run.stderr.contains("hawk: GET /broken: "), "{}", run.stderr);
+    assert!(run.stderr.contains("stack traceback:"), "{}", run.stderr);
+}
+
+#[test]
+fn serving_is_refused_in_the_repl() {
+    let run = hawk(&["--repl"], "serve 'http://127.0.0.1:0'\n");
+    assert!(run.stderr.contains("the REPL does not serve"), "{}", run.stderr);
+}
+
 #[test]
 fn a_table_is_drawn_for_a_person_to_read() {
     let wide = "id,customer,amount,note\n1,ann,12.5,\"one\ntwo\"\n2,日本語,,\u{1b}[31mred\n30,bob,7,\n";

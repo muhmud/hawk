@@ -52,6 +52,9 @@ pub struct Look {
     pub edits: Option<PathBuf>,
     /// YAML: `Source::documents` of the source of the rows, if it is YAML.
     pub documents: Option<Rc<Cell<bool>>>,
+    /// JSON: whether the rows are written as one array, e.g. `[{"id":1},\n{"id":2}]`,
+    /// and not a row to a line.
+    pub array: bool,
 }
 
 /// What the command line says about every output.
@@ -235,7 +238,11 @@ impl Format {
             Format::Json => {
                 let on_screen = matches!(output, Output::Stdout) && on_terminal();
                 let pretty = look.pretty.or(CHOSEN.get().and_then(|chosen| chosen.pretty));
-                Box::new(JsonSink::new(writer, pretty.unwrap_or(on_screen), coloured(output)))
+                let sink = JsonSink::new(writer, pretty.unwrap_or(on_screen), coloured(output));
+                Box::new(match look.array {
+                    true => sink.into_array(),
+                    false => sink,
+                })
             }
             Format::Yaml => match edited() {
                 Some(target) => Box::new(Editor::new(writer, target)),
@@ -723,6 +730,11 @@ impl Source {
             Some(Input::File(path)) => Format::of_path(crate::io::uncompressed(path)),
             Some(Input::Stdin) if Input::stdin_looks_like_json() => Some(Format::Json),
             Some(Input::Listen(_)) => Some(Format::Json),
+            Some(Input::Bytes(_, bytes)) => bytes
+                .iter()
+                .find(|byte| !byte.is_ascii_whitespace())
+                .is_some_and(|byte| matches!(byte, b'{' | b'['))
+                .then_some(Format::Json),
             _ => None,
         };
         self.format.or_else(detected).unwrap_or(Format::Text)

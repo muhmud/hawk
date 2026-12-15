@@ -164,6 +164,7 @@ pub fn run(
     let session = Rc::new(Session::new(env.clone(), header, Some(output.unwrap_or(Format::Table))));
     let input = Stream::source(&session, input);
     define(&lua, &env, &session, &input)?;
+    super::serve::refuse(&lua);
     assign(&lua, &env, vars)?;
     grid::show_footer(true);
     if let Some(first) = first {

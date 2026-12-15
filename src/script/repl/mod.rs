@@ -5,7 +5,10 @@
 //! entry     what is run at once: one line, or several when the first lines are not yet
 //!           whole Lua, e.g. an unclosed `{`.
 //! command   an entry that starts with `.`, which hawk handles itself, e.g. `.format csv`.
+//! log       the access-log lines and failures of the servers an entry started, which
+//!           `.log` shows; see `Log`.
 
+mod clipboard;
 mod complete;
 mod history;
 mod input;
@@ -14,10 +17,12 @@ mod signatures;
 mod syntax;
 mod vi;
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -49,9 +54,13 @@ go through earlier entries, Ctrl-R searches them, and Ctrl-E edits the entry in
 $EDITOR. Ctrl-X shows the last table on the whole screen, where / searches, y copies and
 [ and ] go to other tables. Ctrl-C stops an entry.
 
+`serve()` and `every()` work between entries: a route or server defined again replaces
+the one before, and `api:stop()` or `timer:stop()` ends one.
+
   .format NAME     show results as table, csv, json, text or another format
   .mouse           the mouse wheel scrolls, on or off; when on, Shift selects text
   .vi              vi keys on or off; `set editing-mode vi` in ~/.inputrc keeps them on
+  .log             the last lines the servers logged
   .help            this text
   .quit            leave, as does Ctrl-D";
 
@@ -84,8 +93,14 @@ enum Done {
     Show(String),
 }
 
+/// The last lines the servers logged, newest last.
+type Log = RefCell<VecDeque<String>>;
+
+/// The most lines `Log` keeps.
+const LOGGED: usize = 1000;
+
 /// Handles a command.
-fn command(session: &Session, command: &str) -> Result<Done> {
+fn command(session: &Session, log: &Log, command: &str) -> Result<Done> {
     let mut words = command.split_whitespace();
     Ok(match (words.next(), words.next()) {
         (Some(".quit" | ".exit"), None) => Done::Leave,
@@ -97,6 +112,13 @@ fn command(session: &Session, command: &str) -> Result<Done> {
                 Done::Nothing
             }
         },
+        (Some(".log"), None) => {
+            let log = log.borrow();
+            match log.is_empty() {
+                true => Done::Show("nothing is logged; servers log here what they answer\n".to_string()),
+                false => Done::Show(log.iter().map(|line| format!("{line}\n")).collect()),
+            }
+        }
         (Some(".mouse"), None) => Done::Show("the mouse is for the full screen\n".to_string()),
         (Some(".vi"), None) => {
             Done::Show("vi keys follow `set editing-mode vi` in ~/.inputrc when input is not a terminal\n".to_string())
@@ -111,6 +133,8 @@ pub enum Request {
     /// The choices for the word before the cursor, given the text before it, and a
     /// number to tell the answer by.
     Complete(String, u64),
+    /// Something for the servers or timers an entry started.
+    Serve(crate::server::Event),
 }
 
 /// What the program's thread tells the screen.
@@ -121,6 +145,10 @@ pub enum Event {
     Choices(complete::Choices, u64),
     Shown(crate::io::Shown),
     Error(String),
+    /// A server answered a request, or a request or timer failed.
+    Logged {
+        failed: bool,
+    },
     /// An entry is done, after `took`. `quit` says it was `.quit`, and `held` gives
     /// the bytes snapshots hold and the budget.
     Done {
@@ -164,7 +192,10 @@ pub fn run(
     let session = Rc::new(Session::new(env.clone(), header, Some(output.unwrap_or(Format::Table))));
     let input = Stream::source(&session, input);
     define(&lua, &env, &session, &input)?;
-    super::serve::refuse(&lua);
+    let full = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if !full {
+        super::serve::refuse(&lua);
+    }
     assign(&lua, &env, vars)?;
     grid::show_footer(true);
     if let Some(first) = first {
@@ -172,7 +203,7 @@ pub fn run(
         session.execute()?;
         session.forget();
     }
-    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+    if full {
         return full_screen(&lua, &env, &session, &input);
     }
     lines(&lua, &env, &session, &input)
@@ -180,11 +211,34 @@ pub fn run(
 
 /// Runs entries from the full-screen REPL, which runs on a thread of its own, until it
 /// ends.
-fn full_screen(lua: &Lua, env: &Table, session: &Session, input: &Stream) -> Result<()> {
+fn full_screen(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> Result<()> {
     let (requests, entries) = mpsc::channel::<Request>();
     let (events, received) = mpsc::channel::<Event>();
     let _ = events.send(Event::Names(complete::hawk_names(env)));
+    let served = requests.clone();
     let screen = std::thread::spawn(move || screen::run(requests, received));
+    let log = Rc::new(Log::default());
+    super::serve::embed(lua, {
+        let log = log.clone();
+        let events = events.clone();
+        move |note| {
+            use super::serve::Note;
+            let (line, failed) = match note {
+                Note::Serving(line) => {
+                    crate::io::show(crate::io::Shown::Text(format!("{line}\n")));
+                    return;
+                }
+                Note::Answered(line) => (line, false),
+                Note::Failed(line) => (line, true),
+            };
+            let mut log = log.borrow_mut();
+            if log.len() == LOGGED {
+                log.pop_front();
+            }
+            log.push_back(line);
+            let _ = events.send(Event::Logged { failed });
+        }
+    });
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(10_000),
         |_, _| match crate::io::cancelled() {
@@ -192,9 +246,15 @@ fn full_screen(lua: &Lua, env: &Table, session: &Session, input: &Stream) -> Res
             false => Ok(VmState::Continue),
         },
     )?;
+    let mut forwarding = forward(&served);
     for request in entries {
         let entry = match request {
             Request::Run(entry) => entry,
+            Request::Serve(event) => {
+                crate::io::cancel(false);
+                super::serve::between(lua, session, event);
+                continue;
+            }
             Request::Complete(before, number) => {
                 let _ = events.send(Event::Choices(complete::choices(lua, env, &before), number));
                 continue;
@@ -210,7 +270,7 @@ fn full_screen(lua: &Lua, env: &Table, session: &Session, input: &Stream) -> Res
         let started = Instant::now();
         let mut quit = false;
         let outcome = match entry.trim_start().starts_with('.') {
-            true => command(session, entry.trim()).map(|done| match done {
+            true => command(session, &log, entry.trim()).map(|done| match done {
                 Done::Leave => quit = true,
                 Done::Show(text) => crate::io::show(crate::io::Shown::Text(text)),
                 Done::Nothing => {}
@@ -225,6 +285,9 @@ fn full_screen(lua: &Lua, env: &Table, session: &Session, input: &Stream) -> Res
             let _ = events.send(Event::Error(format!("hawk: {}", message(&error))));
         }
         session.forget();
+        if !forwarding {
+            forwarding = forward(&served);
+        }
         let _ = events.send(Event::Done {
             took: started.elapsed(),
             quit,
@@ -241,6 +304,23 @@ fn full_screen(lua: &Lua, env: &Table, session: &Session, input: &Stream) -> Res
         Ok(result) => result,
         Err(_) => anyhow::bail!("the screen of the REPL stopped"),
     }
+}
+
+/// Sends the events of the servers and timers that entries started to the REPL's
+/// thread as requests, once something has started one. Gives whether it has.
+fn forward(served: &Sender<Request>) -> bool {
+    let Some(events) = crate::server::take_events() else {
+        return false;
+    };
+    let served = served.clone();
+    std::thread::spawn(move || {
+        for event in events {
+            if served.send(Request::Serve(event)).is_err() {
+                return;
+            }
+        }
+    });
+    true
 }
 
 /// Reads entries a line at a time, as when they are piped in.
@@ -269,7 +349,7 @@ fn lines(lua: &Lua, env: &Table, session: &Session, input: &Stream) -> Result<()
         }
         if entry.is_empty() && line.trim_start().starts_with('.') {
             let _ = editor.add_history_entry(line.trim());
-            match command(session, line.trim()) {
+            match command(session, &Log::default(), line.trim()) {
                 Ok(Done::Leave) => break,
                 Ok(Done::Show(text)) => print!("{text}"),
                 Ok(Done::Nothing) => {}

@@ -487,7 +487,8 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
     | --- | --- |
     | Tab | complete a name, a method after `:`, a column inside a string, a path inside `source('…'`, or a command; Tab again goes through the choices |
     | `.mouse` | the mouse wheel scrolls, on or off. It is off at first, so the terminal selects text with the mouse; when on, hold Shift to select |
-    | `.vi` | vi keys on or off: Esc for normal mode, the mode in the status line; `set editing-mode vi` in `~/.inputrc` starts with them on; in normal mode `l`, Right or `$` on the last character takes the ghost text |
+    | `.vi` | vi keys on or off: Esc for normal mode, the mode in the status line; `set editing-mode vi` in `~/.inputrc` starts with them on; in normal mode `l`, Right or `$` on the last character takes the ghost text; `y`, `d` and `c` copy to the system clipboard and `p` and `P` paste from it, as Vim's `clipboard=unnamedplus` does |
+    | `.log` | the last lines the servers logged; see [Serving](#serving) |
     | Up, Down | move between lines, then through earlier entries that start with what was typed |
     | Right, End | at the end, take the dimmed rest of an earlier entry; Alt-Right takes one word |
     | Ctrl-R | search earlier entries for words |
@@ -862,12 +863,15 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
 
 - `serve "http://:8080"` listens on every interface, `http://127.0.0.1:8080` on
   one, and port 0 on any free port. hawk prints where it serves on standard error.
+  `serve()` with an address already served gives that server, unless the port is 0.
 - `serve("http://:8080", { cors = { "https://app.example" } })` lets pages from
   those origins read the server's responses, and `{ cors = "*" }` lets any page.
   hawk answers a browser's preflight `OPTIONS` with the methods of the path.
 - `:get`, `:post`, `:put`, `:patch` and `:delete` add a route and give the server
   back, so calls can be chained. `{name}` in a path matches one segment, which the
-  handler finds in `req.params`.
+  handler finds in `req.params`. A route of a method and path already served
+  replaces the one before.
+- `api:stop()` stops the server and frees its address.
 - `req` has `method`, `path`, `params`, `query`, `headers` (names in lower case) and
   `body`, the text of the body. `req:rows()` reads the body as rows, in the format
   its `Content-Type` gives or the one `format` chooses; it takes the options of
@@ -931,7 +935,7 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
   path with no route gets 404, and one whose route takes other methods gets 405.
 - `every("5m", f)` runs `f` every five minutes; `ms`, `s`, `h` and `d` work too, and
   a number is seconds. A run that would start while the one before is still going is
-  left out.
+  left out. `every()` gives a timer, and `timer:stop()` ends it.
 - Outputs that a handler or timer registers with `write()` run when it ends.
 - Handlers and timers run one at a time, on the thread that runs the program, so a
   slow one holds up the rest.
@@ -939,7 +943,10 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
   `2026-12-15T14:02:11Z GET /data/orders?limit=10 200 12ms 3.4KB`.
 - The first Ctrl-C or SIGTERM stops taking requests, which then get 503, lets those
   in flight finish, and exits. A second exits at once.
-- The REPL does not serve; run the program with `-f`.
+- The full-screen REPL serves between entries, so a route can be tried with curl,
+  changed at the prompt, and tried again. A request that comes while an entry runs
+  waits for it. The footer counts the requests answered and failed, and `.log`
+  shows the last 1,000 lines logged. The REPL that reads lines does not serve.
 
 ## Schemas
 

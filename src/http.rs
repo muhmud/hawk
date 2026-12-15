@@ -361,8 +361,27 @@ pub fn listen(number: usize, address: &str) -> Result<SocketAddr> {
         let _entered = runtime.enter();
         tokio::net::TcpListener::from_std(listener)?
     };
-    runtime.spawn(accept(number, listener));
+    let accepting = runtime.spawn(accept(number, listener));
+    ACCEPTING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((number, accepting.abort_handle()));
     Ok(local)
+}
+
+/// The tasks that take the connections of each server, by its number.
+static ACCEPTING: Mutex<Vec<(usize, tokio::task::AbortHandle)>> = Mutex::new(Vec::new());
+
+/// Stops server `number` taking connections, which frees its address. Connections it
+/// took go on.
+pub fn close(number: usize) {
+    let mut accepting = ACCEPTING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    accepting.retain(|(server, task)| {
+        if *server == number {
+            task.abort();
+        }
+        *server != number
+    });
 }
 
 /// Takes connections on `listener` for server `number`, each on a task of its own.

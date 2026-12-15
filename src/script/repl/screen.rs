@@ -108,6 +108,8 @@ struct App {
     held: (usize, usize),
     /// The format `.format` chose; tables when none is.
     format: Option<&'static str>,
+    /// The requests the servers answered, and the requests and timers that failed.
+    served: (usize, usize),
     mode: Mode,
     menu: Option<Menu>,
     /// The number of the last request for choices, and the text before the cursor then.
@@ -148,11 +150,12 @@ pub fn run(requests: Sender<Request>, events: Receiver<Event>) -> Result<()> {
         took: None,
         held: crate::blocks::held(),
         format: None,
+        served: (0, 0),
         mode: Mode::Typing,
         menu: None,
         asked: None,
         asking: 0,
-        vi: Vi::new(Vi::wanted()),
+        vi: Vi::new(Vi::wanted()).sharing(),
         mouse: false,
         block_cursor: false,
         checker: mlua::Lua::new(),
@@ -269,6 +272,10 @@ impl App {
                 self.close_text();
                 self.items.push(Item::Error(error));
             }
+            Event::Logged { failed } => match failed {
+                true => self.served.1 += 1,
+                false => self.served.0 += 1,
+            },
             Event::Done {
                 took,
                 quit,
@@ -588,7 +595,7 @@ impl App {
             return;
         }
         if text.trim() == ".vi" {
-            self.vi = Vi::new(!self.vi.on);
+            self.vi = Vi::new(!self.vi.on).sharing();
             self.input.clear();
             let note = match self.vi.on {
                 true => "vi keys on: Esc for normal mode; `set editing-mode vi` in ~/.inputrc keeps them on",
@@ -901,6 +908,11 @@ impl App {
         let right = loop {
             let format = self.format.unwrap_or("table");
             let mut right = format!("{format} · snapshots {} of {}", bytes(held), bytes(budget));
+            match self.served {
+                (0, 0) => {}
+                (answered, 0) => right.push_str(&format!(" · served {answered} · .log")),
+                (answered, failed) => right.push_str(&format!(" · served {answered}, {failed} failed · .log")),
+            }
             for hint in &hints {
                 right.push_str(" · ");
                 right.push_str(hint);

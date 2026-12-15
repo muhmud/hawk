@@ -2397,9 +2397,32 @@ fn a_request_body_that_does_not_fit_its_schema_gets_422() {
 }
 
 #[test]
-fn serving_is_refused_in_the_repl() {
+fn serving_is_refused_in_the_repl_that_reads_lines() {
     let run = hawk(&["--repl"], "serve 'http://127.0.0.1:0'\n");
-    assert!(run.stderr.contains("the REPL does not serve"), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("only the full-screen REPL serves"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_route_defined_again_replaces_and_servers_and_timers_stop() {
+    let program = r#"
+        local api = serve("http://127.0.0.1:0")
+        api:get("/hi", function() return { n = 1 } end)
+        api:get("/hi", function() return { n = 2 } end)
+        local gone = serve("http://127.0.0.1:0")
+        gone:get("/x", function() return {} end)
+        gone:stop()
+        local timer = every("1s", function() end)
+        timer:stop()
+    "#;
+    let run = serving("replaced", program, |address| {
+        let (status, _, body) = request(address, "GET /hi HTTP/1.1", "");
+        assert_eq!((status, body.as_str()), (200, "{\"n\":2}\n"));
+    });
+    assert!(run.stderr.matches("serving http").count() == 2, "{}", run.stderr);
 }
 
 #[test]

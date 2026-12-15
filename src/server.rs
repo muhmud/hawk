@@ -90,8 +90,8 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
 /// Starts timer `number`, which is due every `interval`. A tick that comes while the
 /// one before is still waiting or running is left out, so runs never pile up. The
 /// flag it gives is set while a tick waits or runs, and the Lua thread clears it once
-/// it has run the timer.
-pub fn every(number: usize, interval: Duration) -> Arc<AtomicBool> {
+/// it has run the timer. Setting `stopped` ends the timer.
+pub fn every(number: usize, interval: Duration, stopped: Arc<AtomicBool>) -> Arc<AtomicBool> {
     let pending = Arc::new(AtomicBool::new(false));
     let events = events();
     let waiting = pending.clone();
@@ -99,7 +99,7 @@ pub fn every(number: usize, interval: Duration) -> Arc<AtomicBool> {
         .name(format!("hawk-every-{number}"))
         .spawn(move || loop {
             std::thread::sleep(interval);
-            if stopping() {
+            if stopping() || stopped.load(Ordering::SeqCst) {
                 return;
             }
             if !waiting.swap(true, Ordering::SeqCst) && events.send(Event::Tick(number)).is_err() {

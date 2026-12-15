@@ -37,8 +37,50 @@ struct Serving {
     /// The origins each server lets browsers read its responses from; see `Cors`.
     cors: Vec<Option<Cors>>,
     timers: Vec<(Function, Arc<AtomicBool>)>,
-    /// Set in the REPL, which cannot serve.
+    /// The address each server was given, while it serves, by which `serve()` finds
+    /// it again, e.g. `http://:8080`.
+    addresses: Vec<Option<String>>,
+    /// Set in the REPL that reads lines, which cannot serve.
     refused: bool,
+    /// Where notes go when not to standard error; see `embed()`.
+    notes: Option<Rc<dyn Fn(Note)>>,
+}
+
+/// Something serving has to say.
+pub(super) enum Note {
+    /// Where a new server listens, e.g. `hawk: serving http://127.0.0.1:8080`.
+    Serving(String),
+    /// The access-log line of a request answered.
+    Answered(String),
+    /// A request or timer that failed, and why.
+    Failed(String),
+}
+
+/// Gives `note` to the program's sink of notes, or writes it to standard error.
+fn note(serving: &Shared, note: Note) {
+    let sink = serving.borrow().notes.clone();
+    match (sink, note) {
+        (Some(sink), note) => sink(note),
+        (None, Note::Serving(text) | Note::Answered(text) | Note::Failed(text)) => eprintln!("{text}"),
+    }
+}
+
+/// Sends the notes of serving to `sink`, for the full-screen REPL, which serves
+/// between its entries; see `between()`.
+pub(super) fn embed(lua: &Lua, sink: impl Fn(Note) + 'static) {
+    serving(lua).borrow_mut().notes = Some(Rc::new(sink));
+}
+
+/// Adds `route` to `routes`, in place of one of the same method and path, so that a
+/// route defined again, as in the REPL, takes effect.
+fn add(routes: &mut Vec<Route>, route: Route) {
+    match routes
+        .iter_mut()
+        .find(|known| known.method == route.method && known.pattern == route.pattern)
+    {
+        Some(known) => *known = route,
+        None => routes.push(route),
+    }
 }
 
 struct Route {
@@ -129,15 +171,31 @@ pub(super) fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
             let mut serving = serving.borrow_mut();
             if serving.refused {
                 return Err(mlua::Error::runtime(
-                    "serve: the REPL does not serve; run the program with -f",
+                    "serve: only the full-screen REPL serves; run the program with -f",
                 ));
+            }
+            if let Some(number) = serving
+                .addresses
+                .iter()
+                .position(|known| known.as_deref() == Some(&address))
+            {
+                serving.cors[number] = cors;
+                return Ok(Server(number));
             }
             let number = serving.servers.len();
             let local =
                 http::listen(number, &address).map_err(|error| mlua::Error::runtime(format!("serve: {error:#}")))?;
-            eprintln!("hawk: serving http://{local}");
             serving.servers.push(Vec::new());
             serving.cors.push(cors);
+            // An address with port 0 asks for any free port, so a server is never
+            // found again by it.
+            let any = address.trim_end_matches('/').ends_with(":0");
+            serving.addresses.push((!any).then_some(address));
+            drop(serving);
+            note(
+                &self::serving(lua),
+                Note::Serving(format!("hawk: serving http://{local}")),
+            );
             Ok(Server(number))
         })?,
     )?;
@@ -158,12 +216,13 @@ pub(super) fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
             let mut serving = serving.borrow_mut();
             if serving.refused {
                 return Err(mlua::Error::runtime(
-                    "every: the REPL does not run timers; run the program with -f",
+                    "every: only the full-screen REPL runs timers; run the program with -f",
                 ));
             }
-            let pending = server::every(serving.timers.len(), interval);
+            let stopped = Arc::new(AtomicBool::new(false));
+            let pending = server::every(serving.timers.len(), interval, stopped.clone());
             serving.timers.push((function, pending));
-            Ok(())
+            Ok(Timer(stopped))
         })?,
     )?;
     env.set(
@@ -172,7 +231,19 @@ pub(super) fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
     )
 }
 
-/// Makes `serve()` and `every()` fail, for the REPL.
+/// What `every()` gives: `timer:stop()` ends the timer.
+struct Timer(Arc<AtomicBool>);
+
+impl UserData for Timer {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("stop", |_, this, ()| {
+            this.0.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+    }
+}
+
+/// Makes `serve()` and `every()` fail, for the REPL that reads lines.
 pub(super) fn refuse(lua: &Lua) {
     serving(lua).borrow_mut().refused = true;
 }
@@ -191,12 +262,15 @@ impl UserData for Server {
                     let number = this.borrow::<Server>()?.0;
                     let pattern = pattern(&path)
                         .map_err(|error| mlua::Error::runtime(format!("{}: {error}", method.to_ascii_lowercase())))?;
-                    serving(lua).borrow_mut().servers[number].push(Route {
-                        method,
-                        pattern,
-                        handler: Handler::Function(handler),
-                        about: About::Function,
-                    });
+                    add(
+                        &mut serving(lua).borrow_mut().servers[number],
+                        Route {
+                            method,
+                            pattern,
+                            handler: Handler::Function(handler),
+                            about: About::Function,
+                        },
+                    );
                     Ok(this)
                 },
             );
@@ -249,16 +323,19 @@ impl UserData for Server {
                     {
                         continue;
                     }
-                    serving.servers[number].push(Route {
-                        method,
-                        pattern: if by_key { keyed.clone() } else { base.clone() },
-                        handler: Handler::Function(handler),
-                        about: About::Crud {
-                            name: crud.name.clone(),
-                            schema: crud.schema.clone(),
-                            keyed: by_key,
+                    add(
+                        &mut serving.servers[number],
+                        Route {
+                            method,
+                            pattern: if by_key { keyed.clone() } else { base.clone() },
+                            handler: Handler::Function(handler),
+                            about: About::Crud {
+                                name: crud.name.clone(),
+                                schema: crud.schema.clone(),
+                                keyed: by_key,
+                            },
                         },
-                    });
+                    );
                 }
                 Ok(this)
             },
@@ -284,16 +361,19 @@ impl UserData for Server {
                         name => return Err(failed(format!("no option is called \"{name}\""))),
                     }
                 }
-                serving(lua).borrow_mut().servers[number].push(Route {
-                    method: "GET",
-                    pattern,
-                    handler: Handler::OpenApi {
-                        server: number,
-                        title,
-                        version,
+                add(
+                    &mut serving(lua).borrow_mut().servers[number],
+                    Route {
+                        method: "GET",
+                        pattern,
+                        handler: Handler::OpenApi {
+                            server: number,
+                            title,
+                            version,
+                        },
+                        about: About::OpenApi,
                     },
-                    about: About::OpenApi,
-                });
+                );
                 Ok(this)
             },
         );
@@ -342,12 +422,15 @@ impl UserData for Server {
                             "mcp": { "disabled": true },
                         })),
                     );
-                serving.servers[number].push(Route {
-                    method: "GET",
-                    pattern,
-                    handler: Handler::Html(Rc::new(page)),
-                    about: About::Html,
-                });
+                add(
+                    &mut serving.servers[number],
+                    Route {
+                        method: "GET",
+                        pattern,
+                        handler: Handler::Html(Rc::new(page)),
+                        about: About::Html,
+                    },
+                );
                 Ok(this)
             },
         );
@@ -400,15 +483,29 @@ impl UserData for Server {
                     "{{CONFIG}}",
                     &embedded(&serde_json::json!({ "model": model, "streams": streams })),
                 );
-                serving.servers[number].push(Route {
-                    method: "GET",
-                    pattern,
-                    handler: Handler::Html(Rc::new(page)),
-                    about: About::Html,
-                });
+                add(
+                    &mut serving.servers[number],
+                    Route {
+                        method: "GET",
+                        pattern,
+                        handler: Handler::Html(Rc::new(page)),
+                        about: About::Html,
+                    },
+                );
                 Ok(this)
             },
         );
+        // `server:stop()` frees the server's address and drops its routes. Connections
+        // it took go on, and get 404.
+        methods.add_function("stop", |lua, this: AnyUserData| {
+            let number = this.borrow::<Server>()?.0;
+            http::close(number);
+            let serving = serving(lua);
+            let mut serving = serving.borrow_mut();
+            serving.servers[number].clear();
+            serving.addresses[number] = None;
+            Ok(())
+        });
         methods.add_function(
             "model",
             |lua, (this, path, streams, options): (AnyUserData, String, Table, Option<Table>)| {
@@ -424,18 +521,24 @@ impl UserData for Server {
                 let serving = serving(lua);
                 let mut serving = serving.borrow_mut();
                 let routes = &mut serving.servers[number];
-                routes.push(Route {
-                    method: "POST",
-                    pattern: queried,
-                    handler: Handler::Query(model.clone()),
-                    about: About::Query,
-                });
-                routes.push(Route {
-                    method: "GET",
-                    pattern: paged,
-                    about: About::Page(model.names()),
-                    handler: Handler::Page(model),
-                });
+                add(
+                    routes,
+                    Route {
+                        method: "POST",
+                        pattern: queried,
+                        handler: Handler::Query(model.clone()),
+                        about: About::Query,
+                    },
+                );
+                add(
+                    routes,
+                    Route {
+                        method: "GET",
+                        pattern: paged,
+                        about: About::Page(model.names()),
+                        handler: Handler::Page(model),
+                    },
+                );
                 Ok(this)
             },
         );
@@ -739,7 +842,8 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
             (false, false) => match events.try_recv() {
                 Ok(event) => event,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    held.drain(..).for_each(|(request, outcome)| conclude(request, outcome));
+                    held.drain(..)
+                        .for_each(|(request, outcome)| conclude(&serving, request, outcome));
                     continue;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
@@ -754,33 +858,54 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
                 let outcome = answer(lua, session, &serving, &request);
                 held.push((request, outcome));
                 if held.len() >= MOST_HELD {
-                    held.drain(..).for_each(|(request, outcome)| conclude(request, outcome));
+                    held.drain(..)
+                        .for_each(|(request, outcome)| conclude(&serving, request, outcome));
                 }
             }
-            Event::Tick(number) => {
-                let (function, pending) = serving.borrow().timers[number].clone();
-                if let Err(error) = function
-                    .call::<()>(())
-                    .map_err(anyhow::Error::from)
-                    .and_then(|()| session.execute())
-                {
-                    eprintln!("hawk: every: {error:#}");
-                }
-                session.forget();
-                pending.store(false, Ordering::SeqCst);
-                if let Err(error) = crate::store::log::sync_pending() {
-                    eprintln!("hawk: every: cannot sync a store: {error}");
-                }
-            }
+            Event::Tick(number) => tick(session, &serving, number),
             Event::Stop => stopping = true,
         }
     }
-    held.drain(..).for_each(|(request, outcome)| conclude(request, outcome));
+    held.drain(..)
+        .for_each(|(request, outcome)| conclude(&serving, request, outcome));
     let synced = crate::store::log::sync_pending();
     crate::store::log::defer(false);
     http::wait_for_responses();
     synced?;
     Ok(true)
+}
+
+fn tick(session: &Rc<Session>, serving: &Shared, number: usize) {
+    let (function, pending) = serving.borrow().timers[number].clone();
+    if let Err(error) = function
+        .call::<()>(())
+        .map_err(anyhow::Error::from)
+        .and_then(|()| session.execute())
+    {
+        note(serving, Note::Failed(format!("hawk: every: {error:#}")));
+    }
+    session.forget();
+    pending.store(false, Ordering::SeqCst);
+    if let Err(error) = crate::store::log::sync_pending() {
+        note(
+            serving,
+            Note::Failed(format!("hawk: every: cannot sync a store: {error}")),
+        );
+    }
+}
+
+/// Answers one event at once, as the full-screen REPL does between its entries. A stop
+/// is left to the REPL.
+pub(super) fn between(lua: &Lua, session: &Rc<Session>, event: Event) {
+    let serving = serving(lua);
+    match event {
+        Event::Request(request) => {
+            let outcome = answer(lua, session, &serving, &request);
+            conclude(&serving, request, outcome);
+        }
+        Event::Tick(number) => tick(session, &serving, number),
+        Event::Stop => {}
+    }
 }
 
 /// The most replies held for one sync; see `run()`.
@@ -1062,7 +1187,7 @@ fn answer(lua: &Lua, session: &Rc<Session>, serving: &Shared, request: &http::Re
 
 /// Finishes the reply to `request`, as `outcome`, what its handler did, says, and logs
 /// it.
-fn conclude(request: http::Request, outcome: Result<()>) {
+fn conclude(serving: &Shared, request: http::Request, outcome: Result<()>) {
     let (status, sent) = match outcome {
         Ok(()) => request.reply.finish(),
         Err(error) => match (error.downcast_ref::<Refused>(), crate::schema::invalid(&error)) {
@@ -1081,7 +1206,10 @@ fn conclude(request: http::Request, outcome: Result<()>) {
                     .fail(422, "the rows do not fit the schema", Some(&details))
             }
             (None, None) => {
-                eprintln!("hawk: {} {}: {error:#}", request.method, request.path);
+                note(
+                    serving,
+                    Note::Failed(format!("hawk: {} {}: {error:#}", request.method, request.path)),
+                );
                 request.reply.fail(500, &root(&error), None)
             }
         },
@@ -1090,7 +1218,7 @@ fn conclude(request: http::Request, outcome: Result<()>) {
         true => request.path.clone(),
         false => format!("{}?{}", request.path, request.query),
     };
-    eprintln!(
+    let line = format!(
         "{} {} {} {} {}ms {}",
         jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ"),
         request.method,
@@ -1099,6 +1227,7 @@ fn conclude(request: http::Request, outcome: Result<()>) {
         request.received.elapsed().as_millis(),
         size(sent)
     );
+    note(serving, Note::Answered(line));
 }
 
 /// The first line of the innermost cause of `error`, which a client is sent.

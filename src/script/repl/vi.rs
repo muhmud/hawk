@@ -55,6 +55,8 @@ pub struct Vi {
     waiting: Option<char>,
     /// The text `y`, `d` and `c` last took, and whether it is whole lines.
     register: (String, bool),
+    /// Whether `y`, `d`, `c` and `p` share the system clipboard; see `clipboard`.
+    system: bool,
     last_find: Option<(char, char)>,
     undo: Vec<(String, usize)>,
     redo: Vec<(String, usize)>,
@@ -291,6 +293,11 @@ impl Text {
 }
 
 impl Vi {
+    /// Turns on `system`.
+    pub fn sharing(self) -> Vi {
+        Vi { system: true, ..self }
+    }
+
     /// Whether `~/.inputrc` asks for vi keys.
     pub fn wanted() -> bool {
         let Some(home) = std::env::var_os("HOME") else {
@@ -687,6 +694,13 @@ impl Vi {
         };
         let lines = reach == Reach::Lines;
         self.register = (text.string(from, to), lines);
+        if self.system {
+            let (taken, lines) = &self.register;
+            super::clipboard::copy(&match lines {
+                true => format!("{taken}\n"),
+                false => taken.clone(),
+            });
+        }
         match operator {
             'y' => text.at = from,
             'd' => {
@@ -717,7 +731,15 @@ impl Vi {
 
     /// Puts the register after the cursor, or before it, `count` times.
     fn put(&mut self, after: bool, count: usize, text: &mut Text, input: &Input) {
-        let (put, lines) = self.register.clone();
+        let pasted = self
+            .system
+            .then(super::clipboard::paste)
+            .flatten()
+            .map(|text| match text.strip_suffix('\n') {
+                Some(lines) => (lines.to_string(), true),
+                None => (text, false),
+            });
+        let (put, lines) = pasted.unwrap_or_else(|| self.register.clone());
         if put.is_empty() && !lines {
             return;
         }

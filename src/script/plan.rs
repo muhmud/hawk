@@ -456,6 +456,11 @@ impl Session {
         (fallback, true)
     }
 
+    /// The format `show_as()` chose, if any.
+    pub fn shown_as(&self) -> Option<Format> {
+        self.output.get()
+    }
+
     /// Makes `format` the format of standard output when the program does not say.
     pub fn show_as(&self, format: Format) {
         self.output.set(Some(format));

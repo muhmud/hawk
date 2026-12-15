@@ -447,6 +447,18 @@ pub fn cancelled() -> bool {
     CANCEL.load(Ordering::Relaxed)
 }
 
+/// Fails with `CANCELLED` if the entry is to stop, looking only once every
+/// `CHECKED` times `count` goes up, for a loop over rows.
+pub fn check_at(count: usize) -> Result<()> {
+    match count.is_multiple_of(CHECKED) {
+        true => check(),
+        false => Ok(()),
+    }
+}
+
+/// How often `check_at()` looks.
+const CHECKED: usize = 1 << 14;
+
 /// Fails with `CANCELLED` if the entry is to stop.
 pub fn check() -> Result<()> {
     match cancelled() {

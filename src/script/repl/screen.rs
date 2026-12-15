@@ -8,7 +8,7 @@
 //!              typed, shown dimmed after the cursor. Right or End takes it.
 //! vi           vi keys for the entry, with a normal and an insert mode; see `vi.rs`
 //! pager        a table shown on the whole screen, with its header fixed, scrolled by
-//!              rows and columns; Ctrl-O opens it on the last table. `/` searches it,
+//!              rows and columns; Ctrl-X opens it on the last table. `/` searches it,
 //!              `y` copies rows through the terminal (OSC 52), `[` and `]` go to
 //!              other tables.
 //!
@@ -23,8 +23,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event as Key, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event as Key, KeyCode,
+    KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
@@ -48,7 +49,7 @@ use crate::io::Shown;
 /// The most text copied to the clipboard at once; terminals refuse more.
 const COPY_LIMIT: usize = 1 << 20;
 
-/// The rows of a table shown in the transcript. Ctrl-O shows the rest.
+/// The rows of a table shown in the transcript. Ctrl-X shows the rest.
 const INLINE: usize = 15;
 
 /// The most lines the input grows to before it scrolls.
@@ -136,6 +137,8 @@ struct App {
     took: Option<Duration>,
     /// The bytes snapshots hold, and the budget.
     held: (usize, usize),
+    /// The format `.format` chose; tables when none is.
+    format: Option<&'static str>,
     mode: Mode,
     menu: Option<Menu>,
     /// The number of the last request for choices, and the text before the cursor then.
@@ -172,6 +175,7 @@ pub fn run(requests: Sender<Request>, events: Receiver<Event>) -> Result<()> {
         cancelling: false,
         took: None,
         held: crate::blocks::held(),
+        format: None,
         mode: Mode::Typing,
         menu: None,
         asked: None,
@@ -193,7 +197,7 @@ pub fn run(requests: Sender<Request>, events: Receiver<Event>) -> Result<()> {
 fn enter() -> Result<Screen> {
     terminal::enable_raw_mode()?;
     let mut out = io::stdout();
-    execute!(out, EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(out, EnterAlternateScreen, EnableBracketedPaste, EnableMouseCapture)?;
     if terminal::supports_keyboard_enhancement().unwrap_or(false) {
         execute!(
             out,
@@ -209,7 +213,7 @@ fn leave() {
     if terminal::supports_keyboard_enhancement().unwrap_or(false) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
-    let _ = execute!(out, DisableBracketedPaste, LeaveAlternateScreen);
+    let _ = execute!(out, DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen);
     let _ = terminal::disable_raw_mode();
     let _ = out.flush();
 }
@@ -242,6 +246,7 @@ impl App {
             if event::poll(Duration::from_millis(wait))? {
                 match event::read()? {
                     Key::Key(key) if key.kind != KeyEventKind::Release => self.key(key, screen, requests)?,
+                    Key::Mouse(mouse) => self.wheel(mouse.kind),
                     Key::Paste(text) => {
                         self.history.stop();
                         self.input.insert_str(&text.replace("\r\n", "\n"));
@@ -288,7 +293,13 @@ impl App {
                 self.close_text();
                 self.items.push(Item::Error(error));
             }
-            Event::Done { took, quit, held } => {
+            Event::Done {
+                took,
+                quit,
+                held,
+                format,
+            } => {
+                self.format = format;
                 self.close_text();
                 self.running = None;
                 self.cancelling = false;
@@ -399,7 +410,7 @@ impl App {
                 self.items.clear();
                 self.scroll = 0;
             }
-            KeyCode::Char('o') if control => self.open_pager(),
+            KeyCode::Char('x') if control => self.open_pager(),
             KeyCode::Char('r') if control => {
                 self.mode = Mode::Searching {
                     query: String::new(),
@@ -456,6 +467,33 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Scrolls the transcript, or the pager, by a few lines for a turn of the wheel.
+    fn wheel(&mut self, kind: MouseEventKind) {
+        const LINES: usize = 3;
+        let up = match kind {
+            MouseEventKind::ScrollUp => true,
+            MouseEventKind::ScrollDown => false,
+            _ => return,
+        };
+        let height = self.height;
+        match &mut self.mode {
+            Mode::Paging(pager) => {
+                let Some(Item::Table(table)) = self.items.get(pager.item) else {
+                    return;
+                };
+                let page = height.saturating_sub(1 + table.frame_lines()).max(1);
+                pager.row = match up {
+                    true => pager.row.saturating_sub(LINES),
+                    false => (pager.row + LINES).min(table.rows().saturating_sub(page)),
+                };
+            }
+            _ => match up {
+                true => self.scroll += LINES,
+                false => self.scroll = self.scroll.saturating_sub(LINES),
+            },
+        }
     }
 
     /// Looks at the next rows for the pager's search, if one is running, and shows the
@@ -968,9 +1006,10 @@ impl App {
         };
         let (held, budget) = self.held;
         // Hints are left out from the last while the line is too long.
-        let mut hints = vec!["Shift-Enter new line", "Ctrl-R search", "Ctrl-E editor", "Ctrl-O page"];
+        let mut hints = vec!["Shift-Enter new line", "Ctrl-R search", "Ctrl-E editor", "Ctrl-X page"];
         let right = loop {
-            let mut right = format!("snapshots {} of {}", bytes(held), bytes(budget));
+            let format = self.format.unwrap_or("table");
+            let mut right = format!("{format} · snapshots {} of {}", bytes(held), bytes(budget));
             for hint in &hints {
                 right.push_str(" · ");
                 right.push_str(hint);
@@ -1109,7 +1148,7 @@ fn render(item: &Item, from: usize, to: usize, width: usize) -> Vec<Line<'static
             lines.extend(table.footer(0, width));
             if table.rows() > INLINE {
                 lines.push(Line::styled(
-                    format!("… {} rows in all · Ctrl-O pages them", count(table.rows())),
+                    format!("… {} rows in all · Ctrl-X pages them", count(table.rows())),
                     dim,
                 ));
             }

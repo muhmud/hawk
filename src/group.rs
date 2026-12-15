@@ -688,7 +688,8 @@ impl Group {
         }
         let mut groups = std::mem::take(&mut self.groups);
         groups.sort_by_key(|members| members.set);
-        for members in groups {
+        for (count, members) in groups.into_iter().enumerate() {
+            crate::io::check_at(count)?;
             let mut keys = members.keys.into_iter();
             let mut accumulators = members.accumulators.into_iter();
             let value = |column: &Column| match column {

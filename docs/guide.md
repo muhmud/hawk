@@ -463,13 +463,13 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
     | Right, End | at the end, take the dimmed rest of an earlier entry; Alt-Right takes one word |
     | Ctrl-R | search earlier entries for words |
     | Ctrl-E | edit the entry in `$VISUAL` or `$EDITOR` |
-    | Ctrl-O | show the last table on the whole screen: arrows, PageUp, PageDown, Home, End; `/` searches it and `n`, `N` go to the next and previous find; `y` copies the rows shown and `Y` the whole table, as tab-separated text, through the terminal (OSC 52); `[` and `]` go to the tables before and after; `q` returns |
+    | Ctrl-X | show the last table on the whole screen: arrows, PageUp, PageDown, Home, End; `/` searches it and `n`, `N` go to the next and previous find; `y` copies the rows shown and `Y` the whole table, as tab-separated text, through the terminal (OSC 52); `[` and `]` go to the tables before and after; `q` returns |
     | PageUp, PageDown | scroll what entries gave |
     | Ctrl-C | stop the entry running, or clear the one being typed |
     | Ctrl-L | clear the screen |
     | Ctrl-D | leave, when nothing is typed |
 
-    A table shows its first 15 rows, and Ctrl-O shows the rest.
+    A table shows its first 15 rows, and Ctrl-X shows the rest.
   - When entries are piped in, as in `hawk --repl < entries.lua`, each line is read
     as typed, and an entry that is not whole Lua carries on to the next line.
   - Every entry reads its files again, so it sees a file as it is then.

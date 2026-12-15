@@ -117,6 +117,26 @@ pub enum Format {
 }
 
 impl Format {
+    /// The name of the format in a program, the one `named()` takes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Format::Csv => "csv",
+            Format::Tsv => "tsv",
+            Format::Json => "json",
+            Format::Yaml => "yaml",
+            Format::Toml => "toml",
+            Format::Xml => "xml",
+            Format::Logfmt => "logfmt",
+            Format::Env => "env",
+            Format::Properties => "properties",
+            Format::Text => "text",
+            Format::Sqlite => "sqlite",
+            Format::Parquet => "parquet",
+            Format::Xlsx => "xlsx",
+            Format::Table => "table",
+        }
+    }
+
     /// The format called `name` in a program, e.g. `{ format = "json" }`.
     pub fn named(name: &str) -> Option<Format> {
         match name {

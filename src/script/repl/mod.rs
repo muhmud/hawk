@@ -47,7 +47,7 @@ them once, at the first entry that shows it, and holds the rows for later entrie
 Enter runs an entry once it is whole Lua; Alt-Enter starts a new line. Tab completes
 names, methods, columns and paths. Up and Down
 go through earlier entries, Ctrl-R searches them, and Ctrl-E edits the entry in
-$EDITOR. Ctrl-O shows the last table on the whole screen, where / searches, y copies and
+$EDITOR. Ctrl-X shows the last table on the whole screen, where / searches, y copies and
 [ and ] go to other tables. Ctrl-C stops an entry.
 
   .format NAME     show results as table, csv, json, text or another format
@@ -126,6 +126,8 @@ pub enum Event {
         took: Duration,
         quit: bool,
         held: (usize, usize),
+        /// The format `.format` chose, if any.
+        format: Option<&'static str>,
     },
 }
 
@@ -225,6 +227,7 @@ fn full_screen(lua: &Lua, env: &Table, session: &Session, input: &Stream) -> Res
             took: started.elapsed(),
             quit,
             held: crate::blocks::held(),
+            format: session.shown_as().map(Format::name),
         });
         if quit {
             break;

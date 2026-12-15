@@ -164,7 +164,9 @@ impl Stage for Sort {
 
     fn finish(&mut self) -> Result<()> {
         let held = std::mem::take(&mut self.held);
+        crate::io::check()?;
         let places = self.ordered(&held)?;
+        crate::io::check()?;
         let starts = starts(&held);
         let runs: Option<Vec<&Written>> = held
             .iter()
@@ -181,7 +183,8 @@ impl Stage for Sort {
             return self.next.finish();
         }
         let mut written = Written::default();
-        for place in places {
+        for (count, place) in places.into_iter().enumerate() {
+            crate::io::check_at(count)?;
             let run = starts.partition_point(|start| *start <= place) - 1;
             match &held[run] {
                 Held::Written(from) => {
@@ -232,6 +235,7 @@ fn gathered(
         written
     };
     for wave in places.chunks(GATHERED * threads) {
+        crate::io::check()?;
         let parts: Vec<Written> = std::thread::scope(|scope| {
             let gathering: Vec<_> = wave
                 .chunks(GATHERED)
@@ -312,7 +316,12 @@ impl Sort {
                 let keys = |place: usize| &values[place * width..(place + 1) * width];
                 let mut failure = None;
                 let mut places: Vec<usize> = (0..values.len() / width.max(1)).collect();
+                // Once the entry is cancelled every pair compares equal, which ends the
+                // sort soon.
                 places.sort_by(|a, b| {
+                    if crate::io::cancelled() {
+                        return Ordering::Equal;
+                    }
                     order("sort", keys(*a), keys(*b), &self.descending).unwrap_or_else(|error| {
                         failure.get_or_insert(error);
                         Ordering::Equal
@@ -321,6 +330,7 @@ impl Sort {
                 if let Some(failure) = failure {
                     return Err(failure);
                 }
+                crate::io::check()?;
                 places
             }
         };

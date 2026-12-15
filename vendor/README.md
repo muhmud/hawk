@@ -87,14 +87,3 @@ the difference in `src/` from the release. Each change is marked `hawk`.
 To check a change against Lua's own tests, build a `lua` interpreter from
 `lua-5.4.9/*.c` and the `lua.c` of the Lua 5.4.9 release, and run `all.lua` from
 `lua-5.4.9-tests` with `-e "_U=true"`.
-
-## crossterm
-
-A copy of the `crossterm` crate, version 0.29.0, which reads keys for the full-screen
-REPL. `Cargo.toml` points `crossterm` here with `[patch.crates-io]`, which ratatui's
-use of it follows too. `crossterm-hawk.patch` is the difference from stock 0.29.0,
-marked `hawk:` in the source.
-
-- **`ESC [ X A`, `X B` and `X D` are keys** (`src/event/sys/unix/parse.rs`): Alt-Enter,
-  Ctrl-Enter and Ctrl-Shift-Enter. A terminal multiplexer such as zellij can be set
-  up to send these, and stock crossterm drops them and types the last letter.

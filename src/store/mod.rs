@@ -1,0 +1,939 @@
+//! Stores: a directory of tables, each holding rows by key in pages, with one
+//! write-ahead log for them all, so a commit that changes several tables is replayed
+//! whole or not at all.
+//!
+//! Glossary:
+//!   store       the directory: `manifest`, the data file it names, `log` and `lock`
+//!   table       rows of one schema, ordered by the schema's key
+//!   page        rows of a table with neighbouring keys, at most `PAGE_BYTES` written
+//!   slot        a page's place in its table: in the data file, or dirty in memory
+//!   dirty       changed since it was written. A dirty page is held by its slot until a
+//!               checkpoint writes it; a clean one is held by the run's cache, which
+//!               may let it go, as it can be read again; see `crate::blocks::cache`
+//!   version     the index of a table as a read began, which writes do not change. A
+//!               write copies whatever a version still holds
+//!   checkpoint  writing the dirty pages at the end of the data file, then a new
+//!               manifest that names every page, swapped in by a rename, and then
+//!               emptying the log
+//!   pending     changes in the log to a table the program has not declared yet
+//!
+//! Opening rolls forward only: the manifest, then the log records after its LSN. Only
+//! committed changes are logged, so nothing is undone. A transaction's changes are
+//! undone in memory if it fails.
+//!
+//! NOTE: everything here runs on the program's thread. A `Table` is not shared with
+//! other threads.
+
+pub mod codec;
+pub mod log;
+
+use std::any::Any;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use anyhow::{anyhow, bail, Context, Result};
+
+use self::codec::Reader;
+use self::log::{Log, Op, Record};
+use crate::blocks::cache;
+use crate::schema::{Fill, Kind, Problem, Schema};
+use crate::value::Value;
+
+/// A row of a table, with the fields of its schema in their order.
+pub type Row = Arc<[Value<'static>]>;
+
+/// The most bytes of rows a page holds before it is split.
+const PAGE_BYTES: usize = 16 << 10;
+
+/// The size of the log, and of the dirty pages, past which a commit is followed by a
+/// checkpoint. The dirty pages are measured every 1024 commits.
+const LOG_BYTES: u64 = 64 << 20;
+const DIRTY_BYTES: usize = 64 << 20;
+
+const MAGIC: &[u8; 8] = b"HAWKST01";
+
+#[derive(Clone, Debug)]
+pub struct Page {
+    rows: Vec<(Vec<u8>, Row)>,
+    /// The bytes the rows take written; see `written()`.
+    bytes: usize,
+}
+
+/// The bytes that the key and row take in a page.
+fn written(key: &[u8], row: &[Value<'static>]) -> usize {
+    let mut out = Vec::new();
+    for value in row {
+        codec::put(&mut out, value);
+    }
+    key.len() + out.len() + 4
+}
+
+/// Where a page is in the data file.
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    offset: u64,
+    length: u32,
+}
+
+struct Slot {
+    /// The page's number in the run's cache.
+    id: u64,
+    /// Where the page was last written, if it was.
+    place: Cell<Option<Place>>,
+    dirty: RefCell<Option<Arc<Page>>>,
+}
+
+impl Slot {
+    fn dirty(page: Page) -> Rc<Slot> {
+        Rc::new(Slot {
+            id: cache::number(),
+            place: Cell::new(None),
+            dirty: RefCell::new(Some(Arc::new(page))),
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        cache::forget_page(self.id);
+    }
+}
+
+type Index = BTreeMap<Vec<u8>, Rc<Slot>>;
+
+/// The files of a store, which its tables read pages from.
+struct Files {
+    directory: PathBuf,
+    /// The data file's name and the file.
+    data: RefCell<(String, File)>,
+    log: RefCell<Log>,
+    /// Data files that a compaction replaced, removed once a manifest no longer names
+    /// them.
+    old: RefCell<Vec<PathBuf>>,
+    /// Held for as long as the store is open, so that no other process opens it.
+    _lock: File,
+}
+
+pub struct Table {
+    pub name: String,
+    pub schema: Rc<Schema>,
+    /// The pages by their first key. A read clones the `Rc`; see the glossary.
+    index: RefCell<Rc<Index>>,
+    /// The scans running, whose versions may hold pages that only the data file has.
+    reading: Cell<usize>,
+    files: Option<Rc<Files>>,
+}
+
+/// How a write treats a row whose key the table has.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Put {
+    /// Fails if the key is there.
+    Insert,
+    /// Fails if it is not.
+    Update,
+    Upsert,
+}
+
+impl Table {
+    /// The row whose key is `key`.
+    pub fn get(&self, key: &[u8]) -> Result<Option<Row>> {
+        let index = self.index.borrow().clone();
+        let Some((_, slot)) = index.range(..=key.to_vec()).next_back() else {
+            return Ok(None);
+        };
+        let page = self.page(slot)?;
+        Ok(page
+            .rows
+            .binary_search_by(|(known, _)| known.as_slice().cmp(key))
+            .ok()
+            .map(|at| page.rows[at].1.clone()))
+    }
+
+    /// Calls `each` with every row in key order, as the table is when the call begins.
+    pub fn scan(&self, mut each: impl FnMut(&[u8], &Row) -> Result<bool>) -> Result<()> {
+        struct Reading<'a>(&'a Cell<usize>);
+        impl Drop for Reading<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() - 1);
+            }
+        }
+        self.reading.set(self.reading.get() + 1);
+        let _reading = Reading(&self.reading);
+        let index = self.index.borrow().clone();
+        for slot in index.values() {
+            let page = self.page(slot)?;
+            for (key, row) in &page.rows {
+                if !each(key, row)? {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The page of `slot`, read from the data file if the cache has let it go.
+    fn page(&self, slot: &Slot) -> Result<Arc<Page>> {
+        if let Some(page) = slot.dirty.borrow().as_ref() {
+            return Ok(page.clone());
+        }
+        if let Some(page) = cache::page(slot.id).and_then(|page| page.downcast::<Page>().ok()) {
+            return Ok(page);
+        }
+        let place = slot.place.get().expect("a clean page has a place");
+        let files = self
+            .files
+            .as_ref()
+            .expect("a store without files keeps its pages dirty");
+        let payload = read(&files.data.borrow().1, place)?;
+        let page = Arc::new(self.decode(&payload)?);
+        cache::hold_page(slot.id, page.clone() as Arc<dyn Any + Send + Sync>, page.bytes)?;
+        Ok(page)
+    }
+
+    fn decode(&self, payload: &[u8]) -> Result<Page> {
+        let mut reader = Reader::new(payload);
+        let count = reader.varint()? as usize;
+        let mut rows = Vec::with_capacity(count);
+        let mut bytes = 0;
+        for _ in 0..count {
+            let key = reader.bytes()?.to_vec();
+            let width = reader.varint()? as usize;
+            let mut row = Vec::with_capacity(width);
+            for (_, kind) in self.schema.fields.iter().take(width) {
+                let value = reader.value()?;
+                row.push(match (&kind.kind, value) {
+                    (
+                        Kind::Enum(_) | Kind::List(_) | Kind::Object(_),
+                        value @ (Value::Str(_) | Value::Array(_) | Value::Object(_)),
+                    ) => kind
+                        .converted(value)
+                        .map_err(|message| anyhow!("{}: a stored value {message}", self.name))?,
+                    (_, value) => value,
+                });
+            }
+            bytes += written(&key, &row);
+            rows.push((key, Row::from(row)));
+        }
+        Ok(Page { rows, bytes })
+    }
+
+    /// Puts `row`, whose key is `key`, as `put` says, and gives the row it replaced.
+    fn put(&self, key: Vec<u8>, row: Row, put: Put) -> Result<Option<Row>> {
+        let mut index = self.index.borrow_mut();
+        let index = Rc::make_mut(&mut index);
+        let first = match index.range(..=key.clone()).next_back() {
+            Some((first, _)) => first.clone(),
+            None => match index.keys().next() {
+                Some(first) => first.clone(),
+                None => {
+                    if put == Put::Update {
+                        bail!("no row has this key");
+                    }
+                    let bytes = written(&key, &row);
+                    index.insert(
+                        key.clone(),
+                        Slot::dirty(Page {
+                            rows: vec![(key, row)],
+                            bytes,
+                        }),
+                    );
+                    return Ok(None);
+                }
+            },
+        };
+        let found = self
+            .page(&index[&first])?
+            .rows
+            .binary_search_by(|(known, _)| known.cmp(&key))
+            .is_ok();
+        match (found, put) {
+            (true, Put::Insert) => bail!("a row has this key"),
+            (false, Put::Update) => bail!("no row has this key"),
+            _ => {}
+        }
+        let mut page = self.writable(index, &first)?;
+        let old = match page.rows.binary_search_by(|(known, _)| known.cmp(&key)) {
+            Ok(at) => {
+                page.bytes -= written(&key, &page.rows[at].1);
+                page.bytes += written(&key, &row);
+                Some(std::mem::replace(&mut page.rows[at].1, row))
+            }
+            Err(at) => {
+                page.bytes += written(&key, &row);
+                page.rows.insert(at, (key.clone(), row));
+                None
+            }
+        };
+        let starts = page.rows[0].0.clone();
+        let split = (page.bytes > PAGE_BYTES && page.rows.len() > 1).then(|| {
+            let rows = page.rows.split_off(page.rows.len() / 2);
+            let bytes = rows.iter().map(|(key, row)| written(key, row)).sum();
+            page.bytes -= bytes;
+            Page { rows, bytes }
+        });
+        let slot = index.remove(&first).expect("the page being written is in the index");
+        *slot.dirty.borrow_mut() = Some(Arc::new(page));
+        index.insert(starts, slot);
+        if let Some(page) = split {
+            index.insert(page.rows[0].0.clone(), Slot::dirty(page));
+        }
+        Ok(old)
+    }
+
+    /// Removes the row whose key is `key`, and gives it.
+    fn remove(&self, key: &[u8]) -> Result<Option<Row>> {
+        let mut index = self.index.borrow_mut();
+        let index = Rc::make_mut(&mut index);
+        let Some(first) = index.range(..=key.to_vec()).next_back().map(|(first, _)| first.clone()) else {
+            return Ok(None);
+        };
+        let Ok(at) = self
+            .page(&index[&first])?
+            .rows
+            .binary_search_by(|(known, _)| known.as_slice().cmp(key))
+        else {
+            return Ok(None);
+        };
+        let mut page = self.writable(index, &first)?;
+        let (key, row) = page.rows.remove(at);
+        page.bytes -= written(&key, &row);
+        let slot = index.remove(&first).expect("the page being written is in the index");
+        if let Some((starts, _)) = page.rows.first() {
+            let starts = starts.clone();
+            *slot.dirty.borrow_mut() = Some(Arc::new(page));
+            index.insert(starts, slot);
+        }
+        Ok(Some(row))
+    }
+
+    /// The page that starts at `first`, taken from its slot to be changed and given
+    /// back. A slot that a version holds too is replaced by a new one, so that the
+    /// version keeps its page. A page that a reader holds is copied.
+    ///
+    /// NOTE: the slot holds no page until the caller gives it back, so a caller fails
+    /// before it calls this, not after.
+    fn writable(&self, index: &mut Index, first: &[u8]) -> Result<Page> {
+        let slot = index.get(first).expect("the page is in the index").clone();
+        if Rc::strong_count(&slot) > 2 {
+            let page = (*self.page(&slot)?).clone();
+            let fresh = Rc::new(Slot {
+                id: cache::number(),
+                place: Cell::new(None),
+                dirty: RefCell::new(None),
+            });
+            index.insert(first.to_vec(), fresh);
+            return Ok(page);
+        }
+        let taken = slot.dirty.borrow_mut().take();
+        let page = match taken {
+            Some(page) => page,
+            None => {
+                let page = self.page(&slot)?;
+                cache::forget_page(slot.id);
+                page
+            }
+        };
+        Ok(Arc::try_unwrap(page).unwrap_or_else(|page| (*page).clone()))
+    }
+
+    /// The bytes of dirty pages.
+    fn dirty(&self) -> usize {
+        self.index
+            .borrow()
+            .values()
+            .filter_map(|slot| slot.dirty.borrow().as_ref().map(|page| page.bytes))
+            .sum()
+    }
+
+    /// The key of `row`, a row of this table.
+    pub fn key(&self, row: &[Value<'static>]) -> Result<Vec<u8>> {
+        let mut key = Vec::new();
+        for name in &self.schema.key {
+            let at = self
+                .schema
+                .fields
+                .iter()
+                .position(|(field, _)| field == name)
+                .expect("a schema's key names its fields");
+            codec::key(&mut key, &row[at]).with_context(|| format!("{}: {name}", self.name))?;
+        }
+        Ok(key)
+    }
+
+    /// The names of the table's fields.
+    pub fn fields(&self) -> Vec<String> {
+        self.schema.fields.iter().map(|(name, _)| name.clone()).collect()
+    }
+}
+
+/// `row`, a row of `table`, as an object, as the log holds it.
+pub fn object(table: &Table, row: &[Value<'static>]) -> Value<'static> {
+    let fields = table
+        .schema
+        .fields
+        .iter()
+        .map(|(name, _)| name.clone())
+        .zip(row.iter().cloned());
+    Value::Object(fields.collect::<Vec<_>>().into())
+}
+
+/// A row as the record of a stream.
+pub struct Fields<'a>(pub &'a [Value<'static>]);
+
+impl crate::record::Record for Fields<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn get(&self, position: usize) -> Value<'_> {
+        self.0.get(position).map_or(Value::Null, Value::borrowed)
+    }
+}
+
+/// A table in the manifest that the program has not declared, kept as it is.
+#[derive(Clone)]
+struct Kept {
+    fields: Vec<String>,
+    pages: Vec<(Vec<u8>, Place)>,
+}
+
+/// When a commit waits for the log to reach the disk.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Durability {
+    /// Before the commit returns.
+    Commit,
+    /// Never; the system writes it when it will.
+    None,
+}
+
+struct Transaction {
+    ops: Vec<Op>,
+    /// What each change replaced, to put back if the transaction fails.
+    undo: Vec<(Rc<Table>, Vec<u8>, Option<Row>)>,
+}
+
+pub struct Store {
+    files: Option<Rc<Files>>,
+    sync: Durability,
+    tables: RefCell<BTreeMap<String, Rc<Table>>>,
+    kept: RefCell<BTreeMap<String, Kept>>,
+    pending: RefCell<HashMap<String, Vec<Op>>>,
+    /// The LSN of the last commit.
+    lsn: Cell<u64>,
+    transaction: RefCell<Option<Transaction>>,
+}
+
+impl Store {
+    /// The store in `directory`, made if there is none, or one in memory for `None`.
+    pub fn open(directory: Option<&Path>, sync: Durability) -> Result<Store> {
+        let mut store = Store {
+            files: None,
+            sync,
+            tables: RefCell::default(),
+            kept: RefCell::default(),
+            pending: RefCell::default(),
+            lsn: Cell::new(0),
+            transaction: RefCell::new(None),
+        };
+        let Some(directory) = directory else {
+            return Ok(store);
+        };
+        std::fs::create_dir_all(directory).with_context(|| format!("cannot make {}", directory.display()))?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(directory.join("lock"))?;
+        lock.try_lock()
+            .map_err(|_| anyhow!("{} is open in another process", directory.display()))?;
+        let manifest = directory.join("manifest");
+        let mut data = "data.0".to_string();
+        if manifest.exists() {
+            let bytes = std::fs::read(&manifest)?;
+            let (lsn, name, kept) = manifested(&bytes).with_context(|| format!("{} is damaged", manifest.display()))?;
+            store.lsn.set(lsn);
+            data = name;
+            *store.kept.borrow_mut() = kept;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(directory.join(&data))?;
+        let (log, records) = Log::open(&directory.join("log"))?;
+        let checkpointed = store.lsn.get();
+        for record in records.into_iter().filter(|record| record.lsn > checkpointed) {
+            store.lsn.set(record.lsn);
+            for op in record.ops {
+                store
+                    .pending
+                    .borrow_mut()
+                    .entry(op.table().to_string())
+                    .or_default()
+                    .push(op);
+            }
+        }
+        store.files = Some(Rc::new(Files {
+            directory: directory.to_path_buf(),
+            data: RefCell::new((data, file)),
+            log: RefCell::new(log),
+            old: RefCell::default(),
+            _lock: lock,
+        }));
+        Ok(store)
+    }
+
+    /// Declares the table `name` with `schema`, whose rows are those stored, changed by
+    /// the log. Stored rows whose fields differ from the schema's are filled in by it
+    /// again; a field the schema lacks fails.
+    pub fn table(&self, name: &str, schema: Rc<Schema>) -> Result<Rc<Table>> {
+        if schema.key.is_empty() {
+            bail!("{name}: a table's schema has a key, e.g. schema({{ ... }}, {{ key = \"id\" }})");
+        }
+        if self.tables.borrow().contains_key(name) {
+            bail!("{name}: the table is declared already");
+        }
+        let table = Rc::new(Table {
+            name: name.to_string(),
+            schema: schema.clone(),
+            index: RefCell::new(Rc::default()),
+            reading: Cell::new(0),
+            files: self.files.clone(),
+        });
+        let kept = self.kept.borrow_mut().remove(name);
+        if let Some(kept) = kept {
+            let fields = table.fields();
+            let slots = kept.pages.iter().map(|(first, place)| {
+                let slot = Rc::new(Slot {
+                    id: cache::number(),
+                    place: Cell::new(Some(*place)),
+                    dirty: RefCell::new(None),
+                });
+                (first.clone(), slot)
+            });
+            *table.index.borrow_mut() = Rc::new(slots.collect());
+            if kept.fields != fields {
+                self.migrate(&table, &kept.fields)?;
+            }
+        }
+        let pending = self.pending.borrow_mut().remove(name).unwrap_or_default();
+        for op in pending {
+            match op {
+                Op::Put { row, .. } => {
+                    let row = self.filled(&table, &row)?;
+                    table.put(table.key(&row)?, row, Put::Upsert)?;
+                }
+                Op::Delete { key, .. } => {
+                    table.remove(&key)?;
+                }
+            }
+        }
+        self.serials(&table)?;
+        self.tables.borrow_mut().insert(name.to_string(), table.clone());
+        Ok(table)
+    }
+
+    /// Rewrites every row of `table`, stored with `fields`, as its schema fills it.
+    fn migrate(&self, table: &Table, fields: &[String]) -> Result<()> {
+        let mut rows = Vec::new();
+        let index = table.index.borrow().clone();
+        for slot in index.values() {
+            let payload = read(
+                &self.files.as_ref().expect("stored pages have files").data.borrow().1,
+                slot.place.get().expect("a stored page has a place"),
+            )?;
+            let mut reader = Reader::new(&payload);
+            for _ in 0..reader.varint()? {
+                reader.bytes()?;
+                let width = reader.varint()? as usize;
+                let mut object = Vec::with_capacity(width);
+                for name in fields.iter().take(width) {
+                    object.push((name.clone(), reader.value()?));
+                }
+                rows.push(Value::Object(object.into()));
+            }
+        }
+        *table.index.borrow_mut() = Rc::default();
+        for row in rows {
+            let row = self.filled(table, &row)?;
+            table.put(table.key(&row)?, row, Put::Upsert)?;
+        }
+        Ok(())
+    }
+
+    /// `object`, a stored row, as a row of `table`, filled in and checked by its
+    /// schema. Its generated fields are computed again.
+    fn filled(&self, table: &Table, object: &Value<'_>) -> Result<Row> {
+        let fields: &[(String, Value<'static>)] = match object {
+            Value::Object(fields) => fields,
+            _ => bail!("{}: a stored row is not an object", table.name),
+        };
+        let values = table
+            .schema
+            .fields
+            .iter()
+            .map(|(name, kind)| {
+                let value = fields
+                    .iter()
+                    .find(|(known, _)| known == name)
+                    .map(|(_, value)| value.borrowed());
+                value.filter(|_| kind.generated.is_none())
+            })
+            .collect();
+        let mut problems: Vec<Problem> = fields
+            .iter()
+            .filter(|(name, _)| !table.schema.fields.iter().any(|(field, _)| field == name))
+            .map(|(name, _)| Problem {
+                row: None,
+                field: name.clone(),
+                message: "is stored, and not in the schema".to_string(),
+            })
+            .collect();
+        let row = table.schema.fill(values, "", &mut problems);
+        match (row, problems.first()) {
+            (Some(row), None) => Ok(row.into_iter().map(|(_, value)| value).collect()),
+            (_, Some(problem)) => bail!("{}: {problem}", table.name),
+            (None, None) => bail!("{}: a stored row does not fit the schema", table.name),
+        }
+    }
+
+    /// Starts each serial field of `table` after the largest value stored.
+    fn serials(&self, table: &Table) -> Result<()> {
+        for (position, (_, kind)) in table.schema.fields.iter().enumerate() {
+            let Some(Fill::Serial(next)) = &kind.default else {
+                continue;
+            };
+            let mut largest = 0;
+            table.scan(|_, row| {
+                if let Value::Int(value) = row[position] {
+                    largest = largest.max(value);
+                }
+                Ok(true)
+            })?;
+            next.set(next.get().max(largest + 1));
+        }
+        Ok(())
+    }
+
+    /// Puts `row` into `table` as `put` says, as a commit of its own or as part of the
+    /// transaction running.
+    pub fn put(&self, table: &Rc<Table>, row: Row, put: Put) -> Result<()> {
+        let key = table.key(&row)?;
+        let old = table.put(key.clone(), row.clone(), put)?;
+        let op = Op::Put {
+            table: table.name.clone(),
+            row: object(table, &row),
+        };
+        self.changed(table, key, old, op)
+    }
+
+    /// Removes the row of `table` whose key is `key`, and gives whether there was one.
+    pub fn delete(&self, table: &Rc<Table>, key: Vec<u8>) -> Result<bool> {
+        let Some(old) = table.remove(&key)? else {
+            return Ok(false);
+        };
+        let op = Op::Delete {
+            table: table.name.clone(),
+            key: key.clone(),
+        };
+        self.changed(table, key, Some(old), op)?;
+        Ok(true)
+    }
+
+    fn changed(&self, table: &Rc<Table>, key: Vec<u8>, old: Option<Row>, op: Op) -> Result<()> {
+        if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
+            transaction.ops.push(op);
+            transaction.undo.push((table.clone(), key, old));
+            return Ok(());
+        }
+        if let Err(error) = self.commit(vec![op]) {
+            undo(vec![(table.clone(), key, old)]);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Logs `ops` as one record, and checkpoints once the log or the dirty pages are
+    /// large.
+    fn commit(&self, ops: Vec<Op>) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let Some(files) = &self.files else {
+            return Ok(());
+        };
+        let record = Record {
+            lsn: self.lsn.get() + 1,
+            ops,
+        };
+        files
+            .log
+            .borrow_mut()
+            .append(&record, self.sync == Durability::Commit)?;
+        self.lsn.set(record.lsn);
+        let dirty = || -> usize { self.tables.borrow().values().map(|table| table.dirty()).sum() };
+        if files.log.borrow().len() > LOG_BYTES || (record.lsn.is_multiple_of(1024) && dirty() > DIRTY_BYTES) {
+            self.checkpoint()?;
+        }
+        Ok(())
+    }
+
+    /// Runs `body` as one transaction: its changes are one commit if it succeeds, and
+    /// are undone if it fails. A transaction within one is part of it, whose changes
+    /// alone are undone if it fails, e.g. when the outer one catches its error.
+    pub fn transaction<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
+        let mark = self
+            .transaction
+            .borrow()
+            .as_ref()
+            .map(|transaction| (transaction.ops.len(), transaction.undo.len()));
+        if let Some((ops, undone)) = mark {
+            let result = body();
+            if result.is_err() {
+                let mut transaction = self.transaction.borrow_mut();
+                let transaction = transaction.as_mut().expect("the transaction is running");
+                transaction.ops.truncate(ops);
+                undo(transaction.undo.split_off(undone));
+            }
+            return result;
+        }
+        *self.transaction.borrow_mut() = Some(Transaction {
+            ops: Vec::new(),
+            undo: Vec::new(),
+        });
+        let result = body();
+        let transaction = self
+            .transaction
+            .borrow_mut()
+            .take()
+            .expect("the transaction is running");
+        let result = result.and_then(|value| self.commit(transaction.ops).map(|()| value));
+        if result.is_err() {
+            undo(transaction.undo);
+        }
+        result
+    }
+
+    /// Writes the dirty pages and a manifest naming every page, then empties the log.
+    /// Does nothing for a store in memory, or while the log holds changes to a table
+    /// the program has not declared.
+    pub fn checkpoint(&self) -> Result<()> {
+        let Some(files) = &self.files else {
+            return Ok(());
+        };
+        if self.pending.borrow().values().any(|ops| !ops.is_empty()) || self.transaction.borrow().is_some() {
+            return Ok(());
+        }
+        let tables = self.tables.borrow();
+        let data = files.data.borrow();
+        let file = &data.1;
+        let mut end = file.metadata()?.len();
+        let mut live = 0u64;
+        for table in tables.values() {
+            for slot in table.index.borrow().values() {
+                let Some(page) = slot.dirty.borrow_mut().take() else {
+                    live += u64::from(slot.place.get().map_or(0, |place| place.length));
+                    continue;
+                };
+                let payload = encoded(&page);
+                let framed = log::frame(&payload);
+                file.write_all_at(&framed, end)?;
+                slot.place.set(Some(Place {
+                    offset: end,
+                    length: framed.len() as u32,
+                }));
+                end += framed.len() as u64;
+                live += framed.len() as u64;
+                cache::hold_page(slot.id, page.clone() as Arc<dyn Any + Send + Sync>, page.bytes)?;
+            }
+        }
+        for kept in self.kept.borrow().values() {
+            live += kept.pages.iter().map(|(_, place)| u64::from(place.length)).sum::<u64>();
+        }
+        file.sync_all()?;
+        drop(data);
+        let reading = tables.values().any(|table| table.reading.get() > 0);
+        if end > 2 * live + (4 << 20) && !reading {
+            self.compact(files, &tables)?;
+        }
+        self.manifest(files, &tables)?;
+        files.log.borrow_mut().reset()
+    }
+
+    /// Copies every page into a new data file, which the next manifest names, leaving
+    /// out the pages no manifest will name again.
+    ///
+    /// NOTE: the old file is removed, so this waits until no scan is running. A scan's
+    /// version may hold a page that the tables no longer do.
+    fn compact(&self, files: &Files, tables: &BTreeMap<String, Rc<Table>>) -> Result<()> {
+        let data = files.data.borrow();
+        let (old_name, old) = (&data.0, &data.1);
+        let number: u64 = old_name.trim_start_matches("data.").parse().unwrap_or(0) + 1;
+        let name = format!("data.{number}");
+        let path = files.directory.join(&name);
+        let file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        file.set_len(0)?;
+        let mut end = 0u64;
+        let mut copy = |place: Place| -> Result<Place> {
+            let mut bytes = vec![0; place.length as usize];
+            old.read_exact_at(&mut bytes, place.offset)?;
+            file.write_all_at(&bytes, end)?;
+            let moved = Place {
+                offset: end,
+                length: place.length,
+            };
+            end += u64::from(place.length);
+            Ok(moved)
+        };
+        for table in tables.values() {
+            for slot in table.index.borrow().values() {
+                if let Some(place) = slot.place.get() {
+                    slot.place.set(Some(copy(place)?));
+                }
+            }
+        }
+        for kept in self.kept.borrow_mut().values_mut() {
+            for (_, place) in &mut kept.pages {
+                *place = copy(*place)?;
+            }
+        }
+        file.sync_all()?;
+        let old_path = files.directory.join(old_name);
+        drop(data);
+        *files.data.borrow_mut() = (name, file);
+        files.old.borrow_mut().push(old_path);
+        Ok(())
+    }
+
+    /// Writes the manifest of the pages as they are now, by a rename.
+    fn manifest(&self, files: &Files, tables: &BTreeMap<String, Rc<Table>>) -> Result<()> {
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&self.lsn.get().to_le_bytes());
+        codec::text(&mut out, &files.data.borrow().0);
+        let kept = self.kept.borrow();
+        codec::varint(&mut out, (tables.len() + kept.len()) as u64);
+        let mut write = |name: &str, fields: &[String], pages: Vec<(Vec<u8>, Place)>| {
+            codec::text(&mut out, name);
+            codec::varint(&mut out, fields.len() as u64);
+            for field in fields {
+                codec::text(&mut out, field);
+            }
+            codec::varint(&mut out, pages.len() as u64);
+            for (first, place) in pages {
+                codec::varint(&mut out, first.len() as u64);
+                out.extend_from_slice(&first);
+                out.extend_from_slice(&place.offset.to_le_bytes());
+                out.extend_from_slice(&place.length.to_le_bytes());
+            }
+        };
+        for table in tables.values() {
+            let pages = table
+                .index
+                .borrow()
+                .iter()
+                .map(|(first, slot)| (first.clone(), slot.place.get().expect("a checkpoint writes every page")))
+                .collect();
+            write(&table.name, &table.fields(), pages);
+        }
+        for (name, kept) in kept.iter() {
+            write(name, &kept.fields, kept.pages.clone());
+        }
+        let framed = log::frame(&out);
+        let temporary = files.directory.join("manifest.tmp");
+        let mut file = File::create(&temporary)?;
+        file.write_all(&framed)?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, files.directory.join("manifest"))?;
+        File::open(&files.directory)?.sync_all()?;
+        for old in files.old.borrow_mut().drain(..) {
+            let _ = std::fs::remove_file(old);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Store {
+    /// Checkpoints, so that the next open has no log to replay. A failure leaves the
+    /// log, which that open replays.
+    fn drop(&mut self) {
+        if let Err(error) = self.checkpoint() {
+            eprintln!("hawk: cannot checkpoint the store: {error:#}");
+        }
+    }
+}
+
+/// Puts back what `undo` says each change replaced, last first.
+fn undo(undo: Vec<(Rc<Table>, Vec<u8>, Option<Row>)>) {
+    for (table, key, old) in undo.into_iter().rev() {
+        let _ = match old {
+            Some(row) => table.put(key, row, Put::Upsert).map(|_| ()),
+            None => table.remove(&key).map(|_| ()),
+        };
+    }
+}
+
+/// The payload of the frame at `place` in `file`.
+fn read(file: &File, place: Place) -> Result<Vec<u8>> {
+    let mut bytes = vec![0; place.length as usize];
+    file.read_exact_at(&mut bytes, place.offset)?;
+    match log::framed(&bytes) {
+        Some((payload, _)) => Ok(payload.to_vec()),
+        None => bail!("a page at byte {} of the data file is damaged", place.offset),
+    }
+}
+
+/// A page as the data file holds it.
+fn encoded(page: &Page) -> Vec<u8> {
+    let mut out = Vec::with_capacity(page.bytes + 8);
+    codec::varint(&mut out, page.rows.len() as u64);
+    for (key, row) in &page.rows {
+        codec::varint(&mut out, key.len() as u64);
+        out.extend_from_slice(key);
+        codec::varint(&mut out, row.len() as u64);
+        for value in row.iter() {
+            codec::put(&mut out, value);
+        }
+    }
+    out
+}
+
+/// The LSN, the data file's name and the tables of a manifest.
+fn manifested(bytes: &[u8]) -> Result<(u64, String, BTreeMap<String, Kept>)> {
+    let (payload, _) = log::framed(bytes).ok_or_else(|| anyhow!("its checksum is wrong"))?;
+    let mut reader = Reader::new(payload);
+    for byte in MAGIC {
+        if reader.byte()? != *byte {
+            bail!("it is not a hawk store's manifest");
+        }
+    }
+    let lsn = reader.u64()?;
+    let data = reader.text()?.to_string();
+    let mut tables = BTreeMap::new();
+    for _ in 0..reader.varint()? {
+        let name = reader.text()?.to_string();
+        let fields = (0..reader.varint()?)
+            .map(|_| reader.text().map(str::to_string))
+            .collect::<Result<_>>()?;
+        let mut pages = Vec::new();
+        for _ in 0..reader.varint()? {
+            let first = reader.bytes()?.to_vec();
+            let offset = reader.u64()?;
+            let length = reader.u32()?;
+            pages.push((first, Place { offset, length }));
+        }
+        tables.insert(name, Kept { fields, pages });
+    }
+    Ok((lsn, data, tables))
+}

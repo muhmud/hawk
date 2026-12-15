@@ -5615,3 +5615,186 @@ fn from_makes_a_stream_of_the_rows_of_a_table() {
     let error = failure(&["from { { a = 1 }, 'b' }"], "");
     assert!(error.contains("from: row 2 is string"), "{error}");
 }
+
+/// A store's program, with `DIR` replaced by the path of `dir`.
+fn stored(dir: &Path, program: &str) -> Run {
+    let program = program.replace("DIR", &format!("{:?}", dir.join("shop").display().to_string()));
+    hawk(&[&program], "")
+}
+
+const ORDER: &str = r#"
+    local order = schema({
+      id     = types.integer { serial = true },
+      name   = types.text,
+      qty    = types.integer { min = 1, default = 1 },
+      total  = types.integer { generated = |qty * 10| },
+    }, { key = "id" })
+"#;
+
+#[test]
+fn a_store_keeps_its_rows_and_undoes_a_failed_transaction() {
+    let dir = dir("store_rows");
+    let program = format!(
+        r#"{ORDER}
+        local shop = store(DIR)
+        local orders = shop:table("orders", order)
+        print(orders:insert {{ name = "ann" }}.total, orders:insert {{ name = "bob", qty = 2 }}.id)
+        local function first(ok, error) print(ok, (tostring(error):match("[^\n]*"))) end
+        first(pcall(orders.insert, orders, {{ id = 1, name = "again" }}))
+        orders:update {{ id = 2, qty = 3 }}
+        first(pcall(shop.transaction, shop, function()
+          orders:insert {{ name = "cy" }}
+          orders:delete(1)
+          error("stop", 0)
+        end))
+        print(orders:get(1).name, orders:get(3), orders:delete(9))
+        orders:rows():write()
+        "#
+    );
+    let run = stored(&dir, &program);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "10\t2\nfalse\truntime error: orders: a row has this key\nfalse\truntime error: stop\nann\tnil\tfalse\n\
+         {\"id\":1,\"name\":\"ann\",\"qty\":1,\"total\":10}\n{\"id\":2,\"name\":\"bob\",\"qty\":3,\"total\":30}\n"
+    );
+    let program = format!(
+        r#"{ORDER}
+        local orders = store(DIR):table("orders", order)
+        print(orders:insert {{ name = "cy" }}.id, orders:get {{ id = 2 }}.qty)
+        "#
+    );
+    let run = stored(&dir, &program);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "3\t3\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_replays_its_log_after_a_crash() {
+    let dir = dir("store_crash");
+    let program = format!(
+        r#"{ORDER}
+        local orders = store(DIR, {{ sync = "none" }}):table("orders", order)
+        for i = 1, 500 do orders:insert {{ name = "n" .. i }} end
+        orders:delete(7)
+        local stat = io.open("/proc/self/stat")
+        os.execute("kill -9 " .. stat:read("*n"))
+        "#
+    );
+    let run = stored(&dir, &program);
+    assert!(!run.success);
+    assert!(dir.join("shop/log").metadata().unwrap().len() > 0);
+    let program = format!(
+        r#"{ORDER}
+        local orders = store(DIR):table("orders", order)
+        print(orders:get(7), orders:get(500).name)
+        orders:rows():select {{ n = count(), q = sum("id") }}:write()
+        "#
+    );
+    let run = stored(&dir, &program);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "nil\tn500\n{\"n\":499,\"q\":125243}\n");
+}
+
+#[test]
+fn a_store_table_is_read_as_it_was_when_the_stream_began() {
+    let dir = dir("store_version");
+    let program = format!(
+        r#"{ORDER}
+        local orders = store(DIR, {{ sync = "none" }}):table("orders", order)
+        for i = 1, 3000 do orders:insert {{ name = "n" .. i }} end
+        orders:rows():where(function(row)
+          orders:delete(row.id + 1)
+          return row.id <= 2
+        end):select {{ "id" }}:write()
+        orders:rows():select {{ n = count() }}:write()
+        "#
+    );
+    let run = stored(&dir, &program);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "{\"id\":1}\n{\"id\":2}\n{\"n\":1}\n");
+}
+
+#[test]
+fn a_store_table_takes_a_new_field_with_its_default() {
+    let dir = dir("store_evolve");
+    let program = format!(
+        r#"{ORDER}
+        store(DIR):table("orders", order):insert {{ name = "ann" }}
+        "#
+    );
+    assert!(stored(&dir, &program).success);
+    let program = r#"
+        local order = schema({
+          id     = types.integer { serial = true },
+          name   = types.text,
+          qty    = types.integer,
+          status = types.enum { "new", "paid" } { default = "new" },
+          total  = types.integer { generated = |qty * 100| },
+        }, { key = "id" })
+        local orders = store(DIR):table("orders", order)
+        orders:update { id = 1, status = "paid" }
+        orders:rows():write()
+    "#;
+    let run = stored(&dir, program);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "{\"id\":1,\"name\":\"ann\",\"qty\":1,\"status\":\"paid\",\"total\":100}\n"
+    );
+    let program = r#"
+        local order = schema({ id = types.integer, name = types.text }, { key = "id" })
+        store(DIR):table("orders", order)
+    "#;
+    let error = stored(&dir, program).stderr;
+    assert!(
+        error.contains("table: orders: qty: is stored, and not in the schema"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_store_refuses_what_it_cannot_keep() {
+    let dir = dir("store_refused");
+    let cases = [
+        ("store(DIR):table('t', schema { id = types.integer })", "a table's schema has a key"),
+        (
+            "local s = store(DIR); local k = schema({ id = types.integer }, { key = 'id' }); s:table('t', k); s:table('t', k)",
+            "the table is declared already",
+        ),
+        ("store(DIR); store(DIR)", "is open in another process"),
+        ("store(DIR, { sync = 'sometimes' })", "\"sync\" is \"commit\" or \"none\""),
+        (
+            "store(DIR):table('t', schema({ id = types.integer, name = types.text }, { key = 'id' })):get { 1, 2 }",
+            "the key is 1 value(s), of id",
+        ),
+    ];
+    for (program, expected) in cases {
+        let run = stored(&dir, program);
+        assert!(!run.success, "{program}");
+        assert!(run.stderr.contains(expected), "{program}: {}", run.stderr);
+    }
+}
+
+#[test]
+fn a_failed_transaction_within_one_undoes_only_its_own_writes() {
+    let dir = dir("store_nested");
+    let program = format!(
+        r#"{ORDER}
+        local shop = store(DIR)
+        local orders = shop:table("orders", order)
+        shop:transaction(function()
+          orders:insert {{ name = "kept" }}
+          pcall(shop.transaction, shop, function()
+            orders:insert {{ name = "undone" }}
+            error("stop")
+          end)
+        end)
+        orders:rows():select {{ "name" }}:write()
+        "#
+    );
+    let run = stored(&dir, &program);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "{\"name\":\"kept\"}\n");
+}

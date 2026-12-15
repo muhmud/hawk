@@ -839,6 +839,7 @@ dependencies = [
  "bytes",
  "calamine",
  "clap",
+ "crc32fast",
  "crossterm",
  "csv",
  "csv-core",

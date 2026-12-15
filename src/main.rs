@@ -30,6 +30,7 @@ mod simd;
 mod sort;
 mod sqlite;
 mod stage;
+mod store;
 mod summarize;
 mod table;
 mod temporal;

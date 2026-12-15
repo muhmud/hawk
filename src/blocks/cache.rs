@@ -1,9 +1,13 @@
-//! The columns of blocks held in memory, for all snapshots of a run together, within
-//! the budget that `--memory` sets.
+//! The columns of blocks held in memory, for all snapshots of a run together, and the
+//! clean pages of stores, within the budget that `--memory` sets.
 //!
 //! Glossary:
-//!   budget     the bytes that columns held here may take; see `set_budget()`
-//!   entry      one column of one block, and when it was last used
+//!   budget     the bytes that columns and pages held here may take; see `set_budget()`
+//!   entry      one column of one block, or one page of a store, and when it was last
+//!              used
+//!   page       rows of a store's table as they are in its data file. An evicted page
+//!              is read from the file again, so only clean pages are held here; see
+//!              `crate::store`
 //!   evict      to let go of the least recently used entry, after writing its block's
 //!              file if the block has none yet
 //!
@@ -13,6 +17,7 @@
 //! NOTE: an evicted column stays in memory while a `Columns` view still holds it, so
 //! memory can pass the budget by the columns of the blocks being replayed.
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -44,10 +49,18 @@ struct State {
 }
 
 struct Entry {
-    column: Arc<Column>,
+    held: Held,
     bytes: usize,
     used: u64,
 }
+
+enum Held {
+    Column(Arc<Column>),
+    Page(Arc<dyn Any + Send + Sync>),
+}
+
+/// The position in an entry's key that marks a page, as a page has no columns.
+const PAGE: usize = usize::MAX;
 
 /// The cache of the run, which `--memory` and `--temp-dir` set up.
 static GLOBAL: LazyLock<Cache> = LazyLock::new(|| Cache::new(usize::MAX));
@@ -75,9 +88,33 @@ pub fn held() -> (usize, usize) {
     (lock(&GLOBAL.state).resident, GLOBAL.budget.load(Ordering::Relaxed))
 }
 
-/// A number for a new block, which no other block of the run has.
-pub(super) fn number() -> u64 {
+/// A number for a new block or page, which no other block or page of the run has.
+pub(crate) fn number() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The page numbered `id`, if it is held, which counts as a use.
+pub(crate) fn page(id: u64) -> Option<Arc<dyn Any + Send + Sync>> {
+    match GLOBAL.used(id, PAGE)? {
+        Held::Page(page) => Some(page),
+        Held::Column(_) => None,
+    }
+}
+
+/// Holds `page`, a clean page of `bytes`, and evicts until what is held fits the budget.
+pub(crate) fn hold_page(id: u64, page: Arc<dyn Any + Send + Sync>, bytes: usize) -> Result<()> {
+    let mut state = lock(&GLOBAL.state);
+    GLOBAL.held(&mut state, (id, PAGE), Held::Page(page), bytes);
+    GLOBAL.evict(&mut state)
+}
+
+/// Lets go of the page numbered `id`, which nothing reads any more.
+pub(crate) fn forget_page(id: u64) {
+    let mut state = lock(&GLOBAL.state);
+    if let Some(entry) = state.entries.remove(&(id, PAGE)) {
+        state.order.remove(&entry.used);
+        state.resident -= entry.bytes;
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -103,15 +140,42 @@ impl Cache {
 
     /// The column at `position` of block `block`, if it is held, which counts as a use.
     pub(super) fn get(&self, block: u64, position: usize) -> Option<Arc<Column>> {
+        match self.used(block, position)? {
+            Held::Column(column) => Some(column),
+            Held::Page(_) => None,
+        }
+    }
+
+    /// The entry at `block` and `position`, if it is held, which counts as a use.
+    fn used(&self, block: u64, position: usize) -> Option<Held> {
         let mut state = lock(&self.state);
         state.tick += 1;
         let tick = state.tick;
         let entry = state.entries.get_mut(&(block, position))?;
         let used = std::mem::replace(&mut entry.used, tick);
-        let column = entry.column.clone();
+        let held = match &entry.held {
+            Held::Column(column) => Held::Column(column.clone()),
+            Held::Page(page) => Held::Page(page.clone()),
+        };
         state.order.remove(&used);
         state.order.insert(tick, (block, position));
-        Some(column)
+        Some(held)
+    }
+
+    /// Adds an entry, as the most recently used, in place of any at `key`.
+    fn held(&self, state: &mut State, key: Key, held: Held, bytes: usize) {
+        state.tick += 1;
+        let entry = Entry {
+            held,
+            bytes,
+            used: state.tick,
+        };
+        state.resident += entry.bytes;
+        state.order.insert(entry.used, key);
+        if let Some(old) = state.entries.insert(key, entry) {
+            state.order.remove(&old.used);
+            state.resident -= old.bytes;
+        }
     }
 
     /// Holds `columns` of `block`, and then evicts until the columns held fit the
@@ -123,18 +187,8 @@ impl Cache {
         let mut state = lock(&self.state);
         state.blocks.insert(block.id, Arc::downgrade(block));
         for (position, column) in columns {
-            state.tick += 1;
-            let entry = Entry {
-                bytes: bytes(&column),
-                column,
-                used: state.tick,
-            };
-            state.resident += entry.bytes;
-            state.order.insert(entry.used, (block.id, position));
-            if let Some(old) = state.entries.insert((block.id, position), entry) {
-                state.order.remove(&old.used);
-                state.resident -= old.bytes;
-            }
+            let size = bytes(&column);
+            self.held(&mut state, (block.id, position), Held::Column(column), size);
         }
         self.evict(&mut state)
     }
@@ -166,7 +220,10 @@ impl Cache {
                             state
                                 .entries
                                 .get(&(id, position))
-                                .map(|entry| entry.column.clone())
+                                .and_then(|entry| match &entry.held {
+                                    Held::Column(column) => Some(column.clone()),
+                                    Held::Page(_) => None,
+                                })
                                 .expect("a block without a file has every column held")
                         })
                         .collect();

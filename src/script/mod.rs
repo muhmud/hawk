@@ -22,6 +22,7 @@ pub mod repl;
 mod row;
 mod schema;
 pub(super) mod serve;
+mod store;
 mod stream;
 mod text;
 mod typed;
@@ -559,6 +560,7 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     meta.set("__index", lua.globals())?;
     env.set_metatable(Some(meta))?;
     serve::define(lua, env)?;
+    store::define(lua, env, session)?;
     lua.set_named_registry_value(FUNCTIONS, functions(lua, env)?)
 }
 

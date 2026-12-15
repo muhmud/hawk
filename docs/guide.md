@@ -961,6 +961,51 @@ return input:schema(order)
 - `order:check(row)` gives the row converted, or `nil` and a list of problems, each
   with `field` and `message`.
 
+## Stores
+
+A store is a directory of tables that a program changes row by row and that keeps
+them across runs. Each table has a schema with a `key`:
+
+```lua
+local order = schema({
+  id    = types.integer { serial = true },
+  name  = types.text,
+  qty   = types.integer { min = 1, default = 1 },
+}, { key = "id" })
+local shop = store "data/shop"
+local orders = shop:table("orders", order)
+orders:insert { name = "ann" }              -- { id = 1, name = "ann", qty = 1 }
+orders:update { id = 1, qty = 3 }
+orders:rows():where |qty > 2|:write()
+```
+
+- `store(dir)` opens the store in `dir`, making it if there is none. `store()` keeps
+  its tables in memory only. One process at a time opens a store.
+- `shop:table(name, schema)` declares a table. Its rows fit the schema, which fills
+  them in and checks them as [Schemas](#schemas) says. A field added to the schema
+  is filled in on the stored rows, by its default. A stored field the schema lacks
+  is an error, so a field is not dropped by mistake. A `serial` field goes on from
+  the largest value stored.
+- `t:insert(row)` adds a row, and fails if its key is there. `t:upsert(row)` adds it
+  or replaces the row with its key. `t:update(row)` changes the fields `row` gives of
+  the row with its key, and fails if there is none. Each gives the row as stored. A
+  row that does not fit fails with its problems, which a handler answers with 422.
+- `t:get(key)` gives the row with `key`, or `nil`, and `t:delete(key)` removes it and
+  gives whether there was one. A key is the key field's value, such as `5` or `"5"`,
+  a list of the values of several key fields, or a row that has them.
+- `t:rows()` is a stream of the rows in key order. It reads the table as it was when
+  the stream began, so rows that the program writes while it reads are not seen.
+  `api:model("/data", { orders = orders:rows() })` lets clients query a table.
+- Each write is a commit of its own. `shop:transaction(function() ... end)` makes the
+  writes of the function one commit, across tables, and undoes them all if it fails.
+- A commit is in the store's log before the write returns, and `{ sync = "commit" }`,
+  the default, waits for the disk too. With `{ sync = "none" }`, the system writes it
+  when it will, so a crash of the machine can lose the last commits. A program that
+  stops part way loses no commit either way: the log is replayed when the store is
+  next opened.
+- A table can be larger than memory. Its rows are kept in pages, and pages that have
+  not changed since they were written share `--memory` with snapshots.
+
 ## Formats
 
 The format of a file comes from its extension: `.csv`, or `.json`, `.jsonl` and

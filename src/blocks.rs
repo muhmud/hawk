@@ -36,7 +36,7 @@ use crate::scalar::{Labels, Scalar};
 use crate::stage::{Batch, Bounds, Coded, Compiled, Known, Slice, Stage, Summary, NULL_CODE};
 use crate::value::Value;
 
-mod cache;
+pub(crate) mod cache;
 mod spill;
 
 use cache::Cache;

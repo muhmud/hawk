@@ -60,6 +60,23 @@ impl Stream {
         }
     }
 
+    /// The rows of `table`, as it is when the stream runs.
+    pub fn stored(session: &Rc<Session>, table: Rc<crate::store::Table>) -> Self {
+        let parent = Source {
+            format: Some(Format::Json),
+            ..Default::default()
+        };
+        Stream {
+            node: Rc::new(Node::Stored {
+                parent: Rc::new(Node::Source(parent)),
+                table,
+            }),
+            session: session.clone(),
+            matching: None,
+            state: None,
+        }
+    }
+
     /// `source(path [, options])`. A path of `-` is standard input. The options are
     /// `format`, `header`, `columns`, `separator` and `comment` for CSV and text, `ragged`
     /// for CSV, and `rows` for JSON.

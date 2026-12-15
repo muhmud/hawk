@@ -27,6 +27,12 @@ use crate::window::{Exclude, Function as WindowFunction, Over, Unit, Window, Win
 /// a `Source` down to the node the program holds.
 pub enum Node {
     Source(Source),
+    /// The rows of a store's table, as the table is when the stream runs. `parent` is
+    /// an empty JSON source, which `source()` gives for the stream's formats.
+    Stored {
+        parent: Rc<Node>,
+        table: Rc<crate::store::Table>,
+    },
     /// Joins the rows of `parent`, the left side, to those of `other`; see `pair::Join`.
     Join {
         parent: Rc<Node>,
@@ -203,7 +209,7 @@ impl Node {
     /// The node whose rows this one receives, which every node but a source has.
     pub(super) fn parent(&self) -> Option<&Rc<Node>> {
         match self {
-            Node::Source(_) => None,
+            Node::Source(_) | Node::Stored { .. } => None,
             Node::Snapshot { parent, held } => held.borrow().is_none().then_some(parent),
             Node::Where { parent, .. }
             | Node::Between { parent, .. }
@@ -634,7 +640,17 @@ impl Session {
                     held.rows.replay(&mut *stage, &held.layout)?;
                     stage.finish()?;
                 }
-                _ => unreachable!("only a source or a filled snapshot has no parent"),
+                Node::Stored { table, .. } => {
+                    stage.start(&Layout::named(table.fields()))?;
+                    let cursor = &self.cursor;
+                    table.scan(|_, row| {
+                        cursor.advance();
+                        stage.push(&crate::store::Fields(row))?;
+                        Ok(!stage.done())
+                    })?;
+                    stage.finish()?;
+                }
+                _ => unreachable!("only a source, a table or a filled snapshot has no parent"),
             }
         }
         Ok(())
@@ -722,6 +738,7 @@ pub fn columns(node: &Rc<Node>) -> Option<Vec<String>> {
             })
             .or_else(|| columns(parent)),
         Node::Source(source) => source.peek_columns(),
+        Node::Stored { table, .. } => Some(table.fields()),
         _ => node.parent().and_then(columns),
     }
 }
@@ -730,7 +747,7 @@ pub fn columns(node: &Rc<Node>) -> Option<Vec<String>> {
 fn source(node: &Rc<Node>) -> &Source {
     match (&**node, node.parent()) {
         (Node::Source(source), _) => source,
-        (Node::Snapshot { parent, .. }, _) => self::source(parent),
+        (Node::Snapshot { parent, .. } | Node::Stored { parent, .. }, _) => self::source(parent),
         (_, Some(parent)) => self::source(parent),
         (_, None) => unreachable!("only a source has no parent"),
     }
@@ -840,7 +857,7 @@ fn stage_after(
                 };
                 let next = stage_after(&child, cursor, consumers, pairs)?;
                 match &*child {
-                    Node::Source(_) | Node::Join { .. } | Node::Combine { .. } => {
+                    Node::Source(_) | Node::Stored { .. } | Node::Join { .. } | Node::Combine { .. } => {
                         unreachable!("a source or a node that takes two streams is handled before this")
                     }
                     Node::Snapshot { held, .. } => Box::new(Snapshot {

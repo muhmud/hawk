@@ -792,14 +792,29 @@ pub(super) fn from_lua(value: mlua::Value, depth: usize) -> Result<Value<'static
         mlua::Value::String(value) => Value::Str(Cow::Owned(value.to_str()?.to_string())),
         mlua::Value::Table(_) if depth == MAX_DEPTH => bail!("a column holds tables nested more than {MAX_DEPTH} deep"),
         mlua::Value::Table(table) => from_table(table, depth)?,
-        mlua::Value::UserData(data) => match data.borrow::<Typed>() {
-            Ok(typed) => Value::Scalar(typed.0.clone()),
-            Err(_) => bail!("a column cannot hold a value of type userdata"),
+        mlua::Value::UserData(data) => match (data.borrow::<Typed>(), data.borrow::<RowHandle>()) {
+            (Ok(typed), _) => Value::Scalar(typed.0.clone()),
+            (_, Ok(handle)) => present(handle.0.read(|row| row.fields())?),
+            _ => bail!("a column cannot hold a value of type userdata"),
         },
         // A decimal that Lua holds as a number, which mlua gives as `Other`.
         mlua::Value::Other(_) => Value::Scalar(Scalar::Decimal(Decimal::from_str(&value.to_string()?)?)),
         other => bail!("a column cannot hold a value of type {}", other.type_name()),
     })
+}
+
+/// `row` without its null fields, as `pairs()` of a row gives them.
+fn present(row: Value<'static>) -> Value<'static> {
+    match row {
+        Value::Object(fields) => Value::Object(Cow::Owned(
+            fields
+                .into_owned()
+                .into_iter()
+                .filter(|(_, value)| !matches!(value, Value::Null))
+                .collect(),
+        )),
+        row => row,
+    }
 }
 
 /// The most places with no entry that an array read by `from_table()` may have, each

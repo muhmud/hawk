@@ -90,6 +90,9 @@ fn text<'a>(input: &mut &'a [u8]) -> &'a str {
 
 /// Writes `value` to `out`. Untyped text that is a part of `line` is written as a span
 /// of it.
+///
+/// NOTE: Parquet files that `ParquetSink` writes keep values in this encoding, so a
+/// change to it needs a new `parquet::MARKS_VERSION`.
 pub fn encode(value: &Value<'_>, out: &mut Vec<u8>, labels: &mut Labels, line: Option<&str>) {
     match value {
         Value::Null => out.push(Tag::Null as u8),
@@ -194,6 +197,81 @@ pub fn decode<'a>(input: &mut &'a [u8], labels: &Labels, line: &'a str) -> Value
         tag if tag == Tag::Scalar as u8 => Value::Scalar(Scalar::decode(input, labels)),
         other => unreachable!("{other} is not a tag that encode() writes"),
     }
+}
+
+/// The deepest arrays and objects nest in bytes that `decoded()` reads.
+const DEEPEST: usize = 128;
+
+/// The value that `encode()` wrote as `bytes` with `labels`, when the bytes come from
+/// outside hawk, as a Parquet file's do: `None` if they are not such a value, where
+/// `decode()` would panic or read text that is not UTF-8.
+pub fn decoded(bytes: &[u8], labels: &Labels) -> Option<Value<'static>> {
+    let mut probe = bytes;
+    check(&mut probe, labels, 0)?;
+    if !probe.is_empty() {
+        return None;
+    }
+    let mut input = bytes;
+    Some(decode(&mut input, labels, "").owned())
+}
+
+/// The first `N` bytes of `input`, which is moved past them, if it has them.
+pub fn take_checked<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
+    let (bytes, rest) = input.split_at_checked(N)?;
+    *input = rest;
+    bytes.try_into().ok()
+}
+
+/// The first `length` bytes of `input`, which is moved past them, if it has them.
+pub fn take_slice_checked<'a>(input: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {
+    let (bytes, rest) = input.split_at_checked(length)?;
+    *input = rest;
+    Some(bytes)
+}
+
+/// Text as `encode()` writes it, if it is UTF-8.
+fn text_checked(input: &mut &[u8]) -> Option<()> {
+    let length = u32::from_le_bytes(take_checked(input)?) as usize;
+    std::str::from_utf8(take_slice_checked(input, length)?).ok()?;
+    Some(())
+}
+
+/// Moves `input` past a value that `decode()` reads without panicking, at `depth`
+/// arrays and objects down. A span of a line is refused, as no line comes with bytes
+/// from outside hawk.
+///
+/// NOTE: this follows `decode()`, and changes with it.
+fn check(input: &mut &[u8], labels: &Labels, depth: usize) -> Option<()> {
+    if depth > DEEPEST {
+        return None;
+    }
+    let [tag] = take_checked(input)?;
+    match tag {
+        tag if tag == Tag::Null as u8 || tag == Tag::False as u8 || tag == Tag::True as u8 => {}
+        tag if tag == Tag::Int as u8 || tag == Tag::Float as u8 => {
+            take_checked::<8>(input)?;
+        }
+        tag if tag == Tag::Text as u8 || tag == Tag::Str as u8 => text_checked(input)?,
+        tag if tag == Tag::Decimal as u8 => {
+            take_checked::<9>(input)?;
+        }
+        tag if tag == Tag::Array as u8 => {
+            let count = u32::from_le_bytes(take_checked(input)?);
+            for _ in 0..count {
+                check(input, labels, depth + 1)?;
+            }
+        }
+        tag if tag == Tag::Object as u8 => {
+            let count = u32::from_le_bytes(take_checked(input)?);
+            for _ in 0..count {
+                text_checked(input)?;
+                check(input, labels, depth + 1)?;
+            }
+        }
+        tag if tag == Tag::Scalar as u8 => Scalar::check(input, labels)?,
+        _ => return None,
+    }
+    Some(())
 }
 
 /// Rows held end to end in chunks; see the module's documentation.
@@ -366,10 +444,8 @@ impl Record for Held<'_> {
 mod tests {
     use super::*;
 
-    /// Every kind of value reads back as it was written, and so does a row's line and
-    /// names.
-    #[test]
-    fn rows_read_back_as_they_were_written() {
+    /// A value of every kind, with an enum of the labels `low` and `high`.
+    fn every_value() -> Vec<Value<'static>> {
         let labels = std::sync::Arc::new(vec!["low".to_string(), "high".to_string()]);
         let scalars = [
             "int128 170141183460469231731687303715884105727",
@@ -412,6 +488,14 @@ mod tests {
             };
             values.push(value);
         }
+        values
+    }
+
+    /// Every kind of value reads back as it was written, and so does a row's line and
+    /// names.
+    #[test]
+    fn rows_read_back_as_they_were_written() {
+        let values = every_value();
         let mut rows = Rows::default();
         rows.push(&values);
         let named = Value::Object(vec![("x".to_string(), Value::Int(1)), ("y".to_string(), Value::Null)].into());
@@ -428,6 +512,39 @@ mod tests {
         assert_eq!(first.names_number(), second.names_number());
         assert_eq!(second.field("x"), Some(Value::Int(1)));
         assert_eq!(second.field("y"), Some(Value::Null));
+    }
+
+    /// Bytes from outside hawk decode to what was encoded, and bytes cut short or
+    /// changed give `None` or a value, but never a panic.
+    #[test]
+    fn checked_decoding_takes_any_bytes() {
+        let mut labels = Labels::default();
+        for value in every_value() {
+            let mut bytes = Vec::new();
+            encode(&value, &mut bytes, &mut labels, None);
+            let read = decoded(&bytes, &labels).unwrap();
+            assert_eq!(format!("{read:?}"), format!("{value:?}"));
+            for cut in 0..bytes.len() {
+                assert!(decoded(&bytes[..cut], &labels).is_none());
+            }
+            for place in 0..bytes.len() {
+                for change in [1u8, 0x80, 0xff] {
+                    let mut changed = bytes.clone();
+                    changed[place] ^= change;
+                    let _ = decoded(&changed, &labels);
+                }
+            }
+        }
+        // No list of labels has the number 0 here.
+        let mut bytes = Vec::new();
+        let labels_of_enum = std::sync::Arc::new(vec!["a".to_string()]);
+        encode(
+            &Value::Scalar(Scalar::Enum(labels_of_enum, 0)),
+            &mut bytes,
+            &mut Labels::default(),
+            None,
+        );
+        assert!(decoded(&bytes, &Labels::default()).is_none());
     }
 
     /// A row larger than a chunk gets a chunk of its own, and the rows around it still

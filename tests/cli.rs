@@ -3916,15 +3916,15 @@ fn parquet_is_written_and_read_back_with_its_types() {
     );
     let run = hawk(&["-i", "csv", &program], csv);
     assert_eq!(run.stderr, "");
-    // A decimal column has one scale, the largest of its first rows. A list is its JSON.
+    // Each value reads back as it was: untyped text as its text, and a list as a list.
     let run = hawk(&["-o", "json", ".", &out], "");
     assert_eq!(
         run.stdout,
-        "{\"id\":1,\"name\":\"ann\",\"price\":1.500,\"qty\":2,\"day\":\"2024-03-01\",\"x\":1.0,\
-         \"at\":\"2024-03-01T10:00:00Z\",\"tags\":\"[1,\\\"ann\\\"]\"}\n\
-         {\"id\":2,\"name\":\"bob\",\"price\":20.000,\"qty\":null,\"day\":\"2024-03-02\",\"x\":2.5,\
-         \"at\":\"2024-03-02T10:00:00Z\",\"tags\":\"[2,\\\"bob\\\"]\"}\n\
-         {\"id\":3,\"name\":null,\"price\":0.125,\"qty\":1,\"day\":null,\"x\":null,\"at\":null,\"tags\":\"[3]\"}\n",
+        "{\"id\":1,\"name\":\"ann\",\"price\":1.50,\"qty\":2,\"day\":\"2024-03-01\",\"x\":1,\
+         \"at\":\"2024-03-01T10:00:00Z\",\"tags\":[1,\"ann\"]}\n\
+         {\"id\":2,\"name\":\"bob\",\"price\":20,\"qty\":null,\"day\":\"2024-03-02\",\"x\":2.5,\
+         \"at\":\"2024-03-02T10:00:00Z\",\"tags\":[2,\"bob\"]}\n\
+         {\"id\":3,\"name\":null,\"price\":0.125,\"qty\":1,\"day\":null,\"x\":null,\"at\":null,\"tags\":[3]}\n",
         "{}",
         run.stderr
     );
@@ -3933,6 +3933,38 @@ fn parquet_is_written_and_read_back_with_its_types() {
     assert_eq!(run.stdout, "total,year\n21.625,2024\n", "{}", run.stderr);
     let error = failure(&["-i", "parquet", "."], "");
     assert!(error.contains("read from a file"), "{error}");
+}
+
+/// Writing Parquet and reading it back gives what was written, and other tools see
+/// a type for each column where one fits all its values.
+#[test]
+fn parquet_keeps_values_as_they_were() {
+    let dir = dir("parquet-kept");
+    let out = dir.join("o.parquet").to_str().unwrap().to_string();
+    // Untyped: `id` prints back as whole numbers and `price` as decimals of one
+    // scale, so they are typed in the file. The rest is kept as text.
+    let csv = "id,price,code,neg,sci,mixed\n10,1.50,007,-0.00,1e3,5\n2,2.25,012,1.10,2e3,x\n";
+    let run = hawk(&["-i", "csv", &format!("write('{out}')")], csv);
+    assert_eq!(run.stderr, "");
+    let run = hawk(&["-o", "csv", ".", &out], "");
+    assert_eq!(run.stdout, csv, "{}", run.stderr);
+    let run = hawk(&["-o", "json", "where(|sci > 1500|)", &out], "");
+    assert_eq!(
+        run.stdout, "{\"id\":2,\"price\":2.25,\"code\":\"012\",\"neg\":1.10,\"sci\":2000.0,\"mixed\":\"x\"}\n",
+        "{}",
+        run.stderr
+    );
+    // Typed: decimals take the largest scale, and a column of several kinds keeps each.
+    let json = "{\"a\":1,\"m\":1,\"d\":1.5,\"o\":{\"x\":[1,2.50]}}\n{\"a\":2,\"m\":\"two\",\"d\":2.25,\"o\":null}\n";
+    let run = hawk(&["-i", "json", &format!("write('{out}')")], json);
+    assert_eq!(run.stderr, "");
+    let run = hawk(&["-o", "json", ".", &out], "");
+    assert_eq!(
+        run.stdout,
+        "{\"a\":1,\"m\":1,\"d\":1.50,\"o\":{\"x\":[1,2.50]}}\n{\"a\":2,\"m\":\"two\",\"d\":2.25,\"o\":null}\n",
+        "{}",
+        run.stderr
+    );
 }
 
 const ORDERS_XML: &str = "<?xml version=\"1.0\"?>

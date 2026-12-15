@@ -574,13 +574,21 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
   - A column is read with its type: a decimal is a decimal, a date a date, a timestamp
     a timestamp. A struct is an object, and a list or a map is a list or an object.
     A timestamp is taken to be in UTC.
-  - Written, a column is whole numbers, floats, decimals, booleans, dates,
-    timestamps or text, by what its values are. A list or an object is written as
-    its JSON text. A decimal column has one number of digits after the point, so
-    `1.50` beside `0.125` is written as `1.500`. Files are compressed with zstd.
-  - The first 65,536 rows decide the columns and their types. A later row with a new
-    column, or with a value its column cannot hold, is an error; `cast` the column
-    before writing.
+  - Written, a file reads back as the rows were, and each column has the type that
+    fits all its values. Files are compressed with zstd.
+    - A typed column is whole numbers, floats, decimals, booleans, dates,
+      timestamps or text. Decimals take the largest number of digits after the
+      point that any has, so `1.5` beside `2.25` reads back as `1.50`.
+    - Untyped text, such as a CSV field, is whole numbers or decimals when each
+      value prints back as it was, e.g. `7` and `-1.50`. Anything else, such as
+      `007`, `1e3` or `-0.00`, is kept as text, and reads back untyped.
+    - A column of values of more than one kind, such as `1` and `"two"`, or of a
+      kind Parquet has no type for here, such as a list, an object or a duration,
+      is written in hawk's own encoding, which other tools see as bytes.
+    - The file's `hawk` metadata names the untyped and encoded columns, e.g.
+      `{"version":1,"untyped":["code"],"encoded":["tags"],"labels":[]}`.
+    - The rows are held until the last has come, as a column's type comes from all
+      of them. Past `--memory`, they go to files as a snapshot's do.
   - Only the columns a program uses are read from the file, so a query over two
     columns of a wide file costs two columns.
   - A decimal column is summed, counted and searched for its least and greatest as

@@ -1,8 +1,11 @@
 //! Reads and writes Parquet files.
 //!
 //! kind        what a written column holds, which decides its Parquet type; see `Kind`
-//! batch       the rows of one row group. The first batch decides the kind of every
-//!             column, as a Parquet file states its columns before its rows.
+//! batch       the rows of one row group
+//! marks       what the file's `hawk` metadata says of columns that hawk wrote: those
+//!             of untyped text, and those of encoded values with the labels of their
+//!             enums, e.g. `{"version":1,"untyped":["code"],"encoded":[],"labels":[]}`.
+//!             See `Marks`.
 //!
 //! Reading takes from the file only the columns that a program uses; see `Lazy`. It
 //! gives every column its own type: a decimal is a decimal, a date a date,
@@ -29,7 +32,7 @@ use parquet::data_type::{
     BoolType, ByteArray, ByteArrayType, DataType, DoubleType, FixedLenByteArray, FixedLenByteArrayType, Int32Type,
     Int64Type, Int96,
 };
-use parquet::file::metadata::RowGroupMetaData;
+use parquet::file::metadata::{KeyValue, RowGroupMetaData};
 use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, RowGroupReader, SerializedFileReader};
 use parquet::file::statistics::Statistics as Stats;
@@ -38,14 +41,15 @@ use parquet::record::Field;
 use parquet::schema::types::{ColumnDescriptor, Type};
 
 use crate::bits::Bits;
+use crate::blocks::{self, Blocks, Read as Number};
 use crate::chunks::{written as written_rows, Outcome};
 use crate::decimal::Decimal;
 use crate::format::{Cursor, Source};
 use crate::io::Input;
-use crate::json::{self, Line};
+use crate::json::Line;
 use crate::partial::{tally, Partial, Tally};
 use crate::record::{Layout, Record};
-use crate::scalar::Scalar;
+use crate::scalar::{Labels, Scalar};
 use crate::stage::{Batch, Bounds, Chosen, Coded, Compiled, Known, Slice, Stage, Summary, Written, NULL_CODE};
 use crate::value::Value;
 
@@ -202,6 +206,9 @@ enum Values {
 struct Column {
     values: Values,
     places: Option<Vec<u32>>,
+    /// Whether the column is untyped text, which `marks` say; its values are then
+    /// `Value::Text`.
+    untyped: bool,
     /// For a column of text, its codes and the place of a value with each; see
     /// `codes()`.
     coded: OnceCell<Option<(Vec<u32>, Vec<u32>)>>,
@@ -212,6 +219,9 @@ const NONE: u32 = u32::MAX;
 impl Column {
     /// The column as a `Slice`.
     fn slice(&self) -> Slice<'_> {
+        if self.untyped {
+            return Slice::Other(Box::new(move |row| self.get(row).infer()));
+        }
         match &self.values {
             Values::Int64(values, Held::Plain) => Slice::Int64(values.into()),
             Values::Int32(values, Held::Plain, false) => Slice::Int32(values.into()),
@@ -228,6 +238,19 @@ impl Column {
     /// and length of its bytes code it. Text read from another page has codes of its
     /// own.
     fn codes(&self) -> Option<Coded<'_>> {
+        let coded = self.coded_text()?;
+        // Untyped words that read as numbers do not stand for their text.
+        // NOTE: `blocks::Columns::codes()` has the same rule.
+        let strings = |coded: &Coded| {
+            coded
+                .words
+                .iter()
+                .all(|word| Value::Text(Cow::Borrowed(word)).infer() == Value::Str(Cow::Borrowed(word)))
+        };
+        (!self.untyped || strings(&coded)).then_some(coded)
+    }
+
+    fn coded_text(&self) -> Option<Coded<'_>> {
         if let Values::Coded(codes, words) = &self.values {
             let codes = match &self.places {
                 None => Cow::Borrowed(&codes[..]),
@@ -242,7 +265,7 @@ impl Column {
             return Some(Coded {
                 codes,
                 words: words.iter().map(String::as_str).collect(),
-                untyped: false,
+                untyped: self.untyped,
             });
         }
         let Values::Bytes(values, Held::Text) = &self.values else {
@@ -286,7 +309,7 @@ impl Column {
         Some(Coded {
             codes: Cow::Borrowed(codes),
             words,
-            untyped: false,
+            untyped: self.untyped,
         })
     }
 
@@ -317,7 +340,7 @@ impl Column {
                 _ => held.bytes(bytes),
             }
         }
-        match &self.values {
+        let value = match &self.values {
             Values::Bool(values) => values.get(place).map(|value| Value::Bool(*value)),
             Values::Int32(values, _, true) => values.get(place).map(|value| Value::Int(i64::from(*value as u32))),
             Values::Int32(values, held, false) => values.get(place).map(|value| held.whole(i64::from(*value))),
@@ -334,8 +357,11 @@ impl Column {
                 .map(|mantissa| Value::Scalar(Scalar::Decimal(Decimal::fit(*mantissa, *scale)))),
             Values::Coded(codes, words) => values_coded(codes, words, place),
             Values::Made(values) => values.as_slice().get(place).map(Value::borrowed),
+        };
+        match value {
+            Some(Value::Str(text)) if self.untyped => Value::Text(text),
+            value => value.unwrap_or(Value::Null),
         }
-        .unwrap_or(Value::Null)
     }
 }
 
@@ -404,8 +430,110 @@ fn values_coded<'a>(codes: &[u32], words: &'a [String], place: usize) -> Option<
     Some(Value::Str(Cow::Borrowed(word)))
 }
 
-/// The leaf column `leaf` of `group`, for the rows `rows` or for all of them.
-fn leaf(group: &dyn RowGroupReader, leaf: usize, rows: Option<&[u32]>) -> parquet::errors::Result<Column> {
+/// What the file's `hawk` metadata says of its leaf columns; see `ParquetSink`.
+#[derive(Default)]
+struct Marks {
+    untyped: Vec<bool>,
+    encoded: Vec<bool>,
+    labels: Labels,
+}
+
+/// The version of the `hawk` metadata that `ParquetSink` writes. A file with another
+/// is read as if it had none.
+const MARKS_VERSION: u64 = 1;
+
+impl Marks {
+    /// The marks of a file whose metadata is `metadata`. Metadata that hawk did not
+    /// write, or that does not parse, marks nothing.
+    fn of(metadata: &parquet::file::metadata::FileMetaData) -> Marks {
+        let schema = metadata.schema_descr();
+        let leaves = schema.num_columns();
+        let text = metadata
+            .key_value_metadata()
+            .and_then(|pairs| pairs.iter().find(|pair| pair.key == "hawk"))
+            .and_then(|pair| pair.value.as_deref());
+        let Some(marks) = text.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok()) else {
+            return Marks::default();
+        };
+        if marks["version"].as_u64() != Some(MARKS_VERSION) {
+            return Marks::default();
+        }
+        let named = |key: &str| -> Vec<bool> {
+            let names: Vec<&str> = marks[key]
+                .as_array()
+                .map(|names| names.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            (0..leaves)
+                .map(|leaf| {
+                    let column = schema.column(leaf);
+                    column.max_def_level() <= 1 && names.contains(&column.name())
+                })
+                .collect()
+        };
+        let labels = marks["labels"]
+            .as_array()
+            .map(|lists| {
+                lists
+                    .iter()
+                    .map(|list| {
+                        list.as_array()
+                            .map(|labels| {
+                                labels
+                                    .iter()
+                                    .filter_map(|label| label.as_str().map(String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Marks {
+            untyped: named("untyped"),
+            encoded: named("encoded"),
+            labels: Labels::of(labels),
+        }
+    }
+
+    /// Whether the file's statistics on `leaf` order its values as hawk does. Those of
+    /// untyped text order it as text, and those of encoded values as bytes.
+    fn ordered(&self, leaf: usize) -> bool {
+        !self.untyped.get(leaf).copied().unwrap_or(false) && !self.encoded.get(leaf).copied().unwrap_or(false)
+    }
+
+    /// `column`, read from `leaf`, as the marks say to read it. An encoded value that
+    /// does not decode is its bytes.
+    fn apply(&self, leaf: usize, mut column: Column) -> Column {
+        column.untyped = self.untyped.get(leaf).copied().unwrap_or(false);
+        if self.encoded.get(leaf).copied().unwrap_or(false) {
+            if let Values::Bytes(values, _) = &column.values {
+                let decoded = values
+                    .iter()
+                    .map(|value| {
+                        crate::rows::decoded(value.data(), &self.labels)
+                            .unwrap_or_else(|| Value::Scalar(Scalar::Bytes(value.data().to_vec())))
+                    })
+                    .collect();
+                column.values = Values::Made(decoded);
+            }
+        }
+        column
+    }
+}
+
+/// The leaf column `leaf` of `group`, for the rows `rows` or for all of them, read as
+/// `marks` say.
+fn leaf(
+    group: &dyn RowGroupReader,
+    leaf: usize,
+    rows: Option<&[u32]>,
+    marks: &Marks,
+) -> parquet::errors::Result<Column> {
+    unmarked(group, leaf, rows).map(|column| marks.apply(leaf, column))
+}
+
+/// The leaf column `leaf` of `group` as its type in the file says.
+fn unmarked(group: &dyn RowGroupReader, leaf: usize, rows: Option<&[u32]>) -> parquet::errors::Result<Column> {
     let metadata = group.metadata();
     let column = metadata.column(leaf).column_descr_ptr();
     let (total, nullable, held) = (metadata.num_rows() as usize, column.max_def_level(), Held::of(&column));
@@ -430,6 +558,7 @@ fn leaf(group: &dyn RowGroupReader, leaf: usize, rows: Option<&[u32]>) -> parque
             Column {
                 values: $make(values),
                 places,
+                untyped: false,
                 coded: OnceCell::new(),
             }
         }};
@@ -519,15 +648,9 @@ mod paged {
         let mut levels = Bits::zeros(0);
         // The values of a page are those of its rows that are not null.
         let mut present;
-        let mut clock = std::time::Instant::now();
-        let mut lap = |at: usize| {
-            T[at].fetch_add(clock.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            clock = std::time::Instant::now();
-        };
         let mut pages = pages.into_iter();
         loop {
             let Some(page) = pages.next() else { break };
-            lap(0);
             let (data, _, encoding) = match page.ok()? {
                 Page::DictionaryPage {
                     buf,
@@ -581,7 +704,6 @@ mod paged {
                     (buf.slice(length..), count, encoding)
                 }
             };
-            lap(1);
             match (encoding, &mut read, &dictionary) {
                 (Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY, read, Some(dictionary)) => {
                     let width = *data.first()?;
@@ -622,7 +744,6 @@ mod paged {
                 }
                 _ => return None,
             }
-            lap(2);
         }
         if nullable == 1 && levels.len() != total {
             return None;
@@ -659,14 +780,13 @@ mod paged {
             }
             _ => return None,
         };
-        lap(3);
         Some(Column {
             values,
             places,
+            untyped: false,
             coded: Default::default(),
         })
     }
-    pub static T: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
     /// The values of a dictionary page of `count` values in the plain encoding.
     fn plain_dictionary(mut data: &[u8], count: usize, kind: Kind) -> Option<Dictionary> {
@@ -846,6 +966,7 @@ fn nested(
     Ok(Column {
         values: Values::Made(values),
         places: None,
+        untyped: false,
         coded: OnceCell::new(),
     })
 }
@@ -1158,17 +1279,23 @@ struct Plan {
     compiled: Option<Compiled>,
     /// The columns of the file, by name.
     layout: Layout,
+    marks: Arc<Marks>,
 }
 
 /// The statistics of a row group, as a `Summary` of its rows by field.
 struct Statistics<'a> {
     group: &'a RowGroupMetaData,
     leaves: &'a [Option<usize>],
+    marks: &'a Marks,
 }
 
 impl Summary for Statistics<'_> {
     fn column(&self, position: usize) -> Option<Known> {
-        let column = self.group.column((*self.leaves.get(position)?)?);
+        let leaf = (*self.leaves.get(position)?)?;
+        if !self.marks.ordered(leaf) {
+            return None;
+        }
+        let column = self.group.column(leaf);
         let statistics = column.statistics()?;
         let nulls = statistics.null_count_opt()?;
         if nulls >= self.group.num_rows() as u64 {
@@ -1290,7 +1417,9 @@ impl Ahead {
                     let mut written = None;
                     if let Ok(group) = reader.get_row_group(number) {
                         for (field, cell) in held.iter().enumerate().filter(|(field, _)| plan.wanted[*field]) {
-                            if let Some(Ok(column)) = leaves[field].map(|column| leaf(group.as_ref(), column, None)) {
+                            if let Some(Ok(column)) =
+                                leaves[field].map(|column| leaf(group.as_ref(), column, None, &plan.marks))
+                            {
                                 // Text is coded here, off the program's thread.
                                 column.codes();
                                 let _ = cell.set(column);
@@ -1299,7 +1428,7 @@ impl Ahead {
                         if plan.partial.is_some() || plan.compiled.is_some() {
                             // Only leaf columns are read here; see `Decoded`.
                             let load = |field: usize, rows: Option<&[u32]>| match leaves[field] {
-                                Some(column) => leaf(group.as_ref(), column, rows),
+                                Some(column) => leaf(group.as_ref(), column, rows, &plan.marks),
                                 None => Err(parquet::errors::ParquetError::General("a nested column".into())),
                             };
                             let (failure, cursor, picked) = (RefCell::new(None), Cursor::default(), RefCell::default());
@@ -1395,6 +1524,7 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
         let file = File::open(path).with_context(|| format!("cannot open {input}"))?;
         let reader = SerializedFileReader::new(file).map_err(failed)?;
         let described = reader.metadata().file_metadata().schema_descr_ptr();
+        let marks = Arc::new(Marks::of(reader.metadata().file_metadata()));
         let schema = described.root_schema();
         let names: Vec<String> = schema
             .get_fields()
@@ -1427,6 +1557,7 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
                     stage.skips(&Statistics {
                         group: reader.metadata().row_group(number),
                         leaves: &leaves,
+                        marks: &marks,
                     })
                 })
                 .collect(),
@@ -1468,7 +1599,7 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
                     None => leaves.iter().map(|_| OnceCell::new()).collect(),
                 };
                 let load = |field: usize, rows: Option<&[u32]>| match leaves[field] {
-                    Some(column) => leaf(group.as_ref(), column, rows),
+                    Some(column) => leaf(group.as_ref(), column, rows, &marks),
                     None => nested(group.as_ref(), schema, field, rows),
                 };
                 let picked = RefCell::new(Vec::new());
@@ -1494,6 +1625,7 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
                         partial: stage.partial(),
                         compiled: stage.compiled(),
                         layout: Layout::named(columns.clone().unwrap_or_default()),
+                        marks: marks.clone(),
                     };
                     ahead = Some(Ahead::start(scope, path, threads, plan, &leaves));
                 }
@@ -1507,22 +1639,32 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage) -> Result<(
     stage.finish()
 }
 
-/// What a written column holds. E.g. a column of `1`, `2.5` and null is `Double`.
+/// What a written column holds, worked out from all its values; see `Seen`. E.g. a
+/// column of untyped `7` and `12` is `Int`, and one of `7` and `n/a` is `Untyped`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     Bool,
     Int,
-    /// A column with a float in it, and otherwise only numbers.
     Double,
-    /// A column with a decimal in it, and otherwise only whole numbers, with the most
-    /// digits after the point that any of them has. It is written as `DECIMAL(18, n)` in
-    /// 8 bytes when its values need no more than `NARROW` digits, and otherwise as
-    /// `DECIMAL(38, n)` in 16.
-    Decimal(u32, Width),
+    /// Decimals, of the largest scale any has and the most digits any has before the
+    /// point. They are written as `DECIMAL(18, scale)` in 8 bytes when that takes 18
+    /// digits or fewer, and otherwise as `DECIMAL(38, scale)` in 16; see `width()`.
+    /// E.g. typed `1.5` and `2.25` are written as `1.50` and `2.25`.
+    Decimal {
+        scale: u32,
+        whole: u32,
+    },
     Date,
     Timestamp,
-    /// Anything else, as its text. A list or an object is its JSON.
+    /// Typed text, as `Value::Str` holds it.
     Text,
+    /// Untyped text that is not all numbers of one kind that print back as it, e.g.
+    /// `007` or `1e3`. It is written as it was, and `marks` name its column.
+    Untyped,
+    /// Values of more than one kind, or of a kind with no Parquet type here, such as an
+    /// object or a duration. Each is written as `rows::encode()` writes it, and
+    /// `marks` name its column.
+    Encoded,
 }
 
 /// How a decimal column is held; see `Kind::Decimal`.
@@ -1532,78 +1674,122 @@ enum Width {
     Wide,
 }
 
-/// The most digits that the values of a decimal column in the first rows may need for it
-/// to be written in 8 bytes, which hold 18. The 3 to spare are for larger values in
-/// later rows, which could not be written in 8 bytes.
-const NARROW: u64 = 15;
+/// The digits of `magnitude`, where 0 has one.
+fn digits(magnitude: u128) -> u32 {
+    magnitude.checked_ilog10().map_or(1, |log| log + 1)
+}
+
+/// The digits before the point of the decimal `mantissa` at `scale`, where 0.5 has one.
+fn whole(mantissa: u128, scale: u32) -> u32 {
+    digits(mantissa).saturating_sub(scale).max(1)
+}
+
+/// The kinds of the values of a column so far, whether typed or untyped. A column of
+/// both is `Kind::Encoded`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Seen {
+    Nothing,
+    Typed(Kind),
+    Untyped(Kind),
+}
+
+impl Seen {
+    fn add(self, value: &Value<'_>) -> Seen {
+        match value {
+            Value::Null => self,
+            Value::Text(text) => {
+                let this = match blocks::read(text) {
+                    Some(Number::Int(_)) => Kind::Int,
+                    Some(Number::Decimal(mantissa, scale)) => Kind::Decimal {
+                        scale: u32::from(scale),
+                        whole: whole(u128::from(mantissa.unsigned_abs()), u32::from(scale)),
+                    },
+                    None => Kind::Untyped,
+                };
+                match self {
+                    Seen::Nothing => Seen::Untyped(this),
+                    Seen::Untyped(kind) if kind == this => self,
+                    // Untyped decimals of one scale print back as they were.
+                    Seen::Untyped(Kind::Decimal { scale, whole: a }) => match this {
+                        Kind::Decimal { scale: other, whole: b } if other == scale => {
+                            Seen::Untyped(Kind::Decimal { scale, whole: a.max(b) })
+                        }
+                        _ => Seen::Untyped(Kind::Untyped),
+                    },
+                    Seen::Untyped(_) => Seen::Untyped(Kind::Untyped),
+                    Seen::Typed(_) => Seen::Typed(Kind::Encoded),
+                }
+            }
+            value => {
+                let this = Kind::of(value);
+                match self {
+                    Seen::Nothing => Seen::Typed(this),
+                    Seen::Typed(kind) => Seen::Typed(kind.join(this)),
+                    Seen::Untyped(_) => Seen::Typed(Kind::Encoded),
+                }
+            }
+        }
+    }
+
+    fn kind(self) -> Kind {
+        match self {
+            Seen::Nothing => Kind::Text,
+            Seen::Typed(kind) | Seen::Untyped(kind) => match kind.width() {
+                None => Kind::Encoded,
+                Some(_) => kind,
+            },
+        }
+    }
+}
 
 impl Kind {
-    /// The kind of a column that holds `values`. Nulls do not count.
-    fn of<'a>(values: impl Iterator<Item = &'a Value<'static>> + Clone) -> Kind {
-        match Kind::of_values(values.clone()) {
-            Kind::Decimal(scale, _) => {
-                // The digits a value has before the point, which with the scale are the
-                // digits it needs.
-                let whole = |value: &Value| match value {
-                    Value::Int(value) => Some(value.unsigned_abs().checked_ilog10().map_or(1, |digits| digits + 1)),
-                    Value::Scalar(Scalar::Decimal(decimal)) => {
-                        let big = decimal.big().with_scale(0).abs();
-                        Some(big.to_string().len() as u32)
-                    }
-                    _ => None,
-                };
-                let widest = values.filter_map(whole).max().unwrap_or(1);
-                let width = match u64::from(widest) + u64::from(scale) <= NARROW {
-                    true => Width::Narrow,
-                    false => Width::Wide,
-                };
-                Kind::Decimal(scale, width)
+    /// The kind of a typed value that is not null.
+    fn of(value: &Value<'_>) -> Kind {
+        match value {
+            Value::Bool(_) => Kind::Bool,
+            Value::Int(_) => Kind::Int,
+            Value::Float(_) => Kind::Double,
+            Value::Str(_) => Kind::Text,
+            Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => Kind::Decimal {
+                scale: u32::from(*scale),
+                whole: whole(u128::from(mantissa.unsigned_abs()), u32::from(*scale)),
+            },
+            Value::Scalar(Scalar::Decimal(Decimal::Big(big))) => {
+                let (mantissa, scale) = big.as_bigint_and_exponent();
+                match (u32::try_from(scale), u128::try_from(mantissa.magnitude())) {
+                    (Ok(scale), Ok(mantissa)) => Kind::Decimal {
+                        scale,
+                        whole: whole(mantissa, scale),
+                    },
+                    _ => Kind::Encoded,
+                }
             }
-            kind => kind,
+            Value::Scalar(Scalar::Date(_)) => Kind::Date,
+            Value::Scalar(Scalar::Timestamp(_)) => Kind::Timestamp,
+            _ => Kind::Encoded,
         }
     }
 
-    /// `of()` before the width of a decimal column is known.
-    fn of_values<'a>(values: impl Iterator<Item = &'a Value<'static>>) -> Kind {
-        let mut kind: Option<Kind> = None;
-        for value in values {
-            let this = match value {
-                Value::Null => continue,
-                Value::Bool(_) => Kind::Bool,
-                Value::Int(_) => Kind::Int,
-                Value::Float(_) => Kind::Double,
-                Value::Scalar(Scalar::Decimal(decimal)) => {
-                    Kind::Decimal(decimal.big().fractional_digit_count().max(0) as u32, Width::Wide)
-                }
-                Value::Scalar(Scalar::Date(_)) => Kind::Date,
-                Value::Scalar(Scalar::Timestamp(_)) => Kind::Timestamp,
-                _ => Kind::Text,
-            };
-            kind = Some(match (kind, this) {
-                (None, this) => this,
-                (Some(kind), this) if kind == this => kind,
-                (Some(Kind::Decimal(a, _)), Kind::Decimal(b, _)) => Kind::Decimal(a.max(b), Width::Wide),
-                (Some(Kind::Int), Kind::Decimal(scale, _)) | (Some(Kind::Decimal(scale, _)), Kind::Int) => {
-                    Kind::Decimal(scale, Width::Wide)
-                }
-                (Some(Kind::Int | Kind::Double | Kind::Decimal(..)), Kind::Int | Kind::Double | Kind::Decimal(..)) => {
-                    Kind::Double
-                }
-                _ => Kind::Text,
-            });
+    /// The kind of a column of values of kinds `self` and `other`.
+    fn join(self, other: Kind) -> Kind {
+        match (self, other) {
+            (a, b) if a == b => a,
+            (Kind::Decimal { scale: a, whole: c }, Kind::Decimal { scale: b, whole: d }) => Kind::Decimal {
+                scale: a.max(b),
+                whole: c.max(d),
+            },
+            _ => Kind::Encoded,
         }
-        kind.unwrap_or(Kind::Text)
     }
 
-    fn name(self) -> &'static str {
+    /// How a decimal column is held, or `None` if its values need more than 38
+    /// digits. Other kinds are `Narrow`.
+    fn width(self) -> Option<Width> {
         match self {
-            Kind::Bool => "true and false",
-            Kind::Int => "whole numbers",
-            Kind::Double => "numbers",
-            Kind::Decimal(..) => "decimals",
-            Kind::Date => "dates",
-            Kind::Timestamp => "timestamps",
-            Kind::Text => "text",
+            Kind::Decimal { scale, whole } if scale + whole <= 18 => Some(Width::Narrow),
+            Kind::Decimal { scale, whole } if scale + whole <= 38 => Some(Width::Wide),
+            Kind::Decimal { .. } => None,
+            _ => Some(Width::Narrow),
         }
     }
 
@@ -1612,27 +1798,28 @@ impl Kind {
             Kind::Bool => (Physical::BOOLEAN, None, None),
             Kind::Int => (Physical::INT64, None, None),
             Kind::Double => (Physical::DOUBLE, None, None),
-            Kind::Decimal(scale, Width::Narrow) => {
-                (Physical::INT64, Some(LogicalType::decimal(scale as i32, 18)), None)
-            }
-            Kind::Decimal(scale, Width::Wide) => (
-                Physical::FIXED_LEN_BYTE_ARRAY,
-                Some(LogicalType::decimal(scale as i32, 38)),
-                Some(16),
-            ),
+            Kind::Decimal { scale, .. } => match self.width() {
+                Some(Width::Narrow) => (Physical::INT64, Some(LogicalType::decimal(scale as i32, 18)), None),
+                _ => (
+                    Physical::FIXED_LEN_BYTE_ARRAY,
+                    Some(LogicalType::decimal(scale as i32, 38)),
+                    Some(16),
+                ),
+            },
             Kind::Date => (Physical::INT32, Some(LogicalType::Date), None),
             Kind::Timestamp => (
                 Physical::INT64,
                 Some(LogicalType::timestamp(true, TimeUnit::MICROS)),
                 None,
             ),
-            Kind::Text => (Physical::BYTE_ARRAY, Some(LogicalType::String), None),
+            Kind::Text | Kind::Untyped => (Physical::BYTE_ARRAY, Some(LogicalType::String), None),
+            Kind::Encoded => (Physical::BYTE_ARRAY, None, None),
         };
         let mut column = Type::primitive_type_builder(name, physical)
             .with_repetition(Repetition::OPTIONAL)
             .with_logical_type(logical);
-        if let Kind::Decimal(scale, width) = self {
-            let precision = if width == Width::Narrow { 18 } else { 38 };
+        if let Kind::Decimal { scale, .. } = self {
+            let precision = if self.width() == Some(Width::Narrow) { 18 } else { 38 };
             column = column.with_precision(precision).with_scale(scale as i32);
         }
         if let Some(length) = length {
@@ -1643,7 +1830,7 @@ impl Kind {
 }
 
 /// The rows of a row group. A Parquet file has fewer, larger groups than this in most
-/// writers. The size here bounds the rows held in memory.
+/// writers. The size here bounds the rows decoded at once.
 const BATCH: usize = 65_536;
 
 /// Bytes that the Parquet writer has written and `ParquetSink` has not yet passed on.
@@ -1651,6 +1838,15 @@ const BATCH: usize = 65_536;
 /// not.
 #[derive(Clone, Default)]
 struct Pending(Arc<Mutex<Vec<u8>>>);
+
+impl Pending {
+    /// Writes the bytes held to `output`.
+    fn pass_on(&self, output: &mut dyn Write) -> Result<()> {
+        let bytes = std::mem::take(&mut *self.0.lock().expect("no writer panics"));
+        output.write_all(&bytes)?;
+        Ok(())
+    }
+}
 
 impl Write for Pending {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -1663,274 +1859,296 @@ impl Write for Pending {
     }
 }
 
-/// Writes the rows pushed into it as a Parquet file, compressed with zstd. Every
-/// column may hold nulls.
+/// Writes the rows pushed into it as a Parquet file, compressed with zstd, once they
+/// have all come. Every column may hold nulls, and holds each value as it came: see
+/// `Kind`. A program reading the file back sees what it saw before it was written.
 ///
-/// NOTE: the first `BATCH` rows decide the columns and the kind of each. A later row
-/// with another column, or a value its column cannot hold, is an error. E.g. a column
-/// of whole numbers for 65,536 rows and then `"n/a"` fails, and a `cast` to text
-/// before writing avoids it.
+/// NOTE: the rows are held as `Blocks`, which go to files past `--memory`, as a
+/// column's kind is known only from all of its values.
 pub struct ParquetSink {
     output: Box<dyn Write>,
-    pending: Pending,
     names: Option<Vec<String>>,
-    rows: Vec<Vec<(String, Value<'static>)>>,
-    /// The columns, once the first batch has decided them.
-    columns: Vec<(String, Kind)>,
-    writer: Option<SerializedFileWriter<Pending>>,
-    written: usize,
+    rows: Blocks,
 }
 
 impl ParquetSink {
     pub fn new(output: Box<dyn Write>) -> Self {
         ParquetSink {
             output,
-            pending: Pending::default(),
             names: None,
-            rows: Vec::new(),
-            columns: Vec::new(),
-            writer: None,
-            written: 0,
+            rows: Blocks::default(),
         }
     }
 
-    /// Writes the rows held as a row group, after opening the file if this is the first.
-    fn batch(&mut self) -> Result<()> {
-        if self.writer.is_none() {
-            for (name, _) in self.rows.iter().flatten() {
-                if !self.columns.iter().any(|(column, _)| column == name) {
-                    self.columns.push((name.clone(), Kind::Text));
+    /// Calls `f` with the place of each of `count` rows from `start`, and then with the
+    /// name and value of each of its fields. A row of `Line::names()` or one that
+    /// names its own fields has their names, and any other has its 1-based positions.
+    fn fields(&self, start: usize, count: usize, f: &mut dyn FnMut(Visit<'_>)) {
+        let mut positions: Vec<String> = Vec::new();
+        let mut row = start;
+        self.rows.visit(start, count, &mut |record| {
+            f(Visit::Row(row));
+            row += 1;
+            match &self.names {
+                Some(names) => {
+                    for (position, name) in names.iter().enumerate() {
+                        f(Visit::Value(position, name, record.get(position)));
+                    }
+                }
+                None if record.named() => {
+                    for position in 0..record.len() {
+                        f(Visit::Value(
+                            position,
+                            record.name(position).unwrap_or_default(),
+                            record.get(position),
+                        ));
+                    }
+                }
+                None => {
+                    while positions.len() < record.len() {
+                        positions.push((positions.len() + 1).to_string());
+                    }
+                    for (position, name) in positions.iter().enumerate().take(record.len()) {
+                        f(Visit::Value(position, name, record.get(position)));
+                    }
                 }
             }
-            for (name, kind) in &mut self.columns {
-                let values = self
-                    .rows
-                    .iter()
-                    .flatten()
-                    .filter(|(key, _)| key == name)
-                    .map(|(_, value)| value);
-                *kind = Kind::of(values);
-            }
-            let fields = self
-                .columns
-                .iter()
-                .map(|(name, kind)| kind.column(name).map(Arc::new))
-                .collect::<Result<Vec<_>>>()?;
-            let schema = Type::group_type_builder("schema").with_fields(fields).build()?;
-            let properties = WriterProperties::builder()
-                .set_compression(Compression::ZSTD(Default::default()))
-                .build();
-            self.writer = Some(SerializedFileWriter::new(
-                self.pending.clone(),
-                Arc::new(schema),
-                Arc::new(properties),
-            )?);
+        });
+    }
+
+    /// The name and kind of each column, in the order the names first come.
+    fn columns(&self) -> Vec<(String, Kind)> {
+        let mut columns: Vec<(String, Seen)> = Vec::new();
+        let mut places: HashMap<String, usize> = HashMap::new();
+        self.fields(0, self.rows.len(), &mut |field| {
+            let Visit::Value(position, name, value) = field else {
+                return;
+            };
+            // Rows of one shape have each field at the place of its position.
+            let place = match columns.get(position) {
+                Some((column, _)) if column == name => position,
+                _ => *places.entry(name.to_string()).or_insert_with(|| {
+                    columns.push((name.to_string(), Seen::Nothing));
+                    columns.len() - 1
+                }),
+            };
+            columns[place].1 = columns[place].1.add(&value);
+        });
+        columns.into_iter().map(|(name, seen)| (name, seen.kind())).collect()
+    }
+}
+
+/// What `ParquetSink::fields()` gives: the start of a row, by its place, or one of its
+/// fields, by its position in the row, name and value.
+enum Visit<'a> {
+    Row(usize),
+    Value(usize, &'a str, Value<'a>),
+}
+
+/// Writes `held`, the values of the rows of a row group that are not null, to
+/// `column` as `kind` says. `present` says which rows have a value. Encoded values
+/// add the labels of their enums to `labels`.
+fn write_column(
+    column: &mut parquet::file::writer::SerializedColumnWriter<'_>,
+    kind: Kind,
+    held: &[Value<'static>],
+    present: &[i16],
+    labels: &mut Labels,
+) -> Result<()> {
+    let present = Some(present);
+    // A value the kind does not take is a fault in `Seen`, which saw every value.
+    let unfit = |value: &Value| anyhow!("a {kind:?} column of a Parquet file cannot take \"{}\"", value.text());
+    match kind {
+        Kind::Bool => {
+            let values = held.iter().map(|value| match value {
+                Value::Bool(value) => Ok(*value),
+                other => Err(unfit(other)),
+            });
+            column
+                .typed::<BoolType>()
+                .write_batch(&values.collect::<Result<Vec<_>>>()?, present, None)?;
         }
-        let rows = std::mem::take(&mut self.rows);
-        let first = self.written;
-        self.written += rows.len();
-        let writer = self.writer.as_mut().expect("opened above");
-        let mut group = writer.next_row_group()?;
-        for (name, kind) in &self.columns {
-            let Some(mut column) = group.next_column()? else {
-                bail!("the Parquet writer has fewer columns than were declared");
+        Kind::Int => {
+            let values = held.iter().map(|value| match value {
+                Value::Int(value) => Ok(*value),
+                Value::Text(text) => match blocks::read(text) {
+                    Some(Number::Int(value)) => Ok(value),
+                    _ => Err(unfit(value)),
+                },
+                other => Err(unfit(other)),
+            });
+            column
+                .typed::<Int64Type>()
+                .write_batch(&values.collect::<Result<Vec<_>>>()?, present, None)?;
+        }
+        Kind::Double => {
+            let values = held.iter().map(|value| match value {
+                Value::Float(value) => Ok(*value),
+                other => Err(unfit(other)),
+            });
+            column
+                .typed::<DoubleType>()
+                .write_batch(&values.collect::<Result<Vec<_>>>()?, present, None)?;
+        }
+        Kind::Decimal { scale, .. } => {
+            // The mantissa at the column's scale of `mantissa` at `from`.
+            let scaled = |mantissa: i64, from: u8, value: &Value| {
+                10i128
+                    .checked_pow(scale - u32::from(from))
+                    .and_then(|by| i128::from(mantissa).checked_mul(by))
+                    .ok_or_else(|| unfit(value))
             };
-            // A value for every row that has one, and for every row whether it has one.
-            let mut present = Vec::with_capacity(rows.len());
-            let mut held: Vec<&Value<'static>> = Vec::new();
-            for (place, row) in rows.iter().enumerate() {
-                if let Some((other, _)) = row
-                    .iter()
-                    .find(|(key, _)| !self.columns.iter().any(|(name, _)| name == key))
-                {
-                    bail!(
-                        "row {} has a column \"{other}\" that the first {BATCH} rows do not, and a Parquet file states its columns before its rows",
-                        first + place + 1
-                    );
+            let mantissas = held.iter().map(|value| match value {
+                Value::Text(text) => match blocks::read(text) {
+                    Some(Number::Decimal(mantissa, from)) => scaled(mantissa, from, value),
+                    _ => Err(unfit(value)),
+                },
+                Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, from))) => scaled(*mantissa, *from, value),
+                Value::Scalar(Scalar::Decimal(Decimal::Big(big))) => {
+                    let (digits, _) = big.with_scale(i64::from(scale)).into_bigint_and_exponent();
+                    i128::try_from(digits).map_err(|_| unfit(value))
                 }
-                match row.iter().find(|(key, _)| key == name) {
-                    Some((_, value)) if *value != Value::Null => {
-                        present.push(1i16);
-                        held.push(value);
-                    }
-                    _ => present.push(0i16),
+                other => Err(unfit(other)),
+            });
+            let mantissas = mantissas.collect::<Result<Vec<_>>>()?;
+            match kind.width() {
+                Some(Width::Narrow) => {
+                    let narrow: Vec<i64> = mantissas.iter().map(|mantissa| *mantissa as i64).collect();
+                    column.typed::<Int64Type>().write_batch(&narrow, present, None)?;
                 }
-            }
-            let unfit = |value: &Value| {
-                anyhow!(
-                    "column \"{name}\" holds {} in the first {BATCH} rows, and then \"{}\"; cast it to one type before it is written",
-                    kind.name(),
-                    value.text()
-                )
-            };
-            let number = |value: &Value| match value {
-                Value::Int(value) => Some(*value as f64),
-                Value::Float(value) => Some(*value),
-                Value::Scalar(Scalar::Decimal(decimal)) => decimal.to_string().parse().ok(),
-                _ => None,
-            };
-            match kind {
-                Kind::Bool => {
-                    let values = held.iter().map(|value| match value {
-                        Value::Bool(value) => Ok(*value),
-                        other => Err(unfit(other)),
-                    });
-                    column.typed::<BoolType>().write_batch(
-                        &values.collect::<Result<Vec<_>>>()?,
-                        Some(&present),
-                        None,
-                    )?;
-                }
-                Kind::Int => {
-                    let values = held.iter().map(|value| match value {
-                        Value::Int(value) => Ok(*value),
-                        other => Err(unfit(other)),
-                    });
-                    column.typed::<Int64Type>().write_batch(
-                        &values.collect::<Result<Vec<_>>>()?,
-                        Some(&present),
-                        None,
-                    )?;
-                }
-                Kind::Double => {
-                    let values = held.iter().map(|value| number(value).ok_or_else(|| unfit(value)));
-                    column.typed::<DoubleType>().write_batch(
-                        &values.collect::<Result<Vec<_>>>()?,
-                        Some(&present),
-                        None,
-                    )?;
-                }
-                Kind::Decimal(scale, width) => {
-                    let mantissas = held.iter().map(|value| {
-                        let decimal = match value {
-                            Value::Int(value) => BigDecimal::from(*value),
-                            Value::Scalar(Scalar::Decimal(decimal)) => decimal.big(),
-                            other => return Err(unfit(other)),
-                        };
-                        if decimal.fractional_digit_count() > i64::from(*scale) {
-                            return Err(unfit(value));
-                        }
-                        let (digits, _) = decimal.with_scale(i64::from(*scale)).into_bigint_and_exponent();
-                        i128::try_from(digits).map_err(|_| unfit(value))
-                    });
-                    let mantissas = mantissas.collect::<Result<Vec<_>>>()?;
-                    match width {
-                        // A mantissa of more than 18 digits does not fit `DECIMAL(18, n)`.
-                        Width::Narrow => {
-                            let narrow = mantissas.iter().zip(&held).map(|(mantissa, value)| {
-                                i64::try_from(*mantissa)
-                                    .ok()
-                                    .filter(|mantissa| mantissa.unsigned_abs() < 10u64.pow(18))
-                                    .ok_or_else(|| unfit(value))
-                            });
-                            column.typed::<Int64Type>().write_batch(
-                                &narrow.collect::<Result<Vec<_>>>()?,
-                                Some(&present),
-                                None,
-                            )?;
-                        }
-                        Width::Wide => {
-                            let wide = mantissas.iter().map(|mantissa| {
-                                FixedLenByteArray::from(ByteArray::from(mantissa.to_be_bytes().to_vec()))
-                            });
-                            column.typed::<FixedLenByteArrayType>().write_batch(
-                                &wide.collect::<Vec<_>>(),
-                                Some(&present),
-                                None,
-                            )?;
-                        }
-                    }
-                }
-                Kind::Date => {
-                    let values = held.iter().map(|value| match value {
-                        Value::Scalar(Scalar::Date(date)) => Ok(date
-                            .since((jiff::Unit::Day, epoch()))
-                            .map_err(|_| unfit(value))?
-                            .get_days()),
-                        other => Err(unfit(other)),
-                    });
-                    column.typed::<Int32Type>().write_batch(
-                        &values.collect::<Result<Vec<_>>>()?,
-                        Some(&present),
-                        None,
-                    )?;
-                }
-                Kind::Timestamp => {
-                    let values = held.iter().map(|value| match value {
-                        Value::Scalar(Scalar::Timestamp(moment)) => Ok(moment.as_microsecond()),
-                        other => Err(unfit(other)),
-                    });
-                    column.typed::<Int64Type>().write_batch(
-                        &values.collect::<Result<Vec<_>>>()?,
-                        Some(&present),
-                        None,
-                    )?;
-                }
-                Kind::Text => {
-                    let values: Vec<ByteArray> = held
+                _ => {
+                    let wide: Vec<FixedLenByteArray> = mantissas
                         .iter()
-                        .map(|value| match value {
-                            Value::Array(_) | Value::Object(_) => ByteArray::from(json::text(value).into_bytes()),
-                            value => ByteArray::from(value.text().into_owned().into_bytes()),
-                        })
+                        .map(|mantissa| FixedLenByteArray::from(ByteArray::from(mantissa.to_be_bytes().to_vec())))
                         .collect();
                     column
-                        .typed::<ByteArrayType>()
-                        .write_batch(&values, Some(&present), None)?;
+                        .typed::<FixedLenByteArrayType>()
+                        .write_batch(&wide, present, None)?;
                 }
             }
-            column.close()?;
         }
-        group.close()?;
-        self.pass_on()
+        Kind::Date => {
+            let values = held.iter().map(|value| match value {
+                Value::Scalar(Scalar::Date(date)) => Ok(date
+                    .since((jiff::Unit::Day, epoch()))
+                    .map_err(|_| unfit(value))?
+                    .get_days()),
+                other => Err(unfit(other)),
+            });
+            column
+                .typed::<Int32Type>()
+                .write_batch(&values.collect::<Result<Vec<_>>>()?, present, None)?;
+        }
+        Kind::Timestamp => {
+            let values = held.iter().map(|value| match value {
+                Value::Scalar(Scalar::Timestamp(moment)) => Ok(moment.as_microsecond()),
+                other => Err(unfit(other)),
+            });
+            column
+                .typed::<Int64Type>()
+                .write_batch(&values.collect::<Result<Vec<_>>>()?, present, None)?;
+        }
+        Kind::Text | Kind::Untyped => {
+            let values: Vec<ByteArray> = held
+                .iter()
+                .map(|value| ByteArray::from(value.text().into_owned().into_bytes()))
+                .collect();
+            column.typed::<ByteArrayType>().write_batch(&values, present, None)?;
+        }
+        Kind::Encoded => {
+            let values: Vec<ByteArray> = held
+                .iter()
+                .map(|value| {
+                    let mut bytes = Vec::new();
+                    crate::rows::encode(value, &mut bytes, labels, None);
+                    ByteArray::from(bytes)
+                })
+                .collect();
+            column.typed::<ByteArrayType>().write_batch(&values, present, None)?;
+        }
     }
-
-    fn pass_on(&mut self) -> Result<()> {
-        let bytes = std::mem::take(&mut *self.pending.0.lock().expect("no writer panics"));
-        self.output.write_all(&bytes)?;
-        Ok(())
-    }
+    Ok(())
 }
 
 impl Stage for ParquetSink {
     fn start(&mut self, layout: &Layout) -> Result<()> {
         self.names = Line::names(layout);
-        if let Some(names) = &self.names {
-            self.columns = names.iter().map(|name| (name.clone(), Kind::Text)).collect();
-        }
         Ok(())
     }
 
     fn push(&mut self, record: &dyn Record) -> Result<()> {
-        let row = Line {
-            names: self.names.as_deref(),
-            record,
-        };
-        let fields = match row.value() {
-            Value::Object(fields) => fields.into_owned(),
-            Value::Array(items) => items
-                .iter()
-                .enumerate()
-                .map(|(place, item)| ((place + 1).to_string(), item.clone()))
-                .collect(),
-            _ => Vec::new(),
-        };
-        self.rows
-            .push(fields.into_iter().map(|(name, value)| (name, value.infer())).collect());
-        if self.rows.len() == BATCH {
-            self.batch()?;
-        }
-        Ok(())
+        self.rows.push(record)
     }
 
     fn finish(&mut self) -> Result<()> {
-        if !self.rows.is_empty() || self.writer.is_none() {
-            self.batch()?;
+        self.rows.finish()?;
+        let columns = self.columns();
+        let fields = columns
+            .iter()
+            .map(|(name, kind)| kind.column(name).map(Arc::new))
+            .collect::<Result<Vec<_>>>()?;
+        let schema = Type::group_type_builder("schema").with_fields(fields).build()?;
+        let properties = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(Default::default()))
+            .build();
+        let pending = Pending::default();
+        let mut writer = SerializedFileWriter::new(pending.clone(), Arc::new(schema), Arc::new(properties))?;
+        let places: HashMap<&str, usize> = columns
+            .iter()
+            .enumerate()
+            .map(|(place, (name, _))| (name.as_str(), place))
+            .collect();
+        let mut labels = Labels::default();
+        let total = self.rows.len();
+        // A file of no rows has one row group.
+        for number in 0..total.div_ceil(BATCH).max(1) {
+            let start = number * BATCH;
+            let count = BATCH.min(total - start);
+            // The values of each column that are not null, and whether each row has one.
+            let mut held: Vec<Vec<Value<'static>>> = vec![Vec::new(); columns.len()];
+            let mut present: Vec<Vec<i16>> = vec![vec![0; count]; columns.len()];
+            let mut row = 0;
+            self.fields(start, count, &mut |field| match field {
+                Visit::Row(place) => row = place - start,
+                Visit::Value(position, name, value) => {
+                    let place = match columns.get(position) {
+                        Some((column, _)) if column == name => position,
+                        _ => places[name],
+                    };
+                    // A name given twice in a row keeps its first value.
+                    if value != Value::Null && present[place][row] == 0 {
+                        present[place][row] = 1;
+                        held[place].push(value.owned());
+                    }
+                }
+            });
+            let mut group = writer.next_row_group()?;
+            for (place, (_, kind)) in columns.iter().enumerate() {
+                let Some(mut column) = group.next_column()? else {
+                    bail!("the Parquet writer has fewer columns than were declared");
+                };
+                write_column(&mut column, *kind, &held[place], &present[place], &mut labels)?;
+                column.close()?;
+            }
+            group.close()?;
+            pending.pass_on(&mut self.output)?;
         }
-        if let Some(writer) = self.writer.take() {
-            writer.close()?;
-        }
-        self.pass_on()?;
+        let named = |wanted: Kind| -> Vec<&str> {
+            columns
+                .iter()
+                .filter(|(_, kind)| *kind == wanted)
+                .map(|(name, _)| name.as_str())
+                .collect()
+        };
+        let marks = serde_json::json!({
+            "version": MARKS_VERSION,
+            "untyped": named(Kind::Untyped),
+            "encoded": named(Kind::Encoded),
+            "labels": labels.lists().collect::<Vec<_>>(),
+        });
+        writer.append_key_value_metadata(KeyValue::new("hawk".to_string(), marks.to_string()));
+        writer.close()?;
+        pending.pass_on(&mut self.output)?;
         Ok(self.output.flush()?)
     }
 }

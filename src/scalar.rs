@@ -264,6 +264,16 @@ impl Scalar {
 pub struct Labels(Vec<Arc<Vec<String>>>);
 
 impl Labels {
+    /// Labels whose lists are `lists`, numbered in order.
+    pub fn of(lists: Vec<Vec<String>>) -> Labels {
+        Labels(lists.into_iter().map(Arc::new).collect())
+    }
+
+    /// The lists, in the order their numbers give.
+    pub fn lists(&self) -> impl Iterator<Item = &[String]> {
+        self.0.iter().map(|list| list.as_slice())
+    }
+
     fn number(&mut self, labels: &Arc<Vec<String>>) -> u32 {
         let place = match self.0.iter().position(|known| Arc::ptr_eq(known, labels)) {
             Some(place) => place,
@@ -468,6 +478,94 @@ impl Scalar {
             }
             other => unreachable!("{other} is not a scalar tag that encode() writes"),
         }
+    }
+}
+
+impl Scalar {
+    /// Moves `input` past a scalar that `decode()` reads with `labels` without
+    /// panicking, if it starts with one.
+    ///
+    /// NOTE: this follows `decode()`, and changes with it.
+    pub fn check(input: &mut &[u8], labels: &Labels) -> Option<()> {
+        use crate::rows::{take_checked as take, take_slice_checked as take_slice};
+        fn big(input: &mut &[u8]) -> Option<()> {
+            take::<8>(input)?;
+            let length = u32::from_le_bytes(take(input)?) as usize;
+            take_slice(input, length)?;
+            Some(())
+        }
+        fn date(input: &mut &[u8]) -> Option<()> {
+            let year = i16::from_le_bytes(take(input)?);
+            let [month, day] = take(input)?;
+            jiff::civil::Date::new(year, month as i8, day as i8).ok()?;
+            Some(())
+        }
+        fn time(input: &mut &[u8]) -> Option<()> {
+            let [hour, minute, second] = take(input)?;
+            let nanos = i32::from_le_bytes(take(input)?);
+            jiff::civil::Time::new(hour as i8, minute as i8, second as i8, nanos).ok()?;
+            Some(())
+        }
+        let [tag] = take(input)?;
+        match tag {
+            tag if tag == Tag::Int128 as u8 || tag == Tag::Uuid as u8 => {
+                take::<16>(input)?;
+            }
+            tag if tag == Tag::SmallDecimal as u8 => {
+                take::<9>(input)?;
+            }
+            tag if tag == Tag::BigDecimal as u8 => big(input)?,
+            tag if tag == Tag::Money as u8 => {
+                big(input)?;
+                let currency: [u8; 3] = take(input)?;
+                if !currency.iter().all(u8::is_ascii_uppercase) {
+                    return None;
+                }
+                if take(input)? != [0] {
+                    let [_, mode] = take(input)?;
+                    MODES.get(usize::from(mode))?;
+                }
+            }
+            tag if tag == Tag::Ip4 as u8 || tag == Tag::Ip6 as u8 => {
+                let most = match tag == Tag::Ip4 as u8 {
+                    true => take::<4>(input).map(|_| 32)?,
+                    false => take::<16>(input).map(|_| 128)?,
+                };
+                if take(input)? != [0] {
+                    let [prefix] = take(input)?;
+                    if prefix > most {
+                        return None;
+                    }
+                }
+            }
+            tag if tag == Tag::Bytes as u8 => {
+                let length = u32::from_le_bytes(take(input)?) as usize;
+                take_slice(input, length)?;
+            }
+            tag if tag == Tag::Timestamp as u8 => {
+                jiff::Timestamp::from_nanosecond(i128::from_le_bytes(take(input)?)).ok()?;
+            }
+            tag if tag == Tag::DateTime as u8 => {
+                date(input)?;
+                time(input)?;
+            }
+            tag if tag == Tag::Date as u8 => date(input)?,
+            tag if tag == Tag::Time as u8 => time(input)?,
+            tag if tag == Tag::Duration as u8 => {
+                take::<8>(input)?;
+                if i32::from_le_bytes(take(input)?).unsigned_abs() >= 1_000_000_000 {
+                    return None;
+                }
+            }
+            tag if tag == Tag::Enum as u8 => {
+                let names = labels.0.get(u32::from_le_bytes(take(input)?) as usize)?;
+                if u32::from_le_bytes(take(input)?) as usize >= names.len() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        Some(())
     }
 }
 

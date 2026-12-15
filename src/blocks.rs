@@ -731,7 +731,7 @@ struct ColumnBuilder {
 }
 
 /// What untyped text reads as, when it prints back as it was.
-enum Read {
+pub(crate) enum Read {
     Int(i64),
     Decimal(i64, u8),
 }
@@ -740,7 +740,7 @@ enum Read {
 /// of at most 18 digits that a small decimal holds. Such text has no sign but a leading
 /// `-`, no zero before another digit, and no `-` before a zero. `infer()` reads it as
 /// that number, and the number prints back as the text.
-fn read(text: &str) -> Option<Read> {
+pub(crate) fn read(text: &str) -> Option<Read> {
     let bytes = text.as_bytes();
     let (negative, digits) = match bytes.first()? {
         b'-' => (true, &bytes[1..]),

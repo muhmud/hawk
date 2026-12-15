@@ -676,10 +676,24 @@ impl Session {
                 Node::Stored { table, .. } => {
                     stage.start(&Layout::named(table.fields()))?;
                     let cursor = &self.cursor;
-                    table.scan(|_, row| {
-                        cursor.advance();
-                        stage.push(&crate::store::Fields(row))?;
-                        Ok(!stage.done())
+                    table.pages(|columns| {
+                        let batch = Page {
+                            columns,
+                            cursor,
+                            current: Cell::new(-1),
+                        };
+                        if stage.batch(&batch)? {
+                            cursor.skip(columns.rows() as i64 - 1 - batch.current.get());
+                            return Ok(!stage.done());
+                        }
+                        for row in 0..columns.rows() {
+                            cursor.advance();
+                            stage.push(&columns.row(row))?;
+                            if stage.done() {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
                     })?;
                     stage.finish()?;
                 }
@@ -1295,4 +1309,41 @@ fn placed(value: &Value<'static>, path: &[&str], item: Value<'static>) -> Value<
         None => fields.push((key.to_string(), placed(&Value::Null, rest, item))),
     }
     Value::Object(fields.into())
+}
+
+/// A page of a stored table as a batch, which moves the cursor to each row it pushes
+/// or visits, as `parquet::Whole` does.
+struct Page<'c> {
+    columns: &'c crate::store::Columns<'c>,
+    cursor: &'c crate::format::Cursor,
+    /// The row the cursor is at, or -1 before the first.
+    current: Cell<i64>,
+}
+
+impl crate::stage::Batch for Page<'_> {
+    fn rows(&self) -> usize {
+        self.columns.rows()
+    }
+
+    fn column(&self, position: usize) -> Result<crate::stage::Slice<'_>> {
+        Ok(self.columns.column(position))
+    }
+
+    fn value(&self, position: usize, row: usize) -> crate::value::Value<'_> {
+        self.columns.value(position, row)
+    }
+
+    fn nulls(&self, position: usize) -> Option<crate::bits::Bits> {
+        self.columns.nulls(position)
+    }
+
+    fn push(&self, row: usize, stage: &mut dyn Stage) -> Result<()> {
+        self.cursor.skip(row as i64 - self.current.replace(row as i64));
+        stage.push(&self.columns.row(row))
+    }
+
+    fn visit(&self, row: usize, f: &mut dyn FnMut(&dyn crate::record::Record) -> Result<()>) -> Result<()> {
+        self.cursor.skip(row as i64 - self.current.replace(row as i64));
+        f(&self.columns.row(row))
+    }
 }

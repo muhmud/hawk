@@ -451,10 +451,9 @@ impl LuaTable {
         Ok(1)
     }
 
-    /// The keys of the rows that pass `filter`, as `where` takes it, as the table is
-    /// now.
-    /// The rows that `filter` passes, each with its key, read in one scan.
-    fn passing(&self, lua: &Lua, filter: Value) -> mlua::Result<Vec<(Vec<u8>, Row)>> {
+    /// The rows that `filter` passes, as `where` takes it, each with its key, read in
+    /// one scan of the table as it is now. With `whole` false a row is given empty.
+    fn passing(&self, lua: &Lua, filter: Value, whole: bool) -> mlua::Result<Vec<(Vec<u8>, Row)>> {
         // NOTE: the filter runs here, so it is not a stream that the program built and
         // left unused; see `Session::derived`.
         let derived = self.session.derived.get();
@@ -464,8 +463,12 @@ impl LuaTable {
         let kept = read.clone();
         let table = self.table.clone();
         let each: super::plan::Each = Rc::new(RefCell::new(move |row: crate::record::Row<'_>| {
-            let values: Row = (0..row.record.len()).map(|at| row.at(at).owned()).collect();
-            kept.borrow_mut().push((table.key(&values)?, values));
+            let key = table.key_of(|at| row.at(at))?;
+            let values: Row = match whole {
+                true => (0..row.record.len()).map(|at| row.at(at).owned()).collect(),
+                false => Row::from([]),
+            };
+            kept.borrow_mut().push((key, values));
             Ok(())
         }));
         passed
@@ -475,7 +478,7 @@ impl LuaTable {
     }
 
     fn delete_where(&self, lua: &Lua, filter: Value) -> mlua::Result<usize> {
-        let rows = self.passing(lua, filter)?;
+        let rows = self.passing(lua, filter, false)?;
         self.atomically(|| {
             let mut deleted = 0;
             for (key, _) in rows {
@@ -487,7 +490,7 @@ impl LuaTable {
 
     fn update_where(&self, lua: &Lua, filter: Value, changes: Value) -> mlua::Result<usize> {
         let changes = Changes::new(lua, self, changes)?;
-        let rows = self.passing(lua, filter)?;
+        let rows = self.passing(lua, filter, true)?;
         self.atomically(|| {
             let mut updated = 0;
             for (key, stored) in rows {

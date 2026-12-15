@@ -31,7 +31,8 @@ pub mod codec;
 pub mod log;
 
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::borrow::Cow;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -45,8 +46,10 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use self::codec::Reader;
 use self::log::{Log, Op, Record};
+use crate::bits::Bits;
 use crate::blocks::cache;
 use crate::schema::{Fill, Kind, Problem, Schema};
+use crate::stage::Slice;
 use crate::value::Value;
 
 /// A row of a table, with the fields of its schema in their order.
@@ -349,6 +352,49 @@ impl Table {
         Ok(())
     }
 
+    /// Calls `each` with the rows of every page in key order, as columns, as the table
+    /// is when the call begins.
+    pub fn pages(&self, mut each: impl FnMut(&Columns<'_>) -> Result<bool>) -> Result<()> {
+        struct Reading<'a>(&'a Cell<usize>);
+        impl Drop for Reading<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() - 1);
+            }
+        }
+        self.reading.set(self.reading.get() + 1);
+        let _reading = Reading(&self.reading);
+        let index = self.index.borrow().clone();
+        for slot in index.values() {
+            let page = self.page(slot)?;
+            let columns = Columns::new(self, &page)?;
+            let more = each(&columns);
+            if let Some(error) = columns.failure.take() {
+                return Err(error);
+            }
+            if !more? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// `value`, a field of the kind of `field` in the schema, as the stream gives it:
+    /// a stored enum, list or object is made one again.
+    fn field<'e>(&self, field: usize, value: Value<'e>) -> Result<Value<'e>> {
+        let Some((_, kind)) = self.schema.fields.get(field) else {
+            return Ok(value);
+        };
+        match (&kind.kind, value) {
+            (
+                Kind::Enum(_) | Kind::List(_) | Kind::Object(_),
+                value @ (Value::Str(_) | Value::Array(_) | Value::Object(_)),
+            ) => kind
+                .converted(value.owned())
+                .map_err(|message| anyhow!("{}: a stored value {message}", self.name)),
+            (_, value) => Ok(value),
+        }
+    }
+
     /// Reads the fields of `entry` into `values`, and gives its key. A stored enum,
     /// list or object is made one again by the schema.
     fn values<'e>(&self, entry: &'e [u8], values: &mut Vec<Value<'e>>) -> Result<&'e [u8]> {
@@ -356,17 +402,8 @@ impl Table {
         let mut reader = Reader::new(entry);
         let key = reader.bytes()?;
         let width = reader.varint()? as usize;
-        for (_, kind) in self.schema.fields.iter().take(width) {
-            let value = reader.borrowed()?;
-            values.push(match (&kind.kind, value) {
-                (
-                    Kind::Enum(_) | Kind::List(_) | Kind::Object(_),
-                    value @ (Value::Str(_) | Value::Array(_) | Value::Object(_)),
-                ) => kind
-                    .converted(value.owned())
-                    .map_err(|message| anyhow!("{}: a stored value {message}", self.name))?,
-                (_, value) => value,
-            });
+        for field in 0..width.min(self.schema.fields.len()) {
+            values.push(self.field(field, reader.borrowed()?)?);
         }
         Ok(key)
     }
@@ -519,7 +556,12 @@ impl Table {
     }
 
     /// The key of `row`, a row of this table.
-    pub fn key(&self, row: &[Value<'static>]) -> Result<Vec<u8>> {
+    pub fn key(&self, row: &[Value<'_>]) -> Result<Vec<u8>> {
+        self.key_of(|at| row[at].borrowed())
+    }
+
+    /// The key of the row whose field at each position `field` gives.
+    pub fn key_of<'v>(&self, field: impl Fn(usize) -> Value<'v>) -> Result<Vec<u8>> {
         let mut key = Vec::new();
         for name in &self.schema.key {
             let at = self
@@ -528,7 +570,7 @@ impl Table {
                 .iter()
                 .position(|(field, _)| field == name)
                 .expect("a schema's key names its fields");
-            codec::key(&mut key, &row[at]).with_context(|| format!("{}: {name}", self.name))?;
+            codec::key(&mut key, &field(at)).with_context(|| format!("{}: {name}", self.name))?;
         }
         Ok(key)
     }
@@ -562,16 +604,174 @@ pub fn object(table: &Table, row: &[Value<'static>]) -> Value<'static> {
     Value::Object(fields.collect::<Vec<_>>().into())
 }
 
-/// A row as the record of a stream.
-pub struct Fields<'a>(pub &'a [Value<'a>]);
+/// The rows of a page, by column; see `Table::pages()`. A field is decoded when it is
+/// asked for: a column of numbers once for every row, any other value row by row.
+pub struct Columns<'p> {
+    table: &'p Table,
+    page: &'p Page,
+    /// The fields of the schema, which every row has, though an entry written before
+    /// a field was added holds fewer.
+    width: usize,
+    /// Where each field of each row starts in `page.data`, `width` to a row, with
+    /// `u32::MAX` for a field the entry does not hold.
+    starts: Vec<u32>,
+    numbers: Vec<OnceCell<Option<Numbers>>>,
+    /// The first value that could not be decoded, for `Table::pages()` to give.
+    failure: RefCell<Option<anyhow::Error>>,
+}
 
-impl crate::record::Record for Fields<'_> {
+/// A field of a page whose values are all integers, or all floats, but for nulls,
+/// with 0 in place of a null.
+enum Numbers {
+    Int(Vec<i64>, Option<Bits>),
+    Float(Vec<f64>, Option<Bits>),
+}
+
+/// A slice of `values` without the rows of `nulls`, as `Slice` holds a column with
+/// nulls.
+fn present<'a, T: Copy>(values: &'a [T], nulls: &Option<Bits>) -> Cow<'a, [T]> {
+    match nulls {
+        None => Cow::Borrowed(values),
+        Some(nulls) => Cow::Owned(
+            (0..values.len())
+                .filter(|row| !nulls.get(*row))
+                .map(|row| values[row])
+                .collect(),
+        ),
+    }
+}
+
+impl<'p> Columns<'p> {
+    fn new(table: &'p Table, page: &'p Page) -> Result<Columns<'p>> {
+        let width = table.schema.fields.len();
+        let mut starts = Vec::with_capacity(page.len() * width);
+        for at in 0..page.len() {
+            let (start, _) = page.slots[at];
+            let entry = page.entry(at);
+            let mut reader = Reader::new(entry);
+            reader.bytes()?;
+            let held = reader.varint()? as usize;
+            for field in 0..width {
+                if field < held {
+                    starts.push(start + (entry.len() - reader.rest().len()) as u32);
+                    reader.skip()?;
+                } else {
+                    starts.push(u32::MAX);
+                }
+            }
+        }
+        Ok(Columns {
+            table,
+            page,
+            width,
+            starts,
+            numbers: (0..width).map(|_| OnceCell::new()).collect(),
+            failure: RefCell::new(None),
+        })
+    }
+
+    pub fn rows(&self) -> usize {
+        self.page.len()
+    }
+
+    /// The value of `field` in row `row`, or null, with the failure kept, if it cannot
+    /// be decoded.
+    fn decoded(&self, field: usize, row: usize) -> Value<'p> {
+        let start = self.starts[row * self.width + field];
+        if start == u32::MAX {
+            return Value::Null;
+        }
+        let page: &'p Page = self.page;
+        let value = Reader::new(&page.data[start as usize..])
+            .borrowed()
+            .and_then(|value| self.table.field(field, value));
+        value.unwrap_or_else(|error| {
+            self.failure.borrow_mut().get_or_insert(error);
+            Value::Null
+        })
+    }
+
+    fn numbers(&self, field: usize) -> Option<&Numbers> {
+        self.numbers[field]
+            .get_or_init(|| {
+                let rows = self.rows();
+                let mut nulls = None::<Bits>;
+                let null = |nulls: &mut Option<Bits>, row| nulls.get_or_insert_with(|| Bits::zeros(rows)).set(row);
+                let first = (rows > 0).then(|| self.decoded(field, 0));
+                match first? {
+                    Value::Float(_) => {
+                        let mut floats = Vec::with_capacity(rows);
+                        for row in 0..rows {
+                            match self.decoded(field, row) {
+                                Value::Float(float) => floats.push(float),
+                                Value::Null => {
+                                    null(&mut nulls, row);
+                                    floats.push(0.0);
+                                }
+                                _ => return None,
+                            }
+                        }
+                        Some(Numbers::Float(floats, nulls))
+                    }
+                    Value::Int(_) | Value::Null => {
+                        let mut ints = Vec::with_capacity(rows);
+                        for row in 0..rows {
+                            match self.decoded(field, row) {
+                                Value::Int(int) => ints.push(int),
+                                Value::Null => {
+                                    null(&mut nulls, row);
+                                    ints.push(0);
+                                }
+                                _ => return None,
+                            }
+                        }
+                        Some(Numbers::Int(ints, nulls))
+                    }
+                    _ => None,
+                }
+            })
+            .as_ref()
+    }
+
+    pub fn column(&self, field: usize) -> Slice<'_> {
+        match self.numbers(field) {
+            Some(Numbers::Int(values, nulls)) => Slice::Int64(present(values, nulls)),
+            Some(Numbers::Float(values, nulls)) => Slice::Double(present(values, nulls)),
+            None => Slice::Other(Box::new(move |row| self.decoded(field, row))),
+        }
+    }
+
+    pub fn value(&self, field: usize, row: usize) -> Value<'_> {
+        if field >= self.width {
+            return Value::Null;
+        }
+        self.decoded(field, row)
+    }
+
+    pub fn nulls(&self, field: usize) -> Option<Bits> {
+        match self.numbers(field)? {
+            Numbers::Int(values, nulls) => Some(nulls.clone().unwrap_or_else(|| Bits::zeros(values.len()))),
+            Numbers::Float(values, nulls) => Some(nulls.clone().unwrap_or_else(|| Bits::zeros(values.len()))),
+        }
+    }
+
+    pub fn row(&self, row: usize) -> At<'_> {
+        At { columns: self, row }
+    }
+}
+
+pub struct At<'c> {
+    columns: &'c Columns<'c>,
+    row: usize,
+}
+
+impl crate::record::Record for At<'_> {
     fn len(&self) -> usize {
-        self.0.len()
+        self.columns.width
     }
 
     fn get(&self, position: usize) -> Value<'_> {
-        self.0.get(position).map_or(Value::Null, Value::borrowed)
+        self.columns.value(position, self.row)
     }
 }
 

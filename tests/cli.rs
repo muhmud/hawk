@@ -6304,6 +6304,48 @@ fn a_filtered_update_takes_values_lambdas_functions_and_a_changing_function() {
     );
 }
 
+/// A stored table is read a page at a time, as columns, which give what Lua gives row
+/// by row: with nulls, a field of integers and floats, row numbers and a `head`.
+#[test]
+fn a_stored_table_is_read_by_page_as_lua_reads_it() {
+    let run = |test: &str| {
+        let program = format!(
+            r#"
+            local s = schema({{ id = types.integer, qty = types.optional(types.integer),
+                               mixed = types.optional(types.number), name = types.optional(types.text) }}, {{ key = "id" }})
+            local t = store():table("t", s)
+            local rows = {{}}
+            for i = 1, 3000 do
+              rows[i] = {{ id = i, qty = (i % 7 ~= 0) and i % 50 or nil,
+                          mixed = (i % 3 == 0) and i / 4 or ((i % 5 ~= 0) and i or nil),
+                          name = (i % 11 ~= 0) and ("n" .. i % 13) or nil }}
+            end
+            t:insert(rows)
+            t:rows():where({test}):select {{ 'id', r = |at.row| }}:head(5):write()
+            t:rows():where({test}):select {{ n = count(), q = sum('qty'), m = max('mixed'), l = min('name') }}:write()
+            t:rows():select {{ 'name', n = count(), q = sum(|(qty or 0) * 2|) }}:sort {{ 'name' }}:write()
+        "#
+        );
+        let run = hawk(&["-o", "json", &program], "");
+        assert!(run.success, "{}", run.stderr);
+        run.stdout
+    };
+    for (lambda, function) in [
+        ("|qty > 20|", "function(r) return r.qty > 20 end"),
+        (
+            "|mixed and mixed > 100|",
+            "function(r) return r.mixed and r.mixed > 100 end",
+        ),
+        (
+            "|name == 'n3' or qty == nil|",
+            "function(r) return r.name == 'n3' or r.qty == nil end",
+        ),
+        ("|id % 97 == 0|", "function(r) return r.id % 97 == 0 end"),
+    ] {
+        assert_eq!(run(lambda), run(function), "{lambda}");
+    }
+}
+
 /// `--explain` names each lambda that Lua runs, once, and why, in the order the
 /// stages are planned, from the last.
 #[test]

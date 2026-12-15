@@ -1162,7 +1162,7 @@ select { id = "id", size = |{ w = width, h = height }| }
   | `paths(v)` | the path of every value inside: `{ "a", "a.b", "a.b[1]" }` |
   | `keys(v)`, `values(v)` | the keys, or the values, as an array |
   | `entries(v)`, `object(list)` | an array of `{ key =, value = }`, and the object made from one |
-  | `merge(a, b, ...)` | a new object in which later arguments win. Objects under the same key are merged |
+  | `object.merge(a, b, ...)` | a new object in which later arguments win. Objects under the same key are merged |
   | `list.map(a, f)`, `list.filter(a, f)` | an array of `f(item)`, and of the items `f` accepts |
   | `list.flatten(a)`, `list.flatten(a, 1)` | the items of the arrays inside, at every depth or to a depth |
   | `list.unique(a)`, `list.reverse(a)`, `list.sort(a)` | a copy without repeats, reversed, or sorted |

@@ -44,10 +44,12 @@ pub fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
         }
         Ok(list)
     })?;
-    // `values.lua` reads `getmetatable` from a table of its own, which a query's
-    // sandbox lacks. The functions it defines go to `env`.
+    // `values.lua` reads `getmetatable` and `setmetatable` from a table of its own,
+    // which a query's sandbox lacks. The functions it defines go to `env`.
     let scope = lua.create_table()?;
-    scope.raw_set("getmetatable", lua.globals().get::<Value>("getmetatable")?)?;
+    for name in ["getmetatable", "setmetatable"] {
+        scope.raw_set(name, lua.globals().get::<Value>(name)?)?;
+    }
     let meta = lua.create_table()?;
     meta.set("__index", env)?;
     meta.set("__newindex", env)?;

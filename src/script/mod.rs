@@ -484,6 +484,13 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
         .update(lua, change));
     forward!(env, lua, input, stream, "insert", move |lua, rows: Value| stream
         .insert(lua, rows));
+    forward!(env, lua, input, stream, "merge", move |lua,
+                                                     (other, options): (
+        mlua::UserDataRef<Stream>,
+        Table
+    )| {
+        stream.merge(lua, &other, options)
+    });
     forward!(env, lua, input, stream, "drop", move |_lua, columns: Table| stream
         .drop(columns));
     forward!(env, lua, input, stream, "finish", move |lua, function: Function| stream

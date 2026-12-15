@@ -153,18 +153,21 @@ function entries(value)
   return found
 end
 
--- The object that `entries()` would give `list` for.
-function object(list)
-  local made = {}
-  for _, entry in ipairs(list) do
-    made[entry.key] = entry.value
-  end
-  return made
-end
+-- `object(list)` is the object that `entries()` would give `list` for. `object`
+-- also holds the functions of objects, such as `object.merge()`.
+object = setmetatable({}, {
+  __call = function(_, list)
+    local made = {}
+    for _, entry in ipairs(list) do
+      made[entry.key] = entry.value
+    end
+    return made
+  end,
+})
 
 -- A new value holding the entries of each argument, where a later one wins. Objects
 -- under the same key are merged in the same way, and anything else is replaced.
-function merge(...)
+function object.merge(...)
   local merged = {}
   local given = table.pack(...)
   for index = 1, given.n do
@@ -172,7 +175,7 @@ function merge(...)
     if type(from) == "table" or type(from) == "userdata" then
       for key, item in pairs(from) do
         if is_object(item) and is_object(merged[key]) then
-          merged[key] = merge(merged[key], item)
+          merged[key] = object.merge(merged[key], item)
         else
           merged[key] = item
         end

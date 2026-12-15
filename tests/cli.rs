@@ -3582,7 +3582,7 @@ fn nested_values_have_a_library() {
     );
     let run = hawk(
         &[
-            "{ m = |merge(c, { city = 'York', zip = 1 })|, e = |entries({ a = 1 })|, o = |object(entries(c)).city|, \
+            "{ m = |object.merge(c, { city = 'York', zip = 1 })|, e = |entries({ a = 1 })|, o = |object(entries(c)).city|, \
            w = |walk(c, |v => type(v) == 'string' and #v or v|)|, d = |json.decode('[1,null,{\"a\":[]}]')| }",
         ],
         input,
@@ -5841,7 +5841,7 @@ fn merge_changes_rows_with_a_key_and_adds_the_rest() {
     let new = file(&dir, "new.csv", "id,qty\n2,9\n4,7\n4,8\n");
     let old = dir.join("old.csv").display().to_string();
     let merged = |options: &str| {
-        let program = format!("input:merge(source '{new}', {{ key = 'id'{options} }})");
+        let program = format!("merge(source '{new}', {{ key = 'id'{options} }})");
         let run = hawk(&["-o", "json", &program, &old], "");
         assert!(run.success, "{}", run.stderr);
         run.stdout
@@ -5861,7 +5861,7 @@ fn merge_changes_rows_with_a_key_and_adds_the_rest() {
         "{\"id\":1,\"name\":\"ann\",\"qty\":2}\n{\"id\":2,\"name\":\"bob\",\"qty\":5}\n\
          {\"id\":3,\"name\":\"cy\",\"qty\":1}\n{\"id\":4,\"name\":\"new\"}\n"
     );
-    let error = failure(&[&format!("input:merge(source '{new}', {{}})"), &old], "");
+    let error = failure(&[&format!("merge(source '{new}', {{}})"), &old], "");
     assert!(error.contains("merge: needs the key columns"), "{error}");
 }
 

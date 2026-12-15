@@ -2135,6 +2135,56 @@ fn a_program_serves_its_streams_over_http() {
 }
 
 #[test]
+fn a_view_is_filtered_sorted_and_paged_by_its_query_string() {
+    let program = r#"
+        local orders = from {
+          { id = 1, customer = "ann", qty = 2 }, { id = 2, customer = "bob", qty = 1, note = "rush" },
+          { id = 3, customer = "cy", qty = 4 }, { id = 4, customer = "ann", qty = 7, note = "gift" },
+        }
+        serve("http://127.0.0.1:0"):view("/orders", orders, { key = "id", limit = 3 })
+    "#;
+    let run = serving("serve_view", program, |address| {
+        let get = |path: &str| request(address, &format!("GET {path} HTTP/1.1"), "");
+        let ids = |path: &str| {
+            let (status, _, body) = get(path);
+            assert_eq!(status, 200, "{path}: {body}");
+            body.match_indices("\"id\":")
+                .map(|(at, _)| body[at + 5..].split([',', '}']).next().unwrap().to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert_eq!(ids("/orders"), "1 2 3");
+        assert_eq!(ids("/orders?limit=10&offset=1"), "2 3 4");
+        assert_eq!(ids("/orders?customer=ann"), "1 4");
+        assert_eq!(ids("/orders?qty=gte.2&order=qty.desc"), "4 3 1");
+        assert_eq!(ids("/orders?customer=in.(bob,cy)"), "2 3");
+        assert_eq!(ids("/orders?note=not.is.null"), "2 4");
+        assert_eq!(ids("/orders?customer=like.a*&qty=lt.5"), "1");
+        assert_eq!(ids("/orders?customer=eq.%22)%20or%20true%20or%20(%22"), "");
+        assert_eq!(ids("/orders?missing=1"), "");
+        assert_eq!(get("/orders?select=customer&limit=1").2, "[{\"customer\":\"ann\"}]\n");
+        assert_eq!(
+            get("/orders/2").2,
+            "{\"id\":2,\"customer\":\"bob\",\"qty\":1,\"note\":\"rush\"}\n"
+        );
+        assert_eq!(get("/orders/9").0, 404);
+        let (_, headers, body) = request(address, "GET /orders/2 HTTP/1.1\r\naccept: text/csv", "");
+        assert!(headers.contains("content-type: text/csv"), "{headers}");
+        assert_eq!(body, "id,customer,qty,note\n2,bob,1,rush\n");
+        assert_eq!(
+            request(address, "GET /orders/9 HTTP/1.1\r\naccept: text/csv", "").0,
+            404
+        );
+        let (status, _, body) = get("/orders?qty)=1");
+        assert_eq!(status, 400);
+        assert!(body.contains("is not a column that can be named here"), "{body}");
+        assert_eq!(get("/orders?limit=many").0, 400);
+    });
+    assert!(run.success, "{}", run.stderr);
+    assert!(run.stderr.contains(" GET /orders?customer=ann 200 "), "{}", run.stderr);
+}
+
+#[test]
 fn serving_is_refused_in_the_repl() {
     let run = hawk(&["--repl"], "serve 'http://127.0.0.1:0'\n");
     assert!(run.stderr.contains("the REPL does not serve"), "{}", run.stderr);

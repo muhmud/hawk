@@ -856,6 +856,28 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
   - `response { status = 404, headers = { ... }, body = ... }` sets the status and
     headers, with a body that is any of the above. Each option is optional, and the
     status is 200 unless given.
+- `api:view("/orders", orders, { key = "id", limit = 100 })` serves a stream with no
+  handler to write. `GET /orders` gives its rows, which the query string narrows as
+  PostgREST does, and with `key`, `GET /orders/42` gives the row whose `id` is 42, or
+  404. The row is one JSON object unless `Accept` asks for another format.
+
+  ```sh
+  curl 'localhost:8080/orders?customer=ann'                 # equal
+  curl 'localhost:8080/orders?qty=gt.5&order=qty.desc'      # compare, then sort
+  curl 'localhost:8080/orders?customer=in.(ann,bob)&select=id,qty'
+  curl 'localhost:8080/orders?note=not.is.null&limit=10&offset=20'
+  ```
+
+  - A filter is `column=op.value`, where `op` is `eq`, `neq`, `gt`, `gte`, `lt`,
+    `lte`, `in`, `is` (`null`, `true` or `false`), `like` or `ilike`, whose `*`
+    stands for any text. A value with no op is `eq`, and `not.` before the op
+    negates it. Filters on several columns, or on one column twice, must all pass.
+  - Values are read as `-v` reads them, so `5` is a number and `007` is text.
+  - `select=id,qty` chooses columns, `order=qty.desc,id` sorts, and `limit` and
+    `offset` page. The view's `limit` is the most a request gets, and what it gets
+    without asking.
+  - A column is named as in a program, e.g. `customer.name`. A filter on a column the
+    rows lack matches no row, and a name that is not one gets 400.
 - A handler that fails gets 500 with `{"error": ...}`, and its error and traceback
   go to standard error. A path with no route gets 404, and one whose route takes
   other methods gets 405.
@@ -865,8 +887,8 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
 - Outputs that a handler or timer registers with `write()` run when it ends.
 - Handlers and timers run one at a time, on the thread that runs the program, so a
   slow one holds up the rest.
-- Each request is logged on standard error, e.g.
-  `2026-12-15T14:02:11Z GET /orders/ann 200 12ms 3.4KB`.
+- Each request is logged on standard error with its query string, e.g.
+  `2026-12-15T14:02:11Z GET /orders?customer=ann 200 12ms 3.4KB`.
 - The first Ctrl-C or SIGTERM stops taking requests, which then get 503, lets those
   in flight finish, and exits. A second exits at once.
 - The REPL does not serve; run the program with `-f`.

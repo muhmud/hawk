@@ -24,6 +24,7 @@ mod stream;
 mod text;
 mod typed;
 mod values;
+mod view;
 
 use std::rc::Rc;
 
@@ -80,7 +81,8 @@ pub fn run(
 /// output, a table selects those columns of `input`, and aggregates are selected from
 /// `input` together, so `return sum("qty"), count()` gives one row. Other values are
 /// printed as `print()` prints them, tab-separated, and count as a row for
-/// `--exit-status`: a lone `false` gives status 1.
+/// `--exit-status`: a lone `false` gives status 1. A server is not shown, so that
+/// `serve(address):view(...)` can be a whole program.
 fn show(lua: &Lua, input: &Stream, values: MultiValue) -> Result<()> {
     let stream = |value: &Value| {
         matches!(value, Value::Table(_)) || matches!(value, Value::UserData(data) if data.is::<Stream>())
@@ -88,7 +90,7 @@ fn show(lua: &Lua, input: &Stream, values: MultiValue) -> Result<()> {
     let aggregate = |value: &Value| matches!(value, Value::UserData(data) if data.is::<Aggregate>());
     match values.len() {
         0 => {}
-        1 if values[0].is_nil() => {}
+        1 if values[0].is_nil() || serve::is_server(&values[0]) => {}
         1 if stream(&values[0]) => match values.into_iter().next() {
             Some(Value::Table(columns)) => input.select(lua, columns)?.print(),
             Some(Value::UserData(stream)) => stream.borrow::<Stream>()?.print(),

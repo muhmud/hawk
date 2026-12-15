@@ -24,6 +24,43 @@ const KEYWORDS: [&str; 22] = [
     "not", "or", "repeat", "return", "then", "true", "until", "while",
 ];
 
+/// `entry` with `local` taken off the declarations at its top level, outside every
+/// function and block, so that the names they declare are kept for later entries,
+/// e.g. `local v = 1` is `v = 1` and `local function f() end` is `function f() end`.
+pub fn top_level_globals(entry: &str) -> String {
+    let lines: Vec<String> = entry.split('\n').map(str::to_string).collect();
+    let pieces = pieces(&lines, &HashSet::new());
+    let mut depth = 0usize;
+    let mut out = Vec::with_capacity(lines.len());
+    for (line, pieces) in lines.iter().zip(&pieces) {
+        let letters: Vec<char> = line.chars().collect();
+        let mut kept = String::new();
+        let mut at = 0;
+        for (start, end, kind) in pieces {
+            if *kind != Kind::Keyword {
+                continue;
+            }
+            let word: String = letters[*start..*end].iter().collect();
+            match word.as_str() {
+                // `while` and `for` open their block at `do`, and `elseif` adds none.
+                "function" | "do" | "if" | "repeat" => depth += 1,
+                "end" | "until" => depth = depth.saturating_sub(1),
+                "local" if depth == 0 => {
+                    kept.extend(&letters[at..*start]);
+                    at = *end;
+                    while at < letters.len() && letters[at].is_whitespace() {
+                        at += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        kept.extend(&letters[at..]);
+        out.push(kept);
+    }
+    out.join("\n")
+}
+
 /// The pieces of each line of `lines`, as places in characters and kinds. `hawk` is
 /// the names of hawk's functions and methods.
 pub fn pieces(lines: &[String], hawk: &HashSet<String>) -> Vec<Vec<(usize, usize, Kind)>> {
@@ -135,6 +172,20 @@ fn find(letters: &[char], from: usize, closing: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_level_locals_become_globals() {
+        assert_eq!(top_level_globals("local v = from {}"), "v = from {}");
+        assert_eq!(
+            top_level_globals("local function f() local x = 1 end"),
+            "function f() local x = 1 end"
+        );
+        assert_eq!(
+            top_level_globals("for i = 1, 2 do\n  local x = i\nend\nlocal y = 2"),
+            "for i = 1, 2 do\n  local x = i\nend\ny = 2"
+        );
+        assert_eq!(top_level_globals("x = 'local y'"), "x = 'local y'");
+    }
 
     fn kinds(line: &str) -> Vec<(String, Kind)> {
         let letters: Vec<char> = line.chars().collect();

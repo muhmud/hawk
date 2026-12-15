@@ -145,6 +145,9 @@ struct App {
     asked: Option<(u64, String)>,
     asking: u64,
     vi: Vi,
+    /// Whether the mouse is captured for the wheel, which `.mouse` turns on. Text cannot
+    /// be selected with it then, without Shift.
+    mouse: bool,
     /// The cursor's shape as last set, block in normal mode and a bar otherwise.
     block_cursor: bool,
     checker: mlua::Lua,
@@ -181,6 +184,7 @@ pub fn run(requests: Sender<Request>, events: Receiver<Event>) -> Result<()> {
         asked: None,
         asking: 0,
         vi: Vi::new(Vi::wanted()),
+        mouse: false,
         block_cursor: false,
         checker: mlua::Lua::new(),
         hawk: HashSet::new(),
@@ -197,7 +201,10 @@ pub fn run(requests: Sender<Request>, events: Receiver<Event>) -> Result<()> {
 fn enter() -> Result<Screen> {
     terminal::enable_raw_mode()?;
     let mut out = io::stdout();
-    execute!(out, EnterAlternateScreen, EnableBracketedPaste, EnableMouseCapture)?;
+    execute!(out, EnterAlternateScreen, EnableBracketedPaste)?;
+    // A terminal can turn the wheel into Up and Down on this screen (mode 1007), which
+    // would go through the history. The wheel scrolls only after `.mouse`.
+    write!(out, "\x1b[?1007l")?;
     if terminal::supports_keyboard_enhancement().unwrap_or(false) {
         execute!(
             out,
@@ -637,6 +644,20 @@ impl App {
     fn submit(&mut self, requests: &Sender<Request>) {
         let text = self.input.text();
         if text.trim().is_empty() {
+            return;
+        }
+        if text.trim() == ".mouse" {
+            self.mouse = !self.mouse;
+            self.input.clear();
+            let note = match self.mouse {
+                true => execute!(io::stdout(), EnableMouseCapture)
+                    .map(|_| "the mouse wheel scrolls; hold Shift to select text")
+                    .unwrap_or("cannot take the mouse"),
+                false => execute!(io::stdout(), DisableMouseCapture)
+                    .map(|_| "the mouse selects text; PageUp and PageDown scroll")
+                    .unwrap_or("cannot let the mouse go"),
+            };
+            self.note(note);
             return;
         }
         if text.trim() == ".vi" {

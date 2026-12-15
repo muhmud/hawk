@@ -38,7 +38,7 @@ shows its rows. Any other value is printed.
 
   where 'total > 10'                      rows of the input files
   orders = source('orders.csv')           a name is kept for later entries
-  orders { 'customer', n = count() }      (a local is not; leave out `local`)
+  orders { 'customer', n = count() }      (a local is kept too)
   codes = from { { code = 1, name = 'a' } } a stream of the rows of a table
 
 Every entry reads its files again. `orders = source('orders.csv'):snapshot()` reads
@@ -51,6 +51,7 @@ $EDITOR. Ctrl-X shows the last table on the whole screen, where / searches, y co
 [ and ] go to other tables. Ctrl-C stops an entry.
 
   .format NAME     show results as table, csv, json, text or another format
+  .mouse           the mouse wheel scrolls, on or off; when on, Shift selects text
   .vi              vi keys on or off; `set editing-mode vi` in ~/.inputrc keeps them on
   .help            this text
   .quit            leave, as does Ctrl-D";
@@ -64,7 +65,7 @@ fn history() -> Option<PathBuf> {
 fn enter(lua: &Lua, env: &Table, session: &Session, input: &Stream, entry: &str) -> Result<bool> {
     let program = Program {
         name: "=entry".to_string(),
-        text: entry.to_string(),
+        text: syntax::top_level_globals(entry),
     };
     let function = match compile(lua, &program, env) {
         Err(mlua::Error::SyntaxError {
@@ -97,6 +98,7 @@ fn command(session: &Session, command: &str) -> Result<Done> {
                 Done::Nothing
             }
         },
+        (Some(".mouse"), None) => Done::Show("the mouse is for the full screen\n".to_string()),
         (Some(".vi"), None) => {
             Done::Show("vi keys follow `set editing-mode vi` in ~/.inputrc when input is not a terminal\n".to_string())
         }

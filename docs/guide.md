@@ -448,7 +448,8 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
 
   - The files are the stream that `where`, `select` and the rest read, as in a
     program. With no files, open one with `source()`.
-  - A name set in one entry is there in the next. A `local` is not.
+  - A name set in one entry is there in the next, and so is a `local` declared at the
+    top level of an entry. A `local` inside a function or a block stays in it.
   - On a terminal the REPL takes the whole screen: what entries gave above, the entry
     being typed below, and a status line. Enter runs an entry once it is whole Lua,
     and otherwise starts a new line, as an open `{` does. Alt-Enter (or Shift-Enter,
@@ -458,6 +459,7 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
     | Key | Does |
     | --- | --- |
     | Tab | complete a name, a method after `:`, a column inside a string, a path inside `source('…'`, or a command; Tab again goes through the choices |
+    | `.mouse` | the mouse wheel scrolls, on or off. It is off at first, so the terminal selects text with the mouse; when on, hold Shift to select |
     | `.vi` | vi keys on or off: Esc for normal mode, the mode in the status line; `set editing-mode vi` in `~/.inputrc` starts with them on; in normal mode `l`, Right or `$` on the last character takes the ghost text |
     | Up, Down | move between lines, then through earlier entries that start with what was typed |
     | Right, End | at the end, take the dimmed rest of an earlier entry; Alt-Right takes one word |

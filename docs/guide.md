@@ -925,7 +925,29 @@ return input:schema(order)
   `types.intger` fails at once. `local t = types` shortens it.
 - Calling a type with options narrows it: `min` and `max` bound a number, or the length
   of text or a list, and `matches` is a regular expression that text must match.
-- `types.optional(t)` may be missing or null; every other field is required.
+- More options work on any type:
+  - `default` fills in a missing field: a value, or a function called with nothing,
+    e.g. `types.text { default = "new" }`. A field the row lacks, or empty CSV text,
+    is missing. An explicit `null` is not, as in SQL. `types.integer { serial = true }`
+    takes the next number of a sequence that starts at 1, also on rows that then fail.
+  - `check` is a function that gives false for a value that does not fit:
+    `types.integer { check = |v => v % 2 == 0| }`. It is passed the value and the
+    row, so `|v, row => v >= row.starts|` compares fields, and a lambda without
+    parameters sees the row's fields by name: `|qty % 2 == 0|`. A table names them,
+    e.g. `check = { even = |v => v % 2 == 0| }`, so that a problem says
+    `fails check even`. A null value passes, as in SQL.
+  - `generated` computes a field from the row, e.g.
+    `total = types.decimal { generated = |qty * price| }`. A row cannot give it.
+  - `description` describes the field.
+
+  `types.decimal { places = 2 }` rounds to two places, half away from zero.
+- The second argument of `schema()` takes `strict`, `check` for checks of the whole
+  row, e.g. `{ check = { dated = |ends >= starts| } }`, `key`, the field or list of
+  fields that names a row, and `description`.
+- Each row is filled in, converted and bounded, then its generated fields are
+  computed, then its fields are checked, and then the row.
+- `types.optional(t)` may be missing or null; every other field is required unless it
+  has a default.
   `types.enum { ... }` is one of its labels, `types.list(t)` a list of `t`, and a
   schema used as a type is an object.
 - A field the schema lacks is a problem, as is a missing required one.

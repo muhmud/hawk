@@ -2,7 +2,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use mlua::{Function, Table};
@@ -72,7 +71,7 @@ pub enum Node {
     /// Converts rows to a schema; see `crate::schema::Conform`.
     Conform {
         parent: Rc<Node>,
-        schema: Arc<crate::schema::Schema>,
+        schema: Rc<crate::schema::Schema>,
     },
     /// Calls `function` with the column names before the first row, and keeps what it
     /// returns in `state`.

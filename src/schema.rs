@@ -10,9 +10,17 @@
 //!            string "5" is not an integer. Untyped text, as CSV gives, is converted
 //!            either way
 //!   problem  why a value does not fit, and where it is, e.g. `row 3: qty: is below 1`
+//!   missing  a field the row lacks, or empty untyped text. A default fills it in. An
+//!            explicit null is not missing, as in SQL
+//!   check    a function of a field's value and the row, or of the row alone, that
+//!            gives false for a row that does not fit, e.g. `|v => v % 2 == 0|`
+//!   generated  a field the schema computes from the rest of the row, which a row cannot
+//!            give, e.g. `total = |qty * price|`
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::fmt;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -35,7 +43,29 @@ pub enum Kind {
     /// One of the labels, as hawk's `enum()` makes.
     Enum(Arc<Vec<String>>),
     List(Box<Type>),
-    Object(Arc<Schema>),
+    Object(Rc<Schema>),
+}
+
+/// A function of a program that a schema calls, such as a check or a default.
+pub trait Callback: fmt::Debug {
+    /// Calls it with a field's value, which is `None` for a check of the row and for a
+    /// default, and the row as converted so far.
+    fn call(&self, value: Option<&Value<'_>>, row: &[(String, Value<'static>)]) -> Result<Value<'static>>;
+}
+
+pub type Function = Rc<dyn Callback>;
+
+/// A check, with its name if it was given one.
+pub type Check = (Option<String>, Function);
+
+/// What fills in a missing value.
+#[derive(Clone, Debug)]
+pub enum Fill {
+    Value(Value<'static>),
+    /// Called with no field and no row.
+    Function(Function),
+    /// The next number of a sequence, which starts at 1.
+    Serial(Rc<Cell<i64>>),
 }
 
 #[derive(Clone, Debug)]
@@ -48,6 +78,13 @@ pub struct Type {
     pub max: Option<f64>,
     /// A pattern that text must match somewhere.
     pub matches: Option<Regex>,
+    /// The decimal places a decimal is rounded to, half away from zero.
+    pub places: Option<u8>,
+    pub default: Option<Fill>,
+    /// Computes the value from the row; see the glossary.
+    pub generated: Option<Function>,
+    pub checks: Vec<Check>,
+    pub description: Option<String>,
 }
 
 impl Type {
@@ -58,6 +95,11 @@ impl Type {
             min: None,
             max: None,
             matches: None,
+            places: None,
+            default: None,
+            generated: None,
+            checks: Vec::new(),
+            description: None,
         }
     }
 
@@ -136,12 +178,49 @@ impl Type {
                 }
             },
         };
+        let converted = match (self.places, converted) {
+            (Some(places), Value::Scalar(Scalar::Decimal(decimal))) => {
+                Value::Scalar(Scalar::Decimal(scalar::rounded(&decimal.big(), places).into()))
+            }
+            (_, converted) => converted,
+        };
         match self.outside(&converted) {
             Some(message) => {
                 noted(problems, path, message);
                 None
             }
             None => Some(converted),
+        }
+    }
+
+    /// `value` converted to the type as a schema that is not strict converts it, or the
+    /// first problem with it.
+    pub fn converted(&self, value: Value<'_>) -> Result<Value<'static>, String> {
+        let mut problems = Vec::new();
+        match self.convert(Some(value), false, "", &mut problems) {
+            Some(value) => Ok(value),
+            None => Err(problems
+                .first()
+                .map_or_else(String::new, |problem| problem.message.clone())),
+        }
+    }
+
+    /// What fills in the value when it is missing, if anything does.
+    fn fallback(&self, path: &str, problems: &mut Vec<Problem>) -> Option<Value<'static>> {
+        match self.default.as_ref()? {
+            Fill::Value(value) => Some(value.clone()),
+            Fill::Serial(next) => {
+                let number = next.get();
+                next.set(number + 1);
+                Some(Value::Int(number))
+            }
+            Fill::Function(function) => match function.call(None, &[]) {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    noted(problems, path, format!("its default failed: {}", first_line(&error)));
+                    None
+                }
+            },
         }
     }
 
@@ -251,6 +330,24 @@ impl fmt::Display for Type {
         if let Some(pattern) = &self.matches {
             options.push(format!("matches = {:?}", pattern.as_str()));
         }
+        if let Some(places) = self.places {
+            options.push(format!("places = {places}"));
+        }
+        match &self.default {
+            Some(Fill::Value(value)) => options.push(format!("default = {}", shown(value))),
+            Some(Fill::Function(_)) => options.push("default = function".to_string()),
+            Some(Fill::Serial(_)) => options.push("serial = true".to_string()),
+            None => {}
+        }
+        if self.generated.is_some() {
+            options.push("generated = function".to_string());
+        }
+        if !self.checks.is_empty() {
+            options.push(format!("check = {}", checks(&self.checks)));
+        }
+        if let Some(description) = &self.description {
+            options.push(format!("description = {description:?}"));
+        }
         if !options.is_empty() {
             text = format!("{text} {{ {} }}", options.join(", "));
         }
@@ -261,10 +358,15 @@ impl fmt::Display for Type {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Schema {
     pub fields: Vec<(String, Type)>,
     pub strict: bool,
+    /// Checks of the whole row, run once its fields have passed theirs.
+    pub checks: Vec<Check>,
+    /// The fields that name a row, as a primary key does.
+    pub key: Vec<String>,
+    pub description: Option<String>,
 }
 
 impl Schema {
@@ -306,18 +408,123 @@ impl Schema {
                 });
             }
         }
-        let mut converted = Vec::with_capacity(self.fields.len());
-        for (name, kind) in &self.fields {
-            let value = fields
-                .iter()
-                .find(|(known, _)| known == name)
-                .map(|(_, value)| value.borrowed());
-            if let Some(value) = kind.convert(value, self.strict, &joined(path, name), problems) {
-                converted.push((name.clone(), value));
+        let values = self
+            .fields
+            .iter()
+            .map(|(name, _)| {
+                fields
+                    .iter()
+                    .find(|(known, _)| known == name)
+                    .map(|(_, value)| value.borrowed())
+            })
+            .collect();
+        let row = self.fill(values, path, problems)?;
+        (problems.len() == before).then_some(Value::Object(Cow::Owned(row)))
+    }
+
+    /// The row whose fields have `values`, in the schema's order, converted, or `None`
+    /// once its problems are in `problems`. In turn: missing values are filled in,
+    /// values converted and bounded, generated fields computed, and then the checks of
+    /// each field and of the row are run. A check passes a null field, as in SQL.
+    pub fn fill(
+        &self,
+        values: Vec<Option<Value<'_>>>,
+        path: &str,
+        problems: &mut Vec<Problem>,
+    ) -> Option<Vec<(String, Value<'static>)>> {
+        let before = problems.len();
+        let mut row = Vec::with_capacity(self.fields.len());
+        for ((name, kind), value) in self.fields.iter().zip(values) {
+            let at = joined(path, name);
+            let value = match value {
+                None => None,
+                Some(Value::Text(text)) if text.is_empty() => None,
+                Some(value) => Some(value),
+            };
+            if kind.generated.is_some() {
+                if value.as_ref().is_some_and(|value| !matches!(value, Value::Null)) {
+                    noted(problems, &at, "is generated, so a row cannot give it".to_string());
+                }
+                row.push((name.clone(), Value::Null));
+                continue;
+            }
+            let value = match value {
+                Some(value) => Some(value),
+                None => kind.fallback(&at, problems),
+            };
+            if let Some(value) = kind.convert(value, self.strict, &at, problems) {
+                row.push((name.clone(), value));
             }
         }
-        (problems.len() == before).then_some(Value::Object(Cow::Owned(converted)))
+        if problems.len() > before {
+            return None;
+        }
+        for (position, (name, kind)) in self.fields.iter().enumerate() {
+            let Some(generated) = &kind.generated else {
+                continue;
+            };
+            let at = joined(path, name);
+            match generated.call(None, &row) {
+                Ok(value) => {
+                    if let Some(value) = kind.convert(Some(value), false, &at, problems) {
+                        row[position].1 = value;
+                    }
+                }
+                Err(error) => noted(problems, &at, format!("could not be computed: {}", first_line(&error))),
+            }
+        }
+        if problems.len() > before {
+            return None;
+        }
+        for ((name, kind), (_, value)) in self.fields.iter().zip(&row) {
+            if !matches!(value, Value::Null) {
+                checked(&kind.checks, Some(value), &row, &joined(path, name), problems);
+            }
+        }
+        if problems.len() == before {
+            checked(&self.checks, None, &row, path, problems);
+        }
+        (problems.len() == before).then_some(row)
     }
+}
+
+/// Runs `checks` with `value` and `row`, and notes each that fails at `path`.
+fn checked(
+    checks: &[Check],
+    value: Option<&Value<'_>>,
+    row: &[(String, Value<'static>)],
+    path: &str,
+    problems: &mut Vec<Problem>,
+) {
+    for (name, check) in checks {
+        let named = match name {
+            Some(name) => format!("check {name}"),
+            None => "its check".to_string(),
+        };
+        match check.call(value, row) {
+            Ok(Value::Null | Value::Bool(false)) => noted(problems, path, format!("fails {named}")),
+            Ok(_) => {}
+            Err(error) => noted(problems, path, format!("{named} failed: {}", first_line(&error))),
+        }
+    }
+}
+
+/// The checks as a program writes them, e.g. `{ even = function }`.
+fn checks(checks: &[Check]) -> String {
+    let each: Vec<String> = checks
+        .iter()
+        .map(|(name, _)| match name {
+            Some(name) => format!("{name} = function"),
+            None => "function".to_string(),
+        })
+        .collect();
+    format!("{{ {} }}", each.join(", "))
+}
+
+/// The first line of the innermost cause of `error`, as a problem shows it.
+fn first_line(error: &anyhow::Error) -> String {
+    let text = error.root_cause().to_string();
+    text.lines().next().unwrap_or_default().to_string()
 }
 
 impl fmt::Display for Schema {
@@ -328,7 +535,28 @@ impl fmt::Display for Schema {
             .iter()
             .map(|(name, kind)| format!("{name} = {kind}"))
             .collect();
-        write!(formatter, "schema {{ {} }}", fields.join(", "))
+        let mut options = Vec::new();
+        if self.strict {
+            options.push("strict = true".to_string());
+        }
+        if !self.key.is_empty() {
+            options.push(format!("key = {{ {} }}", quoted_list(&self.key)));
+        }
+        if !self.checks.is_empty() {
+            options.push(format!("check = {}", checks(&self.checks)));
+        }
+        if let Some(description) = &self.description {
+            options.push(format!("description = {description:?}"));
+        }
+        match options.is_empty() {
+            true => write!(formatter, "schema {{ {} }}", fields.join(", ")),
+            false => write!(
+                formatter,
+                "schema({{ {} }}, {{ {} }})",
+                fields.join(", "),
+                options.join(", ")
+            ),
+        }
     }
 }
 
@@ -397,7 +625,7 @@ fn within(error: &mlua::Error) -> Option<&Invalid> {
 /// its order. Once a row does not fit, no more rows are passed on, the rest are
 /// checked, and `finish()` fails with the problems of all of them.
 pub struct Conform {
-    schema: Arc<Schema>,
+    schema: Rc<Schema>,
     read: Read,
     rows: usize,
     problems: Vec<Problem>,
@@ -415,7 +643,7 @@ enum Read {
 }
 
 impl Conform {
-    pub fn new(schema: Arc<Schema>, next: Box<dyn Stage>) -> Self {
+    pub fn new(schema: Rc<Schema>, next: Box<dyn Stage>) -> Self {
         Conform {
             schema,
             read: Read::Order,
@@ -498,19 +726,17 @@ impl Stage for Conform {
                     .collect()
             }
         };
-        let mut converted = Vec::with_capacity(fields.len());
-        for ((name, kind), value) in fields.iter().zip(values) {
-            if let Some(value) = kind.convert(value, self.schema.strict, name, &mut problems) {
-                converted.push(value);
-            }
-        }
+        let row = self.schema.fill(values, "", &mut problems);
         if !problems.is_empty() {
             self.found(problems);
             return Ok(());
         }
-        match self.problems.is_empty() {
-            true => self.next.push(&converted),
-            false => Ok(()),
+        match (row, self.problems.is_empty()) {
+            (Some(row), true) => {
+                let values: Vec<Value> = row.into_iter().map(|(_, value)| value).collect();
+                self.next.push(&values)
+            }
+            _ => Ok(()),
         }
     }
 
@@ -534,6 +760,7 @@ impl Stage for Conform {
 fn shown(value: &Value<'_>) -> String {
     match value {
         Value::Str(text) | Value::Text(text) => format!("{text:?}"),
+        Value::Scalar(Scalar::Enum(..)) => format!("{:?}", value.text()),
         Value::Array(_) => "a list".to_string(),
         Value::Object(_) => "an object".to_string(),
         value => value.text().into_owned(),
@@ -611,6 +838,7 @@ mod tests {
         let line = Schema {
             fields: vec![("sku".to_string(), Type::new(Kind::Text))],
             strict,
+            ..Schema::default()
         };
         Schema {
             fields: vec![
@@ -619,10 +847,11 @@ mod tests {
                 ("note".to_string(), note),
                 (
                     "lines".to_string(),
-                    Type::new(Kind::List(Box::new(Type::new(Kind::Object(Arc::new(line)))))),
+                    Type::new(Kind::List(Box::new(Type::new(Kind::Object(Rc::new(line)))))),
                 ),
             ],
             strict,
+            ..Schema::default()
         }
     }
 

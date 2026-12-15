@@ -7,7 +7,13 @@
 //!            error, so that a misspelt type fails where it is written
 //!   refine   to call a type with options, which gives a narrower one, e.g.
 //!            `types.text { max = 80 }`
+//!   bare     a function a schema calls with nothing, as a default is
+//!   scoped   a lambda without parameters, e.g. `|qty > 1|`, which a schema calls with
+//!            the row's fields as its names, as `where` does
 
+use std::cell::Cell;
+use std::fmt;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use mlua::{AnyUserData, Lua, MetaMethod, Table, UserData, UserDataMethods, Value};
@@ -15,7 +21,7 @@ use regex::Regex;
 
 use super::row::{from_lua, to_lua};
 use crate::scalar;
-use crate::schema::{Kind, Schema, Type};
+use crate::schema::{Callback, Check, Fill, Kind, Schema, Type};
 
 /// A type as a Lua value, which can be refined.
 #[derive(Clone)]
@@ -23,7 +29,7 @@ pub(super) struct LuaType(Type);
 
 /// A schema as a Lua value, which can also be the type of a nested object.
 #[derive(Clone)]
-pub(super) struct LuaSchema(pub Arc<Schema>);
+pub(super) struct LuaSchema(pub Rc<Schema>);
 
 /// The global `types`.
 struct Types;
@@ -49,17 +55,14 @@ pub(super) fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
     env.set("types", Types)?;
     env.set(
         "schema",
-        lua.create_function(|_, (fields, options): (Table, Option<Table>)| schema(fields, options))?,
+        lua.create_function(|lua, (fields, options): (Table, Option<Table>)| schema(lua, fields, options))?,
     )
 }
 
 /// `schema(fields [, options])`, checked when it is called.
-fn schema(fields: Table, options: Option<Table>) -> mlua::Result<LuaSchema> {
+fn schema(lua: &Lua, fields: Table, options: Option<Table>) -> mlua::Result<LuaSchema> {
     let failed = |message: String| mlua::Error::runtime(format!("schema: {message}"));
-    let mut schema = Schema {
-        fields: Vec::new(),
-        strict: false,
-    };
+    let mut schema = Schema::default();
     for pair in fields.pairs::<Value, Value>() {
         let (name, value) = pair?;
         let Value::String(name) = name else {
@@ -79,10 +82,121 @@ fn schema(fields: Table, options: Option<Table>) -> mlua::Result<LuaSchema> {
         match pair? {
             (key, Value::Boolean(strict)) if key == "strict" => schema.strict = strict,
             (key, _) if key == "strict" => return Err(failed("strict is true or false".to_string())),
-            (key, _) => return Err(failed(format!("unknown option \"{key}\"; it takes strict"))),
+            (key, value) if key == "check" => schema.checks.extend(checks(lua, value).map_err(failed)?),
+            (key, Value::String(text)) if key == "description" => schema.description = Some(text.to_str()?.to_string()),
+            (key, Value::String(name)) if key == "key" => schema.key = vec![name.to_str()?.to_string()],
+            (key, Value::Table(names)) if key == "key" => {
+                schema.key = names.sequence_values::<String>().collect::<mlua::Result<_>>()?
+            }
+            (key, value) if key == "description" || key == "key" => {
+                return Err(failed(format!("bad value for {key}: {}", value.type_name())))
+            }
+            (key, _) => {
+                return Err(failed(format!(
+                    "unknown option \"{key}\"; it takes strict, check, key and description"
+                )))
+            }
         }
     }
-    Ok(LuaSchema(Arc::new(schema)))
+    for name in &schema.key {
+        if !schema.fields.iter().any(|(field, _)| field == name) {
+            return Err(failed(format!("the key \"{name}\" is not a field")));
+        }
+    }
+    Ok(LuaSchema(Rc::new(schema)))
+}
+
+/// A function of the program that a schema calls; see the glossary.
+struct LuaCall {
+    function: mlua::Function,
+    lua: mlua::WeakLua,
+    /// Whether it is called with nothing.
+    bare: bool,
+    /// Whether it is a lambda without parameters.
+    scoped: bool,
+    /// The names a scoped lambda sees besides the row's fields: those of the program,
+    /// or of the query, that made it.
+    globals: Table,
+}
+
+impl fmt::Debug for LuaCall {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("function")
+    }
+}
+
+impl LuaCall {
+    fn shared(lua: &Lua, function: mlua::Function, bare: bool) -> mlua::Result<Rc<dyn Callback>> {
+        Ok(Rc::new(LuaCall {
+            scoped: super::row::scoped(lua, &function)?,
+            function,
+            lua: lua.weak(),
+            bare,
+            globals: lua.named_registry_value(super::row::GLOBALS)?,
+        }))
+    }
+}
+
+impl Callback for LuaCall {
+    /// A scoped lambda is called with the row's fields as its names. Any other function
+    /// is called with the field's value, which is nil for a check of the row, and the
+    /// row.
+    fn call(
+        &self,
+        value: Option<&crate::value::Value<'_>>,
+        row: &[(String, crate::value::Value<'static>)],
+    ) -> anyhow::Result<crate::value::Value<'static>> {
+        let lua = self.lua.upgrade();
+        let returned: Value = match (self.bare, self.scoped) {
+            (true, _) => self.function.call(())?,
+            (false, true) => {
+                let names = lua.create_table()?;
+                for (name, value) in row {
+                    names.raw_set(name.as_str(), to_lua(&lua, value.borrowed())?)?;
+                }
+                let meta = lua.create_table()?;
+                meta.set("__index", &self.globals)?;
+                names.set_metatable(Some(meta))?;
+                self.function.call(names)?
+            }
+            (false, false) => {
+                let value = match value {
+                    Some(value) => to_lua(&lua, value.borrowed())?,
+                    None => Value::Nil,
+                };
+                let row = to_lua(&lua, crate::value::Value::Object(row.into()))?;
+                self.function.call((value, row))?
+            }
+        };
+        from_lua(returned, 0)
+    }
+}
+
+/// The checks that `value` gives: a function, or a table of them, each named by its key
+/// or unnamed in the list part.
+fn checks(lua: &Lua, value: Value) -> Result<Vec<Check>, String> {
+    let bad = || "check is a function, or a table of functions, e.g. { even = |v => v % 2 == 0| }".to_string();
+    let failed = |error: mlua::Error| error.to_string();
+    match value {
+        Value::Function(function) => Ok(vec![(None, LuaCall::shared(lua, function, false).map_err(failed)?)]),
+        Value::Table(table) => {
+            let mut checks = Vec::new();
+            for pair in table.pairs::<Value, Value>() {
+                match pair.map_err(failed)? {
+                    (Value::String(name), Value::Function(function)) => checks.push((
+                        Some(name.to_str().map_err(failed)?.to_string()),
+                        LuaCall::shared(lua, function, false).map_err(failed)?,
+                    )),
+                    (Value::Integer(_), Value::Function(function)) => {
+                        checks.push((None, LuaCall::shared(lua, function, false).map_err(failed)?))
+                    }
+                    _ => return Err(bad()),
+                }
+            }
+            Ok(checks)
+        }
+        _ => Err(bad()),
+    }
 }
 
 /// The type that `value` is, which is a type or a schema, or why it is neither.
@@ -103,9 +217,10 @@ fn typed(value: Value) -> Result<Type, String> {
 }
 
 /// `kind` with the options of `options`, e.g. `{ min = 1 }`.
-fn refined(kind: &Type, options: Table) -> mlua::Result<Type> {
+fn refined(lua: &Lua, kind: &Type, options: Table) -> mlua::Result<Type> {
     let failed = |message: String| mlua::Error::runtime(format!("types.{}: {message}", kind.name()));
     let mut refined = kind.clone();
+    let mut default = None;
     for pair in options.pairs::<Value, Value>() {
         let (key, value) = pair?;
         let key = match &key {
@@ -131,23 +246,64 @@ fn refined(kind: &Type, options: Table) -> mlua::Result<Type> {
                 refined.matches = Some(Regex::new(&pattern).map_err(|error| failed(error.to_string()))?);
             }
             ("matches", value) => return Err(failed(format!("matches is text, not {}", value.type_name()))),
+            ("places", _) if !matches!(kind.kind, Kind::Scalar(scalar::Kind::Decimal)) => {
+                return Err(failed("takes no places; it is for decimal".to_string()))
+            }
+            ("places", Value::Integer(places)) if (0..=255).contains(&places) => refined.places = Some(places as u8),
+            ("places", value) => return Err(failed(format!("places is a whole number, not {}", value.to_string()?))),
+            ("default", Value::Function(function)) => {
+                refined.default = Some(Fill::Function(LuaCall::shared(lua, function, true)?))
+            }
+            ("default", value) => default = Some(value),
+            ("serial", _) if !matches!(kind.kind, Kind::Integer) => {
+                return Err(failed("takes no serial; it is for integer".to_string()))
+            }
+            ("serial", Value::Boolean(true)) => refined.default = Some(Fill::Serial(Rc::new(Cell::new(1)))),
+            ("serial", Value::Boolean(false)) => {}
+            ("serial", value) => return Err(failed(format!("serial is true or false, not {}", value.type_name()))),
+            ("generated", Value::Function(function)) => {
+                refined.generated = Some(LuaCall::shared(lua, function, false)?)
+            }
+            ("generated", value) => return Err(failed(format!("generated is a function, not {}", value.type_name()))),
+            ("check", value) => refined.checks.extend(checks(lua, value).map_err(failed)?),
+            ("description", Value::String(text)) => refined.description = Some(text.to_str()?.to_string()),
+            ("description", value) => return Err(failed(format!("description is text, not {}", value.type_name()))),
             (key, _) => {
-                let takes = match kind.bounded() {
-                    true if matches!(kind.kind, Kind::Text) => "min, max and matches",
-                    true => "min and max",
-                    false => "no options",
-                };
-                return Err(failed(format!("unknown option \"{key}\"; it takes {takes}")));
+                let mut takes = vec![];
+                if kind.bounded() {
+                    takes.extend(["min", "max"]);
+                }
+                match kind.kind {
+                    Kind::Text => takes.push("matches"),
+                    Kind::Scalar(scalar::Kind::Decimal) => takes.push("places"),
+                    Kind::Integer => takes.push("serial"),
+                    _ => {}
+                }
+                takes.extend(["default", "generated", "check", "description"]);
+                return Err(failed(format!(
+                    "unknown option \"{key}\"; it takes {}",
+                    takes.join(", ")
+                )));
             }
         }
+    }
+    if let Some(value) = default {
+        let value = from_lua(value, 0).map_err(|error| failed(error.to_string()))?;
+        let value = refined
+            .converted(value)
+            .map_err(|message| failed(format!("default: {message}")))?;
+        refined.default = Some(Fill::Value(value));
+    }
+    if refined.generated.is_some() && refined.default.is_some() {
+        return Err(failed("a generated value has no default or serial".to_string()));
     }
     Ok(refined)
 }
 
 impl UserData for LuaType {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method(MetaMethod::Call, |_, this, options: Table| {
-            Ok(LuaType(refined(&this.0, options)?))
+        methods.add_meta_method(MetaMethod::Call, |lua, this, options: Table| {
+            Ok(LuaType(refined(lua, &this.0, options)?))
         });
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.0.to_string()));
     }
@@ -235,6 +391,6 @@ impl UserData for Types {
 }
 
 /// The schema that `value` holds, if `schema()` made it.
-pub(super) fn schema_of(value: &AnyUserData) -> Option<Arc<Schema>> {
+pub(super) fn schema_of(value: &AnyUserData) -> Option<Rc<Schema>> {
     value.borrow::<LuaSchema>().ok().map(|schema| schema.0.clone())
 }

@@ -622,6 +622,64 @@ fn a_schema_converts_rows_and_fails_with_every_problem() {
 }
 
 #[test]
+fn a_schema_fills_defaults_computes_fields_and_runs_checks() {
+    let program = r#"
+        local booking = schema({
+          id     = types.integer { serial = true },
+          status = types.enum { "new", "paid" } { default = "new" },
+          qty    = types.integer { check = |v => v % 2 == 0| },
+          price  = types.decimal { places = 2 },
+          starts = types.date,
+          ends   = types.date { check = { after_start = |v, row => v >= row.starts| } },
+          total  = types.decimal { generated = |qty * price|, places = 2 },
+          made   = types.text { default = function() return "today" end },
+        }, { check = { small = |qty <= 10| }, key = "id" })
+        print(booking)
+        for _, t in ipairs {
+          { qty = 2, price = "1.005", starts = "2026-01-01", ends = "2026-01-02" },
+          { qty = 4, price = "3", starts = "2026-01-01", ends = "2026-01-03", status = "paid" },
+          { qty = 3, price = 1, starts = "2026-01-05", ends = "2026-01-02" },
+          { qty = 12, price = 1, starts = "2026-01-01", ends = "2026-01-02" },
+          { qty = 2, price = 1, starts = "2026-01-01", ends = "2026-01-02", total = 5, status = null },
+        } do
+          local row, problems = booking:check(t)
+          if row then print(row.id, row.status, row.price, row.total, row.made)
+          else for _, p in ipairs(problems) do print(p.field, p.message) end end
+        end
+    "#;
+    let run = hawk(&[program], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "schema({ id = integer { serial = true }, status = enum { \"new\", \"paid\" } { default = \"new\" }, \
+         qty = integer { check = { function } }, price = decimal { places = 2 }, starts = date, \
+         ends = date { check = { after_start = function } }, total = decimal { places = 2, generated = function }, \
+         made = text { default = function } }, { key = { \"id\" }, check = { small = function } })\n\
+         1\tnew\t1.01\t2.02\ttoday\n\
+         2\tpaid\t3.00\t12.00\ttoday\n\
+         qty\tfails its check\n\
+         ends\tfails check after_start\n\
+         \tfails check small\n\
+         status\tis required\n\
+         total\tis generated, so a row cannot give it\n"
+    );
+    let run = hawk(&["types.text { places = 2 }"], "");
+    assert!(run.stderr.contains("types.text: takes no places"), "{}", run.stderr);
+    let run = hawk(&["types.integer { default = \"x\" }"], "");
+    assert!(
+        run.stderr.contains("types.integer: default: \"x\" is not an integer"),
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["schema({ a = types.text }, { key = \"b\" })"], "");
+    assert!(
+        run.stderr.contains("schema: the key \"b\" is not a field"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
 fn a_schema_checks_a_value_and_converts_it_unless_strict() {
     let program = r#"
         local s = schema { qty = types.integer, at = types.date, tags = types.list(types.text) { max = 1 } }

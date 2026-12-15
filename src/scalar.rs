@@ -691,7 +691,7 @@ pub fn money(amount: &Value<'_>, currency: &str, places: Option<u8>, mode: Optio
     }
 }
 
-fn rounded(amount: &BigDecimal, places: u8) -> BigDecimal {
+pub fn rounded(amount: &BigDecimal, places: u8) -> BigDecimal {
     amount.with_scale_round(i64::from(places), RoundingMode::HalfUp)
 }
 

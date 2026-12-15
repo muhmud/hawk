@@ -440,7 +440,7 @@ pub(super) const GLOBALS: &str = "hawk.globals";
 
 /// Whether `function` is a lambda written without parameters, such as `|qty > 1|`.
 /// hawk's Lua compiles one as a function whose only parameter is called `_ENV`.
-fn scoped(lua: &Lua, function: &Function) -> mlua::Result<bool> {
+pub(super) fn scoped(lua: &Lua, function: &Function) -> mlua::Result<bool> {
     // SAFETY: the closure reads the name of a parameter of the function on the stack
     // and replaces the function with a boolean, neither of which can raise an error.
     unsafe {

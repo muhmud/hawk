@@ -162,7 +162,7 @@ impl Stream {
 
     /// The rows converted to `schema`, which fail once one does not fit it; see
     /// `crate::schema::Conform`.
-    pub fn conform(&self, schema: std::sync::Arc<crate::schema::Schema>) -> Self {
+    pub fn conform(&self, schema: Rc<crate::schema::Schema>) -> Self {
         self.derive(Node::Conform {
             parent: self.node.clone(),
             schema,

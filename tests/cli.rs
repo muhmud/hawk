@@ -5949,3 +5949,96 @@ fn a_store_in_memory_writes_its_pages_under_the_temp_dir_and_removes_them() {
     assert_eq!(run.stdout, "{\"n\":10000,\"s\":100000000}\n");
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
 }
+
+#[test]
+fn a_store_written_by_concurrent_requests_keeps_every_row() {
+    let program = r#"
+        local s = schema({ id = types.integer { serial = true }, name = types.text }, { key = "id" })
+        local orders = store("shop"):table("orders", s)
+        local api = serve "http://127.0.0.1:0"
+        api:post("/orders", function(req) return orders:insert { name = req.body } end)
+    "#;
+    let run = serving("store_concurrent", program, |address| {
+        let clients: Vec<_> = (0..8)
+            .map(|client| {
+                let address = address.to_string();
+                std::thread::spawn(move || {
+                    for n in 0..25 {
+                        let (status, _, _) = request(&address, "POST /orders HTTP/1.1", &format!("c{client}n{n}"));
+                        assert_eq!(status, 200);
+                    }
+                })
+            })
+            .collect();
+        clients.into_iter().for_each(|client| client.join().unwrap());
+    });
+    assert!(run.success, "{}", run.stderr);
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("store_concurrent");
+    let program = r#"
+        local s = schema({ id = types.integer { serial = true }, name = types.text }, { key = "id" })
+        store("shop"):table("orders", s):rows():select { n = count(), last = max("id") }:write()
+    "#;
+    let path = file(&dir, "count.lua", program);
+    let output = Command::new(env!("CARGO_BIN_EXE_hawk"))
+        .args(["-f", &path])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "{\"n\":200,\"last\":200}\n");
+}
+
+#[test]
+fn crud_serves_the_rows_of_a_table() {
+    let program = r#"
+        local s = schema({
+          id = types.integer { serial = true },
+          name = types.text,
+          qty = types.integer { min = 1, default = 1 },
+        }, { key = "id" })
+        local orders = store("shop"):table("orders", s)
+        serve("http://127.0.0.1:0"):crud("/orders", orders)
+    "#;
+    let run = serving("crud", program, |address| {
+        let json = |method: &str, path: &str| format!("{method} {path} HTTP/1.1\r\ncontent-type: application/json");
+        let call = |method: &str, path: &str, body: &str| {
+            let (status, _, body) = request(address, &json(method, path), body);
+            (status, body)
+        };
+        assert_eq!(
+            call("POST", "/orders", r#"{"name":"ann"}"#),
+            (201, "{\"id\":1,\"name\":\"ann\",\"qty\":1}\n".to_string())
+        );
+        assert_eq!(
+            call("POST", "/orders", r#"[{"name":"bob","qty":2},{"name":"cy"}]"#).0,
+            201
+        );
+        assert_eq!(
+            call("POST", "/orders", r#"[{"id":9,"name":"x"},{"id":1,"name":"y"}]"#).0,
+            409
+        );
+        assert_eq!(call("POST", "/orders", r#"{"name":"bad","qty":0}"#).0, 422);
+        assert_eq!(
+            call("GET", "/orders/2", ""),
+            (200, "{\"id\":2,\"name\":\"bob\",\"qty\":2}\n".to_string())
+        );
+        assert_eq!(call("GET", "/orders/9", "").0, 404);
+        assert_eq!(
+            call("PATCH", "/orders/2", r#"{"qty":7}"#),
+            (200, "{\"id\":2,\"name\":\"bob\",\"qty\":7}\n".to_string())
+        );
+        assert_eq!(call("PATCH", "/orders/9", r#"{"qty":7}"#).0, 404);
+        assert_eq!(call("PUT", "/orders/10", r#"{"name":"put"}"#).0, 200);
+        assert_eq!(call("PUT", "/orders/10", r#"{"id":11,"name":"put"}"#).0, 400);
+        assert_eq!(call("DELETE", "/orders/3", "").0, 204);
+        assert_eq!(call("DELETE", "/orders/3", "").0, 404);
+        assert_eq!(
+            call("GET", "/orders?offset=1&limit=2", ""),
+            (
+                200,
+                "[{\"id\":2,\"name\":\"bob\",\"qty\":7},\n{\"id\":10,\"name\":\"put\",\"qty\":1}]\n".to_string()
+            )
+        );
+    });
+    assert!(run.success, "{}", run.stderr);
+}

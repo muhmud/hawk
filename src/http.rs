@@ -82,8 +82,12 @@ struct Replying {
 }
 
 impl Replying {
-    /// Sends the head, if it is not yet sent, and then the bytes gathered.
+    /// Sends the head, if it is not yet sent, and then the bytes gathered. The commits
+    /// of stores are synced before the head; see `store::log`.
     fn send(&mut self) -> io::Result<()> {
+        if self.head.is_some() {
+            crate::store::log::sync_pending()?;
+        }
         if let Some(head) = self.head.take() {
             let _ = head.send(Head {
                 status: self.status,
@@ -180,6 +184,7 @@ pub fn error_body(status: u16, message: &str, details: Option<&str>, hint: Optio
         404 => "not_found",
         405 => "method_not_allowed",
         406 => "not_acceptable",
+        409 => "conflict",
         413 => "too_large",
         422 => "invalid",
         503 => "unavailable",

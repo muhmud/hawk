@@ -146,6 +146,61 @@ impl UserData for Server {
                 },
             );
         }
+        // `server:crud(path, table, { only = { "get", ... } })` serves the rows of a
+        // store's table; see `store::crud()`.
+        methods.add_function(
+            "crud",
+            |lua, (this, path, table, options): (AnyUserData, String, AnyUserData, Option<Table>)| {
+                let number = this.borrow::<Server>()?.0;
+                let failed = |error: String| mlua::Error::runtime(format!("crud: {error}"));
+                let base = pattern(&path).map_err(failed)?;
+                if base.iter().any(|part| matches!(part, Part::Param(_))) {
+                    return Err(failed(format!(
+                        "the path of a table has no {{name}}, unlike \"{path}\""
+                    )));
+                }
+                let mut only: Option<Vec<String>> = None;
+                for pair in options
+                    .into_iter()
+                    .flat_map(|options| options.pairs::<String, Value>().collect::<Vec<_>>())
+                {
+                    let (name, value) = pair?;
+                    match (name.as_str(), value) {
+                        ("only", Value::Table(methods)) => {
+                            let methods: Vec<String> =
+                                methods.sequence_values::<String>().collect::<mlua::Result<_>>()?;
+                            if let Some(unknown) = methods
+                                .iter()
+                                .find(|method| !["get", "post", "put", "patch", "delete"].contains(&method.as_str()))
+                            {
+                                return Err(failed(format!(
+                                    "only takes get, post, put, patch and delete, not \"{unknown}\""
+                                )));
+                            }
+                            only = Some(methods);
+                        }
+                        (name, _) => return Err(failed(format!("no option is called \"{name}\""))),
+                    }
+                }
+                let (key, handlers) = super::store::crud(lua, &table)?;
+                let mut keyed = base.clone();
+                keyed.extend(key.into_iter().map(Part::Param));
+                let serving = serving(lua);
+                let mut serving = serving.borrow_mut();
+                for (method, by_key, handler) in handlers {
+                    let lower = method.to_ascii_lowercase();
+                    if only.as_ref().is_some_and(|only| !only.contains(&lower)) {
+                        continue;
+                    }
+                    serving.servers[number].push(Route {
+                        method,
+                        pattern: if by_key { keyed.clone() } else { base.clone() },
+                        handler: Handler::Function(handler),
+                    });
+                }
+                Ok(this)
+            },
+        );
         methods.add_function(
             "model",
             |lua, (this, path, streams, options): (AnyUserData, String, Table, Option<Table>)| {
@@ -175,6 +230,26 @@ impl UserData for Server {
             },
         );
     }
+}
+
+/// A response of `status` with `body`, as `response()` makes it.
+pub(super) fn respond(lua: &Lua, status: u16, body: Value) -> mlua::Result<Value> {
+    let response = Response {
+        status,
+        headers: Vec::new(),
+        body,
+    };
+    Ok(Value::UserData(lua.create_userdata(response)?))
+}
+
+/// A response of `status` with an error body; see `http::error_body()`.
+pub(super) fn refused(lua: &Lua, status: u16, message: &str) -> mlua::Result<Value> {
+    let response = Response {
+        status,
+        headers: vec![("content-type".to_string(), "application/json".to_string())],
+        body: Value::String(lua.create_string(http::error_body(status, message, None, None))?),
+    };
+    Ok(Value::UserData(lua.create_userdata(response)?))
 }
 
 /// Whether `value` is what `serve()` gives.
@@ -352,19 +427,38 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
     };
     let serving = serving(lua);
     let mut stopping = false;
+    // The requests answered whose replies are not yet finished. They are finished
+    // together once no request waits, so that one sync covers their commits; see
+    // `store::log`.
+    let mut held: Vec<(http::Request, Result<()>)> = Vec::new();
+    crate::store::log::defer(true);
     loop {
-        let event = match stopping {
-            true => match events.try_recv() {
+        let event = match (stopping, held.is_empty()) {
+            (true, _) => match events.try_recv() {
                 Ok(event) => event,
                 Err(_) => break,
             },
-            false => match events.recv() {
+            (false, false) => match events.try_recv() {
+                Ok(event) => event,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    held.drain(..).for_each(|(request, outcome)| conclude(request, outcome));
+                    continue;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            },
+            (false, true) => match events.recv() {
                 Ok(event) => event,
                 Err(_) => break,
             },
         };
         match event {
-            Event::Request(request) => answer(lua, session, &serving, request),
+            Event::Request(request) => {
+                let outcome = answer(lua, session, &serving, &request);
+                held.push((request, outcome));
+                if held.len() >= MOST_HELD {
+                    held.drain(..).for_each(|(request, outcome)| conclude(request, outcome));
+                }
+            }
             Event::Tick(number) => {
                 let (function, pending) = serving.borrow().timers[number].clone();
                 if let Err(error) = function
@@ -376,16 +470,27 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
                 }
                 session.forget();
                 pending.store(false, Ordering::SeqCst);
+                if let Err(error) = crate::store::log::sync_pending() {
+                    eprintln!("hawk: every: cannot sync a store: {error}");
+                }
             }
             Event::Stop => stopping = true,
         }
     }
+    held.drain(..).for_each(|(request, outcome)| conclude(request, outcome));
+    let synced = crate::store::log::sync_pending();
+    crate::store::log::defer(false);
     http::wait_for_responses();
+    synced?;
     Ok(true)
 }
 
-/// Answers `request` with the handler of the route that matches it.
-fn answer(lua: &Lua, session: &Rc<Session>, serving: &Shared, request: http::Request) {
+/// The most replies held for one sync; see `run()`.
+const MOST_HELD: usize = 64;
+
+/// Answers `request` with the handler of the route that matches it. The reply is
+/// finished by `conclude()`.
+fn answer(lua: &Lua, session: &Rc<Session>, serving: &Shared, request: &http::Request) -> Result<()> {
     let found = {
         let serving = serving.borrow();
         let routes = &serving.servers[request.server];
@@ -403,13 +508,13 @@ fn answer(lua: &Lua, session: &Rc<Session>, serving: &Shared, request: http::Req
         found.ok_or(allowed.join(", "))
     };
     let outcome = match found {
-        Ok((Handler::Function(handler), params)) => handle(lua, session, &request, handler, params),
-        Ok((Handler::Query(model), _)) => queried(lua, session, &request, &model),
+        Ok((Handler::Function(handler), params)) => handle(lua, session, request, handler, params),
+        Ok((Handler::Query(model), _)) => queried(lua, session, request, &model),
         Ok((Handler::Page(model), params)) => match model.page(&params[params.len() - 1].1, &query(&request.query)) {
             Some(Ok(stream)) => lua
                 .create_userdata(stream)
                 .map_err(anyhow::Error::from)
-                .and_then(|stream| reply(session, &request, Value::UserData(stream), 200, Vec::new())),
+                .and_then(|stream| reply(session, request, Value::UserData(stream), 200, Vec::new())),
             Some(Err(refused)) => {
                 failed(&request.reply, 400, Vec::new(), &refused, None);
                 Ok(())
@@ -443,6 +548,12 @@ fn answer(lua: &Lua, session: &Rc<Session>, serving: &Shared, request: http::Req
         }
     };
     session.forget();
+    outcome
+}
+
+/// Finishes the reply to `request`, as `outcome`, what its handler did, says, and logs
+/// it.
+fn conclude(request: http::Request, outcome: Result<()>) {
     let (status, sent) = match outcome {
         Ok(()) => request.reply.finish(),
         Err(error) => match (error.downcast_ref::<Refused>(), crate::schema::invalid(&error)) {

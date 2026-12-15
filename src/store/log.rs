@@ -7,10 +7,18 @@
 //!   LSN     the number of a record, which rises by one each commit
 //!   torn    a record that a crash cut short, so its length or its CRC is wrong. It
 //!           and anything after it are cut off when the log is opened
+//!   pending a log whose last records are written but not yet synced, while syncs are
+//!           deferred; see `defer()`
+//!
+//! Group commit: while hawk serves, a commit's sync is deferred, and `sync_pending()`
+//! syncs every pending log at once. `http::Reply` calls it before it sends the first
+//! byte of a response, so no client hears of a commit before it is on disk.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 
@@ -49,6 +57,30 @@ pub struct Log {
     file: File,
     /// The bytes of whole records in the file.
     end: u64,
+    /// The file again, which `PENDING` holds while it waits for a sync, and whether it
+    /// does.
+    shared: Arc<(File, AtomicBool)>,
+}
+
+/// Whether syncs are deferred; see `defer()`.
+static DEFERRING: AtomicBool = AtomicBool::new(false);
+
+/// The logs that wait for a sync.
+static PENDING: Mutex<Vec<Arc<(File, AtomicBool)>>> = Mutex::new(Vec::new());
+
+/// Defers the syncs of commits until `sync_pending()`, or syncs each commit again.
+pub fn defer(deferring: bool) {
+    DEFERRING.store(deferring, Ordering::SeqCst);
+}
+
+/// Syncs every log that has records written since its last sync.
+pub fn sync_pending() -> std::io::Result<()> {
+    let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    for log in pending {
+        log.1.store(false, Ordering::SeqCst);
+        log.0.sync_data()?;
+    }
+    Ok(())
 }
 
 impl Log {
@@ -84,10 +116,19 @@ impl Log {
             file.sync_all()?;
         }
         file.seek(SeekFrom::Start(at as u64))?;
-        Ok((Log { file, end: at as u64 }, records))
+        let shared = Arc::new((file.try_clone()?, AtomicBool::new(false)));
+        Ok((
+            Log {
+                file,
+                end: at as u64,
+                shared,
+            },
+            records,
+        ))
     }
 
-    /// Appends `record`, and with `sync`, waits until it is on disk.
+    /// Appends `record`, and with `sync`, waits until it is on disk, or while syncs are
+    /// deferred, leaves the log pending.
     pub fn append(&mut self, record: &Record, sync: bool) -> Result<()> {
         let mut payload = Vec::new();
         payload.extend_from_slice(&record.lsn.to_le_bytes());
@@ -110,8 +151,17 @@ impl Log {
         let framed = frame(&payload);
         self.file.write_all(&framed)?;
         self.end += framed.len() as u64;
-        if sync {
-            self.file.sync_data()?;
+        match (sync, DEFERRING.load(Ordering::SeqCst)) {
+            (false, _) => {}
+            (true, false) => self.file.sync_data()?,
+            (true, true) => {
+                if !self.shared.1.swap(true, Ordering::SeqCst) {
+                    PENDING
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(self.shared.clone());
+                }
+            }
         }
         Ok(())
     }

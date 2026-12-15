@@ -48,8 +48,9 @@ use crate::value::Value;
 /// A row of a table, with the fields of its schema in their order.
 pub type Row = Arc<[Value<'static>]>;
 
-/// The most bytes of rows a page holds before it is split.
-const PAGE_BYTES: usize = 16 << 10;
+/// The most bytes of memory the rows of a page take before it is split; see
+/// `footprint()`.
+const PAGE_BYTES: usize = 32 << 10;
 
 /// The size of the log, and of the dirty pages, past which a commit is followed by a
 /// checkpoint. The dirty pages are measured every 1024 commits, and every 1024 changes
@@ -68,17 +69,27 @@ const MAGIC: &[u8; 8] = b"HAWKST01";
 #[derive(Clone, Debug)]
 pub struct Page {
     rows: Vec<(Vec<u8>, Row)>,
-    /// The bytes the rows take written; see `written()`.
+    /// The bytes of memory the rows take; see `footprint()`.
     bytes: usize,
 }
 
-/// The bytes that the key and row take in a page.
-fn written(key: &[u8], row: &[Value<'static>]) -> usize {
-    let mut out = Vec::new();
-    for value in row {
-        codec::put(&mut out, value);
+/// About the bytes of memory that the key and row take in a page, which the run's
+/// cache counts against `--memory`.
+fn footprint(key: &[u8], row: &[Value<'static>]) -> usize {
+    fn heap(value: &Value<'static>) -> usize {
+        match value {
+            Value::Str(text) | Value::Text(text) => text.len(),
+            Value::Array(items) => items.iter().map(|item| size_of::<Value>() + heap(item)).sum(),
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(name, value)| size_of::<(String, Value)>() + name.len() + heap(value))
+                .sum(),
+            Value::Scalar(_) => 16,
+            _ => 0,
+        }
     }
-    key.len() + out.len() + 4
+    let values: usize = row.iter().map(|value| size_of::<Value>() + heap(value)).sum();
+    size_of::<(Vec<u8>, Row)>() + key.len() + 16 + values
 }
 
 /// Where a page is in the data file.
@@ -232,7 +243,7 @@ impl Table {
                     (_, value) => value,
                 });
             }
-            bytes += written(&key, &row);
+            bytes += footprint(&key, &row);
             rows.push((key, Row::from(row)));
         }
         Ok(Page { rows, bytes })
@@ -250,7 +261,7 @@ impl Table {
                     if put == Put::Update {
                         bail!("no row has this key");
                     }
-                    let bytes = written(&key, &row);
+                    let bytes = footprint(&key, &row);
                     index.insert(
                         key.clone(),
                         Slot::dirty(Page {
@@ -275,12 +286,12 @@ impl Table {
         let mut page = self.writable(index, &first)?;
         let old = match page.rows.binary_search_by(|(known, _)| known.cmp(&key)) {
             Ok(at) => {
-                page.bytes -= written(&key, &page.rows[at].1);
-                page.bytes += written(&key, &row);
+                page.bytes -= footprint(&key, &page.rows[at].1);
+                page.bytes += footprint(&key, &row);
                 Some(std::mem::replace(&mut page.rows[at].1, row))
             }
             Err(at) => {
-                page.bytes += written(&key, &row);
+                page.bytes += footprint(&key, &row);
                 page.rows.insert(at, (key.clone(), row));
                 None
             }
@@ -288,7 +299,7 @@ impl Table {
         let starts = page.rows[0].0.clone();
         let split = (page.bytes > PAGE_BYTES && page.rows.len() > 1).then(|| {
             let rows = page.rows.split_off(page.rows.len() / 2);
-            let bytes = rows.iter().map(|(key, row)| written(key, row)).sum();
+            let bytes = rows.iter().map(|(key, row)| footprint(key, row)).sum();
             page.bytes -= bytes;
             Page { rows, bytes }
         });
@@ -317,7 +328,7 @@ impl Table {
         };
         let mut page = self.writable(index, &first)?;
         let (key, row) = page.rows.remove(at);
-        page.bytes -= written(&key, &row);
+        page.bytes -= footprint(&key, &row);
         let slot = index.remove(&first).expect("the page being written is in the index");
         if let Some((starts, _)) = page.rows.first() {
             let starts = starts.clone();

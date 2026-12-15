@@ -879,6 +879,8 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
   - `response { status = 404, headers = { ... }, body = ... }` sets the status and
     headers, with a body that is any of the above. Each option is optional, and the
     status is 200 unless given.
+- `api:crud("/orders", orders)` serves the rows of a store's table; see
+  [Stores](#stores).
 - `api:model("/data", { orders = orders, customers = customers })` lets clients
   query streams with hawk itself. `POST /data` runs the body as a program that sees
   the model's streams by name, and answers with what it returns, as a handler's
@@ -1034,10 +1036,27 @@ orders:rows():where |qty > 2|:write()
 - `t:rows()` is a stream of the rows in key order. It reads the table as it was when
   the stream began, so rows that the program writes while it reads are not seen.
   `api:model("/data", { orders = orders:rows() })` lets clients query a table.
+- `api:crud("/orders", orders)` serves a table over HTTP. Its key follows the path,
+  one segment for each key field, as in `/orders/5`. `{ only = { "get" } }` serves
+  only the methods listed.
+
+  | route | does |
+  | --- | --- |
+  | `GET /orders` | the rows, in the format `Accept` asks for; `limit` and `offset` page them |
+  | `GET /orders/5` | the row, or 404 |
+  | `POST /orders` | adds the row or rows of the body in one transaction: 201 with them, or 409 if a key is taken |
+  | `PUT /orders/5` | adds or replaces the row |
+  | `PATCH /orders/5` | changes the fields the body gives, or 404 |
+  | `DELETE /orders/5` | removes the row: 204, or 404 |
+
+  A row that does not fit the schema gets 422, and a body whose key differs from
+  the path's gets 400.
 - Each write is a commit of its own. `shop:transaction(function() ... end)` makes the
   writes of the function one commit, across tables, and undoes them all if it fails.
 - A commit is in the store's log before the write returns, and `{ sync = "commit" }`,
-  the default, waits for the disk too. With `{ sync = "none" }`, the system writes it
+  the default, waits for the disk too. While hawk serves, the commits of requests
+  that arrive together share one wait, and no response is sent before the commits
+  made for it are on the disk. With `{ sync = "none" }`, the system writes it
   when it will, so a crash of the machine can lose the last commits. A program that
   stops part way loses no commit either way: the log is replayed when the store is
   next opened.

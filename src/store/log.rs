@@ -21,8 +21,6 @@
 //! syncs every pending log at once. `http::Reply` calls it before it sends the first
 //! byte of a response, so no client hears of a commit before it is on disk.
 
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,6 +28,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 
 use super::codec::{self, Reader};
+use super::disk::{Disk, Handle};
 use crate::value::Value;
 
 /// A change to one row.
@@ -67,7 +66,6 @@ pub struct Record {
 }
 
 pub struct Log {
-    file: File,
     /// The bytes of whole records in the file.
     end: u64,
     /// The size of the file, records and reserved bytes.
@@ -75,9 +73,9 @@ pub struct Log {
     shared: Arc<Shared>,
 }
 
-/// What `PENDING` holds of a log while it waits for a sync.
+/// The log's file, and what `PENDING` holds of the log while it waits for a sync.
 struct Shared {
-    file: File,
+    file: Arc<dyn Handle>,
     /// Whether the log is in `PENDING`.
     pending: AtomicBool,
     /// Whether the log has failed; see the glossary.
@@ -105,7 +103,7 @@ pub fn sync_pending() -> std::io::Result<()> {
     let mut result = Ok(());
     for log in pending {
         log.pending.store(false, Ordering::SeqCst);
-        if let Err(error) = log.file.sync_data() {
+        if let Err(error) = log.file.sync(false) {
             log.failed.store(true, Ordering::SeqCst);
             result = result.and(Err(error));
         }
@@ -116,16 +114,10 @@ pub fn sync_pending() -> std::io::Result<()> {
 impl Log {
     /// Opens the log at `path`, making it if there is none, and gives its records.
     /// A torn record is cut off, with a warning.
-    pub fn open(path: &Path) -> Result<(Log, Vec<Record>)> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .with_context(|| format!("cannot open {}", path.display()))?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+    pub fn open(disk: &dyn Disk, path: &Path) -> Result<(Log, Vec<Record>)> {
+        let file = disk.open(path).with_context(|| format!("cannot open {}", path.display()))?;
+        let mut bytes = vec![0; file.size()? as usize];
+        file.read_at(&mut bytes, 0)?;
         let mut records = Vec::new();
         let mut at = 0usize;
         while bytes.get(at..at + 4).is_some_and(|length| length != [0; 4]) {
@@ -149,17 +141,15 @@ impl Log {
                 bytes.len() - at
             );
             file.set_len(at as u64)?;
-            file.sync_all()?;
+            file.sync(true)?;
         }
-        file.seek(SeekFrom::Start(at as u64))?;
         let shared = Arc::new(Shared {
-            file: file.try_clone()?,
+            file,
             pending: AtomicBool::new(false),
             failed: AtomicBool::new(false),
         });
         Ok((
             Log {
-                file,
                 end: at as u64,
                 size: if reserved { bytes.len() as u64 } else { at as u64 },
                 shared,
@@ -205,7 +195,7 @@ impl Log {
         }
         let framed = frame(&payload);
         self.reserve(self.end + framed.len() as u64)?;
-        if let Err(error) = self.file.write_all(&framed) {
+        if let Err(error) = self.shared.file.write_at(&framed, self.end) {
             self.cut_off();
             return Err(error).context("cannot write to the store's log");
         }
@@ -213,7 +203,7 @@ impl Log {
         match (sync, DEFERRING.load(Ordering::SeqCst)) {
             (false, _) => {}
             (true, false) => {
-                if let Err(error) = self.file.sync_data() {
+                if let Err(error) = self.shared.file.sync(false) {
                     self.shared.failed.store(true, Ordering::SeqCst);
                     return Err(error).context("cannot sync the store's log");
                 }
@@ -234,39 +224,29 @@ impl Log {
     /// of a record, which would hide the records after it from `open()`. The log has
     /// failed if this fails too.
     fn cut_off(&mut self) {
-        let cut = self.file.set_len(self.end).and_then(|()| self.file.seek(SeekFrom::Start(self.end)));
-        match cut {
-            Ok(_) => self.size = self.end,
+        match self.shared.file.set_len(self.end) {
+            Ok(()) => self.size = self.end,
             Err(_) => self.shared.failed.store(true, Ordering::SeqCst),
         }
     }
 
     /// Empties the log, once a checkpoint holds every change in it.
     pub fn reset(&mut self) -> Result<()> {
-        self.file.set_len(0)?;
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.sync_all()?;
+        self.shared.file.set_len(0)?;
+        self.shared.file.sync(true)?;
         self.end = 0;
         self.size = 0;
         Ok(())
     }
 
     /// Grows the file by `RESERVED` at a time until it holds `bytes`; see `reserved` in
-    /// the glossary. It reserves nothing off Linux.
+    /// the glossary.
     fn reserve(&mut self, bytes: u64) -> Result<()> {
         if bytes <= self.size {
             return Ok(());
         }
         let size = bytes.div_ceil(RESERVED) * RESERVED;
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            // SAFETY: the descriptor is the log's open file.
-            let failed = unsafe { libc::posix_fallocate(self.file.as_raw_fd(), 0, size as libc::off_t) };
-            if failed != 0 {
-                return Err(std::io::Error::from_raw_os_error(failed)).context("cannot grow the log");
-            }
-        }
+        self.shared.file.allocate(size).context("cannot grow the log")?;
         self.size = size;
         Ok(())
     }
@@ -320,69 +300,26 @@ fn decoded(payload: &[u8]) -> Result<Record> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    use super::super::disk::{Real, Sim};
     use super::*;
 
-    #[test]
-    fn a_torn_record_is_cut_off() {
-        let dir = std::env::temp_dir().join(format!("hawk-log-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("log");
-        let _ = std::fs::remove_file(&path);
-        let (mut log, records) = Log::open(&path).unwrap();
-        assert!(records.is_empty());
-        for lsn in 1..=2 {
-            let ops = vec![Op::Delete {
-                table: "t".to_string(),
-                key: vec![lsn as u8],
-            }];
-            log.append(&Record { lsn, ops }, true).unwrap();
-        }
-        let whole = log.len();
-        drop(log);
-        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-        file.write_all(&[9, 0, 0, 0, 1, 2]).unwrap();
-        drop(file);
-        let (log, records) = Log::open(&path).unwrap();
-        assert_eq!(records.iter().map(|record| record.lsn).collect::<Vec<_>>(), [1, 2]);
-        assert_eq!(log.len(), whole);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), whole);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn records_after_reserved_bytes_reopen_where_they_ended() {
-        let dir = std::env::temp_dir().join(format!("hawk-log-reserved-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("log");
-        let _ = std::fs::remove_file(&path);
-        let record = |lsn: u64| Record {
-            lsn,
-            ops: vec![Op::Delete {
-                table: "t".to_string(),
-                key: vec![lsn as u8],
-            }],
-        };
-        let (mut log, _) = Log::open(&path).unwrap();
-        log.append(&record(1), true).unwrap();
-        drop(log);
-        let (mut log, records) = Log::open(&path).unwrap();
-        assert_eq!(records.len(), 1);
-        log.append(&record(2), true).unwrap();
-        let whole = log.len();
-        drop(log);
-        let (log, records) = Log::open(&path).unwrap();
-        assert_eq!(records.iter().map(|record| record.lsn).collect::<Vec<_>>(), [1, 2]);
-        assert_eq!(log.len(), whole);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A log in a new directory named after `name`, and the path of its file.
-    fn new_log(name: &str) -> (Log, std::path::PathBuf) {
+    /// A path for a log in a new directory named after `name`.
+    fn new_path(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("hawk-log-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("log");
-        (Log::open(&path).unwrap().0, path)
+        dir.join("log")
+    }
+
+    /// A log on a simulated disk, at `/log`.
+    fn simulated() -> (Arc<Sim>, Log) {
+        let sim = Sim::new();
+        sim.create_dir_all(Path::new("/")).unwrap();
+        let (log, _) = Log::open(&sim, Path::new("/log")).unwrap();
+        (sim, log)
     }
 
     fn record(lsn: u64) -> Record {
@@ -395,88 +332,124 @@ mod tests {
         }
     }
 
-    fn lsns(path: &Path) -> Vec<u64> {
-        Log::open(path).unwrap().1.iter().map(|record| record.lsn).collect()
+    fn lsns(disk: &dyn Disk, path: &Path) -> Vec<u64> {
+        Log::open(disk, path).unwrap().1.iter().map(|record| record.lsn).collect()
+    }
+
+    #[test]
+    fn a_torn_record_is_cut_off() {
+        let path = new_path("torn");
+        let (mut log, records) = Log::open(&Real, &path).unwrap();
+        assert!(records.is_empty());
+        for lsn in 1..=2 {
+            log.append(&record(lsn), true).unwrap();
+        }
+        let whole = log.len();
+        drop(log);
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&[9, 0, 0, 0, 1, 2]).unwrap();
+        drop(file);
+        let (log, records) = Log::open(&Real, &path).unwrap();
+        assert_eq!(records.iter().map(|record| record.lsn).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(log.len(), whole);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), whole);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn records_after_reserved_bytes_reopen_where_they_ended() {
+        let path = new_path("reserved");
+        let (mut log, _) = Log::open(&Real, &path).unwrap();
+        log.append(&record(1), true).unwrap();
+        drop(log);
+        let (mut log, records) = Log::open(&Real, &path).unwrap();
+        assert_eq!(records.len(), 1);
+        log.append(&record(2), true).unwrap();
+        let whole = log.len();
+        drop(log);
+        let (log, records) = Log::open(&Real, &path).unwrap();
+        assert_eq!(records.iter().map(|record| record.lsn).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(log.len(), whole);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn a_whole_record_that_does_not_decode_stops_the_open() {
-        let (mut log, path) = new_log("unknown");
+        let (sim, mut log) = simulated();
         log.append(&record(1), true).unwrap();
         let mut payload = 2u64.to_le_bytes().to_vec();
         codec::varint(&mut payload, 1);
         payload.push(9);
         codec::text(&mut payload, "t");
-        log.file.write_all(&frame(&payload)).unwrap();
+        log.shared.file.write_at(&frame(&payload), log.end).unwrap();
         log.end += frame(&payload).len() as u64;
         log.append(&record(3), true).unwrap();
         drop(log);
-        let size = std::fs::metadata(&path).unwrap().len();
-        let error = Log::open(&path).err().unwrap();
+        let before = sim.read(Path::new("/log")).unwrap();
+        let error = Log::open(&sim, Path::new("/log")).err().unwrap();
         assert!(format!("{error:#}").contains("cannot be read"), "{error:#}");
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert_eq!(sim.read(Path::new("/log")).unwrap(), before);
     }
 
-    /// The part of a record that a failed write left is cut off, so the records
+    /// The half of a record that a failed write left is cut off, so the records
     /// appended after it are replayed.
     #[test]
     fn a_failed_write_is_cut_off() {
-        let (mut log, path) = new_log("cut");
+        let (sim, mut log) = simulated();
         log.append(&record(1), true).unwrap();
-        log.file.write_all(&[40, 0, 0, 0, 1, 2, 3]).unwrap();
-        log.cut_off();
-        log.append(&record(2), true).unwrap();
+        sim.fail_after(1);
+        assert!(log.append(&record(2), true).is_err());
+        log.append(&record(3), true).unwrap();
         drop(log);
-        assert_eq!(lsns(&path), [1, 2]);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert_eq!(lsns(&sim, Path::new("/log")), [1, 3]);
     }
 
     /// A log that cannot cut off a failed write takes no more records.
     #[test]
     fn a_write_that_cannot_be_cut_off_fails_the_log() {
-        let (mut log, path) = new_log("uncut");
+        let (sim, mut log) = simulated();
         log.append(&record(1), true).unwrap();
-        log.file = File::open(&path).unwrap();
+        // The write, then the cut.
+        sim.fail(1, 2);
         assert!(log.append(&record(2), true).is_err());
-        log.file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        sim.clear_failure();
         let error = log.append(&record(3), true).err().unwrap();
         assert!(error.to_string().contains("no more commits"), "{error}");
         drop(log);
-        assert_eq!(lsns(&path), [1]);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert_eq!(lsns(&sim, Path::new("/log")), [1]);
     }
 
     /// A failed sync fails that log alone, and the other pending logs are still synced
     /// and can be pending again.
     #[test]
     fn a_failed_sync_fails_its_log_alone() {
-        let (mut good, path) = new_log("sync");
+        let (good_disk, mut good) = simulated();
+        let (bad_disk, mut bad) = simulated();
         good.append(&record(1), false).unwrap();
-        let bad = Arc::new(Shared {
-            file: OpenOptions::new().write(true).open("/dev/null").unwrap(),
-            pending: AtomicBool::new(true),
-            failed: AtomicBool::new(false),
-        });
-        good.shared.pending.store(true, Ordering::SeqCst);
-        PENDING.lock().unwrap().extend([bad.clone(), good.shared.clone()]);
+        bad.append(&record(1), false).unwrap();
+        for log in [&good, &bad] {
+            log.shared.pending.store(true, Ordering::SeqCst);
+        }
+        bad_disk.fail_after(1);
+        PENDING.lock().unwrap().extend([bad.shared.clone(), good.shared.clone()]);
         assert!(sync_pending().is_err());
-        assert!(bad.failed.load(Ordering::SeqCst));
+        assert!(bad.shared.failed.load(Ordering::SeqCst));
         assert!(!good.shared.failed.load(Ordering::SeqCst));
         assert!(!good.shared.pending.load(Ordering::SeqCst));
         assert!(!PENDING.lock().unwrap().iter().any(|log| Arc::ptr_eq(log, &good.shared)));
         good.append(&record(2), true).unwrap();
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert!(bad.append(&record(2), true).is_err());
+        drop(good_disk);
     }
 
     /// A sync that fails as a commit's own fails the log.
     #[test]
     fn a_failed_sync_of_a_commit_fails_the_log() {
-        let (mut log, path) = new_log("own-sync");
+        let (sim, mut log) = simulated();
         log.append(&record(1), true).unwrap();
-        log.file = OpenOptions::new().write(true).open("/dev/null").unwrap();
+        // The write, then the sync.
+        sim.fail_after(2);
         assert!(log.append(&record(2), true).is_err());
         assert!(log.shared.failed.load(Ordering::SeqCst));
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

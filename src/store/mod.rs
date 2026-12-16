@@ -28,16 +28,16 @@
 //! other threads.
 
 pub mod codec;
+#[cfg(test)]
+mod crash;
+pub mod disk;
 pub mod log;
 
 use std::any::Any;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{File, OpenOptions};
-use std::io::Write;
 use std::ops::Bound;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -45,6 +45,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Context, Result};
 
 use self::codec::Reader;
+use self::disk::{Disk, Handle, Real};
 use self::log::{Log, Op, Record};
 use crate::bits::Bits;
 use crate::blocks::cache;
@@ -357,22 +358,23 @@ type Index = BTreeMap<Vec<u8>, Rc<Slot>>;
 /// data file in a directory of its own under `--temp-dir`, removed when it is dropped,
 /// and no log, lock or manifest.
 struct Files {
+    disk: Arc<dyn Disk>,
     directory: PathBuf,
     /// The data file's name and the file.
-    data: RefCell<(String, File)>,
+    data: RefCell<(String, Arc<dyn Handle>)>,
     /// The log, which a store in memory lacks.
     log: Option<RefCell<Log>>,
     /// Data files that a compaction replaced, removed once a manifest no longer names
     /// them.
     old: RefCell<Vec<PathBuf>>,
     /// Held for as long as the store is open, so that no other process opens it.
-    _lock: Option<File>,
+    _lock: Option<Box<dyn Any>>,
 }
 
 impl Drop for Files {
     fn drop(&mut self) {
         if self.log.is_none() {
-            let _ = std::fs::remove_dir_all(&self.directory);
+            let _ = self.disk.remove_dir_all(&self.directory);
         }
     }
 }
@@ -511,7 +513,7 @@ impl Table {
         }
         let place = slot.place.get().expect("a clean page has a place");
         let files = self.files.as_ref().expect("a clean page has a data file");
-        let payload = read(&files.data.borrow().1, place)?;
+        let payload = read(&*files.data.borrow().1, place)?;
         let page = Arc::new(Page::parsed(payload).with_context(|| format!("{}: a page is damaged", self.name))?);
         cache::hold_page(slot.id, page.clone() as Arc<dyn Any + Send + Sync>, page.bytes())?;
         Ok(page)
@@ -979,6 +981,11 @@ pub struct Store {
 impl Store {
     /// The store in `directory`, made if there is none, or one in memory for `None`.
     pub fn open(directory: Option<&Path>, sync: Durability) -> Result<Store> {
+        Store::open_on(Arc::new(Real), directory, sync)
+    }
+
+    /// The store in `directory` of `disk`, as `open()` gives it.
+    pub fn open_on(disk: Arc<dyn Disk>, directory: Option<&Path>, sync: Durability) -> Result<Store> {
         let mut store = Store {
             files: None,
             sync,
@@ -990,13 +997,11 @@ impl Store {
         };
         let Some(directory) = directory else {
             let directory = cache::directory().join(format!("hawk-store-{}-{}", std::process::id(), cache::number()));
-            std::fs::create_dir_all(&directory).with_context(|| format!("cannot make {}", directory.display()))?;
-            let file = OpenOptions::new()
-                .read(true)
-                .append(true)
-                .create(true)
-                .open(directory.join("data.0"))?;
+            disk.create_dir_all(&directory)
+                .with_context(|| format!("cannot make {}", directory.display()))?;
+            let file = disk.open(&directory.join("data.0"))?;
             store.files = Some(Rc::new(Files {
+                disk,
                 directory,
                 data: RefCell::new(("data.0".to_string(), file)),
                 log: None,
@@ -1005,29 +1010,28 @@ impl Store {
             }));
             return Ok(store);
         };
-        std::fs::create_dir_all(directory).with_context(|| format!("cannot make {}", directory.display()))?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(directory.join("lock"))?;
-        lock.try_lock()
+        disk.create_dir_all(directory)
+            .with_context(|| format!("cannot make {}", directory.display()))?;
+        let lock = disk
+            .lock(&directory.join("lock"))
             .map_err(|_| anyhow!("{} is open in another process", directory.display()))?;
         let manifest = directory.join("manifest");
         let mut data = "data.0".to_string();
-        if manifest.exists() {
-            let bytes = std::fs::read(&manifest)?;
+        if disk.exists(&manifest) {
+            let bytes = disk.read(&manifest)?;
             let (lsn, name, kept) = manifested(&bytes).with_context(|| format!("{} is damaged", manifest.display()))?;
             store.lsn.set(lsn);
             data = name;
             *store.kept.borrow_mut() = kept;
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create(true)
-            .open(directory.join(&data))?;
-        let (log, records) = Log::open(&directory.join("log"))?;
+        let file = disk.open(&directory.join(&data))?;
+        let (log, records) = Log::open(&*disk, &directory.join("log"))?;
+        // NOTE: a file whose name is not synced may be lost in a crash with all that
+        // was synced in it, so the names of a new store's directory and files are synced
+        // before a commit is acknowledged.
+        let parent = directory.parent().filter(|parent| !parent.as_os_str().is_empty());
+        disk.sync_dir(parent.unwrap_or(Path::new(".")))?;
+        disk.sync_dir(directory)?;
         let checkpointed = store.lsn.get();
         for record in records.into_iter().filter(|record| record.lsn > checkpointed) {
             store.lsn.set(record.lsn);
@@ -1041,6 +1045,7 @@ impl Store {
             }
         }
         store.files = Some(Rc::new(Files {
+            disk,
             directory: directory.to_path_buf(),
             data: RefCell::new((data, file)),
             log: Some(RefCell::new(log)),
@@ -1111,7 +1116,7 @@ impl Store {
         let index = table.index.borrow().clone();
         for slot in index.values() {
             let payload = read(
-                &self.files.as_ref().expect("stored pages have files").data.borrow().1,
+                &*self.files.as_ref().expect("stored pages have files").data.borrow().1,
                 slot.place.get().expect("a stored page has a place"),
             )?;
             let page = Page::parsed(payload)?;
@@ -1421,7 +1426,7 @@ impl Store {
             live += kept.pages.iter().map(|(_, place)| u64::from(place.length)).sum::<u64>();
         }
         let data = files.data.borrow();
-        let end = data.1.metadata()?.len();
+        let end = data.1.size()?;
         let reading = tables.values().any(|table| table.reading.get() > 0);
         // A data file over twice its live pages, and 4 MB more, is written anew with
         // only those. NOTE: the old file is then removed, so this waits until no scan
@@ -1432,18 +1437,13 @@ impl Store {
             true => {
                 let number: u64 = data.0.trim_start_matches("data.").parse().unwrap_or(0) + 1;
                 let name = format!("data.{number}");
-                let file = OpenOptions::new()
-                    .read(true)
-                    .append(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(files.directory.join(&name))?;
+                let file = files.disk.open(&files.directory.join(&name))?;
                 file.set_len(0)?;
                 (Some(name), Some(file))
             }
         };
         let old = &data.1;
-        let mut out = Writer::new(file.as_ref().unwrap_or(old), if fresh { 0 } else { end });
+        let mut out = Writer::new(&**file.as_ref().unwrap_or(old), if fresh { 0 } else { end });
         let mut framed = framed.into_iter();
         // Where each page is put, which the slots take once every page is written.
         let mut placed = Vec::new();
@@ -1453,7 +1453,7 @@ impl Store {
                     Some((page, bytes)) => placed.push((slot.clone(), out.put(&bytes)?, Some(page))),
                     None if fresh => {
                         if let Some(place) = slot.place.get() {
-                            placed.push((slot.clone(), out.copy(old, place)?, None));
+                            placed.push((slot.clone(), out.copy(&**old, place)?, None));
                         }
                     }
                     None => {}
@@ -1464,7 +1464,7 @@ impl Store {
         if fresh {
             for (name, kept) in self.kept.borrow().iter() {
                 for (at, (_, place)) in kept.pages.iter().enumerate() {
-                    moved.push((name.clone(), at, out.copy(old, *place)?));
+                    moved.push((name.clone(), at, out.copy(&**old, *place)?));
                 }
             }
         }
@@ -1485,7 +1485,7 @@ impl Store {
         }
         drop(kept);
         if durable {
-            file.as_ref().unwrap_or(old).sync_all()?;
+            file.as_ref().unwrap_or(old).sync(true)?;
         }
         drop(data);
         if let (Some(name), Some(file)) = (name, file) {
@@ -1495,7 +1495,7 @@ impl Store {
         }
         let Some(log) = &files.log else {
             for old in files.old.borrow_mut().drain(..) {
-                let _ = std::fs::remove_file(old);
+                let _ = files.disk.remove(&old);
             }
             return Ok(());
         };
@@ -1539,13 +1539,14 @@ impl Store {
         }
         let framed = log::frame(&out);
         let temporary = files.directory.join("manifest.tmp");
-        let mut file = File::create(&temporary)?;
-        file.write_all(&framed)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, files.directory.join("manifest"))?;
-        File::open(&files.directory)?.sync_all()?;
+        let file = files.disk.open(&temporary)?;
+        file.set_len(0)?;
+        file.write_at(&framed, 0)?;
+        file.sync(true)?;
+        files.disk.rename(&temporary, &files.directory.join("manifest"))?;
+        files.disk.sync_dir(&files.directory)?;
         for old in files.old.borrow_mut().drain(..) {
-            let _ = std::fs::remove_file(old);
+            let _ = files.disk.remove(&old);
         }
         Ok(())
     }
@@ -1576,13 +1577,13 @@ fn undo(undo: Vec<Undo>) {
 
 /// Writes frames to a data file from `at` on, a megabyte at a time.
 struct Writer<'f> {
-    file: &'f File,
+    file: &'f dyn Handle,
     at: u64,
     buffer: Vec<u8>,
 }
 
 impl<'f> Writer<'f> {
-    fn new(file: &'f File, at: u64) -> Writer<'f> {
+    fn new(file: &'f dyn Handle, at: u64) -> Writer<'f> {
         Writer {
             file,
             at,
@@ -1604,10 +1605,10 @@ impl<'f> Writer<'f> {
     }
 
     /// Adds the frame at `place` in `file`, and gives where it will be.
-    fn copy(&mut self, file: &File, place: Place) -> Result<Place> {
+    fn copy(&mut self, file: &dyn Handle, place: Place) -> Result<Place> {
         let start = self.buffer.len();
         self.buffer.resize(start + place.length as usize, 0);
-        file.read_exact_at(&mut self.buffer[start..], place.offset)?;
+        file.read_at(&mut self.buffer[start..], place.offset)?;
         let moved = Place {
             offset: self.at + start as u64,
             length: place.length,
@@ -1619,7 +1620,7 @@ impl<'f> Writer<'f> {
     }
 
     fn flush(&mut self) -> Result<()> {
-        self.file.write_all_at(&self.buffer, self.at)?;
+        self.file.write_at(&self.buffer, self.at)?;
         self.at += self.buffer.len() as u64;
         self.buffer.clear();
         Ok(())
@@ -1627,9 +1628,9 @@ impl<'f> Writer<'f> {
 }
 
 /// The payload of the frame at `place` in `file`.
-fn read(file: &File, place: Place) -> Result<Vec<u8>> {
+fn read(file: &dyn Handle, place: Place) -> Result<Vec<u8>> {
     let mut bytes = vec![0; place.length as usize];
-    file.read_exact_at(&mut bytes, place.offset)?;
+    file.read_at(&mut bytes, place.offset)?;
     match log::framed(&bytes) {
         Some((payload, _)) => Ok(payload.to_vec()),
         None => bail!("a page at byte {} of the data file is damaged", place.offset),

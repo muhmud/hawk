@@ -26,7 +26,7 @@ use crate::temporal;
 use crate::value::Value;
 
 /// What a windowed column works out.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Function {
     /// An aggregate of the rows of the frame.
     Aggregate(Kind),
@@ -57,7 +57,7 @@ pub enum Function {
 }
 
 impl Function {
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         match self {
             Function::Aggregate(kind) => kind.name(),
             Function::Lag(_) => "lag",
@@ -76,7 +76,7 @@ impl Function {
 
     /// Whether the function works over a frame. The others ignore the frame of their
     /// `Over`.
-    pub fn framed(self) -> bool {
+    pub fn framed(&self) -> bool {
         matches!(
             self,
             Function::Aggregate(_) | Function::Nth(_) | Function::NthLast(_) | Function::LastValue
@@ -84,7 +84,7 @@ impl Function {
     }
 
     /// Whether the function means nothing without an order.
-    pub fn ranks(self) -> bool {
+    pub fn ranks(&self) -> bool {
         matches!(
             self,
             Function::Rank | Function::DenseRank | Function::PercentRank | Function::CumeDist
@@ -93,7 +93,7 @@ impl Function {
 
     /// Whether the function reads the value of one row, and so can be told to pass over
     /// rows where it is null.
-    pub fn reads_a_row(self) -> bool {
+    pub fn reads_a_row(&self) -> bool {
         matches!(
             self,
             Function::Lag(_) | Function::Lead(_) | Function::Nth(_) | Function::NthLast(_) | Function::LastValue
@@ -351,17 +351,17 @@ impl Resolved {
         running.rows += 1;
         // How many rows arrive after a row before it enters the frame.
         let behind = self.end.map_or(0, |end| end.unsigned_abs() as usize);
-        Ok(match (self.function, self.start) {
+        Ok(match (&self.function, self.start) {
             (Function::RowNumber, _) => Value::Int(running.rows),
             (Function::Lag(0), _) => read.value.unwrap_or(Value::Null),
             (Function::Lag(back), _) => {
-                let found = match running.recent.len() == back {
+                let found = match running.recent.len() == *back {
                     true => running.recent.front().cloned().flatten().unwrap_or(Value::Null),
                     false => self.default.clone(),
                 };
                 if !(self.ignore_nulls && read.is_null()) {
                     running.recent.push_back(read.value);
-                    if running.recent.len() > back {
+                    if running.recent.len() > *back {
                         running.recent.pop_front();
                     }
                 }
@@ -369,7 +369,7 @@ impl Resolved {
             }
             (Function::Aggregate(kind), None) => {
                 running.recent.push_back(read.value);
-                let all = running.all.get_or_insert_with(|| Accumulator::new(kind));
+                let all = running.all.get_or_insert_with(|| Accumulator::new(kind.clone()));
                 while running.recent.len() > behind {
                     all.step(running.recent.pop_front().flatten())?;
                 }
@@ -381,7 +381,7 @@ impl Resolved {
                     running.recent.pop_front();
                 }
                 let framed = running.recent.len().saturating_sub(behind);
-                aggregate(kind, running.recent.iter().take(framed))?
+                aggregate(kind.clone(), running.recent.iter().take(framed))?
             }
             _ => unreachable!("a column that does not stream is worked out by over()"),
         })
@@ -534,7 +534,7 @@ impl Resolved {
         let mut taken = 0;
         for place in 0..rows.len() {
             let peers = ordered.peers(place);
-            values.push(match self.function {
+            values.push(match &self.function {
                 Function::RowNumber => Value::Int(place as i64 + 1),
                 Function::Lag(0) | Function::Lead(0) => value(place),
                 Function::Lag(back) => (0..place)
@@ -569,7 +569,7 @@ impl Resolved {
                     .map_or(Value::Null, value),
                 Function::LastValue => framed(place).rev().find(readable).map_or(Value::Null, value),
                 Function::Aggregate(kind) if self.start.is_none() && self.exclude == Exclude::Nothing => {
-                    let all = all.get_or_insert_with(|| Accumulator::new(kind));
+                    let all = all.get_or_insert_with(|| Accumulator::new(kind.clone()));
                     let end = self.frame(&ordered, place).map(|(_, end)| end);
                     while end.is_some_and(|end| taken <= end) {
                         all.step(rows[taken].value.as_ref().map(Value::borrowed))?;
@@ -577,7 +577,7 @@ impl Resolved {
                     }
                     all.value()
                 }
-                Function::Aggregate(kind) => aggregate(kind, framed(place).map(|place| &rows[place].value))?,
+                Function::Aggregate(kind) => aggregate(kind.clone(), framed(place).map(|place| &rows[place].value))?,
             });
         }
         // Puts the values back in the order the rows arrived.

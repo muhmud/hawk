@@ -1112,7 +1112,7 @@ fn stage_after(
                     } => Box::new(Pivot::new(
                         keys.iter().map(group_column).collect(),
                         expr(on),
-                        *kind,
+                        kind.clone(),
                         of.as_deref().map(expr),
                         columns.clone(),
                         next,
@@ -1195,7 +1195,7 @@ fn column(column: &SelectColumn) -> Column {
 fn group_column(column: &SelectColumn) -> GroupColumn {
     let expr = match &column.expr {
         SelectExpr::Aggregate(WindowFunction::Aggregate(kind), of, None) => {
-            GroupExpr::Aggregate(*kind, of.as_deref().map(expr))
+            GroupExpr::Aggregate(kind.clone(), of.as_deref().map(expr))
         }
         key => GroupExpr::Key(expr(key)),
     };
@@ -1208,7 +1208,7 @@ fn group_column(column: &SelectColumn) -> GroupColumn {
 fn window_column(column: &SelectColumn) -> WindowColumn {
     let expr = match &column.expr {
         SelectExpr::Aggregate(function, of, Some(frame)) => WindowExpr::Over(Over {
-            function: *function,
+            function: function.clone(),
             of: of.as_deref().map(expr),
             by: frame.by.iter().map(expr).collect(),
             order: frame.order.iter().map(sort_key).collect(),

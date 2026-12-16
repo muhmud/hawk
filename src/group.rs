@@ -24,7 +24,7 @@ use crate::simd;
 use crate::stage::{Batch, Coded, Expr, Reader, Slice, Stage};
 use crate::value::Value;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     /// Rows, or with a column the rows where it is not null.
     Count,
@@ -48,7 +48,7 @@ pub enum Kind {
     /// An array of the values.
     Collect,
     /// The text of the values with this between them.
-    StringAgg(&'static str),
+    StringAgg(std::sync::Arc<str>),
     /// Whether every value is true. A value is false if it is false or the untyped text
     /// `false`, as CSV gives it, and true otherwise.
     All,
@@ -57,7 +57,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         match self {
             Kind::Count => "count",
             Kind::Sum => "sum",
@@ -112,7 +112,7 @@ impl Expanding for GroupColumn {
     fn chosen(&self, position: usize, name: String) -> Self {
         let expr = match &self.expr {
             GroupExpr::Key(_) => GroupExpr::Key(Expr::Position(position)),
-            GroupExpr::Aggregate(kind, _) => GroupExpr::Aggregate(*kind, Some(Expr::Position(position))),
+            GroupExpr::Aggregate(kind, _) => GroupExpr::Aggregate(kind.clone(), Some(Expr::Position(position))),
         };
         GroupColumn { name: Some(name), expr }
     }
@@ -195,7 +195,7 @@ impl Group {
         }
         let accumulator = |column: &Column| match column {
             Column::Key(_) => None,
-            Column::Aggregate(kind, _) => Some(Accumulator::new(*kind)),
+            Column::Aggregate(kind, _) => Some(Accumulator::new(kind.clone())),
         };
         self.groups.push(Members {
             set,
@@ -327,7 +327,7 @@ impl Stage for Group {
                             (None, None) => return None,
                         },
                     };
-                    aggregates.push((*kind, of));
+                    aggregates.push((kind.clone(), of));
                 }
             }
         }
@@ -349,7 +349,7 @@ impl Stage for Group {
             .iter()
             .filter_map(|column| match column {
                 Column::Key(_) => None,
-                Column::Aggregate(kind, _) => Some(*kind),
+                Column::Aggregate(kind, _) => Some(kind.clone()),
             })
             .collect();
         // The place of each group of the tally that there is a group for already.
@@ -372,7 +372,7 @@ impl Stage for Group {
             for (aggregate, tallied) in tallied.iter().enumerate() {
                 let takes = match members {
                     Some(members) => members.accumulators[aggregate].takes(tallied),
-                    None => Accumulator::new(kinds[aggregate]).takes(tallied),
+                    None => Accumulator::new(kinds[aggregate].clone()).takes(tallied),
                 };
                 if !takes {
                     return Ok(false);
@@ -492,7 +492,7 @@ impl Group {
             // works on values, which the row path would reach in another order.
             let kinds = self.readers.iter().filter_map(|column| match column {
                 Column::Key(_) => None,
-                Column::Aggregate(kind, _) => Some(*kind),
+                Column::Aggregate(kind, _) => Some(kind.clone()),
             });
             let fails = |(kind, slice): (Kind, &Option<Slice<'_>>)| {
                 let safe = matches!(
@@ -875,9 +875,9 @@ impl Stage for Pivot {
         if accumulators.len() <= column {
             accumulators.resize_with(column + 1, || None);
         }
-        let kind = self.kind;
+        let kind = &self.kind;
         accumulators[column]
-            .get_or_insert_with(|| Accumulator::new(kind))
+            .get_or_insert_with(|| Accumulator::new(kind.clone()))
             .step(value)
     }
 

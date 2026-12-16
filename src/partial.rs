@@ -175,7 +175,7 @@ pub fn tally(partial: &Partial, batch: &dyn Batch) -> Option<Tally> {
     for (kind, of) in &partial.aggregates {
         let input = match of {
             Of::Rows => Input::Rows,
-            Of::Column(position) => column(view, *position, *kind)?,
+            Of::Column(position) => column(view, *position, kind)?,
             Of::Native(expr) => match native::evaluate(expr, view, &layout).ok()?? {
                 Evaluated { unsure: Some(_), .. } => return None,
                 Evaluated {
@@ -193,7 +193,7 @@ pub fn tally(partial: &Partial, batch: &dyn Batch) -> Option<Tally> {
                 _ => return None,
             },
         };
-        columns.push(tallied(*kind, &input, &places, keys.len())?);
+        columns.push(tallied(kind, &input, &places, keys.len())?);
     }
     let mut groups: Vec<(Box<[Part]>, Vec<Tallied>)> = keys.into_iter().map(|key| (key, Vec::new())).collect();
     for column in columns {
@@ -224,7 +224,7 @@ fn fused(partial: &Partial, batch: &dyn Batch, layout: &Layout) -> Option<Tally>
     for (kind, of) in &partial.aggregates {
         let input = match of {
             Of::Rows => Input::Rows,
-            Of::Column(position) => column(batch, *position, *kind)?,
+            Of::Column(position) => column(batch, *position, kind)?,
             Of::Native(expr) => match native::evaluate(expr, batch, layout).ok()?? {
                 Evaluated { unsure: Some(_), .. } => return None,
                 Evaluated {
@@ -279,7 +279,7 @@ fn fused(partial: &Partial, batch: &dyn Batch, layout: &Layout) -> Option<Tally>
 }
 
 /// The column at `position` as an aggregate of `kind` takes it.
-fn column(view: &dyn Batch, position: usize, kind: Kind) -> Option<Input<'_>> {
+fn column<'v>(view: &'v dyn Batch, position: usize, kind: &Kind) -> Option<Input<'v>> {
     let rows = view.rows();
     let nulls = || {
         view.nulls(position)
@@ -322,14 +322,14 @@ fn column(view: &dyn Batch, position: usize, kind: Kind) -> Option<Input<'_>> {
             let mantissas: Option<Vec<i64>> = values.iter().map(|value| i64::try_from(*value).ok()).collect();
             wide(mantissas?, Some(scale))?
         }
-        _ if kind == Kind::Count => Input::Other(nulls()),
+        _ if *kind == Kind::Count => Input::Other(nulls()),
         _ => return None,
     })
 }
 
 /// The aggregate of `kind` of each of `groups` groups, where `places` gives the group
 /// of each row.
-fn tallied(kind: Kind, input: &Input<'_>, places: &[usize], groups: usize) -> Option<Vec<Tallied>> {
+fn tallied(kind: &Kind, input: &Input<'_>, places: &[usize], groups: usize) -> Option<Vec<Tallied>> {
     Some(match (kind, input) {
         (Kind::Count, Input::Other(nulls) | Input::Whole(_, Some(nulls)) | Input::Decimal(_, _, Some(nulls))) => {
             group_counts(places, groups, Some(nulls))
@@ -387,7 +387,7 @@ fn tallied(kind: Kind, input: &Input<'_>, places: &[usize], groups: usize) -> Op
                 Input::Decimal(_, scale, _) => Some(*scale),
                 _ => None,
             };
-            group_bounds(places, values, groups, nulls.as_ref(), kind == Kind::Min)
+            group_bounds(places, values, groups, nulls.as_ref(), *kind == Kind::Min)
                 .into_iter()
                 .map(|bound| bound.map_or(Tallied::Nothing, |bound| Tallied::Bound(bound, scale)))
                 .collect()

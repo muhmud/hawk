@@ -260,6 +260,9 @@ impl Drop for Query<'_> {
         unwatch();
         let _ = self.lua.set_named_registry_value(super::ENVIRONMENT, &self.names.0);
         let _ = self.lua.set_named_registry_value(super::row::GLOBALS, &self.names.1);
+        // The sandbox holds streams and functions that hold `session`, which holds the
+        // sandbox, so neither Lua nor Rust would free it.
+        let _ = self.session.env().clear();
     }
 }
 
@@ -318,4 +321,29 @@ fn identifier(name: &str) -> bool {
         .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
         && letters.all(|letter| letter.is_ascii_alphanumeric() || letter == '_')
         && !KEYWORDS.contains(&name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Once a query is answered, nothing holds its session, its sandbox or what the
+    /// query made, so a server's memory stays flat however many queries it answers.
+    #[test]
+    fn a_query_leaves_nothing_behind() {
+        let lua = Lua::new();
+        let program = Rc::new(Session::new(lua.create_table().unwrap(), None, None));
+        let rows = lua.load("{ { qty = 1 }, { qty = 2 } }").eval::<Table>().unwrap();
+        let streams = lua.create_table().unwrap();
+        streams.set("orders", Stream::from(&program, rows).unwrap()).unwrap();
+        let model = Model::new(streams, None).unwrap();
+        let query = model.enter(&lua, &program).unwrap();
+        let session = Rc::downgrade(&query.session);
+        let returned = query.run("orders:select { n = count() }").unwrap();
+        drop(returned);
+        drop(query);
+        lua.gc_collect().unwrap();
+        lua.gc_collect().unwrap();
+        assert!(session.upgrade().is_none());
+    }
 }

@@ -1176,7 +1176,7 @@ impl UserData for Aggregate {
         methods.add_method("as", |_, this, template: String| match &this.0 {
             SelectExpr::Aggregate(function, Some(of), frame) => match &**of {
                 SelectExpr::Matching(matcher) => Ok(Aggregate(SelectExpr::Aggregate(
-                    *function,
+                    function.clone(),
                     Some(Box::new(SelectExpr::Matching(Rc::new(matcher.with_template(template))))),
                     frame.clone(),
                 ))),
@@ -1195,7 +1195,7 @@ impl Aggregate {
     /// `sum(column)` and the like. The column is a column reference or a function of the
     /// row, and only a count may leave it out.
     pub fn new(lua: &Lua, kind: Kind, column: Value) -> mlua::Result<Self> {
-        let of = match (kind, column) {
+        let of = match (&kind, column) {
             (Kind::Count, Value::Nil) => None,
             (_, column) => Some(Box::new(column_of(lua, kind.name(), column)?)),
         };
@@ -1379,7 +1379,7 @@ impl Aggregate {
             ));
         }
         Ok(Aggregate(SelectExpr::Aggregate(
-            *function,
+            function.clone(),
             of.clone(),
             Some(Box::new(frame)),
         )))
@@ -1407,7 +1407,7 @@ impl Aggregate {
             }
         };
         let of = Some(Box::new(SelectExpr::Filtered(test.into(), of.clone())));
-        Ok(Aggregate(SelectExpr::Aggregate(*function, of, frame.clone())))
+        Ok(Aggregate(SelectExpr::Aggregate(function.clone(), of, frame.clone())))
     }
 }
 

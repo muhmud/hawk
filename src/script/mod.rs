@@ -267,7 +267,7 @@ pub(super) fn pure(lua: &Lua, env: &Table) -> mlua::Result<()> {
     ] {
         env.set(
             kind.name(),
-            lua.create_function(move |lua, column: Value| Aggregate::new(lua, kind, column))?,
+            lua.create_function(move |lua, column: Value| Aggregate::new(lua, kind.clone(), column))?,
         )?;
     }
     env.set(
@@ -288,8 +288,7 @@ pub(super) fn pure(lua: &Lua, env: &Table) -> mlua::Result<()> {
     env.set(
         "string_agg",
         lua.create_function(|lua, (column, between): (Value, Option<String>)| {
-            // Leaked so that `Kind` stays `Copy`. A program makes a handful of these.
-            let between: &'static str = Box::leak(between.unwrap_or_else(|| ",".to_string()).into_boxed_str());
+            let between = between.as_deref().unwrap_or(",").into();
             Aggregate::new(lua, Kind::StringAgg(between), column)
         })?,
     )?;
@@ -308,7 +307,7 @@ pub(super) fn pure(lua: &Lua, env: &Table) -> mlua::Result<()> {
     for function in [WindowFunction::Nth(1), WindowFunction::LastValue] {
         env.set(
             function.name(),
-            lua.create_function(move |lua, column: Value| Aggregate::end(lua, function, column))?,
+            lua.create_function(move |lua, column: Value| Aggregate::end(lua, function.clone(), column))?,
         )?;
     }
     env.set(
@@ -331,7 +330,7 @@ pub(super) fn pure(lua: &Lua, env: &Table) -> mlua::Result<()> {
     ] {
         env.set(
             function.name(),
-            lua.create_function(move |_, ()| Ok(Aggregate::place(function)))?,
+            lua.create_function(move |_, ()| Ok(Aggregate::place(function.clone())))?,
         )?;
     }
     env.set("unbounded", f64::INFINITY)?;

@@ -317,6 +317,14 @@ LUA_API void lua_lambdabody (lua_State *L, int idx) {
 }
 
 
+/* hawk: whether the value at 'idx' is a lambda whose body is assignments, as
+   '|qty = 2|' is; see 'lambda' in lparser.c */
+LUA_API int lua_lambdaassigns (lua_State *L, int idx) {
+  const TValue *o = index2value(L, idx);
+  return ttisLclosure(o) && clLvalue(o)->p->assigns;
+}
+
+
 /* hawk: decimals; see LUA_VNUMDEC */
 LUA_API int lua_isdecimal (lua_State *L, int idx) {
   const TValue *o = index2value(L, idx);

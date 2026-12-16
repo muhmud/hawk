@@ -31,9 +31,10 @@ mod text;
 mod typed;
 mod values;
 
+use std::path::PathBuf;
 use std::rc::Rc;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use mlua::{ffi, Error, Function, Lua, MetaMethod, MultiValue, Table, UserData, UserDataMethods, Value, Variadic};
 
 use self::plan::Session;
@@ -60,6 +61,7 @@ pub fn run(
     header: Option<bool>,
     output: Option<Format>,
     vars: &[(String, String)],
+    back: Option<(PathBuf, Option<Format>)>,
 ) -> Result<()> {
     let lua = Lua::new();
     // NOTE: Lua does not see the memory a userdata holds outside it, such as the
@@ -69,6 +71,9 @@ pub fn run(
     forgive_nil(&lua)?;
     let env = lua.create_table()?;
     let session = Rc::new(Session::new(env.clone(), header, output));
+    if let Some((path, format)) = back.clone() {
+        session.write_back(path, format);
+    }
     let input = Stream::source(&session, input);
     define(&lua, &env, &session, &input)?;
     assign(&lua, &env, vars)?;
@@ -76,7 +81,17 @@ pub fn run(
     if !session.has_outputs() && session.derived.get() && !session.ran.get() {
         eprintln!("hawk: warning: the program built a stream but did not return it or call write()");
     }
+    if session.written_back() > 1 {
+        bail!(
+            "-u writes one stream back into the file, and the program gave {}",
+            session.written_back()
+        );
+    }
     session.execute()?;
+    // A program that gives no stream leaves the file empty, as `sed -i -n` does.
+    if let (Some((path, _)), 0) = (back, session.written_back()) {
+        std::fs::write(&path, "").with_context(|| format!("cannot empty {}", path.display()))?;
+    }
     session.forget();
     serve::run(&lua, &session)?;
     Ok(())

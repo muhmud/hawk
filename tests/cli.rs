@@ -6182,6 +6182,142 @@ fn a_rewritten_store_is_written_to_a_new_data_file() {
     );
 }
 
+/// The files of a test of `-u`, in a directory of their own.
+fn update_dir(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("hawk-update-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, text) in files {
+        std::fs::write(dir.join(file), text).unwrap();
+    }
+    dir
+}
+
+/// `-u` rewrites each file with what the program gives for it alone.
+#[test]
+fn update_rewrites_each_file_with_its_own_rows() {
+    let dir = update_dir(
+        "each",
+        &[("a.csv", "id,qty\n1,2\n2,0\n"), ("b.csv", "id,qty\n3,0\n4,7\n")],
+    );
+    let (a, b) = (dir.join("a.csv"), dir.join("b.csv"));
+    let run = hawk(
+        &[
+            "-u",
+            "where |qty > 0| { 'id', n = count() }",
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "id,n\n1,1\n");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "id,n\n4,1\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A YAML file rewritten with `-u` keeps its comments.
+#[test]
+fn update_edits_yaml_in_place() {
+    let text = "# web\nspec:\n  replicas: 2   # how many\n  image: web:1.0\n";
+    let dir = update_dir("yaml", &[("deploy.yaml", text)]);
+    let path = dir.join("deploy.yaml");
+    let run = hawk(
+        &[
+            "-u",
+            "update(function(r) r.spec.replicas = 5 end)",
+            path.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# web\nspec:\n  replicas: 5   # how many\n  image: web:1.0\n"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A run of `-u` that fails leaves its file as it was, with no temporary file beside it.
+#[test]
+fn update_that_fails_leaves_the_file() {
+    let dir = update_dir("fails", &[("a.csv", "id,qty\n1,2\n")]);
+    let path = dir.join("a.csv");
+    let run = hawk(&["-u", "where |nope()|", path.to_str().unwrap()], "");
+    assert!(!run.success);
+    assert!(run.stderr.contains("a.csv"), "{}", run.stderr);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "id,qty\n1,2\n");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `-u` refuses what it cannot write back, and a program with no stream empties the file.
+#[test]
+fn update_refuses_what_it_cannot_write_back() {
+    let dir = update_dir("refuses", &[("a.csv", "id\n1\n")]);
+    let path = dir.join("a.csv");
+    let path = path.to_str().unwrap();
+    let run = hawk(&["-u", "-o", "json", ".", path], "");
+    assert!(run.stderr.contains("cannot be used"), "{}", run.stderr);
+    let run = hawk(&["-u", "."], "id\n1\n");
+    assert!(run.stderr.contains("was given none"), "{}", run.stderr);
+    let run = hawk(&["-u", "return input, input", path], "");
+    assert!(!run.success);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "id\n1\n");
+    let run = hawk(&["-u", "print(1)", path], "");
+    assert_eq!((run.success, run.stdout.as_str()), (true, "1\n"), "{}", run.stderr);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A lambda whose body is assignments changes the row for `update` and `map`.
+#[test]
+fn a_lambda_of_assignments_changes_the_row() {
+    let csv = "id,name,qty\n1,ann,2\n2,bo,5\n";
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "-o",
+            "csv",
+            "update(|qty = qty * 10; loud = string.upper(name)|)",
+        ],
+        csv,
+    );
+    assert_eq!(
+        run.stdout, "id,name,qty,loud\n1,ann,20,ANN\n2,bo,50,BO\n",
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&["-i", "csv", "-o", "csv", "map(|r => r.qty = r.qty + 1|)"], csv);
+    assert_eq!(run.stdout, "id,name,qty\n1,ann,3\n2,bo,6\n", "{}", run.stderr);
+    let run = hawk(
+        &["-i", "json", "-o", "json", "update(|spec.replicas = 5;|)"],
+        "{\"spec\":{\"replicas\":2}}\n",
+    );
+    assert_eq!(run.stdout, "{\"spec\":{\"replicas\":5}}\n", "{}", run.stderr);
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "-o",
+            "csv",
+            "select { 'id', double = |r => r.qty * 2|, seven = |=> 7| }",
+        ],
+        csv,
+    );
+    assert_eq!(run.stdout, "id,double,seven\n1,4,7\n2,10,7\n", "{}", run.stderr);
+}
+
+/// A lambda of assignments gives no value, so a test refuses it.
+#[test]
+fn a_lambda_of_assignments_is_not_a_test() {
+    let run = hawk(&["-i", "csv", "where |qty = 2|"], "qty\n2\n");
+    assert!(!run.success);
+    assert!(run.stderr.contains("`==` compares"), "{}", run.stderr);
+}
+
 /// `filter` is another name for `where`, on a stream, as a global and on an aggregate.
 #[test]
 fn filter_is_another_name_for_where() {

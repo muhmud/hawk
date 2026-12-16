@@ -107,6 +107,12 @@ struct Args {
     #[arg(long)]
     repl: bool,
 
+    /// Write what the program gives back into the file it read, in that file's format,
+    /// running the program on each file in turn. A file is replaced only if its run
+    /// succeeds, and a program that gives no stream leaves it empty
+    #[arg(short = 'u', long = "update")]
+    update: bool,
+
     /// The memory that snapshots may hold, e.g. 512M or 4G; past it, their blocks are
     /// written to files in --temp-dir (default: half the machine's memory)
     #[arg(long, value_name = "SIZE", value_parser = size)]
@@ -304,11 +310,64 @@ fn run(args: Args) -> Result<()> {
         connections: args.connections,
         ..Default::default()
     };
+    if args.update {
+        let Some(program) = &program else {
+            bail!("-u cannot be used with --repl");
+        };
+        return update(program, source, header, args.output_format, &args.vars);
+    }
     match (args.repl, &program) {
         (true, first) => script::repl::run(first.as_ref(), source, header, args.output_format, &args.vars),
-        (false, Some(program)) => script::run(program, source, header, args.output_format, &args.vars),
+        (false, Some(program)) => script::run(program, source, header, args.output_format, &args.vars, None),
         (false, None) => unreachable!("a run that is not interactive has a program"),
     }
+}
+
+/// Runs `program` on each file of `source` alone, writing what it gives back into the
+/// file; see `-u`. It stops at the first file that fails, which is left as it was.
+fn update(
+    program: &Program,
+    source: Source,
+    header: Option<bool>,
+    output: Option<Format>,
+    vars: &[(String, String)],
+) -> Result<()> {
+    for input in &source.inputs {
+        let path = match input {
+            Input::File(path) => path,
+            Input::Stdin => bail!("-u rewrites the files it is given, and was given none"),
+            other => bail!("-u rewrites files, and {} is not one", other.name()),
+        };
+        let format = source.format.or_else(|| Format::of_path(path));
+        if let Some(read_only @ (Format::Sqlite | Format::Xlsx)) = format {
+            bail!(
+                "-u cannot rewrite {}, as hawk only reads {} files",
+                path.display(),
+                read_only.name()
+            );
+        }
+        if let Some(output) = output.filter(|output| Some(*output) != format) {
+            bail!(
+                "-u writes {} back in its own format, so -o {} cannot be used",
+                path.display(),
+                output.name()
+            );
+        }
+        let alone = Source {
+            inputs: vec![input.clone()],
+            ..source.clone()
+        };
+        script::run(
+            program,
+            alone,
+            header,
+            output,
+            vars,
+            Some((path.clone(), source.format)),
+        )
+        .with_context(|| path.display().to_string())?;
+    }
+    Ok(())
 }
 
 /// `text` with `\t` and `\n` read as a tab and a line break, as a shell passes them

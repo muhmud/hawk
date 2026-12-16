@@ -587,6 +587,7 @@ typedef struct Proto {
   LocVar *locvars;  /* information about local variables (debug information) */
   TString  *source;  /* used for debug information */
   TString  *body;  /* hawk: the text of the expression of a lambda, or NULL */
+  lu_byte assigns;  /* hawk: whether the body of a lambda is assignments */
   GCObject *gclist;
 } Proto;
 

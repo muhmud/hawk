@@ -125,6 +125,12 @@ impl Output {
         {
             return self.clone();
         }
+        Output::replacing(target)
+    }
+
+    /// An output that takes the place of the file `target` once the run succeeds, through
+    /// a temporary file beside it.
+    pub fn replacing(target: PathBuf) -> Output {
         let name = target.file_name().unwrap_or_default().to_string_lossy();
         let temp = target.with_file_name(format!(".{name}.hawk-{}", std::process::id()));
         Output::Replace { target, temp }

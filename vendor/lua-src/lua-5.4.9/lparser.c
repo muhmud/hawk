@@ -1149,8 +1149,10 @@ static void body (LexState *ls, expdesc *e, int ismethod, int line) {
 
 
 /*
-** hawk: lambda -> '|' [ [NAME {',' NAME}] '=' '>' ] expr '|'
-** A function that returns the value of one expression.
+** hawk: lambda -> '|' [ [NAME {',' NAME}] '=>' ] body '|'
+** body -> expr | assignment {';' assignment}
+** A function that returns the value of one expression, or that makes
+** assignments and returns nothing: '|r => r.qty = 2; r.big = true|'.
 ** '|r => r.qty * 2|' is 'function (r) return r.qty * 2 end'.
 ** Without parameters before a '=>', as in '|qty * 2|', the function
 ** takes one parameter and every free name in the expression is a
@@ -1168,6 +1170,8 @@ static ptrdiff_t tokenend (LexState *ls) {
 }
 
 
+static void lambdaassign (LexState *ls, expdesc *first);  /* hawk */
+
 static void lambda (LexState *ls, expdesc *e, int line) {
   FuncState new_fs;
   BlockCnt bl;
@@ -1179,21 +1183,20 @@ static void lambda (LexState *ls, expdesc *e, int line) {
   new_fs.f->linedefined = line;
   open_func(ls, &new_fs, &bl);
   checknext(ls, '|');
-  if (ls->t.token == '=') {  /* '|=> expr|': no parameters */
-    luaX_next(ls);
+  if (ls->t.token == TK_ARROW) {  /* '|=> expr|': no parameters */
     from = tokenend(ls);
-    checknext(ls, '>');
+    luaX_next(ls);
   }
   else {
     int ahead = (ls->t.token == TK_NAME) ? luaX_lookahead(ls) : 0;
-    if (ahead == '=' || ahead == ',') {  /* named parameters */
+    /* NOTE: '|a, b = 1, 2|' is read as the parameters 'a, b' */
+    if (ahead == TK_ARROW || ahead == ',') {  /* named parameters */
       do {
         new_localvar(ls, str_checkname(ls));
         nparams++;
       } while (testnext(ls, ','));
-      checknext(ls, '=');
       from = tokenend(ls);
-      checknext(ls, '>');
+      checknext(ls, TK_ARROW);
     }
     else {  /* the parameter is the environment of the expression */
       new_localvar(ls, ls->envn);
@@ -1206,9 +1209,16 @@ static void lambda (LexState *ls, expdesc *e, int line) {
   ls->inbars = 1;
   ls->inlambda++;
   expr(ls, &result);
+  if (ls->t.token == '=' || ls->t.token == ',') {  /* assignments */
+    lambdaassign(ls, &result);
+    luaK_ret(&new_fs, luaY_nvarstack(&new_fs), 0);
+    new_fs.f->assigns = 1;
+    from = -1;  /* only an expression's text is kept */
+  }
+  else
+    luaK_ret(&new_fs, luaK_exp2anyreg(&new_fs, &result), 1);
   ls->inlambda--;
   ls->inbars = inbars;
-  luaK_ret(&new_fs, luaK_exp2anyreg(&new_fs, &result), 1);
   new_fs.f->lastlinedefined = ls->linenumber;
   to = tokenend(ls) - 1;
   if (ls->t.token == '|' && from >= 0 && to >= from) {  /* hawk */
@@ -1638,7 +1648,8 @@ static void restassign (LexState *ls, struct LHS_assign *lh, int nvars) {
     if (nexps != nvars)
       adjust_assign(ls, nvars, nexps, &e);
     else {
-      if (nvars == 1) {  /* hawk */
+      /* hawk: in a lambda, the target is a field of its row, not a global */
+      if (nvars == 1 && !ls->inlambda) {
         if (endsinclosure(ls->fs))
           globalfunc(ls, &lh->v, 1);
         else if (!mayholdfunc(&e))
@@ -1651,6 +1662,24 @@ static void restassign (LexState *ls, struct LHS_assign *lh, int nvars) {
   }
   init_exp(&e, VNONRELOC, ls->fs->freereg-1);  /* default assignment */
   luaK_storevar(ls->fs, &lh->v, &e);
+}
+
+
+/* hawk: the assignments of a lambda's body, the first of whose targets is 'first' */
+static void lambdaassign (LexState *ls, expdesc *first) {
+  FuncState *fs = ls->fs;
+  struct LHS_assign v;
+  v.v = *first;
+  v.prev = NULL;
+  restassign(ls, &v, 1);
+  fs->freereg = luaY_nvarstack(fs);
+  while (testnext(ls, ';')) {
+    if (ls->t.token == '|') break;  /* a ';' may end the body */
+    suffixedexp(ls, &v.v);
+    v.prev = NULL;
+    restassign(ls, &v, 1);
+    fs->freereg = luaY_nvarstack(fs);
+  }
 }
 
 

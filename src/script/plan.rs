@@ -425,6 +425,16 @@ pub struct Session {
     /// Set for the session of a query sent to a model, whose streams cannot `write()`,
     /// `snapshot()` or take `threads()`; see `model`.
     pub confined: bool,
+    /// The file that `-u` writes back into, which takes what would go to standard output.
+    back: RefCell<Option<WriteBack>>,
+}
+
+/// The file a run with `-u` rewrites, and the format it is written in when its name does
+/// not say. `written` counts the streams sent to it.
+pub struct WriteBack {
+    pub path: PathBuf,
+    pub format: Option<Format>,
+    pub written: Cell<usize>,
 }
 
 /// A stream registered with `write()`.
@@ -456,6 +466,7 @@ impl Session {
             cursor: Rc::new(Cursor::default()),
             outputs: RefCell::new(Vec::new()),
             confined: false,
+            back: RefCell::new(None),
         }
     }
 
@@ -478,6 +489,7 @@ impl Session {
             cursor: Rc::new(Cursor::default()),
             outputs: RefCell::new(Vec::new()),
             confined: false,
+            back: RefCell::new(None),
         }
     }
 
@@ -490,7 +502,31 @@ impl Session {
             .expect("a session of a program in Lua has its environment")
     }
 
+    /// Sends what the program writes to standard output into the file `path` instead,
+    /// which it replaces once the run succeeds. `format` is used when the name of `path`
+    /// does not say one.
+    pub fn write_back(&self, path: PathBuf, format: Option<Format>) {
+        *self.back.borrow_mut() = Some(WriteBack {
+            path,
+            format,
+            written: Cell::new(0),
+        });
+    }
+
+    /// How many streams went to the file `write_back()` named.
+    pub fn written_back(&self) -> usize {
+        self.back.borrow().as_ref().map_or(0, |back| back.written.get())
+    }
+
     pub fn write(&self, node: Rc<Node>, output: Output, format: Option<Format>, look: Look) {
+        let (output, format) = match (output, &*self.back.borrow()) {
+            (Output::Stdout, Some(back)) => {
+                back.written.set(back.written.get() + 1);
+                let target = back.path.canonicalize().unwrap_or_else(|_| back.path.clone());
+                (Output::replacing(target), format.or(back.format))
+            }
+            (output, _) => (output, format),
+        };
         self.outputs.borrow_mut().push(Written {
             node,
             output,

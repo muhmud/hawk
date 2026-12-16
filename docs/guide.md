@@ -68,6 +68,12 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
   - A `|` inside the bars ends the function, so a bitwise or there goes in
     brackets: `|(flags | 4) > 0|`.
   - A misspelt column is nil, which makes a comparison false.
+  - A body of assignments changes the row and gives nothing, for `update` and `map`:
+    `update(|qty = qty * 2; note = "big"|)`, `update(|spec.replicas = 5|)` or
+    `map(|r => r.qty = 0|)`. A name the row lacks becomes a new field. Assignments
+    are divided by `;`. Several targets take `r =>`: `|r => r.a, r.b = r.b, r.a|`, as
+    `|a, b = …|` reads `a` and `b` as parameters. `where`, a column of a `select` and
+    the rest that need a value refuse such a lambda, so `where |qty = 2|` is an error.
 - `update { total = |qty * price| }` keeps every column of the row and adds the
   ones in the table, which are written as the named columns of a `select`. A column
   whose name the row already has replaces it in place. An aggregate needs
@@ -420,6 +426,18 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
   - Rows are written as they arrive. The input ends at Ctrl-C, or once
     `--connections N` (`connections = N`) connections have closed. Steps that need
     every row, such as `sort` and aggregates, give their result then.
+- `-u` writes what the program gives back into the file it read, as `sed -i` does:
+  `hawk -u 'where |qty > 0|' orders.csv`.
+  - Each file is run on alone, so `hawk -u 'where |qty > 0|' a.csv b.csv` rewrites
+    each with its own rows. An aggregate gives each file its own totals.
+  - A file is written back in its own format, so `-o` cannot name another. A YAML or
+    TOML file is edited in place and keeps its comments.
+  - A file is replaced only when its run succeeds. The first file that fails stops the
+    run and is left as it was. Files before it stay rewritten.
+  - A stream the program sends elsewhere with `write("other.csv")` still goes there.
+    A program that gives no stream leaves the file empty, as `sed -i -n` does.
+    `print()` still writes to the terminal.
+  - Standard input, a socket, and SQLite and spreadsheet files cannot be rewritten.
 - `-o table` draws the result as a table to read. It is also a format for `write()`.
   `--table-style` chooses how it is drawn: `box`, which is the default, `ascii` or
   `markdown`. `write { format = "table", style = "ascii" }` does so for one output.

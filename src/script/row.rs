@@ -44,6 +44,9 @@ pub struct RowFunction {
     scope: Option<Table>,
     /// The text of a function compiled by `expression()`.
     text: Option<String>,
+    /// Set for a lambda whose body is assignments, such as `|qty = 2|`, which gives no
+    /// value to test or compute.
+    assigns: bool,
     /// The names that a function compiled by `expression()` reads when the row has no
     /// such field.
     globals: Option<Table>,
@@ -79,6 +82,7 @@ impl RowFunction {
             true => Some(scope(lua, &slot)?),
             false => None,
         };
+        let assigns = assigns(lua, &function)?;
         Ok(RowFunction {
             lua: lua.clone(),
             function,
@@ -92,6 +96,7 @@ impl RowFunction {
             scope,
             text: None,
             globals: None,
+            assigns,
         })
     }
 
@@ -171,6 +176,7 @@ impl RowFunction {
     /// Calls the function and reads its result as Lua does in a condition: everything
     /// but `nil` and `false` is true.
     pub fn test(&self, row: Row<'_>) -> Result<bool> {
+        self.valued()?;
         Ok(!matches!(
             self.call::<mlua::Value>(row)?,
             mlua::Value::Nil | mlua::Value::Boolean(false)
@@ -288,7 +294,8 @@ impl RowFunction {
 
     /// The metatable of the table a `map` or `update` is given, which makes `r[0]` the whole
     /// row as it arrived; see `Row::whole()`. For a row that is an array it also carries
-    /// the mark of `array_meta()`.
+    /// the mark of `array_meta()`. For a lambda without parameters, a name the row has no
+    /// field for is read as the program sees it, as `scope()` reads it.
     fn copy_meta(&self, array: bool) -> mlua::Result<Table> {
         if let Some(meta) = &self.copy_metas.borrow()[array as usize] {
             return Ok(meta.clone());
@@ -298,10 +305,15 @@ impl RowFunction {
             meta.raw_set(ARRAY, true)?;
         }
         let slot = self.slot.clone();
+        let globals: Option<Table> = match self.scope {
+            Some(_) => Some(self.lua.named_registry_value(GLOBALS)?),
+            None => None,
+        };
         let index = self
             .lua
-            .create_function(move |lua, (_, key): (Table, mlua::Value)| match key {
-                mlua::Value::Integer(0) => slot.read(|row| to_lua(lua, row.whole()))?,
+            .create_function(move |lua, (_, key): (Table, mlua::Value)| match (key, &globals) {
+                (mlua::Value::Integer(0), _) => slot.read(|row| to_lua(lua, row.whole()))?,
+                (key @ mlua::Value::String(_), Some(globals)) => globals.get(key),
                 _ => Ok(mlua::Value::Nil),
             })?;
         meta.raw_set("__index", index)?;
@@ -437,7 +449,16 @@ impl RowFunction {
     }
 
     pub fn compute(&self, row: Row<'_>) -> Result<Value<'static>> {
+        self.valued()?;
         received(self.call(row)?)
+    }
+
+    /// Fails for a lambda whose body is assignments, which gives no value.
+    fn valued(&self) -> Result<()> {
+        match self.assigns {
+            true => bail!("a lambda that assigns, such as `|qty = 2|`, gives no value; `==` compares"),
+            false => Ok(()),
+        }
     }
 }
 
@@ -549,6 +570,19 @@ pub(super) fn scoped(lua: &Lua, function: &Function) -> mlua::Result<bool> {
             let scoped = !name.is_null() && std::ffi::CStr::from_ptr(name).to_bytes() == b"_ENV";
             mlua::ffi::lua_pop(state, 1);
             mlua::ffi::lua_pushboolean(state, scoped as i32);
+        })
+    }
+}
+
+/// Whether `function` is a lambda whose body is assignments, such as `|qty = 2|`.
+fn assigns(lua: &Lua, function: &Function) -> mlua::Result<bool> {
+    // SAFETY: the closure reads the function on the stack and replaces it with a
+    // boolean, neither of which can raise an error.
+    unsafe {
+        lua.exec_raw::<bool>(function, |state| {
+            let assigns = lua_lambdaassigns(state, -1) != 0;
+            mlua::ffi::lua_pop(state, 1);
+            mlua::ffi::lua_pushboolean(state, assigns as i32);
         })
     }
 }
@@ -731,6 +765,8 @@ fn convert(
 unsafe extern "C-unwind" {
     // Pushes the text of a lambda's expression, or nil; see `vendor/README.md`.
     fn lua_lambdabody(state: *mut mlua::ffi::lua_State, idx: c_int);
+    // Whether a lambda's body is assignments; see `vendor/README.md`.
+    fn lua_lambdaassigns(state: *mut mlua::ffi::lua_State, idx: c_int) -> c_int;
     // The decimals of hawk's Lua; see `vendor/README.md`.
     fn lua_isdecimal(state: *mut mlua::ffi::lua_State, idx: c_int) -> c_int;
     fn lua_todecimal(state: *mut mlua::ffi::lua_State, idx: c_int, scale: *mut c_int) -> i64;

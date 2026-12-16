@@ -19,7 +19,10 @@ a later Lua. Each change is marked `hawk:` in the source.
   `function(r) return r.qty * 2 end`. With no parameters before a `=>`, as in
   `|qty * 2|`, it is `function(_ENV) return qty * 2 end`, so every free name is a
   field of the argument. hawk tells the two apart by the name of the first
-  parameter; see `scoped()` in `src/script/row.rs`.
+  parameter; see `scoped()` in `src/script/row.rs`. `=>` is one token. The body may
+  instead be assignments divided by `;`, and the lambda then returns nothing:
+  `|qty = 2; note = "x"|` is `function(_ENV) qty = 2; note = "x" end`. Its text is
+  not kept, and `lua_lambdaassigns()` (`lapi.c`) tells hawk it is one.
 - **A call takes a lambda without parentheses** (`lparser.c`, `lparser.h`), as in
   `where |qty > 1|`. A `|` is read this way after a name known to hold a function,
   after a method name, and after a call written without parentheses. A local is

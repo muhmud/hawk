@@ -25,6 +25,10 @@ pub const MANTISSA: i64 = (1 << 55) - 1;
 /// NOTE: this is `LUA_DECSCALE` of hawk's Lua, in `lobject.h`.
 pub const SCALE: u8 = 18;
 
+/// The largest scale, either side of zero, of a big decimal read from bytes from
+/// outside hawk, as one written out has a digit or a zero for each place of its scale.
+pub const BIG_SCALE: i64 = 1 << 16;
+
 /// NOTE: a decimal that can be small always is, so that two equal decimals of one
 /// scale are the same variant. Make one with `fit()` or `From<BigDecimal>`.
 #[derive(Clone, Debug)]
@@ -47,6 +51,12 @@ impl Decimal {
             }
             _ => Decimal::Big(BigDecimal::new(BigInt::from(mantissa), scale)),
         }
+    }
+
+    /// Whether `Small(mantissa, scale)` is a small decimal as `fit()` makes one, which
+    /// bytes from outside hawk must be before they are read as one.
+    pub fn fits_small(mantissa: i64, scale: u8) -> bool {
+        (-MANTISSA..=MANTISSA).contains(&mantissa) && scale <= SCALE
     }
 
     pub fn big(&self) -> BigDecimal {

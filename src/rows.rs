@@ -236,6 +236,16 @@ fn text_checked(input: &mut &[u8]) -> Option<()> {
     Some(())
 }
 
+/// Moves `input` past the mantissa and scale of a small decimal, if they are one.
+///
+/// NOTE: hawk's Lua reads the scale as a place in a table of 19 powers of ten, so a
+/// scale past `decimal::SCALE` must never reach it.
+pub fn small_decimal(input: &mut &[u8]) -> Option<()> {
+    let mantissa = i64::from_le_bytes(take_checked(input)?);
+    let [scale] = take_checked(input)?;
+    Decimal::fits_small(mantissa, scale).then_some(())
+}
+
 /// Moves `input` past a value that `decode()` reads without panicking, at `depth`
 /// arrays and objects down. A span of a line is refused, as no line comes with bytes
 /// from outside hawk.
@@ -252,9 +262,7 @@ fn check(input: &mut &[u8], labels: &Labels, depth: usize) -> Option<()> {
             take_checked::<8>(input)?;
         }
         tag if tag == Tag::Text as u8 || tag == Tag::Str as u8 => text_checked(input)?,
-        tag if tag == Tag::Decimal as u8 => {
-            take_checked::<9>(input)?;
-        }
+        tag if tag == Tag::Decimal as u8 => small_decimal(input)?,
         tag if tag == Tag::Array as u8 => {
             let count = u32::from_le_bytes(take_checked(input)?);
             for _ in 0..count {
@@ -531,10 +539,29 @@ mod tests {
                 for change in [1u8, 0x80, 0xff] {
                     let mut changed = bytes.clone();
                     changed[place] ^= change;
-                    let _ = decoded(&changed, &labels);
+                    // Writing the value reads every part of it, as a program would.
+                    if let Some(value) = decoded(&changed, &labels) {
+                        let _ = value.text();
+                    }
                 }
             }
         }
+        // Lua reads a decimal's scale as a place in a table of 19 powers of ten.
+        for (mantissa, scale) in [(1, crate::decimal::SCALE + 1), (crate::decimal::MANTISSA + 1, 2)] {
+            let mut bytes = vec![Tag::Decimal as u8];
+            bytes.extend_from_slice(&mantissa.to_le_bytes());
+            bytes.push(scale);
+            assert!(decoded(&bytes, &labels).is_none(), "{mantissa} {scale}");
+            let mut bytes = vec![Tag::Scalar as u8, 1];
+            bytes.extend_from_slice(&mantissa.to_le_bytes());
+            bytes.push(scale);
+            assert!(decoded(&bytes, &labels).is_none(), "scalar {mantissa} {scale}");
+        }
+        let mut bytes = vec![Tag::Scalar as u8, 2];
+        bytes.extend_from_slice(&(crate::decimal::BIG_SCALE + 1).to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.push(1);
+        assert!(decoded(&bytes, &labels).is_none());
         // No list of labels has the number 0 here.
         let mut bytes = Vec::new();
         let labels_of_enum = std::sync::Arc::new(vec!["a".to_string()]);

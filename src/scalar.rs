@@ -489,7 +489,10 @@ impl Scalar {
     pub fn check(input: &mut &[u8], labels: &Labels) -> Option<()> {
         use crate::rows::{take_checked as take, take_slice_checked as take_slice};
         fn big(input: &mut &[u8]) -> Option<()> {
-            take::<8>(input)?;
+            let scale = i64::from_le_bytes(take(input)?);
+            if scale.unsigned_abs() > crate::decimal::BIG_SCALE as u64 {
+                return None;
+            }
             let length = u32::from_le_bytes(take(input)?) as usize;
             take_slice(input, length)?;
             Some(())
@@ -511,9 +514,7 @@ impl Scalar {
             tag if tag == Tag::Int128 as u8 || tag == Tag::Uuid as u8 => {
                 take::<16>(input)?;
             }
-            tag if tag == Tag::SmallDecimal as u8 => {
-                take::<9>(input)?;
-            }
+            tag if tag == Tag::SmallDecimal as u8 => crate::rows::small_decimal(input)?,
             tag if tag == Tag::BigDecimal as u8 => big(input)?,
             tag if tag == Tag::Money as u8 => {
                 big(input)?;

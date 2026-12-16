@@ -50,3 +50,6 @@ bytes = "1.12.2"
 [patch.crates-io]
 lua-src = { path = "vendor/lua-src" }
 mlua = { path = "vendor/mlua" }
+
+[dev-dependencies]
+proptest = "1"

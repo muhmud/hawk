@@ -316,4 +316,69 @@ mod tests {
             Decimal::Small(small) if small.parts() == (250, 2)
         ));
     }
+
+    mod properties {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        /// A mantissa of a small decimal, the edges and zero among them.
+        fn mantissa() -> impl Strategy<Value = i64> {
+            prop_oneof![
+                Just(0),
+                Just(MANTISSA),
+                Just(-MANTISSA),
+                -1000i64..1000,
+                -MANTISSA..=MANTISSA,
+            ]
+        }
+
+        fn small() -> impl Strategy<Value = Decimal> {
+            (mantissa(), 0..=SCALE).prop_map(|(mantissa, scale)| Decimal::fit(mantissa.into(), scale.into()))
+        }
+
+        /// `decimal` as `BigDecimal` holds it, with its scale.
+        fn exact(decimal: &Decimal) -> (BigDecimal, i64) {
+            let big = decimal.big();
+            let scale = big.fractional_digit_count();
+            (big, scale)
+        }
+
+        proptest! {
+            /// A small decimal writes, orders and works out what `BigDecimal` does, and a
+            /// sum or a product has the scale the guide gives it.
+            #[test]
+            fn a_small_decimal_is_what_bigdecimal_says(a in small(), b in small()) {
+                let (x, scale) = exact(&a);
+                let (y, other) = exact(&b);
+                prop_assert_eq!(a.to_string(), x.to_plain_string());
+                prop_assert_eq!(a.canonical(), x.normalized().to_plain_string());
+                prop_assert_eq!(a.cmp(&b), x.cmp(&y));
+                prop_assert_eq!(a == b, x == y);
+                let wider = scale.max(other);
+                let sums = [(a.sum(&b, false), &x + &y), (a.sum(&b, true), &x - &y)];
+                for (ours, theirs) in sums {
+                    let ours = ours.expect("small decimals add");
+                    prop_assert_eq!(exact(&ours), (theirs.with_scale(wider), wider));
+                }
+                let product = a.product(&b).expect("small decimals multiply");
+                prop_assert_eq!(exact(&product), ((&x * &y).with_scale(scale + other), scale + other));
+            }
+
+            /// `fit()` gives the value it is given, small exactly when it can be.
+            #[test]
+            fn fit_gives_its_value_small_when_it_fits(mantissa in any::<i128>(), scale in -40i64..60) {
+                let decimal = Decimal::fit(mantissa, scale);
+                let big = BigDecimal::new(BigInt::from(mantissa), scale);
+                prop_assert_eq!(decimal.big(), big.clone());
+                let fits = i64::try_from(mantissa).is_ok_and(|mantissa| (-MANTISSA..=MANTISSA).contains(&mantissa))
+                    && (0..=i64::from(SCALE)).contains(&scale);
+                prop_assert_eq!(matches!(decimal, Decimal::Small(_)), fits);
+                prop_assert!(matches!(
+                    (Decimal::from(big), &decimal),
+                    (Decimal::Small(a), Decimal::Small(b)) if a == *b
+                ) || !fits);
+            }
+        }
+    }
 }

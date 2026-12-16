@@ -572,4 +572,71 @@ mod tests {
         let texts: Vec<String> = rows.iter().map(|row| row.get(0).text().into_owned()).collect();
         assert_eq!(texts, ["a".to_string(), large, "b".to_string()]);
     }
+
+    mod properties {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        /// A scalar, built from its parts so that any of them can come up.
+        fn scalar() -> impl Strategy<Value = Scalar> {
+            prop_oneof![
+                any::<i128>().prop_map(Scalar::Int128),
+                (any::<i128>(), -30i64..30).prop_map(|(mantissa, scale)| Scalar::Decimal(Decimal::fit(mantissa, scale))),
+                any::<u128>().prop_map(Scalar::Uuid),
+                prop::collection::vec(any::<u8>(), 0..20).prop_map(Scalar::Bytes),
+                (any::<i64>(), -999_999_999i32..1_000_000_000)
+                    .prop_map(|(seconds, nanos)| Scalar::Duration(jiff::SignedDuration::new(seconds / 4, nanos))),
+                (-9999i16..=9999, 1i8..=12, 1i8..=28)
+                    .prop_map(|(year, month, day)| Scalar::Date(jiff::civil::date(year, month, day))),
+            ]
+        }
+
+        /// A value of any kind `encode()` writes, nested a few levels down.
+        fn value() -> impl Strategy<Value = Value<'static>> {
+            let leaf = prop_oneof![
+                Just(Value::Null),
+                any::<bool>().prop_map(Value::Bool),
+                any::<i64>().prop_map(Value::Int),
+                any::<f64>().prop_map(Value::Float),
+                ".{0,12}".prop_map(|text| Value::Str(text.into())),
+                ".{0,12}".prop_map(|text| Value::Text(text.into())),
+                scalar().prop_map(Value::Scalar),
+            ];
+            leaf.prop_recursive(4, 32, 6, |inner| {
+                prop_oneof![
+                    prop::collection::vec(inner.clone(), 0..6).prop_map(|items| Value::Array(items.into())),
+                    prop::collection::vec((".{0,6}", inner), 0..6).prop_map(|fields| Value::Object(fields.into())),
+                ]
+            })
+        }
+
+        proptest! {
+            /// A value reads back as it was written, by either decoder.
+            #[test]
+            fn a_value_reads_back_as_it_was_written(value in value()) {
+                let (mut labels, mut bytes) = (Labels::default(), Vec::new());
+                encode(&value, &mut bytes, &mut labels, None);
+                let mut input = bytes.as_slice();
+                prop_assert_eq!(format!("{:?}", decode(&mut input, &labels, "")), format!("{value:?}"));
+                prop_assert!(input.is_empty());
+                let checked = decoded(&bytes, &labels);
+                prop_assert_eq!(format!("{checked:?}"), format!("{:?}", Some(&value)));
+            }
+
+            /// Any bytes give a value or `None`, and never a panic, and a value they give
+            /// is written and read back as itself.
+            #[test]
+            fn any_bytes_decode_to_a_value_or_none(bytes in prop::collection::vec(any::<u8>(), 0..64)) {
+                let labels = Labels::default();
+                if let Some(value) = decoded(&bytes, &labels) {
+                    let _ = value.text();
+                    let (mut labels, mut again) = (Labels::default(), Vec::new());
+                    encode(&value, &mut again, &mut labels, None);
+                    let read = decoded(&again, &labels);
+                    prop_assert_eq!(format!("{read:?}"), format!("{:?}", Some(&value)));
+                }
+            }
+        }
+    }
 }

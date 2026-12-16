@@ -875,10 +875,14 @@ pub fn whole(op: Whole, a: &Value<'_>, b: &Value<'_>) -> Result<Value<'static>> 
 }
 
 fn decimals(op: Op, a: BigDecimal, b: BigDecimal) -> Result<BigDecimal> {
+    // NOTE: `BigDecimal` gives one side as it is when the other is 1 or 0, e.g.
+    // `1.0 * 2.5` as 2.5, so the scale is set here as `Decimal::sum()` and
+    // `Decimal::product()` set it, which native code uses.
+    let (scale, other) = (a.fractional_digit_count(), b.fractional_digit_count());
     Ok(match op {
-        Op::Add => a + b,
-        Op::Sub => a - b,
-        Op::Mul => a * b,
+        Op::Add => (a + b).with_scale(scale.max(other)),
+        Op::Sub => (a - b).with_scale(scale.max(other)),
+        Op::Mul => (a * b).with_scale(scale + other),
         Op::Div if b.is_zero() => bail!("cannot divide {} by zero", a.to_plain_string()),
         Op::Div => {
             let digits = DIVISION_DIGITS.max(a.digits()).max(b.digits());
@@ -1096,6 +1100,11 @@ mod tests {
         let money = |from: &str| convert(Kind::Money, &text(from)).unwrap();
         assert_eq!(work(Op::Add, &decimal("0.1"), &decimal("0.2")).unwrap(), "0.3");
         assert_eq!(work(Op::Mul, &decimal("10"), &Value::Float(1.1)).unwrap(), "11.0");
+        // A side of 1 or 0 gives the scale that any other value of its scale gives.
+        assert_eq!(work(Op::Mul, &decimal("1.0"), &Value::Float(2.5)).unwrap(), "2.50");
+        assert_eq!(work(Op::Mul, &decimal("2.0"), &Value::Float(2.5)).unwrap(), "5.00");
+        assert_eq!(work(Op::Sub, &decimal("0.00"), &Value::Float(1.5)).unwrap(), "-1.50");
+        assert_eq!(work(Op::Add, &Value::Float(1.5), &decimal("0.000")).unwrap(), "1.500");
         assert_eq!(
             work(Op::Add, &money("1.50 EUR"), &money("2.25 EUR")).unwrap(),
             "3.75 EUR"

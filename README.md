@@ -11,7 +11,7 @@
 * Why are they monolithic, and why does it feel so cool to use things like `sqlite`?
 * Why do they exist in their own closed world, when I'd really like to use their power easily in my terminal?
 * Why are database command line tools generally underwhelming?
-* Why does it sometimes feel like I could do what they're doing faster in my own code?
+* Why does it sometimes feel like I could do what a database is doing faster in my own code?
 
 as well as thoughts like these:
 

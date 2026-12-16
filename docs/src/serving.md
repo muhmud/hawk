@@ -17,8 +17,10 @@ end)
 every("5m", function() orders:select { n = count() }:write("count.json") end)
 ```
 
-- `serve "http://:8080"` listens on every interface, `http://127.0.0.1:8080` on
-  one, and port 0 on any free port. hawk prints where it serves on standard error.
+- `serve "http://:8080"` listens on this machine alone (`127.0.0.1`),
+  `http://0.0.0.0:8080` on every interface, and port 0 on any free port. hawk prints
+  where it serves on standard error. NOTE: a server has no authentication, so serve on
+  every interface only behind something that has.
   `serve()` with an address already served gives that server, unless the port is 0.
 - `serve("http://:8080", { cors = { "https://app.example" } })` lets pages from
   those origins read the server's responses, and `{ cors = "*" }` lets any page.
@@ -95,6 +97,13 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
 - Outputs that a handler or timer registers with `write()` run when it ends.
 - Handlers and timers run one at a time, on the thread that runs the program, so a
   slow one holds up the rest.
+- A server keeps one client from holding up the others:
+  - A request body is read whole, up to 64 MB. Larger is 413.
+  - The bodies being read or waiting for a handler are held to 256 MB in all; a
+    request past that gets 503.
+  - At most 1,024 connections are served at once; more wait to be taken.
+  - A client that takes over 30 seconds to send its headers, or the next part of its
+    body, or to take the next part of a response, is cut off.
 - Each request is logged on standard error with its query string, e.g.
   `2026-12-15T14:02:11Z GET /data/orders?limit=10 200 12ms 3.4KB`.
 - The first Ctrl-C or SIGTERM stops taking requests, which then get 503, lets those

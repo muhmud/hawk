@@ -27,11 +27,12 @@ pub enum Address {
 
 impl Address {
     /// The address that an input name stands for, if it is one: `tcp://host:port`, where
-    /// no host means every interface, or `unix://path`.
+    /// no host means this machine alone (`127.0.0.1`), or `unix://path`.
+    /// `tcp://0.0.0.0:port` listens on every interface.
     pub fn named(name: &str) -> Option<Address> {
         if let Some(address) = name.strip_prefix("tcp://") {
             return Some(Address::Tcp(match address.strip_prefix(':') {
-                Some(port) => format!("0.0.0.0:{port}"),
+                Some(port) => format!("127.0.0.1:{port}"),
                 None => address.to_string(),
             }));
         }
@@ -216,4 +217,15 @@ pub fn open(address: &Address, header: bool, connections: Option<u64>) -> Result
         remaining: connections,
         socket,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_host_is_this_machine_alone() {
+        assert!(matches!(Address::named("tcp://:9000"), Some(Address::Tcp(host)) if host == "127.0.0.1:9000"));
+        assert!(matches!(Address::named("tcp://0.0.0.0:9000"), Some(Address::Tcp(host)) if host == "0.0.0.0:9000"));
+    }
 }

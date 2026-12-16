@@ -7,12 +7,19 @@
 //!   head    the status and headers of a response, sent once: before the first bytes
 //!           of the body, or with no body
 //!   reply   what the Lua thread answers a request with; see `Reply`
+//!   held    the bytes of request bodies being read or waiting for the Lua thread,
+//!           which `HELD_MOST` bounds; see `Held`
+//!
+//! NOTE: the limits below keep one client from taking the server's memory, its
+//! connections or the Lua thread. A request past them gets 503, a connection past
+//! `MOST_CONNECTIONS` waits to be taken, and a client too slow to send or read is cut
+//! off after `PATIENCE`.
 
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context as Wake, Poll};
 use std::time::{Duration, Instant};
 
@@ -22,7 +29,7 @@ use http_body::{Body, Frame, SizeHint};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::server::{self, Event};
@@ -32,6 +39,40 @@ const LARGEST_BODY: usize = 64 << 20;
 
 /// The bytes of a response body that are gathered before they are sent.
 const SENT_AT: usize = 64 << 10;
+
+/// The most bytes of request bodies held at once; see `Held`.
+const HELD_MOST: usize = 256 << 20;
+
+/// The most connections served at once, across every server.
+const MOST_CONNECTIONS: usize = 1024;
+
+/// How long a client may take to send its headers, or the next part of its body, and
+/// how long the Lua thread waits for a client to take the next part of a response.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// The bytes counted in `HELD` for one request, given back when it is dropped.
+#[derive(Default)]
+pub struct Held(usize);
+
+static HELD: AtomicUsize = AtomicUsize::new(0);
+
+impl Held {
+    /// Counts `bytes` more, or fails if that would pass `HELD_MOST`.
+    fn take(&mut self, bytes: usize) -> Result<()> {
+        let held = HELD.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        self.0 += bytes;
+        if held > HELD_MOST {
+            bail!("the server is busy");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        HELD.fetch_sub(self.0, Ordering::SeqCst);
+    }
+}
 
 /// A request, read whole, for the server numbered `server`.
 pub struct Request {
@@ -45,6 +86,8 @@ pub struct Request {
     pub body: Bytes,
     pub reply: Reply,
     pub received: Instant,
+    /// The body's bytes in `HELD`, until the request is dropped.
+    pub held: Held,
 }
 
 impl Request {
@@ -107,9 +150,19 @@ impl Replying {
         }
         let bytes = Bytes::from(std::mem::take(&mut self.buffer));
         self.sent += bytes.len();
-        match &self.body {
-            Some(body) if body.blocking_send(Ok(bytes)).is_ok() => Ok(()),
-            _ => Err(io::Error::new(io::ErrorKind::BrokenPipe, "the client went away")),
+        let Some(body) = &self.body else {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the client went away"));
+        };
+        match server::runtime().block_on(body.send_timeout(Ok(bytes), PATIENCE)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
+                // Dropping the sender ends the body, so the client sees it cut short.
+                self.body = None;
+                Err(io::Error::new(io::ErrorKind::TimedOut, "the client reads too slowly"))
+            }
+            Err(mpsc::error::SendTimeoutError::Closed(_)) => {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "the client went away"))
+            }
         }
     }
 }
@@ -183,7 +236,7 @@ impl Reply {
             replying.buffer = error_body(status, message, details, None).into_bytes();
             let _ = replying.send();
         } else if let Some(body) = &replying.body {
-            let _ = body.blocking_send(Err(io::Error::other(message.to_string())));
+            let _ = server::runtime().block_on(body.send_timeout(Err(io::Error::other(message.to_string())), PATIENCE));
         }
         replying.body = None;
         (replying.status, replying.sent)
@@ -275,18 +328,33 @@ fn plain(status: u16, message: &str) -> hyper::Response<Channel> {
         .expect("a fixed response is valid")
 }
 
-/// The body of `body`, read whole, if it is no larger than `LARGEST_BODY`.
-async fn whole(mut body: Incoming) -> Result<Bytes> {
+/// Why a body was not read whole.
+enum Unread {
+    TooLarge,
+    Busy,
+    /// The client sent nothing for `PATIENCE`, or broke off.
+    Failed(String),
+}
+
+/// The body of `body`, read whole, if it is no larger than `LARGEST_BODY`, with its
+/// bytes counted in `held`.
+async fn whole(mut body: Incoming, held: &mut Held) -> std::result::Result<Bytes, Unread> {
     let mut bytes = Vec::new();
-    while let Some(frame) = std::future::poll_fn(|wake| Pin::new(&mut body).poll_frame(wake)).await {
-        if let Ok(data) = frame?.into_data() {
-            bytes.extend_from_slice(&data);
-            if bytes.len() > LARGEST_BODY {
-                bail!("the body is larger than {} MB", LARGEST_BODY >> 20);
+    loop {
+        let next = std::future::poll_fn(|wake| Pin::new(&mut body).poll_frame(wake));
+        let frame = match tokio::time::timeout(PATIENCE, next).await {
+            Ok(Some(frame)) => frame.map_err(|error| Unread::Failed(error.to_string()))?,
+            Ok(None) => return Ok(Bytes::from(bytes)),
+            Err(_) => return Err(Unread::Failed("the client sent nothing for too long".to_string())),
+        };
+        if let Ok(data) = frame.into_data() {
+            if bytes.len() + data.len() > LARGEST_BODY {
+                return Err(Unread::TooLarge);
             }
+            held.take(data.len()).map_err(|_| Unread::Busy)?;
+            bytes.extend_from_slice(&data);
         }
     }
-    Ok(Bytes::from(bytes))
 }
 
 /// Answers `request` for server `server`, by handing it to the Lua thread.
@@ -296,9 +364,17 @@ async fn answer(server: usize, request: hyper::Request<Incoming>) -> Result<hype
     }
     let received = Instant::now();
     let (parts, body) = request.into_parts();
-    let body = match whole(body).await {
+    let mut held = Held::default();
+    let body = match whole(body, &mut held).await {
         Ok(body) => body,
-        Err(error) => return Ok(plain(413, &error.to_string())),
+        Err(Unread::TooLarge) => {
+            return Ok(plain(
+                413,
+                &format!("the body is larger than {} MB", LARGEST_BODY >> 20),
+            ))
+        }
+        Err(Unread::Busy) => return Ok(plain(503, "the server is busy")),
+        Err(Unread::Failed(message)) => return Ok(plain(400, &message)),
     };
     let (head, headed) = oneshot::channel();
     let (sender, receiver) = mpsc::channel(16);
@@ -320,6 +396,7 @@ async fn answer(server: usize, request: hyper::Request<Incoming>) -> Result<hype
         body,
         reply: Reply::new(head, sender),
         received,
+        held,
     };
     if server::events().send(Event::Request(request)).is_err() {
         return Ok(plain(503, "the server is stopping"));
@@ -336,15 +413,16 @@ async fn answer(server: usize, request: hyper::Request<Incoming>) -> Result<hype
         .unwrap_or_else(|error| plain(500, &format!("the response is not valid: {error}"))))
 }
 
-/// The host and port of an address such as `http://:8080`, where no host is every
-/// interface, or `http://127.0.0.1:0`, where port 0 is any free port.
+/// The host and port of an address such as `http://:8080`, where no host is this
+/// machine alone (`127.0.0.1`), `http://0.0.0.0:8080`, every interface, or
+/// `http://127.0.0.1:0`, where port 0 is any free port.
 pub fn bound_to(address: &str) -> Result<String> {
     let Some(rest) = address.strip_prefix("http://") else {
         bail!("\"{address}\" is not an address to serve, such as http://:8080");
     };
     let rest = rest.trim_end_matches('/');
     Ok(match rest.strip_prefix(':') {
-        Some(port) => format!("0.0.0.0:{port}"),
+        Some(port) => format!("127.0.0.1:{port}"),
         None => rest.to_string(),
     })
 }
@@ -384,9 +462,20 @@ pub fn close(number: usize) {
     });
 }
 
+/// The connections served at once, which `MOST_CONNECTIONS` bounds.
+fn connections() -> Arc<tokio::sync::Semaphore> {
+    static CONNECTIONS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    CONNECTIONS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MOST_CONNECTIONS)))
+        .clone()
+}
+
 /// Takes connections on `listener` for server `number`, each on a task of its own.
 async fn accept(number: usize, listener: tokio::net::TcpListener) {
     loop {
+        let Ok(permit) = connections().acquire_owned().await else {
+            return;
+        };
         // A failure such as running out of file descriptors passes, so we wait a
         // moment and try again.
         let Ok((stream, _)) = listener.accept().await else {
@@ -396,8 +485,35 @@ async fn accept(number: usize, listener: tokio::net::TcpListener) {
         tokio::spawn(async move {
             let service = service_fn(move |request| answer(number, request));
             let _ = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(PATIENCE)
                 .serve_connection(TokioIo::new(stream), service)
                 .await;
+            drop(permit);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_host_is_this_machine_alone() {
+        assert_eq!(bound_to("http://:8080").unwrap(), "127.0.0.1:8080");
+        assert_eq!(bound_to("http://0.0.0.0:8080/").unwrap(), "0.0.0.0:8080");
+        assert!(bound_to("tcp://:8080").is_err());
+    }
+
+    #[test]
+    fn held_bytes_are_bounded_and_given_back() {
+        let mut first = Held::default();
+        first.take(HELD_MOST - 10).unwrap();
+        let mut second = Held::default();
+        assert!(second.take(11).is_err());
+        drop(second);
+        drop(first);
+        let mut third = Held::default();
+        third.take(HELD_MOST).unwrap();
     }
 }

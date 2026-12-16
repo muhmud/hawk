@@ -34,7 +34,8 @@
   source("unix:///run/hawk.sock", { format = "csv", connections = 1 })
   ```
 
-  - `tcp://:9000` listens on every interface, and `tcp://127.0.0.1:9000` on one.
+  - `tcp://:9000` listens on this machine alone (`127.0.0.1`), and
+    `tcp://0.0.0.0:9000` on every interface.
   - The rows are JSON, one to a line, unless a format is given. Any number of
     connections may send at once, and their lines are merged as they arrive. With CSV,
     each connection starts with the header row.

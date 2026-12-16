@@ -4482,6 +4482,20 @@ fn aggregates_over_parquet_columns_match_those_over_rows() {
     assert_eq!(keyed.stdout, "s,t,e\nb,1,2\na,0,0\n,3,6\nc,-4,-8\n", "{}", keyed.stderr);
 }
 
+/// Lua compiles `x - 0` as `x + 0`, so taking the constant 0 from the float -0.0 gives
+/// 0.0, natively as in Lua. `a % 0.5` is -0.0 for the least integer.
+#[test]
+fn taking_the_constant_0_from_minus_0_gives_0_as_lua_does() {
+    let csv = "a\n-9223372036854775808\n";
+    for program in [
+        "{ x = |(a % 0.5) - 0|, y = |(a % 0.5) - (1 - 1)| }",
+        "local id = function(v) return v end; return select { x = |id((a % 0.5) - 0)|, y = |id((a % 0.5) - (1 - 1))| }",
+    ] {
+        let run = hawk(&["-i", "csv", "-o", "json", program], csv);
+        assert_eq!(run.stdout, "{\"x\":0.0,\"y\":0.0}\n", "{program}: {}", run.stderr);
+    }
+}
+
 /// A decimal of up to 16 digits is a number in hawk's Lua, and a longer one is a
 /// userdata. A program must not be able to tell them apart but by `type()`.
 #[test]

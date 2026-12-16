@@ -16,7 +16,7 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v31
       - run: nix develop -c cargo test --release
       # The property and crash tests, with more runs than a local `cargo test` makes.
@@ -33,7 +33,7 @@ jobs:
       matrix:
         target: [decoded, formats, files, store]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v31
       - run: nix develop -c cargo build --release
       - working-directory: fuzz
@@ -46,7 +46,7 @@ jobs:
             -artifact_prefix=artifacts/${{ matrix.target }}/ -max_total_time=1200 \
             -rss_limit_mb=2048 -malloc_limit_mb=1024 -max_len=8192 -close_fd_mask=1
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}

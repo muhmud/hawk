@@ -420,6 +420,13 @@ impl Parser<'_> {
             }
             self.at += 1;
             let right = self.expr(op.right())?;
+            // NOTE: Lua compiles `x - k`, for a small integer constant `k`, as `x + -k`.
+            // Only `k` of 0 gives a different result: 0.0, where `x` is the float -0.0.
+            let op = if op == Op::Sub && matches!(right, Expr::Int(0)) {
+                Op::Add
+            } else {
+                op
+            };
             left = folded(op, &left, &right).unwrap_or_else(|| Expr::Binary(op, Box::new(left), Box::new(right)));
         }
         Some(left)

@@ -582,7 +582,8 @@ mod tests {
         fn scalar() -> impl Strategy<Value = Scalar> {
             prop_oneof![
                 any::<i128>().prop_map(Scalar::Int128),
-                (any::<i128>(), -30i64..30).prop_map(|(mantissa, scale)| Scalar::Decimal(Decimal::fit(mantissa, scale))),
+                (any::<i128>(), -30i64..30)
+                    .prop_map(|(mantissa, scale)| Scalar::Decimal(Decimal::fit(mantissa, scale))),
                 any::<u128>().prop_map(Scalar::Uuid),
                 prop::collection::vec(any::<u8>(), 0..20).prop_map(Scalar::Bytes),
                 (any::<i64>(), -999_999_999i32..1_000_000_000)

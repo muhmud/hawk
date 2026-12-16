@@ -834,7 +834,10 @@ pub(super) fn pass(lua: &Lua, value: Value<'_>) -> mlua::Result<Passed> {
 /// What Lua gave, as `from_lua()` reads it.
 pub(super) fn received(passed: Passed) -> Result<Value<'static>> {
     match passed {
-        Passed::Decimal(mantissa, scale) => Ok(Value::Scalar(Scalar::Decimal(Decimal::fit(mantissa.into(), scale.into())))),
+        Passed::Decimal(mantissa, scale) => Ok(Value::Scalar(Scalar::Decimal(Decimal::fit(
+            mantissa.into(),
+            scale.into(),
+        )))),
         Passed::Value(value) => from_lua(value, 0),
     }
 }

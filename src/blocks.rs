@@ -1508,7 +1508,9 @@ mod tests {
             };
             let read = read(case).map(|read| match read {
                 Read::Int(value) => Value::Int(value),
-                Read::Decimal(mantissa, scale) => Value::Scalar(Scalar::Decimal(Decimal::fit(mantissa.into(), scale.into()))),
+                Read::Decimal(mantissa, scale) => {
+                    Value::Scalar(Scalar::Decimal(Decimal::fit(mantissa.into(), scale.into())))
+                }
             });
             let fits = |value: &Option<Value<'_>>| value.as_ref().map(Value::text).map(|text| text.into_owned());
             // Text of 19 digits is held as text, which keeps it exact, though `infer()`

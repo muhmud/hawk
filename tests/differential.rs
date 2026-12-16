@@ -70,7 +70,10 @@ fn hawk(program: &str, input: &Path) -> Option<String> {
         .arg(input)
         .output()
         .unwrap();
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// The first row of output that differs, native first, for a message.

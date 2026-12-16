@@ -209,7 +209,9 @@ impl Keeper {
                 Value::Float(value) => Packed::Float(value),
                 Value::Text(field) => place(&field).map_or_else(|| other(Value::Text(field)), Packed::Text),
                 Value::Str(field) => place(&field).map_or_else(|| other(Value::Str(field)), Packed::Str),
-                Value::Scalar(Scalar::Decimal(Decimal::Small(small))) => Packed::Decimal(small.mantissa(), small.scale()),
+                Value::Scalar(Scalar::Decimal(Decimal::Small(small))) => {
+                    Packed::Decimal(small.mantissa(), small.scale())
+                }
                 value => other(value),
             })
             .collect();

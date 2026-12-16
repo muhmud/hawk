@@ -115,7 +115,9 @@ impl Log {
     /// Opens the log at `path`, making it if there is none, and gives its records.
     /// A torn record is cut off, with a warning.
     pub fn open(disk: &dyn Disk, path: &Path) -> Result<(Log, Vec<Record>)> {
-        let file = disk.open(path).with_context(|| format!("cannot open {}", path.display()))?;
+        let file = disk
+            .open(path)
+            .with_context(|| format!("cannot open {}", path.display()))?;
         let mut bytes = vec![0; file.size()? as usize];
         file.read_at(&mut bytes, 0)?;
         let mut records = Vec::new();
@@ -333,7 +335,12 @@ mod tests {
     }
 
     fn lsns(disk: &dyn Disk, path: &Path) -> Vec<u64> {
-        Log::open(disk, path).unwrap().1.iter().map(|record| record.lsn).collect()
+        Log::open(disk, path)
+            .unwrap()
+            .1
+            .iter()
+            .map(|record| record.lsn)
+            .collect()
     }
 
     #[test]
@@ -431,7 +438,10 @@ mod tests {
             log.shared.pending.store(true, Ordering::SeqCst);
         }
         bad_disk.fail_after(1);
-        PENDING.lock().unwrap().extend([bad.shared.clone(), good.shared.clone()]);
+        PENDING
+            .lock()
+            .unwrap()
+            .extend([bad.shared.clone(), good.shared.clone()]);
         assert!(sync_pending().is_err());
         assert!(bad.shared.failed.load(Ordering::SeqCst));
         assert!(!good.shared.failed.load(Ordering::SeqCst));

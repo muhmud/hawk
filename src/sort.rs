@@ -468,7 +468,9 @@ impl Keys {
             Key::Text(start, end) => Value::Str(Cow::Borrowed(&self.text[start as usize..end as usize])),
             Key::Truth(truth) => Value::Bool(truth),
             Key::Whole(value) => Value::Int(value),
-            Key::Decimal(mantissa, scale) => Value::Scalar(Scalar::Decimal(Decimal::fit(mantissa.into(), scale.into()))),
+            Key::Decimal(mantissa, scale) => {
+                Value::Scalar(Scalar::Decimal(Decimal::fit(mantissa.into(), scale.into())))
+            }
             Key::Float(value) => Value::Float(value),
         }
     }
@@ -852,7 +854,9 @@ pub mod bytes {
                 Value::Str(text) => Plain::Text(text),
                 Value::Bool(truth) => Plain::Truth(*truth),
                 Value::Int(value) => Plain::Whole(*value),
-                Value::Scalar(Scalar::Decimal(Decimal::Small(small))) => Plain::Decimal(small.mantissa(), small.scale()),
+                Value::Scalar(Scalar::Decimal(Decimal::Small(small))) => {
+                    Plain::Decimal(small.mantissa(), small.scale())
+                }
                 Value::Float(value) => Plain::Float(*value),
                 _ => return None,
             })

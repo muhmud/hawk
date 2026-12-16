@@ -140,7 +140,10 @@ fn recover(sim: &Arc<Sim>, random: &mut impl FnMut(u64) -> u64) -> (Arc<Sim>, St
 /// How many runs a test makes: `HAWK_SEEDS` from the environment, or `default`. A
 /// longer search sets it, e.g. `HAWK_SEEDS=5000 cargo test --release store::crash`.
 pub fn seeds(default: u64) -> u64 {
-    std::env::var("HAWK_SEEDS").ok().and_then(|seeds| seeds.parse().ok()).unwrap_or(default)
+    std::env::var("HAWK_SEEDS")
+        .ok()
+        .and_then(|seeds| seeds.parse().ok())
+        .unwrap_or(default)
 }
 
 #[test]
@@ -154,7 +157,10 @@ fn a_store_keeps_what_it_acknowledged_through_failures_and_crashes() {
             let changes: Vec<Change> = (0..1 + random(3) * random(3))
                 .map(|_| match random(3) {
                     0 => Change::Delete(random(40) as i64),
-                    _ => Change::Put(random(40) as i64, format!("{seed}.{step} {}", "x".repeat(random(300) as usize))),
+                    _ => Change::Put(
+                        random(40) as i64,
+                        format!("{seed}.{step} {}", "x".repeat(random(300) as usize)),
+                    ),
                 })
                 .collect();
             let context = format!("seed {seed}, step {step}");
@@ -185,7 +191,11 @@ fn a_store_keeps_what_it_acknowledged_through_failures_and_crashes() {
                     }
                     if random(4) == 0 {
                         let _ = store.checkpoint();
-                        same(&rows(&table), &model, &format!("after a checkpoint that may fail, {context}"));
+                        same(
+                            &rows(&table),
+                            &model,
+                            &format!("after a checkpoint that may fail, {context}"),
+                        );
                     }
                     sim.clear_failure();
                     (sim, store, table) = recover(&sim, &mut random);

@@ -130,11 +130,7 @@ impl Disk for Real {
     }
 
     fn lock(&self, path: &Path) -> io::Result<Box<dyn Any>> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
+        let file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
         file.try_lock().map_err(|_| io::Error::other("locked"))?;
         Ok(Box::new(file))
     }
@@ -180,7 +176,9 @@ mod sim {
         /// Counts an operation that can fail, and gives whether it does.
         fn fails(&mut self) -> bool {
             self.operations += 1;
-            self.failing.as_ref().is_some_and(|failing| failing.contains(&self.operations))
+            self.failing
+                .as_ref()
+                .is_some_and(|failing| failing.contains(&self.operations))
         }
     }
 
@@ -210,7 +208,10 @@ mod sim {
         /// Whether a failure chosen has happened.
         pub fn failed(&self) -> bool {
             let state = self.state();
-            state.failing.as_ref().is_some_and(|failing| failing.start <= state.operations)
+            state
+                .failing
+                .as_ref()
+                .is_some_and(|failing| failing.start <= state.operations)
         }
 
         pub fn clear_failure(&self) {
@@ -236,7 +237,9 @@ mod sim {
             for file in names.values() {
                 let (bytes, synced) = &state.files[file];
                 let kept = match bytes.starts_with(synced) {
-                    true => bytes[..synced.len() + random(bytes.len() as u64 - synced.len() as u64 + 1) as usize].to_vec(),
+                    true => {
+                        bytes[..synced.len() + random(bytes.len() as u64 - synced.len() as u64 + 1) as usize].to_vec()
+                    }
                     false if random(2) == 0 => synced.clone(),
                     false => bytes.clone(),
                 };
@@ -300,7 +303,12 @@ mod sim {
             if state.fails() {
                 return Err(failure());
             }
-            state.files.get_mut(&self.file).expect("an open file").0.resize(length as usize, 0);
+            state
+                .files
+                .get_mut(&self.file)
+                .expect("an open file")
+                .0
+                .resize(length as usize, 0);
             Ok(())
         }
 
@@ -405,7 +413,12 @@ mod sim {
             let within = |name: &PathBuf| name.parent() == Some(path);
             let State { names, synced, .. } = &mut *state;
             synced.retain(|name, _| !within(name));
-            synced.extend(names.iter().filter(|(name, _)| within(name)).map(|(name, file)| (name.clone(), *file)));
+            synced.extend(
+                names
+                    .iter()
+                    .filter(|(name, _)| within(name))
+                    .map(|(name, file)| (name.clone(), *file)),
+            );
             Ok(())
         }
 

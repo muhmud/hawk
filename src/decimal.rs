@@ -239,7 +239,8 @@ impl Ord for Decimal {
         match (self, other) {
             (Decimal::Small(a), Decimal::Small(b)) => {
                 let wider = a.scale.max(b.scale);
-                (i128::from(a.mantissa) * power(wider - a.scale)).cmp(&(i128::from(b.mantissa) * power(wider - b.scale)))
+                (i128::from(a.mantissa) * power(wider - a.scale))
+                    .cmp(&(i128::from(b.mantissa) * power(wider - b.scale)))
             }
             _ => self.big().cmp(&other.big()),
         }

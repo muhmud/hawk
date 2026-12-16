@@ -4,7 +4,7 @@
 //! signature   what a function takes, starting with the bracket a call opens with,
 //!             e.g. `(column, n, default)` for `lag`
 //!
-//! NOTE: keep these in step with `docs/guide.md` when a function's arguments change.
+//! NOTE: keep these in step with the guide in `docs/src` when a function's arguments change.
 
 /// The signature of each function and method, by name.
 const SIGNATURES: &[(&str, &str)] = &[

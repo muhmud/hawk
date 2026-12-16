@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.svg">
-    <img src="docs/banner-light.svg" alt="hawk: a fresh, birds-eye view of data" width="460">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/src/images/banner-dark.svg">
+    <img src="docs/src/images/banner-light.svg" alt="hawk: a fresh, birds-eye view of data" width="460">
   </picture>
 </p>
 
@@ -127,6 +127,17 @@ nix profile install github:muhmud/hawk
 hawk --repl
 ```
 
+## Use it from AI agents
+
+[skills/hawk](skills/hawk/SKILL.md) is a skill that teaches an agent to use hawk in
+place of a throwaway Python script. For Claude Code, install it with:
+
+```sh
+mkdir -p ~/.claude/skills/hawk
+curl -sSL https://raw.githubusercontent.com/muhmud/hawk/master/skills/hawk/SKILL.md \
+  -o ~/.claude/skills/hawk/SKILL.md
+```
+
 ## Learn more
 
-Check out the [guide](docs/guide.md) for the full documentation.
+Check out the [guide](https://muhmud.github.io/hawk/) for the full documentation. Its source is in [docs/src](docs/src).

@@ -1,0 +1,105 @@
+# Serving
+
+A program that calls `serve()` or `every()` stays up once it has run, and answers
+HTTP requests and runs timers until Ctrl-C or SIGTERM:
+
+```lua
+local orders = source "orders.csv"
+local api = serve "http://:8080"
+api:get("/orders", function(req) return orders end)
+api:get("/orders/{customer}", function(req)
+  return orders:where(|customer == req.params.customer|)
+end)
+api:post("/orders", function(req)
+  req:rows():write("incoming.csv")
+  return response { status = 201, body = "saved" }
+end)
+every("5m", function() orders:select { n = count() }:write("count.json") end)
+```
+
+- `serve "http://:8080"` listens on every interface, `http://127.0.0.1:8080` on
+  one, and port 0 on any free port. hawk prints where it serves on standard error.
+  `serve()` with an address already served gives that server, unless the port is 0.
+- `serve("http://:8080", { cors = { "https://app.example" } })` lets pages from
+  those origins read the server's responses, and `{ cors = "*" }` lets any page.
+  hawk answers a browser's preflight `OPTIONS` with the methods of the path.
+- `:get`, `:post`, `:put`, `:patch` and `:delete` add a route and give the server
+  back, so calls can be chained. `{name}` in a path matches one segment, which the
+  handler finds in `req.params`. A route of a method and path already served
+  replaces the one before.
+- `api:stop()` stops the server and frees its address.
+- `req` has `method`, `path`, `params`, `query`, `headers` (names in lower case) and
+  `body`, the text of the body. `req:rows()` reads the body as rows, in the format
+  its `Content-Type` gives or the one `format` chooses; it takes the options of
+  `source()`, and `schema`; see [Schemas](schemas.md). Params and query values are read
+  as `-v` reads them, so `5` is a number.
+- A handler answers with what it returns:
+  - A stream is sent as a JSON array, or as NDJSON, CSV, TSV or Parquet when the
+    `Accept` header asks for `application/x-ndjson`, `text/csv`,
+    `text/tab-separated-values` or `application/vnd.apache.parquet`. An `Accept`
+    that names none of them gets 406. Rows are sent as they are made.
+  - A table is sent as JSON, and text as plain text. `nil` gives 204.
+  - `response { status = 404, headers = { ... }, body = ... }` sets the status and
+    headers, with a body that is any of the above. Each option is optional, and the
+    status is 200 unless given.
+- `api:crud("/orders", orders)` serves the rows of a store's table; see
+  [Stores](stores.md).
+- `api:openapi("/openapi.json", { title = "shop", version = "1" })` serves an
+  OpenAPI 3.1 document of the server's routes. It describes the rows of each crud
+  table by its schema.
+- `api:docs("/docs")` serves a page that lists the routes of the server's OpenAPI
+  document and sends requests to them, using [Scalar](https://scalar.com). The
+  browser loads Scalar from jsDelivr, or from the URL that `{ script = ... }` gives,
+  e.g. a copy that the server serves itself. The page sends nothing to Scalar's
+  services. Call `api:openapi()` first.
+- `api:console("/console")` serves a page that runs queries of the server's model,
+  shows the first rows of each of its streams, and keeps a history of the queries
+  run. A server with more than one model names one, as in `{ model = "/data" }`.
+  Call `api:model()` first.
+- `api:model("/data", { orders = orders, customers = customers })` lets clients
+  query streams with hawk itself. `POST /data` runs the body as a program that sees
+  the model's streams by name, and answers with what it returns, as a handler's
+  answer is sent:
+
+  ```sh
+  curl localhost:8080/data -d 'orders:where |qty > 5|:sort { desc "qty" }:head(10)'
+  curl localhost:8080/data -H 'Accept: text/csv' \
+    -d 'orders:select { "customer", total = sum("qty") }'
+  ```
+
+  - A query sees its streams, `from()`, hawk's functions for values, text,
+    aggregates and windows, and the parts of Lua's library that have no effect:
+    `string`, `math`, `table`, `utf8`, and `os.time`, `os.date`, `os.clock` and
+    `os.difftime`. It cannot read files, see the program's other globals, or call
+    `write()`, `snapshot()` or `threads()`.
+  - The options `timeout` (`"30s"` unless given), `memory` (the most Lua may use for a
+    query, `"256M"` unless given) and `limit` (the most rows an answer has) bound a
+    query. A query that breaks one, or fails, gets 400 with the reason. `memory`
+    counts what Lua holds, not the rows hawk sorts or groups.
+  - `GET /data/orders?limit=10&offset=20` pages a stream of the model. It takes no
+    other parameter. `Prefer: count=exact` adds the rows of the stream, counted, as
+    in `Content-Range: 20-29/1000`.
+- A body that does not fit the schema given to `req:rows { schema = ... }` gets 422,
+  before the handler goes on, with each problem in `details`, e.g.
+  `{"field":"qty","message":"is below 1","row":2}`.
+- An error is answered as JSON, e.g.
+  `{"code":"not_found","message":"no route matches the path","details":null,"hint":null}`.
+  The code follows the status: `bad_request` (400), `not_found` (404),
+  `method_not_allowed` (405), `not_acceptable` (406), `too_large` (413), `invalid` (422),
+  `unavailable` (503) and `failed` (500).
+- A handler that fails gets 500, and its error and traceback go to standard error. A
+  path with no route gets 404, and one whose route takes other methods gets 405.
+- `every("5m", f)` runs `f` every five minutes; `ms`, `s`, `h` and `d` work too, and
+  a number is seconds. A run that would start while the one before is still going is
+  left out. `every()` gives a timer, and `timer:stop()` ends it.
+- Outputs that a handler or timer registers with `write()` run when it ends.
+- Handlers and timers run one at a time, on the thread that runs the program, so a
+  slow one holds up the rest.
+- Each request is logged on standard error with its query string, e.g.
+  `2026-12-15T14:02:11Z GET /data/orders?limit=10 200 12ms 3.4KB`.
+- The first Ctrl-C or SIGTERM stops taking requests, which then get 503, lets those
+  in flight finish, and exits. A second exits at once.
+- The full-screen REPL serves between entries, so a route can be tried with curl,
+  changed at the prompt, and tried again. A request that comes while an entry runs
+  waits for it. The footer counts the requests answered and failed, and `.log`
+  shows the last 1,000 lines logged. The REPL that reads lines does not serve.

@@ -1,0 +1,12 @@
+[book]
+title = "hawk"
+description = "A fresh, birds-eye view of data"
+language = "en"
+src = "src"
+
+[output.html]
+git-repository-url = "https://github.com/muhmud/hawk"
+edit-url-template = "https://github.com/muhmud/hawk/edit/master/docs/src/{path}"
+site-url = "/hawk/"
+default-theme = "light"
+preferred-dark-theme = "navy"

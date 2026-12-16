@@ -450,8 +450,10 @@ mod parallel {
             Some(fields)
         }
 
+        /// The rows, which are none for a chunk that is to be read again, whose `rows`
+        /// is empty.
         fn len(&self) -> usize {
-            self.rows.len() - 1
+            self.rows.len().saturating_sub(1)
         }
 
         fn row(&self, row: usize) -> Row<'_> {

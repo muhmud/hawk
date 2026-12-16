@@ -29,13 +29,55 @@ pub const SCALE: u8 = 18;
 /// outside hawk, as one written out has a digit or a zero for each place of its scale.
 pub const BIG_SCALE: i64 = 1 << 16;
 
-/// NOTE: a decimal that can be small always is, so that two equal decimals of one
-/// scale are the same variant. Make one with `fit()` or `From<BigDecimal>`.
+/// A decimal that can be small always is, so that two equal decimals of one scale are
+/// the same variant. `Small` and `Big` keep that, as only this module makes them: make a
+/// decimal with `fit()`, `From<BigDecimal>` or `Small::new()`.
 #[derive(Clone, Debug)]
 pub enum Decimal {
+    Small(Small),
+    Big(Big),
+}
+
+/// The mantissa and the scale of a small decimal.
+///
+/// NOTE: hawk's Lua reads the scale as a place in a table of 19 powers of ten, so
+/// `new()` keeps it within `SCALE`, and the mantissa within `MANTISSA`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Small {
+    mantissa: i64,
+    scale: u8,
+}
+
+impl Small {
+    /// The small decimal of `mantissa` and `scale`, if they are one.
+    pub fn new(mantissa: i64, scale: u8) -> Option<Small> {
+        ((-MANTISSA..=MANTISSA).contains(&mantissa) && scale <= SCALE).then_some(Small { mantissa, scale })
+    }
+
+    pub fn mantissa(self) -> i64 {
+        self.mantissa
+    }
+
+    pub fn scale(self) -> u8 {
+        self.scale
+    }
+
     /// The mantissa and the scale.
-    Small(i64, u8),
-    Big(BigDecimal),
+    pub fn parts(self) -> (i64, u8) {
+        (self.mantissa, self.scale)
+    }
+}
+
+/// A decimal that cannot be small.
+#[derive(Clone, Debug)]
+pub struct Big(BigDecimal);
+
+impl std::ops::Deref for Big {
+    type Target = BigDecimal;
+
+    fn deref(&self) -> &BigDecimal {
+        &self.0
+    }
 }
 
 fn power(scale: u8) -> i128 {
@@ -45,30 +87,26 @@ fn power(scale: u8) -> i128 {
 impl Decimal {
     /// The decimal of a mantissa and a scale, small if it can be.
     pub fn fit(mantissa: i128, scale: i64) -> Decimal {
-        match i64::try_from(mantissa) {
-            Ok(small) if (-MANTISSA..=MANTISSA).contains(&small) && (0..=i64::from(SCALE)).contains(&scale) => {
-                Decimal::Small(small, scale as u8)
-            }
-            _ => Decimal::Big(BigDecimal::new(BigInt::from(mantissa), scale)),
+        let small = i64::try_from(mantissa)
+            .ok()
+            .zip(u8::try_from(scale).ok())
+            .and_then(|(mantissa, scale)| Small::new(mantissa, scale));
+        match small {
+            Some(small) => Decimal::Small(small),
+            None => Decimal::Big(Big(BigDecimal::new(BigInt::from(mantissa), scale))),
         }
-    }
-
-    /// Whether `Small(mantissa, scale)` is a small decimal as `fit()` makes one, which
-    /// bytes from outside hawk must be before they are read as one.
-    pub fn fits_small(mantissa: i64, scale: u8) -> bool {
-        (-MANTISSA..=MANTISSA).contains(&mantissa) && scale <= SCALE
     }
 
     pub fn big(&self) -> BigDecimal {
         match self {
-            Decimal::Small(mantissa, scale) => BigDecimal::new(BigInt::from(*mantissa), i64::from(*scale)),
-            Decimal::Big(big) => big.clone(),
+            Decimal::Small(small) => BigDecimal::new(BigInt::from(small.mantissa), i64::from(small.scale)),
+            Decimal::Big(big) => big.0.clone(),
         }
     }
 
     pub fn to_f64(&self) -> Option<f64> {
         match self {
-            Decimal::Small(mantissa, scale) => Some(*mantissa as f64 / power(*scale) as f64),
+            Decimal::Small(small) => Some(small.mantissa as f64 / power(small.scale) as f64),
             Decimal::Big(big) => big.to_f64(),
         }
     }
@@ -77,13 +115,13 @@ impl Decimal {
     /// same for decimals that are equal, e.g. `1.5` for `1.50`.
     pub fn canonical(&self) -> String {
         match self {
-            Decimal::Small(mantissa, scale) => {
-                let (mut mantissa, mut scale) = (*mantissa, *scale);
+            Decimal::Small(small) => {
+                let (mut mantissa, mut scale) = small.parts();
                 while scale > 0 && mantissa % 10 == 0 {
                     mantissa /= 10;
                     scale -= 1;
                 }
-                Decimal::Small(mantissa, scale).to_string()
+                Decimal::Small(Small { mantissa, scale }).to_string()
             }
             Decimal::Big(big) => big.normalized().to_plain_string(),
         }
@@ -92,23 +130,25 @@ impl Decimal {
     /// `self + other`, `self - other` with `negate`, if both are small. `None` leaves
     /// it to `BigDecimal`.
     pub fn sum(&self, other: &Decimal, negate: bool) -> Option<Decimal> {
-        let (Decimal::Small(a, scale), Decimal::Small(b, other)) = (self, other) else {
+        let (Decimal::Small(a), Decimal::Small(b)) = (self, other) else {
             return None;
         };
-        let wider = *scale.max(other);
-        let a = i128::from(*a) * power(wider - scale);
-        let b = i128::from(*b) * power(wider - other);
+        let wider = a.scale.max(b.scale);
+        let (a, b) = (
+            i128::from(a.mantissa) * power(wider - a.scale),
+            i128::from(b.mantissa) * power(wider - b.scale),
+        );
         Some(Decimal::fit(if negate { a - b } else { a + b }, i64::from(wider)))
     }
 
     /// `self * other`, if both are small.
     pub fn product(&self, other: &Decimal) -> Option<Decimal> {
-        let (Decimal::Small(a, scale), Decimal::Small(b, other)) = (self, other) else {
+        let (Decimal::Small(a), Decimal::Small(b)) = (self, other) else {
             return None;
         };
         Some(Decimal::fit(
-            i128::from(*a) * i128::from(*b),
-            i64::from(*scale) + i64::from(*other),
+            i128::from(a.mantissa) * i128::from(b.mantissa),
+            i64::from(a.scale) + i64::from(b.scale),
         ))
     }
 }
@@ -116,11 +156,13 @@ impl Decimal {
 impl From<BigDecimal> for Decimal {
     fn from(big: BigDecimal) -> Self {
         let (mantissa, scale) = big.as_bigint_and_exponent();
-        match mantissa.to_i64() {
-            Some(mantissa) if matches!(Decimal::fit(mantissa.into(), scale), Decimal::Small(..)) => {
-                Decimal::Small(mantissa, scale as u8)
-            }
-            _ => Decimal::Big(big),
+        let small = mantissa
+            .to_i64()
+            .zip(u8::try_from(scale).ok())
+            .and_then(|(mantissa, scale)| Small::new(mantissa, scale));
+        match small {
+            Some(small) => Decimal::Small(small),
+            None => Decimal::Big(Big(big)),
         }
     }
 }
@@ -161,8 +203,8 @@ impl fmt::Display for Decimal {
     /// Writes every digit and no exponent, e.g. `12.50`.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Decimal::Small(mantissa, 0) => write!(formatter, "{mantissa}"),
-            Decimal::Small(mantissa, scale) => {
+            Decimal::Small(Small { mantissa, scale: 0 }) => write!(formatter, "{mantissa}"),
+            Decimal::Small(Small { mantissa, scale }) => {
                 let (sign, digits) = (if *mantissa < 0 { "-" } else { "" }, mantissa.unsigned_abs());
                 let power = power(*scale) as u64;
                 write!(
@@ -173,7 +215,7 @@ impl fmt::Display for Decimal {
                     width = usize::from(*scale)
                 )
             }
-            Decimal::Big(big) => write!(formatter, "{}", big.to_plain_string()),
+            Decimal::Big(big) => write!(formatter, "{}", big.0.to_plain_string()),
         }
     }
 }
@@ -195,9 +237,9 @@ impl PartialOrd for Decimal {
 impl Ord for Decimal {
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
-            (Decimal::Small(a, scale), Decimal::Small(b, other)) => {
-                let wider = *scale.max(other);
-                (i128::from(*a) * power(wider - scale)).cmp(&(i128::from(*b) * power(wider - other)))
+            (Decimal::Small(a), Decimal::Small(b)) => {
+                let wider = a.scale.max(b.scale);
+                (i128::from(a.mantissa) * power(wider - a.scale)).cmp(&(i128::from(b.mantissa) * power(wider - b.scale)))
             }
             _ => self.big().cmp(&other.big()),
         }
@@ -271,7 +313,7 @@ mod tests {
         assert!(matches!(large, Decimal::Big(_)) && large.to_string() == "360287970189639670");
         assert!(matches!(
             Decimal::from(BigDecimal::from_str("2.50").unwrap()),
-            Decimal::Small(250, 2)
+            Decimal::Small(small) if small.parts() == (250, 2)
         ));
     }
 }

@@ -428,7 +428,7 @@ impl Keys {
             }
             Value::Bool(truth) => Key::Truth(*truth),
             Value::Int(value) => Key::Whole(*value),
-            Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => Key::Decimal(*mantissa, *scale),
+            Value::Scalar(Scalar::Decimal(Decimal::Small(small))) => Key::Decimal(small.mantissa(), small.scale()),
             Value::Float(value) => Key::Float(*value),
             _ => bail!("a sort key of a kind that threads do not hold"),
         };
@@ -468,7 +468,7 @@ impl Keys {
             Key::Text(start, end) => Value::Str(Cow::Borrowed(&self.text[start as usize..end as usize])),
             Key::Truth(truth) => Value::Bool(truth),
             Key::Whole(value) => Value::Int(value),
-            Key::Decimal(mantissa, scale) => Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))),
+            Key::Decimal(mantissa, scale) => Value::Scalar(Scalar::Decimal(Decimal::fit(mantissa.into(), scale.into()))),
             Key::Float(value) => Value::Float(value),
         }
     }
@@ -852,7 +852,7 @@ pub mod bytes {
                 Value::Str(text) => Plain::Text(text),
                 Value::Bool(truth) => Plain::Truth(*truth),
                 Value::Int(value) => Plain::Whole(*value),
-                Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => Plain::Decimal(*mantissa, *scale),
+                Value::Scalar(Scalar::Decimal(Decimal::Small(small))) => Plain::Decimal(small.mantissa(), small.scale()),
                 Value::Float(value) => Plain::Float(*value),
                 _ => return None,
             })
@@ -1146,8 +1146,8 @@ mod tests {
             &|n| Value::Int((n % 7) as i64 - 3),
             &|n| match n % 3 {
                 0 => Value::Int((n % 5) as i64 - 2),
-                1 => Value::Scalar(Scalar::Decimal(Decimal::Small((n % 400) as i64 - 200, 2))),
-                _ => Value::Scalar(Scalar::Decimal(Decimal::Small((n % 40) as i64 - 20, 1))),
+                1 => Value::Scalar(Scalar::Decimal(Decimal::fit((n % 400) as i128 - 200, 2))),
+                _ => Value::Scalar(Scalar::Decimal(Decimal::fit((n % 40) as i128 - 20, 1))),
             },
             &|n| match n % 2 {
                 0 => Value::Int((n % 5) as i64 - 2),
@@ -1207,7 +1207,7 @@ mod tests {
         let texts = ["", "a", "b", "a long text that makes the key longer than 32 bytes"];
         let columns: [&dyn Fn(u64) -> Value<'static>; 3] = [
             &|n| Value::Int(((n * 7919) % 1000) as i64 - 500),
-            &|n| Value::Scalar(Scalar::Decimal(Decimal::Small(((n * 104_729) % 977) as i64, 2))),
+            &|n| Value::Scalar(Scalar::Decimal(Decimal::fit(((n * 104_729) % 977) as i128, 2))),
             &|n| Value::Str(texts[(n % 4) as usize].into()),
         ];
         let direction = Direction::default();
@@ -1236,7 +1236,7 @@ mod tests {
         let values: Vec<Value> = [i64::MAX / 10, -(i64::MAX / 10), 3, -3, i64::MAX / 10 - 1]
             .into_iter()
             .map(Value::Int)
-            .chain([5, -5, 999].map(|mantissa| Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, 2)))))
+            .chain([5, -5, 999].map(|mantissa| Value::Scalar(Scalar::Decimal(Decimal::fit(mantissa, 2)))))
             .collect();
         let directions = [Direction::default()];
         let mut expected: Vec<usize> = (0..values.len()).collect();

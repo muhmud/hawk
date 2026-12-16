@@ -322,7 +322,7 @@ fn kind(value: &Value<'_>) -> (&'static str, u64) {
         Value::Float(_) => ("float", 0),
         Value::Str(_) | Value::Text(_) => ("text", 0),
         Value::Bool(_) => ("boolean", 0),
-        Value::Scalar(Scalar::Decimal(Decimal::Small(_, scale))) => ("decimal", u64::from(*scale)),
+        Value::Scalar(Scalar::Decimal(Decimal::Small(small))) => ("decimal", u64::from(small.scale())),
         Value::Scalar(Scalar::Decimal(Decimal::Big(big))) => ("decimal", big.as_bigint_and_exponent().1.max(0) as u64),
         other => (other.kind(), 0),
     }

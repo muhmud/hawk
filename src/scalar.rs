@@ -20,6 +20,7 @@ use anyhow::{anyhow, bail, Result};
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive, Zero};
 
 use crate::decimal::Decimal;
+use crate::rows::{next, next_slice};
 use crate::temporal;
 use crate::value::Value;
 
@@ -323,11 +324,16 @@ fn put_big(out: &mut Vec<u8>, big: &BigDecimal) {
     out.extend_from_slice(&bytes);
 }
 
-fn take_big(input: &mut &[u8]) -> BigDecimal {
-    let scale = i64::from_le_bytes(crate::rows::take(input));
-    let length = u32::from_le_bytes(crate::rows::take(input)) as usize;
-    let mantissa = bigdecimal::num_bigint::BigInt::from_signed_bytes_le(crate::rows::take_slice(input, length));
-    BigDecimal::new(mantissa, scale)
+/// A `BigDecimal` that `put_big()` wrote, as `rows::read()` takes bytes. With
+/// `CHECKED`, `None` if its scale is past `decimal::BIG_SCALE`.
+fn next_big<const CHECKED: bool>(input: &mut &[u8]) -> Option<BigDecimal> {
+    let scale = i64::from_le_bytes(next::<CHECKED, 8>(input)?);
+    if CHECKED && scale.unsigned_abs() > crate::decimal::BIG_SCALE as u64 {
+        return None;
+    }
+    let length = u32::from_le_bytes(next::<CHECKED, 4>(input)?) as usize;
+    let mantissa = bigdecimal::num_bigint::BigInt::from_signed_bytes_le(next_slice::<CHECKED>(input, length)?);
+    Some(BigDecimal::new(mantissa, scale))
 }
 
 impl Scalar {
@@ -339,10 +345,10 @@ impl Scalar {
                 out.push(Tag::Int128 as u8);
                 out.extend_from_slice(&value.to_le_bytes());
             }
-            Scalar::Decimal(Decimal::Small(mantissa, scale)) => {
+            Scalar::Decimal(Decimal::Small(small)) => {
                 out.push(Tag::SmallDecimal as u8);
-                out.extend_from_slice(&mantissa.to_le_bytes());
-                out.push(*scale);
+                out.extend_from_slice(&small.mantissa().to_le_bytes());
+                out.push(small.scale());
             }
             Scalar::Decimal(Decimal::Big(big)) => {
                 out.push(Tag::BigDecimal as u8);
@@ -415,158 +421,88 @@ impl Scalar {
         }
     }
 
-    /// Reads a scalar that `encode()` wrote at the start of `input`, and moves `input`
-    /// past it.
+    /// Reads a scalar that `encode()` wrote in this process at the start of `input`,
+    /// and moves `input` past it.
     pub fn decode(input: &mut &[u8], labels: &Labels) -> Scalar {
-        use crate::rows::{take, take_slice};
-        let [tag] = take(input);
-        match tag {
-            tag if tag == Tag::Int128 as u8 => Scalar::Int128(i128::from_le_bytes(take(input))),
+        Scalar::read::<false>(input, labels).expect("bytes that encode() wrote")
+    }
+
+    /// Reads a scalar at the start of `input`, and moves `input` past it, as
+    /// `rows::read()` reads values. Bytes that are not a scalar `encode()` writes give
+    /// `None`.
+    pub fn read<const CHECKED: bool>(input: &mut &[u8], labels: &Labels) -> Option<Scalar> {
+        let [tag] = next::<CHECKED, 1>(input)?;
+        Some(match tag {
+            tag if tag == Tag::Int128 as u8 => Scalar::Int128(i128::from_le_bytes(next::<CHECKED, 16>(input)?)),
             tag if tag == Tag::SmallDecimal as u8 => {
-                let mantissa = i64::from_le_bytes(take(input));
-                let [scale] = take(input);
-                Scalar::Decimal(Decimal::Small(mantissa, scale))
+                let mantissa = i64::from_le_bytes(next::<CHECKED, 8>(input)?);
+                let [scale] = next::<CHECKED, 1>(input)?;
+                Scalar::Decimal(Decimal::Small(crate::decimal::Small::new(mantissa, scale)?))
             }
-            tag if tag == Tag::BigDecimal as u8 => Scalar::Decimal(Decimal::Big(take_big(input))),
+            tag if tag == Tag::BigDecimal as u8 => Scalar::Decimal(Decimal::from(next_big::<CHECKED>(input)?)),
             tag if tag == Tag::Money as u8 => {
-                let amount = take_big(input);
-                let currency = Currency(take(input));
-                let places = match take(input) {
+                let amount = next_big::<CHECKED>(input)?;
+                let currency: [u8; 3] = next::<CHECKED, 3>(input)?;
+                if !currency.iter().all(u8::is_ascii_uppercase) {
+                    return None;
+                }
+                let places = match next::<CHECKED, 1>(input)? {
                     [0] => None,
                     _ => {
-                        let [count, mode] = take(input);
+                        let [count, mode] = next::<CHECKED, 2>(input)?;
                         Some(Places {
                             count,
-                            mode: MODES[usize::from(mode)],
+                            mode: *MODES.get(usize::from(mode))?,
                         })
                     }
                 };
-                Scalar::Money(amount, currency, places)
+                Scalar::Money(amount, Currency(currency), places)
             }
-            tag if tag == Tag::Uuid as u8 => Scalar::Uuid(u128::from_le_bytes(take(input))),
+            tag if tag == Tag::Uuid as u8 => Scalar::Uuid(u128::from_le_bytes(next::<CHECKED, 16>(input)?)),
             tag if tag == Tag::Ip4 as u8 || tag == Tag::Ip6 as u8 => {
-                let addr = match tag == Tag::Ip4 as u8 {
-                    true => IpAddr::from(take::<4>(input)),
-                    false => IpAddr::from(take::<16>(input)),
+                let (addr, most) = match tag == Tag::Ip4 as u8 {
+                    true => (IpAddr::from(next::<CHECKED, 4>(input)?), 32),
+                    false => (IpAddr::from(next::<CHECKED, 16>(input)?), 128),
                 };
-                let prefix = match take(input) {
+                let prefix = match next::<CHECKED, 1>(input)? {
                     [0] => None,
-                    _ => Some(take::<1>(input)[0]),
+                    _ => {
+                        let [prefix] = next::<CHECKED, 1>(input)?;
+                        (prefix <= most).then_some(prefix)?;
+                        Some(prefix)
+                    }
                 };
                 Scalar::Ip(Ip { addr, prefix })
             }
             tag if tag == Tag::Bytes as u8 => {
-                let length = u32::from_le_bytes(take(input)) as usize;
-                Scalar::Bytes(take_slice(input, length).to_vec())
+                let length = u32::from_le_bytes(next::<CHECKED, 4>(input)?) as usize;
+                Scalar::Bytes(next_slice::<CHECKED>(input, length)?.to_vec())
             }
             tag if tag == Tag::Timestamp as u8 => Scalar::Timestamp(
-                jiff::Timestamp::from_nanosecond(i128::from_le_bytes(take(input))).expect("encoded from a timestamp"),
+                jiff::Timestamp::from_nanosecond(i128::from_le_bytes(next::<CHECKED, 16>(input)?)).ok()?,
             ),
             tag if tag == Tag::DateTime as u8 => {
-                let date = take_date(input);
-                Scalar::DateTime(date.to_datetime(take_time(input)))
+                let date = next_date::<CHECKED>(input)?;
+                Scalar::DateTime(date.to_datetime(next_time::<CHECKED>(input)?))
             }
-            tag if tag == Tag::Date as u8 => Scalar::Date(take_date(input)),
-            tag if tag == Tag::Time as u8 => Scalar::Time(take_time(input)),
+            tag if tag == Tag::Date as u8 => Scalar::Date(next_date::<CHECKED>(input)?),
+            tag if tag == Tag::Time as u8 => Scalar::Time(next_time::<CHECKED>(input)?),
             tag if tag == Tag::Duration as u8 => {
-                let seconds = i64::from_le_bytes(take(input));
-                Scalar::Duration(jiff::SignedDuration::new(seconds, i32::from_le_bytes(take(input))))
+                let seconds = i64::from_le_bytes(next::<CHECKED, 8>(input)?);
+                let nanos = i32::from_le_bytes(next::<CHECKED, 4>(input)?);
+                if nanos.unsigned_abs() >= 1_000_000_000 {
+                    return None;
+                }
+                Scalar::Duration(jiff::SignedDuration::new(seconds, nanos))
             }
             tag if tag == Tag::Enum as u8 => {
-                let names = labels.0[u32::from_le_bytes(take(input)) as usize].clone();
-                Scalar::Enum(names, u32::from_le_bytes(take(input)) as usize)
-            }
-            other => unreachable!("{other} is not a scalar tag that encode() writes"),
-        }
-    }
-}
-
-impl Scalar {
-    /// Moves `input` past a scalar that `decode()` reads with `labels` without
-    /// panicking, if it starts with one.
-    ///
-    /// NOTE: this follows `decode()`, and changes with it.
-    pub fn check(input: &mut &[u8], labels: &Labels) -> Option<()> {
-        use crate::rows::{take_checked as take, take_slice_checked as take_slice};
-        fn big(input: &mut &[u8]) -> Option<()> {
-            let scale = i64::from_le_bytes(take(input)?);
-            if scale.unsigned_abs() > crate::decimal::BIG_SCALE as u64 {
-                return None;
-            }
-            let length = u32::from_le_bytes(take(input)?) as usize;
-            take_slice(input, length)?;
-            Some(())
-        }
-        fn date(input: &mut &[u8]) -> Option<()> {
-            let year = i16::from_le_bytes(take(input)?);
-            let [month, day] = take(input)?;
-            jiff::civil::Date::new(year, month as i8, day as i8).ok()?;
-            Some(())
-        }
-        fn time(input: &mut &[u8]) -> Option<()> {
-            let [hour, minute, second] = take(input)?;
-            let nanos = i32::from_le_bytes(take(input)?);
-            jiff::civil::Time::new(hour as i8, minute as i8, second as i8, nanos).ok()?;
-            Some(())
-        }
-        let [tag] = take(input)?;
-        match tag {
-            tag if tag == Tag::Int128 as u8 || tag == Tag::Uuid as u8 => {
-                take::<16>(input)?;
-            }
-            tag if tag == Tag::SmallDecimal as u8 => crate::rows::small_decimal(input)?,
-            tag if tag == Tag::BigDecimal as u8 => big(input)?,
-            tag if tag == Tag::Money as u8 => {
-                big(input)?;
-                let currency: [u8; 3] = take(input)?;
-                if !currency.iter().all(u8::is_ascii_uppercase) {
-                    return None;
-                }
-                if take(input)? != [0] {
-                    let [_, mode] = take(input)?;
-                    MODES.get(usize::from(mode))?;
-                }
-            }
-            tag if tag == Tag::Ip4 as u8 || tag == Tag::Ip6 as u8 => {
-                let most = match tag == Tag::Ip4 as u8 {
-                    true => take::<4>(input).map(|_| 32)?,
-                    false => take::<16>(input).map(|_| 128)?,
-                };
-                if take(input)? != [0] {
-                    let [prefix] = take(input)?;
-                    if prefix > most {
-                        return None;
-                    }
-                }
-            }
-            tag if tag == Tag::Bytes as u8 => {
-                let length = u32::from_le_bytes(take(input)?) as usize;
-                take_slice(input, length)?;
-            }
-            tag if tag == Tag::Timestamp as u8 => {
-                jiff::Timestamp::from_nanosecond(i128::from_le_bytes(take(input)?)).ok()?;
-            }
-            tag if tag == Tag::DateTime as u8 => {
-                date(input)?;
-                time(input)?;
-            }
-            tag if tag == Tag::Date as u8 => date(input)?,
-            tag if tag == Tag::Time as u8 => time(input)?,
-            tag if tag == Tag::Duration as u8 => {
-                take::<8>(input)?;
-                if i32::from_le_bytes(take(input)?).unsigned_abs() >= 1_000_000_000 {
-                    return None;
-                }
-            }
-            tag if tag == Tag::Enum as u8 => {
-                let names = labels.0.get(u32::from_le_bytes(take(input)?) as usize)?;
-                if u32::from_le_bytes(take(input)?) as usize >= names.len() {
-                    return None;
-                }
+                let names = labels.0.get(u32::from_le_bytes(next::<CHECKED, 4>(input)?) as usize)?;
+                let place = u32::from_le_bytes(next::<CHECKED, 4>(input)?) as usize;
+                (place < names.len()).then_some(())?;
+                Scalar::Enum(names.clone(), place)
             }
             _ => return None,
-        }
-        Some(())
+        })
     }
 }
 
@@ -575,10 +511,10 @@ fn put_date(out: &mut Vec<u8>, date: jiff::civil::Date) {
     out.extend_from_slice(&[date.month() as u8, date.day() as u8]);
 }
 
-fn take_date(input: &mut &[u8]) -> jiff::civil::Date {
-    let year = i16::from_le_bytes(crate::rows::take(input));
-    let [month, day] = crate::rows::take(input);
-    jiff::civil::Date::new(year, month as i8, day as i8).expect("encoded from a date")
+fn next_date<const CHECKED: bool>(input: &mut &[u8]) -> Option<jiff::civil::Date> {
+    let year = i16::from_le_bytes(next::<CHECKED, 2>(input)?);
+    let [month, day] = next::<CHECKED, 2>(input)?;
+    jiff::civil::Date::new(year, month as i8, day as i8).ok()
 }
 
 fn put_time(out: &mut Vec<u8>, time: jiff::civil::Time) {
@@ -586,10 +522,10 @@ fn put_time(out: &mut Vec<u8>, time: jiff::civil::Time) {
     out.extend_from_slice(&time.subsec_nanosecond().to_le_bytes());
 }
 
-fn take_time(input: &mut &[u8]) -> jiff::civil::Time {
-    let [hour, minute, second] = crate::rows::take(input);
-    let nanos = i32::from_le_bytes(crate::rows::take(input));
-    jiff::civil::Time::new(hour as i8, minute as i8, second as i8, nanos).expect("encoded from a time")
+fn next_time<const CHECKED: bool>(input: &mut &[u8]) -> Option<jiff::civil::Time> {
+    let [hour, minute, second] = next::<CHECKED, 3>(input)?;
+    let nanos = i32::from_le_bytes(next::<CHECKED, 4>(input)?);
+    jiff::civil::Time::new(hour as i8, minute as i8, second as i8, nanos).ok()
 }
 
 /// A float as the decimal it prints as.

@@ -1750,9 +1750,9 @@ impl Kind {
             Value::Int(_) => Kind::Int,
             Value::Float(_) => Kind::Double,
             Value::Str(_) => Kind::Text,
-            Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => Kind::Decimal {
-                scale: u32::from(*scale),
-                whole: whole(u128::from(mantissa.unsigned_abs()), u32::from(*scale)),
+            Value::Scalar(Scalar::Decimal(Decimal::Small(small))) => Kind::Decimal {
+                scale: u32::from(small.scale()),
+                whole: whole(u128::from(small.mantissa().unsigned_abs()), u32::from(small.scale())),
             },
             Value::Scalar(Scalar::Decimal(Decimal::Big(big))) => {
                 let (mantissa, scale) = big.as_bigint_and_exponent();
@@ -2003,7 +2003,7 @@ fn write_column(
                     Some(Number::Decimal(mantissa, from)) => scaled(mantissa, from, value),
                     _ => Err(unfit(value)),
                 },
-                Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, from))) => scaled(*mantissa, *from, value),
+                Value::Scalar(Scalar::Decimal(Decimal::Small(small))) => scaled(small.mantissa(), small.scale(), value),
                 Value::Scalar(Scalar::Decimal(Decimal::Big(big))) => {
                     let (digits, _) = big.with_scale(i64::from(scale)).into_bigint_and_exponent();
                     i128::try_from(digits).map_err(|_| unfit(value))

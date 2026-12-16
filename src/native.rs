@@ -612,7 +612,9 @@ impl<'a> Vector<'a> {
         match self {
             Vector::Int(values) => Value::Int(values[row]),
             Vector::Float(values) => Value::Float(values[row]),
-            Vector::Decimal(values, scale) => Value::Scalar(Scalar::Decimal(Decimal::Small(values[row], *scale))),
+            Vector::Decimal(values, scale) => {
+                Value::Scalar(Scalar::Decimal(Decimal::fit(values[row].into(), (*scale).into())))
+            }
             Vector::Text(values) => Value::Str(Cow::Owned(values[row].to_string())),
             Vector::Coded(codes, words) => match words.get(codes[row] as usize) {
                 Some(word) => Value::Str(Cow::Owned(word.to_string())),
@@ -1356,7 +1358,7 @@ fn integral(float: f64) -> Option<i64> {
 /// becomes when it meets a decimal; see `scalar::arithmetic()`.
 fn printed(float: f64) -> Option<(i64, u8)> {
     match Decimal::from(scalar::decimal_of(float).ok()?) {
-        Decimal::Small(mantissa, scale) => Some((mantissa, scale)),
+        Decimal::Small(small) => Some(small.parts()),
         Decimal::Big(_) => None,
     }
 }
@@ -1698,7 +1700,7 @@ pub fn value(expr: &Expr, row: Row<'_>) -> Option<Value<'static>> {
         One::Nil => Value::Null,
         One::Int(value) => Value::Int(value),
         One::Float(value) => Value::Float(value),
-        One::Decimal(mantissa, scale) => Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))),
+        One::Decimal(mantissa, scale) => Value::Scalar(Scalar::Decimal(Decimal::fit(mantissa.into(), scale.into()))),
         One::Text(text) => Value::Str(Cow::Owned(text.into_owned())),
         One::Bool(value) => Value::Bool(value),
     })
@@ -1731,7 +1733,8 @@ fn single<'r>(expr: &Expr, row: Row<'r>) -> Option<One<'r>> {
                 Value::Null => One::Nil,
                 Value::Int(value) => One::Int(value),
                 Value::Float(value) => One::Float(value),
-                Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) if scale <= SCALE => {
+                Value::Scalar(Scalar::Decimal(Decimal::Small(small))) => {
+                    let (mantissa, scale) = small.parts();
                     One::Decimal(mantissa, scale)
                 }
                 Value::Str(text) => One::Text(text),
@@ -2307,8 +2310,8 @@ mod tests {
                 Value::Null => Slice::Int64(Cow::Owned(Vec::new())),
                 Value::Int(value) => Slice::Int64(Cow::Owned(vec![value])),
                 Value::Float(value) => Slice::Double(Cow::Owned(vec![value])),
-                Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => {
-                    Slice::Decimal64(Cow::Owned(vec![mantissa]), i64::from(scale))
+                Value::Scalar(Scalar::Decimal(Decimal::Small(small))) => {
+                    Slice::Decimal64(Cow::Owned(vec![small.mantissa()]), i64::from(small.scale()))
                 }
                 _ => Slice::Other(Box::new(move |row| self.value(position, row).infer())),
             })

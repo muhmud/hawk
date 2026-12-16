@@ -145,7 +145,9 @@ impl Record for Kept {
             Some(Packed::Float(value)) => Value::Float(*value),
             Some(Packed::Text(span)) => Value::Text(Cow::Borrowed(self.text(*span))),
             Some(Packed::Str(span)) => Value::Str(Cow::Borrowed(self.text(*span))),
-            Some(Packed::Decimal(mantissa, scale)) => Value::Scalar(Scalar::Decimal(Decimal::Small(*mantissa, *scale))),
+            Some(Packed::Decimal(mantissa, scale)) => {
+                Value::Scalar(Scalar::Decimal(Decimal::fit((*mantissa).into(), (*scale).into())))
+            }
             Some(Packed::Other(value)) => value.borrowed(),
         }
     }
@@ -207,7 +209,7 @@ impl Keeper {
                 Value::Float(value) => Packed::Float(value),
                 Value::Text(field) => place(&field).map_or_else(|| other(Value::Text(field)), Packed::Text),
                 Value::Str(field) => place(&field).map_or_else(|| other(Value::Str(field)), Packed::Str),
-                Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => Packed::Decimal(mantissa, scale),
+                Value::Scalar(Scalar::Decimal(Decimal::Small(small))) => Packed::Decimal(small.mantissa(), small.scale()),
                 value => other(value),
             })
             .collect();

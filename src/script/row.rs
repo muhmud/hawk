@@ -755,7 +755,8 @@ fn convert(
             }
             mlua::Value::Table(table)
         }
-        Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => {
+        Value::Scalar(Scalar::Decimal(Decimal::Small(small))) => {
+            let (mantissa, scale) = small.parts();
             Passed::Decimal(mantissa, scale).into_lua(lua)?
         }
         Value::Scalar(scalar) => mlua::Value::UserData(lua.create_userdata(Typed(scalar))?),
@@ -825,7 +826,7 @@ impl FromLua for Passed {
 /// `value` to give to Lua, as `to_lua()` does.
 pub(super) fn pass(lua: &Lua, value: Value<'_>) -> mlua::Result<Passed> {
     Ok(match value.infer() {
-        Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => Passed::Decimal(mantissa, scale),
+        Value::Scalar(Scalar::Decimal(Decimal::Small(small))) => Passed::Decimal(small.mantissa(), small.scale()),
         value => Passed::Value(to_lua(lua, value)?),
     })
 }
@@ -833,7 +834,7 @@ pub(super) fn pass(lua: &Lua, value: Value<'_>) -> mlua::Result<Passed> {
 /// What Lua gave, as `from_lua()` reads it.
 pub(super) fn received(passed: Passed) -> Result<Value<'static>> {
     match passed {
-        Passed::Decimal(mantissa, scale) => Ok(Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale)))),
+        Passed::Decimal(mantissa, scale) => Ok(Value::Scalar(Scalar::Decimal(Decimal::fit(mantissa.into(), scale.into())))),
         Passed::Value(value) => from_lua(value, 0),
     }
 }

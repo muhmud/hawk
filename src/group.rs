@@ -1016,7 +1016,7 @@ impl Part {
             Value::Float(value) => Part::Float(value.to_bits()),
             Value::Str(text) => Part::Str(text.as_ref().into()),
             Value::Text(text) => Part::Text(text.as_ref().into()),
-            Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => Part::Decimal(*mantissa, *scale),
+            Value::Scalar(Scalar::Decimal(Decimal::Small(small))) => Part::Decimal(small.mantissa(), small.scale()),
             _ => unreachable!("feed() takes no other value"),
         }
     }
@@ -1039,10 +1039,10 @@ impl Part {
                 hasher.write(text.as_bytes());
                 hasher.write_u8(0xff);
             }
-            Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => {
+            Value::Scalar(Scalar::Decimal(Decimal::Small(small))) => {
                 hasher.write_u8(6);
-                hasher.write_i64(*mantissa);
-                hasher.write_u8(*scale);
+                hasher.write_i64(small.mantissa());
+                hasher.write_u8(small.scale());
             }
             _ => return false,
         }
@@ -1058,7 +1058,9 @@ impl Part {
             Part::Float(bits) => Value::Float(f64::from_bits(*bits)),
             Part::Str(text) => Value::Str(Cow::Borrowed(text)),
             Part::Text(text) => Value::Text(Cow::Borrowed(text)),
-            Part::Decimal(mantissa, scale) => Value::Scalar(Scalar::Decimal(Decimal::Small(*mantissa, *scale))),
+            Part::Decimal(mantissa, scale) => {
+                Value::Scalar(Scalar::Decimal(Decimal::fit((*mantissa).into(), (*scale).into())))
+            }
         }
     }
 
@@ -1078,7 +1080,7 @@ impl Part {
             (Part::Int(a), Value::Int(b)) => a == b,
             (Part::Float(a), Value::Float(b)) => *a == b.to_bits(),
             (Part::Str(a), Value::Str(b)) | (Part::Text(a), Value::Text(b)) => **a == **b,
-            (Part::Decimal(a, s), Value::Scalar(Scalar::Decimal(Decimal::Small(b, t)))) => a == b && s == t,
+            (Part::Decimal(a, s), Value::Scalar(Scalar::Decimal(Decimal::Small(b)))) => (*a, *s) == b.parts(),
             _ => false,
         }
     }
@@ -1433,9 +1435,9 @@ impl Accumulator {
     /// would take it as one value. A total that is a small decimal of the same scale
     /// adds the mantissas, which is what decimal addition gives.
     pub fn add_decimal(&mut self, total: i128, scale: u8) -> Result<()> {
-        if let Accumulator::Total(Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, held)))) = self {
-            if *held == scale {
-                let sum = Decimal::fit(i128::from(*mantissa) + total, i64::from(scale));
+        if let Accumulator::Total(Value::Scalar(Scalar::Decimal(Decimal::Small(held)))) = self {
+            if held.scale() == scale {
+                let sum = Decimal::fit(i128::from(held.mantissa()) + total, i64::from(scale));
                 *self = Accumulator::Total(Value::Scalar(Scalar::Decimal(sum)));
                 return Ok(());
             }

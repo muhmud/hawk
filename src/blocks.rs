@@ -792,8 +792,8 @@ impl ColumnBuilder {
                     Value::Int(_) => Encoding::Int(Vec::new(), Typing::Typed),
                     Value::Float(_) => Encoding::Float(Vec::new()),
                     Value::Bool(_) => Encoding::Bool(Vec::new()),
-                    Value::Scalar(Scalar::Decimal(Decimal::Small(_, scale))) => {
-                        Encoding::Decimal(Vec::new(), *scale, Typing::Typed)
+                    Value::Scalar(Scalar::Decimal(Decimal::Small(small))) => {
+                        Encoding::Decimal(Vec::new(), small.scale(), Typing::Typed)
                     }
                     Value::Str(_) => text(Typing::Typed),
                     Value::Text(value) => match read(value) {
@@ -819,9 +819,9 @@ impl ColumnBuilder {
             }
             (
                 Encoding::Decimal(values, scale, Typing::Typed),
-                Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, other))),
-            ) if scale == other => {
-                values.push(*mantissa);
+                Value::Scalar(Scalar::Decimal(Decimal::Small(small))),
+            ) if *scale == small.scale() => {
+                values.push(small.mantissa());
                 true
             }
             (Encoding::Int(values, Typing::Untyped), Value::Text(text)) => match read(text) {
@@ -995,7 +995,7 @@ fn int(value: i64, typing: Typing) -> Value<'static> {
 }
 
 fn decimal(mantissa: i64, scale: u8, typing: Typing) -> Value<'static> {
-    let decimal = Decimal::Small(mantissa, scale);
+    let decimal = Decimal::fit(mantissa.into(), scale.into());
     match typing {
         Typing::Typed => Value::Scalar(Scalar::Decimal(decimal)),
         Typing::Untyped => Value::Text(Cow::Owned(decimal.to_string())),
@@ -1508,7 +1508,7 @@ mod tests {
             };
             let read = read(case).map(|read| match read {
                 Read::Int(value) => Value::Int(value),
-                Read::Decimal(mantissa, scale) => Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))),
+                Read::Decimal(mantissa, scale) => Value::Scalar(Scalar::Decimal(Decimal::fit(mantissa.into(), scale.into()))),
             });
             let fits = |value: &Option<Value<'_>>| value.as_ref().map(Value::text).map(|text| text.into_owned());
             // Text of 19 digits is held as text, which keeps it exact, though `infer()`

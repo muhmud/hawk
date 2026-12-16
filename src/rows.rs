@@ -123,10 +123,10 @@ pub fn encode(value: &Value<'_>, out: &mut Vec<u8>, labels: &mut Labels, line: O
             put_u32(out, text.len());
             out.extend_from_slice(text.as_bytes());
         }
-        Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale))) => {
+        Value::Scalar(Scalar::Decimal(Decimal::Small(small))) => {
             out.push(Tag::Decimal as u8);
-            out.extend_from_slice(&mantissa.to_le_bytes());
-            out.push(*scale);
+            out.extend_from_slice(&small.mantissa().to_le_bytes());
+            out.push(small.scale());
         }
         Value::Array(items) => {
             out.push(Tag::Array as u8);
@@ -157,129 +157,115 @@ fn within(line: &str, text: &str) -> Option<usize> {
     (start <= address && address + text.len() <= start + line.len()).then(|| address - start)
 }
 
-/// Reads a value that `encode()` wrote at the start of `input`, and moves `input` past
-/// it. `line` is the row's line, which a span is of.
+/// Reads a value that `encode()` wrote in this process at the start of `input`, and
+/// moves `input` past it. `line` is the row's line, which a span is of.
 pub fn decode<'a>(input: &mut &'a [u8], labels: &Labels, line: &'a str) -> Value<'a> {
-    let [tag] = take(input);
-    match tag {
-        tag if tag == Tag::Null as u8 => Value::Null,
-        tag if tag == Tag::False as u8 => Value::Bool(false),
-        tag if tag == Tag::True as u8 => Value::Bool(true),
-        tag if tag == Tag::Int as u8 => Value::Int(i64::from_le_bytes(take(input))),
-        tag if tag == Tag::Float as u8 => Value::Float(f64::from_le_bytes(take(input))),
-        tag if tag == Tag::Text as u8 => Value::Text(Cow::Borrowed(text(input))),
-        tag if tag == Tag::Str as u8 => Value::Str(Cow::Borrowed(text(input))),
-        tag if tag == Tag::Lined as u8 => {
-            let start = take_u32(input) as usize;
-            let length = take_u32(input) as usize;
-            Value::Text(Cow::Borrowed(&line[start..start + length]))
-        }
-        tag if tag == Tag::Decimal as u8 => {
-            let mantissa = i64::from_le_bytes(take(input));
-            let [scale] = take(input);
-            Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale)))
-        }
-        tag if tag == Tag::Array as u8 => {
-            let count = take_u32(input) as usize;
-            let items = (0..count).map(|_| decode(input, labels, "").owned()).collect();
-            Value::Array(Cow::Owned(items))
-        }
-        tag if tag == Tag::Object as u8 => {
-            let count = take_u32(input) as usize;
-            let fields = (0..count)
-                .map(|_| {
-                    let name = text(input).to_string();
-                    (name, decode(input, labels, "").owned())
-                })
-                .collect();
-            Value::Object(Cow::Owned(fields))
-        }
-        tag if tag == Tag::Scalar as u8 => Value::Scalar(Scalar::decode(input, labels)),
-        other => unreachable!("{other} is not a tag that encode() writes"),
-    }
+    read::<false>(input, labels, line, 0).expect("bytes that encode() wrote")
 }
 
 /// The deepest arrays and objects nest in bytes that `decoded()` reads.
 const DEEPEST: usize = 128;
 
 /// The value that `encode()` wrote as `bytes` with `labels`, when the bytes come from
-/// outside hawk, as a Parquet file's do: `None` if they are not such a value, where
-/// `decode()` would panic or read text that is not UTF-8.
+/// outside hawk, as a Parquet file's do: `None` if they are not such a value.
 pub fn decoded(bytes: &[u8], labels: &Labels) -> Option<Value<'static>> {
-    let mut probe = bytes;
-    check(&mut probe, labels, 0)?;
-    if !probe.is_empty() {
-        return None;
-    }
     let mut input = bytes;
-    Some(decode(&mut input, labels, "").owned())
+    let value = read::<true>(&mut input, labels, "", 0)?;
+    input.is_empty().then(|| value.owned())
 }
 
-/// The first `N` bytes of `input`, which is moved past them, if it has them.
-pub fn take_checked<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
-    let (bytes, rest) = input.split_at_checked(N)?;
-    *input = rest;
-    bytes.try_into().ok()
-}
-
-/// The first `length` bytes of `input`, which is moved past them, if it has them.
-pub fn take_slice_checked<'a>(input: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {
-    let (bytes, rest) = input.split_at_checked(length)?;
-    *input = rest;
-    Some(bytes)
-}
-
-/// Text as `encode()` writes it, if it is UTF-8.
-fn text_checked(input: &mut &[u8]) -> Option<()> {
-    let length = u32::from_le_bytes(take_checked(input)?) as usize;
-    std::str::from_utf8(take_slice_checked(input, length)?).ok()?;
-    Some(())
-}
-
-/// Moves `input` past the mantissa and scale of a small decimal, if they are one.
+/// Reads a value at the start of `input`, at `depth` arrays and objects down, and moves
+/// `input` past it. Bytes that are not a value `encode()` writes give `None`.
 ///
-/// NOTE: hawk's Lua reads the scale as a place in a table of 19 powers of ten, so a
-/// scale past `decimal::SCALE` must never reach it.
-pub fn small_decimal(input: &mut &[u8]) -> Option<()> {
-    let mantissa = i64::from_le_bytes(take_checked(input)?);
-    let [scale] = take_checked(input)?;
-    Decimal::fits_small(mantissa, scale).then_some(())
-}
-
-/// Moves `input` past a value that `decode()` reads without panicking, at `depth`
-/// arrays and objects down. A span of a line is refused, as no line comes with bytes
-/// from outside hawk.
-///
-/// NOTE: this follows `decode()`, and changes with it.
-fn check(input: &mut &[u8], labels: &Labels, depth: usize) -> Option<()> {
-    if depth > DEEPEST {
+/// With `CHECKED`, the bytes come from outside hawk. Lengths are checked against what
+/// `input` holds, text must be UTF-8, nesting stops at `DEEPEST`, and a span of a line
+/// is refused, as no line comes with such bytes. Without it, the bytes are ones that
+/// `encode()` wrote in this process, and a length past their end panics.
+pub fn read<'a, const CHECKED: bool>(
+    input: &mut &'a [u8],
+    labels: &Labels,
+    line: &'a str,
+    depth: usize,
+) -> Option<Value<'a>> {
+    if CHECKED && depth > DEEPEST {
         return None;
     }
-    let [tag] = take_checked(input)?;
-    match tag {
-        tag if tag == Tag::Null as u8 || tag == Tag::False as u8 || tag == Tag::True as u8 => {}
-        tag if tag == Tag::Int as u8 || tag == Tag::Float as u8 => {
-            take_checked::<8>(input)?;
+    let [tag] = next::<CHECKED, 1>(input)?;
+    Some(match tag {
+        tag if tag == Tag::Null as u8 => Value::Null,
+        tag if tag == Tag::False as u8 => Value::Bool(false),
+        tag if tag == Tag::True as u8 => Value::Bool(true),
+        tag if tag == Tag::Int as u8 => Value::Int(i64::from_le_bytes(next::<CHECKED, 8>(input)?)),
+        tag if tag == Tag::Float as u8 => Value::Float(f64::from_le_bytes(next::<CHECKED, 8>(input)?)),
+        tag if tag == Tag::Text as u8 => Value::Text(Cow::Borrowed(next_text::<CHECKED>(input)?)),
+        tag if tag == Tag::Str as u8 => Value::Str(Cow::Borrowed(next_text::<CHECKED>(input)?)),
+        tag if tag == Tag::Lined as u8 && !CHECKED => {
+            let start = take_u32(input) as usize;
+            let length = take_u32(input) as usize;
+            Value::Text(Cow::Borrowed(&line[start..start + length]))
         }
-        tag if tag == Tag::Text as u8 || tag == Tag::Str as u8 => text_checked(input)?,
-        tag if tag == Tag::Decimal as u8 => small_decimal(input)?,
+        tag if tag == Tag::Decimal as u8 => {
+            let mantissa = i64::from_le_bytes(next::<CHECKED, 8>(input)?);
+            let [scale] = next::<CHECKED, 1>(input)?;
+            let small = crate::decimal::Small::new(mantissa, scale)?;
+            Value::Scalar(Scalar::Decimal(Decimal::Small(small)))
+        }
         tag if tag == Tag::Array as u8 => {
-            let count = u32::from_le_bytes(take_checked(input)?);
-            for _ in 0..count {
-                check(input, labels, depth + 1)?;
-            }
+            let count = u32::from_le_bytes(next::<CHECKED, 4>(input)?);
+            let items = (0..count)
+                .map(|_| read::<CHECKED>(input, labels, "", depth + 1).map(|value| value.owned()))
+                .collect::<Option<_>>()?;
+            Value::Array(Cow::Owned(items))
         }
         tag if tag == Tag::Object as u8 => {
-            let count = u32::from_le_bytes(take_checked(input)?);
-            for _ in 0..count {
-                text_checked(input)?;
-                check(input, labels, depth + 1)?;
-            }
+            let count = u32::from_le_bytes(next::<CHECKED, 4>(input)?);
+            let fields = (0..count)
+                .map(|_| {
+                    let name = next_text::<CHECKED>(input)?.to_string();
+                    Some((name, read::<CHECKED>(input, labels, "", depth + 1)?.owned()))
+                })
+                .collect::<Option<_>>()?;
+            Value::Object(Cow::Owned(fields))
         }
-        tag if tag == Tag::Scalar as u8 => Scalar::check(input, labels)?,
+        tag if tag == Tag::Scalar as u8 => Value::Scalar(Scalar::read::<CHECKED>(input, labels)?),
         _ => return None,
+    })
+}
+
+/// The first `N` bytes of `input`, which is moved past them. With `CHECKED`, `None` if
+/// it is shorter, and else it panics.
+pub fn next<const CHECKED: bool, const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
+    match CHECKED {
+        true => {
+            let (bytes, rest) = input.split_at_checked(N)?;
+            *input = rest;
+            bytes.try_into().ok()
+        }
+        false => Some(take(input)),
     }
-    Some(())
+}
+
+/// The first `length` bytes of `input`, as `next()` takes them.
+pub fn next_slice<'a, const CHECKED: bool>(input: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {
+    match CHECKED {
+        true => {
+            let (bytes, rest) = input.split_at_checked(length)?;
+            *input = rest;
+            Some(bytes)
+        }
+        false => Some(take_slice(input, length)),
+    }
+}
+
+/// Text as `encode()` writes it. With `CHECKED`, `None` if it is not UTF-8.
+fn next_text<'a, const CHECKED: bool>(input: &mut &'a [u8]) -> Option<&'a str> {
+    match CHECKED {
+        true => {
+            let length = u32::from_le_bytes(next::<true, 4>(input)?) as usize;
+            std::str::from_utf8(next_slice::<true>(input, length)?).ok()
+        }
+        false => Some(text(input)),
+    }
 }
 
 /// Rows held end to end in chunks; see the module's documentation.

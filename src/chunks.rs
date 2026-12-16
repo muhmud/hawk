@@ -110,11 +110,11 @@ pub fn column<'a>(rows: usize, value: impl Fn(usize) -> Value<'a> + 'a) -> Slice
                 kind = Kind::Whole;
                 wholes.push(value);
             }
-            Value::Scalar(Scalar::Decimal(Decimal::Small(mantissa, scale)))
-                if kind == Kind::Nothing || kind == Kind::Decimal(scale) =>
+            Value::Scalar(Scalar::Decimal(Decimal::Small(small)))
+                if kind == Kind::Nothing || kind == Kind::Decimal(small.scale()) =>
             {
-                kind = Kind::Decimal(scale);
-                wholes.push(mantissa);
+                kind = Kind::Decimal(small.scale());
+                wholes.push(small.mantissa());
             }
             Value::Float(value) if matches!(kind, Kind::Nothing | Kind::Float) => {
                 kind = Kind::Float;

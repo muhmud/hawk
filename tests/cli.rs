@@ -4304,6 +4304,42 @@ fn a_properties_file_is_one_row_with_dotted_keys_as_paths() {
     assert_eq!(run.stdout, "a.b.0=1\na.b.1.c=x y\nk\\ e\\ y=\\ v\n", "{}", run.stderr);
 }
 
+/// A quote that opens a field and is never closed would make the rest of the input one
+/// field, so it is an error that names its line, whether the input is read on one thread
+/// or in chunks on several. Quotes that close, are doubled or are text read as before.
+#[test]
+fn a_quoted_field_never_closed_is_an_error() {
+    let error = failure(&["-i", "csv", "."], "a,b\n1,x\n2,\"open\n3,y\n");
+    assert!(
+        error.contains("standard input: the quoted field that opens on line 3 is never closed"),
+        "{error}"
+    );
+    let fine = "a,b\n1,ab\"c\n2,\"x \"\"y\"\"\"\n3,\"two\nlines\"\n4,\"a\"x\"\n";
+    let run = hawk(&["-i", "csv", "-o", "json", "."], fine);
+    assert_eq!(
+        run.stdout,
+        "{\"a\":1,\"b\":\"ab\\\"c\"}\n{\"a\":2,\"b\":\"x \\\"y\\\"\"}\n{\"a\":3,\"b\":\"two\\nlines\"}\n{\"a\":4,\"b\":\"ax\\\"\"}\n",
+        "{}",
+        run.stderr
+    );
+    let dir = dir("quoted_field_never_closed");
+    let mut big = String::from("a,b\n");
+    for row in 0..400_000 {
+        big.push_str(&format!("{row},x\n"));
+        if row == 300_000 {
+            big.push_str("9,\"open\n");
+        }
+    }
+    let path = file(&dir, "big.csv", &big);
+    for threads in ["1", "4"] {
+        let error = failure(&["-j", threads, "select { n = count() }", &path], "");
+        assert!(
+            error.contains("the quoted field that opens on line 300003 is never closed"),
+            "{threads}: {error}"
+        );
+    }
+}
+
 /// `tests/data/damaged.parquet` has a page coded with a dictionary that its column chunk
 /// does not have, which makes the `parquet` crate panic as it reads it.
 #[test]

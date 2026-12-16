@@ -1,5 +1,7 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::io::{Read, Write};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -66,7 +68,14 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage, delimiter: 
             ragged,
             seen: Arc::new(AtomicUsize::new(0)),
         };
+        let header_lines = memchr::memchr_iter(b'\n', &held[..start]).count();
         held.drain(..start);
+        let quotes = Rc::new(RefCell::new(Quotes::new(delimiter)));
+        quotes.borrow_mut().read(&held);
+        let reader: Box<dyn Read> = Box::new(Followed {
+            reader,
+            quotes: quotes.clone(),
+        });
         let done = match threads {
             1 => rows(
                 std::io::Cursor::new(held).chain(reader),
@@ -93,8 +102,104 @@ pub fn read(source: &Source, cursor: &Cursor, stage: &mut dyn Stage, delimiter: 
         if done {
             break;
         }
+        let open = quotes.borrow().open();
+        if let Some(line) = open {
+            bail!(
+                "{input}: the quoted field that opens on line {} is never closed, so it would take in the rest of the input",
+                header_lines + line
+            );
+        }
     }
     stage.finish()
+}
+
+/// Where a CSV input is in its quoting, as `csv_core` reads it; see `Quotes`.
+#[derive(Clone, Copy, PartialEq)]
+enum Quoting {
+    /// Not in a quoted field. A quote here opens one if it starts a field, and is text
+    /// otherwise, as in `ab"c`.
+    Outside,
+    Quoted,
+    /// After a quote in a quoted field, which closes it unless another quote follows.
+    Closing,
+}
+
+/// Follows the quoting of a CSV input as it is read, to tell whether it ends inside a
+/// quoted field. `csv_core` ends such a field at the end of the input, so one stray quote
+/// would make the rest of the input a single field.
+struct Quotes {
+    delimiter: u8,
+    quoting: Quoting,
+    /// The byte before those `read()` is given next, a line break at the start.
+    last: u8,
+    /// The line breaks read so far.
+    lines: usize,
+    /// The line the last quoted field opened on, counted from 1.
+    opened: usize,
+}
+
+impl Quotes {
+    fn new(delimiter: u8) -> Quotes {
+        Quotes {
+            delimiter,
+            quoting: Quoting::Outside,
+            last: b'\n',
+            lines: 0,
+            opened: 0,
+        }
+    }
+
+    fn read(&mut self, bytes: &[u8]) {
+        let mut at = 0;
+        while at < bytes.len() {
+            if self.quoting == Quoting::Closing {
+                self.quoting = match bytes[at] {
+                    b'"' => Quoting::Quoted,
+                    _ => Quoting::Outside,
+                };
+                at += usize::from(self.quoting == Quoting::Quoted);
+                continue;
+            }
+            let Some(found) = memchr::memchr(b'"', &bytes[at..]) else {
+                self.lines += memchr::memchr_iter(b'\n', &bytes[at..]).count();
+                break;
+            };
+            let quote = at + found;
+            self.lines += memchr::memchr_iter(b'\n', &bytes[at..quote]).count();
+            if self.quoting == Quoting::Quoted {
+                self.quoting = Quoting::Closing;
+            } else {
+                let before = if quote == 0 { self.last } else { bytes[quote - 1] };
+                if matches!(before, b'\n' | b'\r') || before == self.delimiter {
+                    self.quoting = Quoting::Quoted;
+                    self.opened = self.lines + 1;
+                }
+            }
+            at = quote + 1;
+        }
+        if let Some(last) = bytes.last() {
+            self.last = *last;
+        }
+    }
+
+    /// The line of the quoted field the input ends in, if it ends in one.
+    fn open(&self) -> Option<usize> {
+        (self.quoting == Quoting::Quoted).then_some(self.opened)
+    }
+}
+
+/// A reader that tells `quotes` what it reads.
+struct Followed {
+    reader: Box<dyn Read>,
+    quotes: Rc<RefCell<Quotes>>,
+}
+
+impl Read for Followed {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.reader.read(buffer)?;
+        self.quotes.borrow_mut().read(&buffer[..read]);
+        Ok(read)
+    }
 }
 
 /// How many fields a row of an input should have, and what is done with one that has
@@ -580,5 +685,33 @@ impl Cells for CsvCells {
         inner.write_all(bytes)?;
         self.writer = cells(inner, self.delimiter);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Quotes` gives the same whether it is given the input whole or a byte at a time.
+    #[test]
+    fn quotes_are_followed_across_reads() {
+        let inputs: [(&str, Option<usize>); 7] = [
+            ("1,x\n2,\"open\n3,y\n", Some(2)),
+            ("1,\"x\"\"\"\n2,y\n", None),
+            ("1,\"two\nlines\"\n", None),
+            ("1,ab\"c\n", None),
+            ("1,\"a\"x\"\n", None),
+            ("\"", Some(1)),
+            ("1,\"\r\n\"\"", Some(1)),
+        ];
+        for (input, open) in inputs {
+            let mut whole = Quotes::new(b',');
+            whole.read(input.as_bytes());
+            let mut bytes = Quotes::new(b',');
+            for byte in input.as_bytes() {
+                bytes.read(std::slice::from_ref(byte));
+            }
+            assert_eq!((whole.open(), bytes.open()), (open, open), "{input:?}");
+        }
     }
 }

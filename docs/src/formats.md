@@ -71,6 +71,9 @@ passed through to CSV is written back unchanged.
   `--ragged error` stops at the first such row. A stream that stops before its input
   ends, as `head` does, warns without the count. Without a header row, rows may have
   any number of fields.
+- A quoted field that is never closed would take in the rest of the input, so it is
+  an error that gives the line its quote opens on. The rows before it may already be
+  written. A quote that does not start a field, as in `ab"c`, is part of the text.
 
 **Exit status.** `-e` makes the exit status 1 when no row is written to standard
 output, or the last one is a single value that is null or false, for use in a shell

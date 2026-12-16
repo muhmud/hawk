@@ -163,14 +163,14 @@ impl Model {
         let session = Rc::new(Session::confined(lua.create_table()?, program.header));
         super::sandbox(lua, &session)?;
         for (name, stream) in &self.streams {
-            session.env.set(name.as_str(), stream.rebound(&session))?;
+            session.env().set(name.as_str(), stream.rebound(&session))?;
         }
         let names = (
             lua.named_registry_value::<Value>(super::ENVIRONMENT)?,
             lua.named_registry_value::<Value>(super::row::GLOBALS)?,
         );
-        lua.set_named_registry_value(super::ENVIRONMENT, &session.env)?;
-        lua.set_named_registry_value(super::row::GLOBALS, &session.env)?;
+        lua.set_named_registry_value(super::ENVIRONMENT, session.env())?;
+        lua.set_named_registry_value(super::row::GLOBALS, session.env())?;
         let generation = watch(self.timeout);
         lua.set_hook(
             HookTriggers::new().every_nth_instruction(10_000),
@@ -215,7 +215,7 @@ impl Query<'_> {
                 .load(text)
                 .set_name("=query")
                 .set_mode(ChunkMode::Text)
-                .set_environment(self.session.env.clone())
+                .set_environment(self.session.env().clone())
                 .into_function()
         };
         let function = load(&format!("return {text}")).or_else(|_| load(text))?;

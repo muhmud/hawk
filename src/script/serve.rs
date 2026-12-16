@@ -1362,7 +1362,7 @@ fn handle(
 /// Reads `rows`, a request body conformed to a schema, to the end, so that a body
 /// that does not fit fails before the handler writes any of it.
 fn checked(session: &Rc<Session>, rows: &Stream) -> mlua::Result<()> {
-    let check = Rc::new(Session::new(session.env.clone(), session.header, None));
+    let check = Rc::new(Session::new(session.env().clone(), session.header, None));
     let nowhere = crate::io::Shared(Arc::new(std::sync::Mutex::new(std::io::sink())));
     check.write(
         rows.rebound(&check).node(),

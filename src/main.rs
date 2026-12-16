@@ -1,47 +1,4 @@
-mod bits;
-mod blocks;
-mod chunks;
-mod csv;
-mod decimal;
-mod format;
-mod grid;
-mod group;
-mod http;
-mod interrupt;
-mod io;
-mod json;
-mod keyed;
-mod listen;
-mod matching;
-mod native;
-mod page;
-mod pair;
-mod parquet;
-mod partial;
-mod patch;
-mod path;
-mod record;
-mod rows;
-mod scalar;
-mod schema;
-mod script;
-mod server;
-mod simd;
-mod sort;
-mod sqlite;
-mod stage;
-mod store;
-mod summarize;
-mod table;
-mod temporal;
-mod text;
-mod toml;
-mod value;
-mod window;
-mod xlsx;
-mod xml;
-mod yaml;
-
+use hawk::{blocks, format, grid, io, native, script, size};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -74,9 +31,9 @@ fn keep_freed_memory() {}
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::Parser;
 
-use crate::format::{Format, Source};
-use crate::io::Input;
-use crate::script::Program;
+use hawk::format::{Format, Source};
+use hawk::io::Input;
+use hawk::script::Program;
 
 /// Process data with a short Lua program.
 ///
@@ -244,29 +201,6 @@ fn variable(text: &str) -> Result<(String, String), String> {
         Some((name, value)) => Ok((name.to_string(), value.to_string())),
         None => Err("expected NAME=VALUE, where NAME is letters, digits and _".to_string()),
     }
-}
-
-/// A number of bytes written as digits and a unit: `512M`, `4G`, `100KB`, `1000`.
-pub(crate) fn size(text: &str) -> Result<usize, String> {
-    let upper = text.trim().to_ascii_uppercase();
-    let upper = upper.strip_suffix('B').unwrap_or(&upper);
-    let (digits, unit) = match upper.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
-        Some((at, _)) => upper.split_at(at),
-        None => (upper, ""),
-    };
-    let scale: usize = match unit {
-        "" => 1,
-        "K" => 1 << 10,
-        "M" => 1 << 20,
-        "G" => 1 << 30,
-        "T" => 1 << 40,
-        _ => return Err(format!("{text} is not a size; write e.g. 512M or 4G")),
-    };
-    digits
-        .parse::<usize>()
-        .ok()
-        .and_then(|count| count.checked_mul(scale))
-        .ok_or_else(|| format!("{text} is not a size; write e.g. 512M or 4G"))
 }
 
 /// Half of the machine's memory, from `/proc/meminfo`, where there is one.

@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use mlua::{Error, Function, Lua, MetaMethod, Table, UserData, UserDataMethods, Value};
 
+use super::code::Code;
 use super::merge::{policy, Policy};
 use super::plan::{Frame, Held, MatchOutput, MatchRule, Node, PathPart, SelectColumn, SelectExpr, Session, Unpivoted};
 use super::row::{self, RowFunction, State, Template};
@@ -215,7 +216,7 @@ impl Stream {
     fn condition(&self, lua: &Lua, function: &str, condition: Value) -> mlua::Result<RowFunction> {
         match condition {
             Value::Function(test) => self.function(lua, test),
-            Value::String(text) => RowFunction::expression(lua, &text.to_str()?, self.session.env.clone()),
+            Value::String(text) => RowFunction::expression(lua, &text.to_str()?, self.session.env().clone()),
             other => Err(Error::runtime(format!(
                 "{function}: expected a function or a string, got {}",
                 other.type_name()
@@ -264,7 +265,7 @@ impl Stream {
             }
             Value::Function(action) if matching.pending => {
                 if let Some(rule) = matching.rules.last_mut() {
-                    rule.output = MatchOutput::Action(self.function(lua, action)?.with_emit()?);
+                    rule.output = MatchOutput::Action(self.function(lua, action)?.with_emit()?.into());
                 }
                 matching.pending = false;
                 true
@@ -272,7 +273,10 @@ impl Stream {
             condition => {
                 let test = Some(self.condition(lua, "match", condition)?);
                 let output = MatchOutput::Same;
-                matching.rules.push(MatchRule { test, output });
+                matching.rules.push(MatchRule {
+                    test: test.map(Code::from),
+                    output,
+                });
                 matching.pending = true;
                 true
             }
@@ -304,7 +308,7 @@ impl Stream {
         let test = self.condition(lua, "where", condition)?;
         Ok(self.derive(Node::Where {
             parent: self.node.clone(),
-            test,
+            test: test.into(),
         }))
     }
 
@@ -312,8 +316,8 @@ impl Stream {
     pub fn between(&self, lua: &Lua, start: Value, stop: Value) -> mlua::Result<Self> {
         Ok(self.derive(Node::Between {
             parent: self.node.clone(),
-            start: self.condition(lua, "between", start)?,
-            stop: self.condition(lua, "between", stop)?,
+            start: self.condition(lua, "between", start)?.into(),
+            stop: self.condition(lua, "between", stop)?.into(),
         }))
     }
 
@@ -411,7 +415,7 @@ impl Stream {
     pub fn reduce(&self, lua: &Lua, start: Value, function: Function) -> mlua::Result<Self> {
         Ok(self.derive(Node::Reduce {
             parent: self.node.clone(),
-            function: RowFunction::new(lua, function)?,
+            function: RowFunction::new(lua, function)?.into(),
             value: Rc::new(RefCell::new(start)),
         }))
     }
@@ -602,7 +606,7 @@ impl Stream {
     /// Passes the state of this stream to every function that `expr` calls, including
     /// those of an aggregate's `where()` and of the `by` and `order` of its window.
     fn stated(&self, expr: &mut SelectExpr) {
-        let stated = |function: &mut RowFunction| *function = function.clone().with_state(self.state.clone());
+        let stated = |function: &mut Code| *function = function.clone().with_state(self.state.clone());
         match expr {
             SelectExpr::Compute(function) => stated(function),
             SelectExpr::Filtered(test, of) => {
@@ -800,7 +804,7 @@ impl Stream {
 
     /// Runs the stream now, and calls `each` with each of its rows.
     pub fn each(&self, each: super::plan::Each) -> anyhow::Result<()> {
-        let run = Rc::new(Session::new(self.session.env.clone(), self.session.header, None));
+        let run = Rc::new(Session::new(self.session.env().clone(), self.session.header, None));
         let node = Rc::new(Node::Each {
             parent: self.node.clone(),
             each,
@@ -830,7 +834,7 @@ impl Stream {
         };
         Ok(self.derive(Node::Map {
             parent: self.node.clone(),
-            function: self.function(lua, function)?.with_emit()?,
+            function: self.function(lua, function)?.with_emit()?.into(),
             dropping: true,
         }))
     }
@@ -841,7 +845,7 @@ impl Stream {
         match rows {
             Value::Function(function) => Ok(self.derive(Node::Insert {
                 parent: self.node.clone(),
-                function: self.function(lua, function)?.with_emit()?,
+                function: self.function(lua, function)?.with_emit()?.into(),
             })),
             Value::Table(rows) => Ok(self.combine(&Stream::from(&self.session, rows)?, SetOp::Concat)),
             Value::UserData(data) if data.is::<Stream>() => Ok(self.combine(&*data.borrow::<Stream>()?, SetOp::Concat)),
@@ -862,7 +866,7 @@ impl Stream {
             Value::Function(function) => {
                 return Ok(self.derive(Node::Map {
                     parent: self.node.clone(),
-                    function: self.function(lua, function)?,
+                    function: self.function(lua, function)?.into(),
                     dropping: false,
                 }))
             }
@@ -972,7 +976,7 @@ impl Stream {
     pub fn finish(&self, lua: &Lua, function: Function) -> mlua::Result<Self> {
         Ok(self.derive(Node::Finish {
             parent: self.node.clone(),
-            function: self.function(lua, row::rowless(lua, function)?)?.with_emit()?,
+            function: self.function(lua, row::rowless(lua, function)?)?.with_emit()?.into(),
         }))
     }
 
@@ -982,7 +986,7 @@ impl Stream {
         let test = self.condition(lua, "stop", condition)?;
         Ok(self.derive(Node::Stop {
             parent: self.node.clone(),
-            test,
+            test: test.into(),
         }))
     }
 
@@ -1168,6 +1172,7 @@ impl UserData for Aggregate {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("window", |lua, this, options: Option<Table>| this.window(lua, options));
         methods.add_method("where", |lua, this, condition: Value| this.filtered(lua, condition));
+        methods.add_method("filter", |lua, this, condition: Value| this.filtered(lua, condition));
         methods.add_method("as", |_, this, template: String| match &this.0 {
             SelectExpr::Aggregate(function, Some(of), frame) => match &**of {
                 SelectExpr::Matching(matcher) => Ok(Aggregate(SelectExpr::Aggregate(
@@ -1401,7 +1406,7 @@ impl Aggregate {
                 )))
             }
         };
-        let of = Some(Box::new(SelectExpr::Filtered(test, of.clone())));
+        let of = Some(Box::new(SelectExpr::Filtered(test.into(), of.clone())));
         Ok(Aggregate(SelectExpr::Aggregate(*function, of, frame.clone())))
     }
 }
@@ -1573,7 +1578,7 @@ impl Descending {
 /// takes.
 fn computed(lua: &Lua, value: Value) -> mlua::Result<SelectExpr> {
     match value {
-        Value::Function(function) => Ok(SelectExpr::Compute(RowFunction::new(lua, function)?)),
+        Value::Function(function) => Ok(SelectExpr::Compute(RowFunction::new(lua, function)?.into())),
         value => reference(value),
     }
 }
@@ -1612,6 +1617,7 @@ fn named_column(lua: &Lua, key: Value, value: Value) -> mlua::Result<SelectColum
 impl UserData for Stream {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("where", |lua, this, condition: Value| this.filter(lua, condition));
+        methods.add_method("filter", |lua, this, condition: Value| this.filter(lua, condition));
         methods.add_method("between", |lua, this, (start, stop): (Value, Value)| {
             this.between(lua, start, stop)
         });

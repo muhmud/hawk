@@ -6,7 +6,8 @@ use std::rc::Rc;
 use anyhow::{bail, Result};
 use mlua::{Function, Table};
 
-use super::row::{self, RowFunction, State, Template};
+use super::code::Code;
+use super::row::{self, State, Template};
 use crate::blocks::Blocks;
 use crate::format::{self, Cursor, Format, Look, Source};
 use crate::group::{Distinct, Group, GroupColumn, GroupExpr, Kind as GroupKind, Pivot, Sets};
@@ -51,14 +52,14 @@ pub enum Node {
     },
     Where {
         parent: Rc<Node>,
-        test: RowFunction,
+        test: Code,
     },
     /// `between(start, stop)`: the rows from one that passes `start` to the next that
     /// passes `stop`, both included, and so on for each later row that passes `start`.
     Between {
         parent: Rc<Node>,
-        start: RowFunction,
-        stop: RowFunction,
+        start: Code,
+        stop: Code,
     },
     Select {
         parent: Rc<Node>,
@@ -107,7 +108,7 @@ pub enum Node {
     /// `map()`, or `update()` with a function; see `RowFunction::map()`.
     Map {
         parent: Rc<Node>,
-        function: RowFunction,
+        function: Code,
         /// Whether the function may drop a row, as `map()`'s may.
         dropping: bool,
     },
@@ -130,17 +131,17 @@ pub enum Node {
     /// `RowFunction::insert()`.
     Insert {
         parent: Rc<Node>,
-        function: RowFunction,
+        function: Code,
     },
     /// See `RowFunction::end()`.
     Finish {
         parent: Rc<Node>,
-        function: RowFunction,
+        function: Code,
     },
     /// See `stage::Stop`.
     Stop {
         parent: Rc<Node>,
-        test: RowFunction,
+        test: Code,
     },
     /// A `select` with an aggregate among its columns; see `group::Group`.
     Group {
@@ -223,7 +224,7 @@ pub enum Node {
     /// Its only output is one row, made from the last `value`.
     Reduce {
         parent: Rc<Node>,
-        function: RowFunction,
+        function: Code,
         value: Rc<State>,
     },
 }
@@ -345,7 +346,7 @@ impl Stage for Snapshot {
 /// condition the rule takes every row.
 #[derive(Clone)]
 pub struct MatchRule {
-    pub test: Option<RowFunction>,
+    pub test: Option<Code>,
     pub output: MatchOutput,
 }
 
@@ -355,7 +356,7 @@ pub enum MatchOutput {
     Same,
     Columns(Vec<SelectColumn>),
     /// A function of the row that returns the row to pass on; see `RowFunction::act()`.
-    Action(RowFunction),
+    Action(Code),
 }
 
 #[derive(Clone)]
@@ -375,12 +376,12 @@ pub enum SelectExpr {
     Whole,
     /// The column of an aggregate that takes in only the rows that pass a test; see
     /// `Expr::Filtered`.
-    Filtered(RowFunction, Option<Box<SelectExpr>>),
+    Filtered(Code, Option<Box<SelectExpr>>),
     /// An aggregate of a column, e.g. `sum("qty")`, or another function of several
     /// rows, e.g. `lag("qty")`. The column is left out where the function reads none.
     /// With a frame it is windowed, and without one it is an aggregate of a group.
     Aggregate(WindowFunction, Option<Box<SelectExpr>>, Option<Box<Frame>>),
-    Compute(RowFunction),
+    Compute(Code),
     /// The input columns a pattern chooses; see `matching.rs`.
     Matching(Rc<Matcher>),
 }
@@ -406,7 +407,7 @@ pub type Each = Rc<RefCell<dyn FnMut(crate::record::Row<'_>) -> Result<()>>>;
 pub struct Session {
     /// The environment the program runs in, which is where a `where` expression finds
     /// the program's own global names.
-    pub env: Table,
+    env: Option<Table>,
     /// Whether a source has a header row when the program does not say. When `None`,
     /// the source's format decides.
     pub header: Option<bool>,
@@ -447,7 +448,7 @@ pub enum PathPart {
 impl Session {
     pub fn new(env: Table, header: Option<bool>, output: Option<Format>) -> Self {
         Session {
-            env,
+            env: Some(env),
             header,
             output: Cell::new(output),
             derived: Cell::new(false),
@@ -464,6 +465,29 @@ impl Session {
             confined: true,
             ..Session::new(env, header, None)
         }
+    }
+
+    /// The session of a program in Rust, which has no Lua.
+    pub fn rust(header: Option<bool>) -> Self {
+        Session {
+            env: None,
+            header,
+            output: Cell::new(None),
+            derived: Cell::new(false),
+            ran: Cell::new(false),
+            cursor: Rc::new(Cursor::default()),
+            outputs: RefCell::new(Vec::new()),
+            confined: false,
+        }
+    }
+
+    /// The environment of the program's Lua.
+    ///
+    /// NOTE: only the Lua layer calls this. A session of a program in Rust has none.
+    pub fn env(&self) -> &Table {
+        self.env
+            .as_ref()
+            .expect("a session of a program in Lua has its environment")
     }
 
     pub fn write(&self, node: Rc<Node>, output: Output, format: Option<Format>, look: Look) {

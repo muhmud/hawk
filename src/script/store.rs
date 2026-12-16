@@ -749,7 +749,7 @@ impl Scope {
     fn new(lua: &Lua, this: &LuaTable) -> mlua::Result<Scope> {
         let table = lua.create_table()?;
         let meta = lua.create_table()?;
-        meta.set("__index", this.session.env.clone())?;
+        meta.set("__index", this.session.env().clone())?;
         table.set_metatable(Some(meta))?;
         let names = this
             .table

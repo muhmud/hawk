@@ -41,7 +41,8 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
 - `where` takes a function of the row, or a string holding a Lua expression in which
   column names are variables: `where "qty > 1"`. The row is `r`, so a column can also
   be read by position: `where "r[3] > 1"`. `r[-1]` is the last field, `#r` is the
-  number of fields, and `r[0]` is the whole row.
+  number of fields, and `r[0]` is the whole row. `filter` is another name for
+  `where`.
 - `select` takes a table. A string is a column name and a number is a 1-based
   position, where `-1` is the last column and `0` is the whole row. `name = "column"` renames, and `name = function(r) ... end` computes.
   Columns come out in the order written, listed and named alike:
@@ -152,7 +153,8 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
   the others give nothing. `sum` and `avg` fail on a value that is not a number.
   Groups come out in the order they were first seen.
 - An aggregate followed by `:where(condition)` takes in only the rows that pass the
-  condition, which is written as for `where`. It works with and without `:window()`:
+  condition, which is written as for `where`. `:filter(condition)` is another name for
+  it, as SQL's `FILTER (WHERE ...)`. It works with and without `:window()`:
 
   ```lua
   select { "customer", orders = count(), large = count():where "amount > 100" }

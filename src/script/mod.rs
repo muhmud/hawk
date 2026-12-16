@@ -16,10 +16,11 @@
 //!            `lag("qty")`. A `select` with one gives a row for each row
 //!   at       the global that describes the row being processed, e.g. `at.row`
 
+pub mod code;
 mod crud;
 mod merge;
 mod model;
-mod plan;
+pub mod plan;
 pub mod repl;
 mod row;
 mod schema;
@@ -363,7 +364,7 @@ pub(super) fn pure(lua: &Lua, env: &Table) -> mlua::Result<()> {
 /// `require`, `pcall`, `getmetatable`, `rawset`, `io`, `os.execute` and the like stay
 /// out, as they would let a query reach the program's names or outlive its limits.
 pub(super) fn sandbox(lua: &Lua, session: &Rc<Session>) -> mlua::Result<()> {
-    let env = &session.env;
+    let env = session.env();
     let from = session.clone();
     env.set(
         "from",
@@ -463,6 +464,8 @@ fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua
     // for `input:where(|qty > 1|)`. NOTE: each is a method of `Stream` too, which the
     // test `every_global_stream_function_is_a_method` checks.
     forward!(env, lua, input, stream, "where", move |lua, condition: Value| stream
+        .filter(lua, condition));
+    forward!(env, lua, input, stream, "filter", move |lua, condition: Value| stream
         .filter(lua, condition));
     forward!(env, lua, input, stream, "between", move |lua,
                                                        (start, stop): (

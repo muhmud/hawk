@@ -6182,6 +6182,20 @@ fn a_rewritten_store_is_written_to_a_new_data_file() {
     );
 }
 
+/// `filter` is another name for `where`, on a stream, as a global and on an aggregate.
+#[test]
+fn filter_is_another_name_for_where() {
+    let program = r#"
+        local t = from { { id = 1, qty = 3 }, { id = 2, qty = 1 }, { id = 3, qty = 5 } }
+        t:filter(|qty > 1|):select { n = count(), big = count():filter(|qty > 4|) }:write()
+    "#;
+    let run = hawk(&["-o", "json", program], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "{\"n\":2,\"big\":1}\n");
+    let run = hawk(&["-o", "json", "filter |qty > 1|"], "{\"qty\":1}\n{\"qty\":2}\n");
+    assert_eq!(run.stdout, "{\"qty\":2}\n", "{}", run.stderr);
+}
+
 #[test]
 fn a_store_written_by_concurrent_requests_keeps_every_row() {
     let program = r#"

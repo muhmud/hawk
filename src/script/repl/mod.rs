@@ -160,18 +160,6 @@ pub enum Event {
     },
 }
 
-/// An error as the user sees it, without Lua's stack traceback.
-fn message(error: &anyhow::Error) -> String {
-    if error
-        .chain()
-        .any(|cause| cause.to_string().contains(crate::io::CANCELLED))
-    {
-        return crate::io::CANCELLED.to_string();
-    }
-    let error = format!("{error:#}");
-    error.split("\nstack traceback:").next().unwrap_or(&error).to_string()
-}
-
 /// Reads and runs entries until the user leaves. `input` is the predefined stream, and
 /// `first` a program to run before the first entry. Results are drawn as a table unless
 /// `output` gives another format.
@@ -282,7 +270,7 @@ fn full_screen(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) ->
             },
         };
         if let Err(error) = outcome {
-            let _ = events.send(Event::Error(format!("hawk: {}", message(&error))));
+            let _ = events.send(Event::Error(format!("hawk: {}", super::message(&error))));
         }
         session.forget();
         if !forwarding {
@@ -362,7 +350,7 @@ fn lines(lua: &Lua, env: &Table, session: &Session, input: &Stream) -> Result<()
         match enter(lua, env, session, input, &entry) {
             Ok(false) => continue,
             Ok(true) => {}
-            Err(error) => eprintln!("hawk: {}", message(&error)),
+            Err(error) => eprintln!("hawk: {}", super::message(&error)),
         }
         session.forget();
         let _ = editor.add_history_entry(entry.trim_end());

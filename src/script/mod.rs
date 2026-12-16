@@ -626,6 +626,18 @@ fn compile(lua: &Lua, program: &Program, env: &Table) -> mlua::Result<Function> 
     load(&format!("return {}", program.text)).or_else(|_| load(&program.text))
 }
 
+/// An error as a person sees it, without Lua's stack traceback.
+pub fn message(error: &anyhow::Error) -> String {
+    if error
+        .chain()
+        .any(|cause| cause.to_string().contains(crate::io::CANCELLED))
+    {
+        return crate::io::CANCELLED.to_string();
+    }
+    let error = format!("{error:#}");
+    error.split("\nstack traceback:").next().unwrap_or(&error).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

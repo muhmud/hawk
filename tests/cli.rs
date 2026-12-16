@@ -4304,6 +4304,14 @@ fn a_properties_file_is_one_row_with_dotted_keys_as_paths() {
     assert_eq!(run.stdout, "a.b.0=1\na.b.1.c=x y\nk\\ e\\ y=\\ v\n", "{}", run.stderr);
 }
 
+/// An error the program raises is given with where it was raised, without Lua's stack
+/// traceback.
+#[test]
+fn an_error_is_given_without_a_traceback() {
+    let error = failure(&["error('boom')"], "");
+    assert_eq!(error, "hawk: runtime error: program:1: boom\n");
+}
+
 /// A quote that opens a field and is never closed would make the rest of the input one
 /// field, so it is an error that names its line, whether the input is read on one thread
 /// or in chunks on several. Quotes that close, are doubled or are text read as before.

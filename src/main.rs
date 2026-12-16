@@ -1,9 +1,15 @@
-use hawk::{blocks, format, grid, io, native, script, size};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
+use clap::builder::{PossibleValuesParser, TypedValueParser};
+use clap::Parser;
+
+use hawk::format::{Format, Source};
+use hawk::io::Input;
+use hawk::script::Program;
+use hawk::{blocks, format, grid, io, native, script, size};
 
 /// Makes glibc's allocator keep freed memory for reuse. A row group's columns are
 /// buffers of hundreds of kilobytes, and each is then memory the process already has,
@@ -28,12 +34,6 @@ fn keep_freed_memory() {
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn keep_freed_memory() {}
-use clap::builder::{PossibleValuesParser, TypedValueParser};
-use clap::Parser;
-
-use hawk::format::{Format, Source};
-use hawk::io::Input;
-use hawk::script::Program;
 
 /// Process data with a short Lua program.
 ///
@@ -231,7 +231,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if is_broken_pipe(&error) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("hawk: {error:#}");
+            eprintln!("hawk: {}", script::message(&error));
             ExitCode::FAILURE
         }
     }

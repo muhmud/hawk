@@ -62,6 +62,23 @@ impl Stream {
         }
     }
 
+    /// The rows of the column table `table`, as it is when the stream runs.
+    pub fn appended(session: &Rc<Session>, table: Rc<crate::store::columns::Appended>) -> Self {
+        let parent = Source {
+            format: Some(Format::Json),
+            ..Default::default()
+        };
+        Stream {
+            node: Rc::new(Node::Appended {
+                parent: Rc::new(Node::Source(parent)),
+                table,
+            }),
+            session: session.clone(),
+            matching: None,
+            state: None,
+        }
+    }
+
     /// The rows of `table`, as it is when the stream runs, found as `choice` asks.
     pub fn stored(session: &Rc<Session>, table: Rc<crate::store::Table>, choice: crate::store::plan::Choice) -> Self {
         let parent = Source {
@@ -315,8 +332,12 @@ impl Stream {
             chain.push(parent);
         }
         chain.reverse();
-        let Node::Stored { table, choice, .. } = &***chain.first().expect("a stream has a source") else {
-            return Ok("the stream reads no store's table".to_string());
+        let (table, choice) = match &***chain.first().expect("a stream has a source") {
+            Node::Stored { table, choice, .. } => (table, choice),
+            Node::Appended { table, .. } => {
+                return Ok(format!("{}, every row, as a column table has no index", table.name));
+            }
+            _ => return Ok("the stream reads no store's table".to_string()),
         };
         let tests: Vec<crate::native::Expr> = chain[1..]
             .iter()

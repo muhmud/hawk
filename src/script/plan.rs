@@ -36,6 +36,12 @@ pub enum Node {
         /// How the read finds its rows; see `store::plan`.
         choice: crate::store::plan::Choice,
     },
+    /// The rows of a store's column table, as the table is when the stream runs.
+    /// `parent` is as `Stored` has it.
+    Appended {
+        parent: Rc<Node>,
+        table: Rc<crate::store::columns::Appended>,
+    },
     /// Joins the rows of `parent`, the left side, to those of `other`; see `pair::Join`.
     Join {
         parent: Rc<Node>,
@@ -235,7 +241,7 @@ impl Node {
     /// The node whose rows this one receives, which every node but a source has.
     pub(super) fn parent(&self) -> Option<&Rc<Node>> {
         match self {
-            Node::Source(_) | Node::Stored { .. } => None,
+            Node::Source(_) | Node::Stored { .. } | Node::Appended { .. } => None,
             Node::Snapshot { parent, held } => held.borrow().is_none().then_some(parent),
             Node::Where { parent, .. }
             | Node::Between { parent, .. }
@@ -768,6 +774,11 @@ impl Session {
                     })?;
                     stage.finish()?;
                 }
+                Node::Appended { table, .. } => {
+                    stage.start(&Layout::named(table.fields()))?;
+                    table.read(&table.version(), &mut *stage)?;
+                    stage.finish()?;
+                }
                 _ => unreachable!("only a source, a table or a filled snapshot has no parent"),
             }
         }
@@ -857,6 +868,7 @@ pub fn columns(node: &Rc<Node>) -> Option<Vec<String>> {
             .or_else(|| columns(parent)),
         Node::Source(source) => source.peek_columns(),
         Node::Stored { table, .. } => Some(table.fields()),
+        Node::Appended { table, .. } => Some(table.fields()),
         _ => node.parent().and_then(columns),
     }
 }
@@ -865,7 +877,9 @@ pub fn columns(node: &Rc<Node>) -> Option<Vec<String>> {
 fn source(node: &Rc<Node>) -> &Source {
     match (&**node, node.parent()) {
         (Node::Source(source), _) => source,
-        (Node::Snapshot { parent, .. } | Node::Stored { parent, .. }, _) => self::source(parent),
+        (Node::Snapshot { parent, .. } | Node::Stored { parent, .. } | Node::Appended { parent, .. }, _) => {
+            self::source(parent)
+        }
         (_, Some(parent)) => self::source(parent),
         (_, None) => unreachable!("only a source has no parent"),
     }
@@ -987,6 +1001,7 @@ fn stage_after(
                 match &*child {
                     Node::Source(_)
                     | Node::Stored { .. }
+                    | Node::Appended { .. }
                     | Node::Join { .. }
                     | Node::Combine { .. }
                     | Node::Merge { .. } => {

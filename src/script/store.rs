@@ -72,18 +72,60 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
 
 impl UserData for LuaStore {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        // `shop:table(name, schema)`: the table `name`, whose rows fit `schema`.
-        methods.add_method("table", |_, this, (name, schema): (String, AnyUserData)| {
-            let schema = super::schema::schema_of(&schema)
-                .ok_or_else(|| mlua::Error::runtime("table: expected a schema, as schema() makes"))?;
-            let table = this.store.table(&name, schema).map_err(failed("table"))?;
-            Ok(LuaTable {
-                store: this.store.clone(),
-                table,
-                session: this.session.clone(),
-                names: Default::default(),
-            })
-        });
+        // `shop:table(name, schema, options)`: the table `name`, whose rows fit `schema`.
+        // `{ engine = "columns", order = "ts" }` makes it a column table, whose rows are
+        // appended, ordered by `ts`; see `store::columns`.
+        methods.add_method(
+            "table",
+            |lua, this, (name, schema, options): (String, AnyUserData, Option<Table>)| {
+                let schema = super::schema::schema_of(&schema)
+                    .ok_or_else(|| mlua::Error::runtime("table: expected a schema, as schema() makes"))?;
+                let (mut columns, mut order) = (false, None);
+                for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
+                    match pair? {
+                        (name, Value::String(engine)) if name == "engine" => match &*engine.to_str()? {
+                            "rows" => columns = false,
+                            "columns" => columns = true,
+                            other => {
+                                return Err(mlua::Error::runtime(format!(
+                                    "table: engine is \"rows\" or \"columns\", not \"{other}\""
+                                )))
+                            }
+                        },
+                        (name, Value::String(field)) if name == "order" => order = Some(field.to_str()?.to_string()),
+                        (name, _) if name == "engine" || name == "order" => {
+                            return Err(mlua::Error::runtime(format!("table: {name} is a name")))
+                        }
+                        (name, _) => return Err(mlua::Error::runtime(format!("table: no option is called \"{name}\""))),
+                    }
+                }
+                if columns {
+                    let table = this
+                        .store
+                        .columns(&name, schema, order.as_deref())
+                        .map_err(failed("table"))?;
+                    let columns = LuaColumns {
+                        store: this.store.clone(),
+                        table,
+                        session: this.session.clone(),
+                    };
+                    return lua.create_userdata(columns).map(Value::UserData);
+                }
+                if order.is_some() {
+                    return Err(mlua::Error::runtime(
+                        "table: order is for a column table, which engine = \"columns\" makes; a table of rows is in key order",
+                    ));
+                }
+                let table = this.store.table(&name, schema).map_err(failed("table"))?;
+                let table = LuaTable {
+                    store: this.store.clone(),
+                    table,
+                    session: this.session.clone(),
+                    names: Default::default(),
+                };
+                lua.create_userdata(table).map(Value::UserData)
+            },
+        );
         // `shop:transaction(fn)`: calls `fn`, whose writes are one commit if it returns
         // and are undone if it fails. Gives what `fn` gives.
         methods.add_method("transaction", |_, this, body: Function| {
@@ -106,15 +148,78 @@ impl UserData for LuaStore {
     }
 }
 
-impl LuaTable {
+/// A column table of a store, as `shop:table(name, schema, { engine = "columns" })`
+/// gives it.
+struct LuaColumns {
+    store: Rc<Store>,
+    table: Rc<store::columns::Appended>,
+    session: Rc<Session>,
+}
+
+impl LuaColumns {
+    fn fitting(&self) -> Fitting<'_> {
+        Fitting {
+            name: &self.table.name,
+            schema: &self.table.schema,
+        }
+    }
+
+    /// `t:append(rows)`; see `add_methods()`.
+    fn append(&self, rows: Value) -> mlua::Result<usize> {
+        let fitting = self.fitting();
+        let rows: Vec<Row> = match rows {
+            Value::Table(list) if list.raw_len() > 0 => list
+                .sequence_values::<Value>()
+                .map(|row| fitting.row(row?, None))
+                .collect::<mlua::Result<_>>()?,
+            Value::Table(row) => vec![fitting.lua_row(&row, None)?],
+            rows => incoming(rows)?
+                .into_iter()
+                .map(|row| fitting.filled(row, None))
+                .collect::<mlua::Result<_>>()?,
+        };
+        let count = rows.len();
+        self.store
+            .append(&self.table, rows)
+            .map_err(|error| mlua::Error::runtime(format!("{error:#}")))?;
+        Ok(count)
+    }
+}
+
+impl UserData for LuaColumns {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        // `t:append(rows)`: adds a row, a list of rows or a stream's rows after those
+        // there are, all or none, and gives how many.
+        methods.add_method("append", |_, this, rows: Value| this.append(rows));
+        // `t:rows()`: a stream of the rows, ordered by the table's `order` field or as
+        // they were appended, as the table is when the stream runs.
+        methods.add_method("rows", |_, this, ()| {
+            Ok(Stream::appended(&this.session, this.table.clone()))
+        });
+        // `t:freeze()`: holds the rows appended since the last freeze by column.
+        methods.add_method("freeze", |_, this, ()| {
+            this.table
+                .freeze()
+                .map_err(|error| mlua::Error::runtime(format!("{error:#}")))
+        });
+        methods.add_meta_method(mlua::MetaMethod::Len, |_, this, ()| Ok(this.table.version().len()));
+    }
+}
+
+/// Converts rows to fit the schema of the table `name`, for either kind of table.
+pub(super) struct Fitting<'a> {
+    pub(super) name: &'a str,
+    pub(super) schema: &'a crate::schema::Schema,
+}
+
+impl Fitting<'_> {
     /// `value`, a row of Lua, converted by the table's schema. With `stored`, fields
     /// that `value` lacks keep the values of `stored`.
     fn row(&self, value: Value, stored: Option<&Row>) -> mlua::Result<Row> {
         if let Value::Table(given) = value {
             return self.lua_row(&given, stored);
         }
-        let given =
-            from_lua(value, 0).map_err(|error| mlua::Error::runtime(format!("{}: {error}", self.table.name)))?;
+        let given = from_lua(value, 0).map_err(|error| mlua::Error::runtime(format!("{}: {error}", self.name)))?;
         self.filled(given, stored)
     }
 
@@ -127,8 +232,8 @@ impl LuaTable {
     /// `lua_row()`, which with `copied` drops the generated fields of `given`, as a
     /// copy of a stored row has them.
     fn lua_row_from(&self, given: &Table, stored: Option<&Row>, copied: bool) -> mlua::Result<Row> {
-        let schema = &self.table.schema;
-        let fail = |message: String| mlua::Error::runtime(format!("{}: {message}", self.table.name));
+        let schema = self.schema;
+        let fail = |message: String| mlua::Error::runtime(format!("{}: {message}", self.name));
         let mut values: Vec<Option<Field<'static>>> = vec![None; schema.fields.len()];
         let mut problems = Vec::new();
         given.for_each::<Value, Value>(|name, value| {
@@ -176,20 +281,19 @@ impl LuaTable {
             _ => {
                 return Err(mlua::Error::runtime(format!(
                     "{}: a row is a table of fields",
-                    self.table.name
+                    self.name
                 )))
             }
         };
         let mut fields = given;
         if let Some(stored) = stored {
-            for ((name, kind), value) in self.table.schema.fields.iter().zip(stored.iter()) {
+            for ((name, kind), value) in self.schema.fields.iter().zip(stored.iter()) {
                 if kind.generated.is_none() && !fields.iter().any(|(known, _)| known == name) {
                     fields.push((name.clone(), value.clone()));
                 }
             }
         }
         let checked = self
-            .table
             .schema
             .check(&Field::Object(Cow::Owned(fields)))
             .map_err(|problems| mlua::Error::external(Invalid(problems)))?;
@@ -197,6 +301,32 @@ impl LuaTable {
             unreachable!("a schema checks a row into an object")
         };
         Ok(fields.into_owned().into_iter().map(|(_, value)| value).collect())
+    }
+}
+
+impl LuaTable {
+    fn fitting(&self) -> Fitting<'_> {
+        Fitting {
+            name: &self.table.name,
+            schema: &self.table.schema,
+        }
+    }
+
+    /// `value`, a row of Lua, converted by the table's schema. With `stored`, fields
+    /// that `value` lacks keep the values of `stored`.
+    fn row(&self, value: Value, stored: Option<&Row>) -> mlua::Result<Row> {
+        self.fitting().row(value, stored)
+    }
+
+    /// `lua_row()`, which with `copied` drops the generated fields of `given`, as a
+    /// copy of a stored row has them.
+    fn lua_row_from(&self, given: &Table, stored: Option<&Row>, copied: bool) -> mlua::Result<Row> {
+        self.fitting().lua_row_from(given, stored, copied)
+    }
+
+    /// `given`, a row as an object, converted as `row()` converts a row of Lua.
+    pub(super) fn filled(&self, given: Field<'static>, stored: Option<&Row>) -> mlua::Result<Row> {
+        self.fitting().filled(given, stored)
     }
 
     /// `row` as a Lua table of its fields, each as `to_lua()` gives it, but for a

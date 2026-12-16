@@ -6025,6 +6025,103 @@ fn an_index_added_to_a_schema_is_built_from_the_rows() {
 }
 
 #[test]
+fn a_column_table_gives_its_rows_in_order_and_refuses_one_too_late() {
+    let program = r#"
+        local event = schema { ts = types.integer, host = types.text, ms = types.number }
+        local shop = store()
+        local events = shop:table("events", event, { engine = "columns", order = "ts" })
+        local function show(stream) stream:each(function(row) print(row.ts, row.host, row.ms) end) end
+        local function count(stream)
+          local n = 0
+          stream:each(function() n = n + 1 end)
+          return n
+        end
+        local function failed(f)
+          local _, message = pcall(f)
+          print((tostring(message):match "[^\n]*"))
+        end
+        -- More than a block, appended out of order, is sorted as it is frozen.
+        local rows = {}
+        for i = 70000, 1, -1 do rows[#rows + 1] = { ts = i, host = "h" .. (i % 3), ms = i % 10 } end
+        print(events:append(rows), #events)
+        -- The delta is sorted as it is read.
+        print(events:append { { ts = 70010, host = "b", ms = 1 }, { ts = 70005, host = "a", ms = 2 } })
+        show(events:rows():where |ts >= 69999|)
+        print(count(events:rows()))
+        failed(function() events:append { ts = 69000, host = "late", ms = 0 } end)
+        failed(function() events:append { ts = 70020, host = "x", ms = "slow" } end)
+        -- A transaction that fails takes its appends back.
+        pcall(shop.transaction, shop, function()
+          events:append { ts = 80000, host = "x", ms = 1 }
+          error("no")
+        end)
+        print(#events)
+        -- A read sees the rows as they were when it began.
+        local seen = 0
+        events:rows():each(function(row)
+          seen = seen + 1
+          if seen == 1 then
+            events:freeze()
+            events:append { ts = 90000, host = "y", ms = 1 }
+          end
+        end)
+        print(seen, #events)
+        local lines = shop:table("lines", schema { line = types.text }, { engine = "columns" })
+        lines:append { { line = "b" }, { line = "a" } }
+        show(lines:rows():select { ts = |line|, host = |line|, ms = |0| })
+        failed(function() shop:table("events", event, { engine = "columns" }) end)
+        failed(function() shop:table("other", event, { engine = "graph" }) end)
+        failed(function() shop:table("other", event, { order = "ts" }) end)
+        failed(function() shop:table("other", event, { engine = "columns", order = "when" }) end)
+        failed(function() shop:table("other", schema({ id = types.integer }, { key = "id" }), { engine = "columns" }) end)
+    "#;
+    let run = hawk(&[program], "");
+    assert!(run.success, "{}", run.stderr);
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "70000\t70000",
+            "2",
+            "69999\th0\t9",
+            "70000\th1\t0",
+            "70005\ta\t2",
+            "70010\tb\t1",
+            "70002",
+            "runtime error: events: a row's ts of 69000 is before 70000, of rows held in blocks already",
+            r#"the rows do not fit the schema: ms: "slow" is not a number"#,
+            "70002",
+            "70002\t70003",
+            "b\tb\t0",
+            "a\ta\t0",
+            "runtime error: table: events: the table is declared already",
+            r#"runtime error: table: engine is "rows" or "columns", not "graph""#,
+            r#"runtime error: table: order is for a column table, which engine = "columns" makes; a table of rows is in key order"#,
+            "runtime error: table: other: order names when, which is not a field of the schema",
+            "runtime error: table: other: a column table has no key or index, so its schema names none",
+        ]
+    );
+}
+
+#[test]
+fn a_store_on_disk_keeps_no_column_tables_yet() {
+    let directory = dir("columns_on_disk");
+    let program = format!(
+        r#"local shop = store("{}")
+        shop:table("events", schema {{ ts = types.integer }}, {{ engine = "columns" }})"#,
+        directory.join("shop").display()
+    );
+    let run = hawk(&[&program], "");
+    assert!(!run.success);
+    assert!(
+        run.stderr
+            .contains("events: a store on disk keeps no column tables yet; store() in memory does"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
 fn a_read_of_a_table_finds_its_rows_by_an_index_and_explains_how() {
     let program = r#"
         local s = schema({

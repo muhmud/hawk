@@ -28,6 +28,7 @@
 //! other threads.
 
 pub mod codec;
+pub mod columns;
 #[cfg(test)]
 mod crash;
 pub mod disk;
@@ -1325,7 +1326,13 @@ pub enum Durability {
 type Replaced = (Vec<Vec<u8>>, Option<Vec<u8>>);
 
 /// A change's table and key, and the entry it replaced, if any.
-type Undo = (Rc<Table>, Vec<u8>, Option<Vec<u8>>);
+/// What a change replaced, to put back if its transaction fails.
+enum Undo {
+    /// The entry with this key, or none.
+    Row(Rc<Table>, Vec<u8>, Option<Vec<u8>>),
+    /// The rows of a column table before an append.
+    Columns(Rc<columns::Appended>, columns::Version),
+}
 
 struct Transaction {
     ops: Vec<Op>,
@@ -1337,6 +1344,8 @@ pub struct Store {
     files: Option<Rc<Files>>,
     sync: Durability,
     tables: RefCell<BTreeMap<String, Rc<Table>>>,
+    /// The column tables, whose names no table of rows has.
+    columns: RefCell<BTreeMap<String, Rc<columns::Appended>>>,
     kept: RefCell<BTreeMap<String, Kept>>,
     pending: RefCell<HashMap<String, Vec<Op>>>,
     /// The LSN of the last commit.
@@ -1356,6 +1365,7 @@ impl Store {
             files: None,
             sync,
             tables: RefCell::default(),
+            columns: RefCell::default(),
             kept: RefCell::default(),
             pending: RefCell::default(),
             lsn: Cell::new(0),
@@ -1431,7 +1441,7 @@ impl Store {
         if name.contains('\0') {
             bail!("{name:?}: a table's name has no NUL in it");
         }
-        if self.tables.borrow().contains_key(name) {
+        if self.tables.borrow().contains_key(name) || self.columns.borrow().contains_key(name) {
             bail!("{name}: the table is declared already");
         }
         let fields: Vec<String> = schema.fields.iter().map(|(field, _)| field.clone()).collect();
@@ -1703,7 +1713,7 @@ impl Store {
     fn changed(&self, table: &Rc<Table>, key: Vec<u8>, old: Option<Vec<u8>>, op: Op) -> Result<()> {
         if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
             transaction.ops.push(op);
-            transaction.undo.push((table.clone(), key, old));
+            transaction.undo.push(Undo::Row(table.clone(), key, old));
             let spilling = self.files.as_ref().is_some_and(|files| files.log.is_none());
             if spilling && transaction.undo.len().is_multiple_of(1024) && self.dirty() > dirty_limit() {
                 self.write_pages(false)?;
@@ -1711,8 +1721,32 @@ impl Store {
             return Ok(());
         }
         if let Err(error) = self.commit(vec![op]) {
-            undo(vec![(table.clone(), key, old)]);
+            undo(vec![Undo::Row(table.clone(), key, old)]);
             return Err(error);
+        }
+        Ok(())
+    }
+
+    /// The column table `name`, whose rows fit `schema` and are ordered by the field
+    /// `order` names, if it does; see `columns`.
+    pub fn columns(&self, name: &str, schema: Rc<Schema>, order: Option<&str>) -> Result<Rc<columns::Appended>> {
+        if self.files.as_ref().is_some_and(|files| files.log.is_some()) {
+            bail!("{name}: a store on disk keeps no column tables yet; store() in memory does");
+        }
+        if self.tables.borrow().contains_key(name) || self.columns.borrow().contains_key(name) {
+            bail!("{name}: the table is declared already");
+        }
+        let table = Rc::new(columns::Appended::new(name, schema, order)?);
+        self.columns.borrow_mut().insert(name.to_string(), table.clone());
+        Ok(table)
+    }
+
+    /// Adds `rows` to the column table `table`; see `columns::Appended::append()`.
+    pub fn append(&self, table: &Rc<columns::Appended>, rows: Vec<Row>) -> Result<()> {
+        let before = table.version();
+        table.append(rows)?;
+        if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
+            transaction.undo.push(Undo::Columns(table.clone(), before));
         }
         Ok(())
     }
@@ -1980,10 +2014,14 @@ impl Drop for Store {
 
 /// Puts back the entry `undo` says each change replaced, last first.
 fn undo(undo: Vec<Undo>) {
-    for (table, key, old) in undo.into_iter().rev() {
-        let _ = match old {
-            Some(entry) => table.put(key, entry, Put::Upsert).map(|_| ()),
-            None => table.remove(&key).map(|_| ()),
+    for undone in undo.into_iter().rev() {
+        let _ = match undone {
+            Undo::Row(table, key, Some(entry)) => table.put(key, entry, Put::Upsert).map(|_| ()),
+            Undo::Row(table, key, None) => table.remove(&key).map(|_| ()),
+            Undo::Columns(table, version) => {
+                table.restore(version);
+                Ok(())
+            }
         };
     }
 }

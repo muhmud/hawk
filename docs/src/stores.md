@@ -92,6 +92,21 @@ orders:rows():where |qty > 2|:write()
 - `t:rows()` is a stream of the rows in key order. It reads the table as it was when
   the stream began, so rows that the program writes while it reads are not seen.
   `api:model("/data", { orders = orders:rows() })` lets clients query a table.
+- `shop:table("events", event, { engine = "columns", order = "ts" })` makes a column
+  table, whose rows are appended and read in order. Its schema has no key or index.
+  It holds its rows by column in blocks of 65,536, which reads take as batches, as
+  they take `snapshot()`'s. Only `store()` in memory keeps one for now.
+
+  - `t:append(rows)` adds a row, a list of rows or a stream's rows, all or none, and
+    gives how many. In a `shop:transaction()`, they are taken back if it fails.
+  - `t:rows()` is a stream of the rows as they were when it began.
+  - `order` names a field, such as a time, that rows are read in order of. Rows held
+    since the last block may come in any order, and are sorted. A row before the
+    newest in a block is refused, e.g.
+    `events: a row's ts of 69000 is before 70000, of rows held in blocks already`.
+    Without `order`, rows are read as they were appended.
+  - `t:freeze()` moves the rows held since the last block into a block, and `#t` is
+    how many rows there are.
 - `api:crud("/orders", orders)` serves a table over HTTP. Its key follows the path,
   one segment for each key field, as in `/orders/5`. `{ only = { "get" } }` serves
   only the methods listed.

@@ -502,6 +502,90 @@ fn fractional(op: Op, a: f64, b: f64) -> f64 {
     }
 }
 
+impl Op {
+    fn symbol(self) -> &'static str {
+        match self {
+            Op::Add => "+",
+            Op::Sub => "-",
+            Op::Mul => "*",
+            Op::Div => "/",
+            Op::IntDiv => "//",
+            Op::Mod => "%",
+            Op::Pow => "^",
+            Op::Concat => "..",
+            Op::Eq => "==",
+            Op::Ne => "~=",
+            Op::Lt => "<",
+            Op::Le => "<=",
+            Op::Gt => ">",
+            Op::Ge => ">=",
+            Op::And => "and",
+            Op::Or => "or",
+        }
+    }
+}
+
+impl std::fmt::Display for Expr {
+    /// The expression as a lambda's body writes it, with brackets only where Lua needs
+    /// them, so that `parse()` reads it back as the same expression.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn write(expr: &Expr, least: u8, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match expr {
+                Expr::Column(name) => out.write_str(name),
+                Expr::Int(int) if *int < 0 && least > UNARY => write!(out, "({int})"),
+                Expr::Int(int) => write!(out, "{int}"),
+                Expr::Float(float) if float.is_sign_negative() && least > UNARY => write!(out, "({float:?})"),
+                Expr::Float(float) => write!(out, "{float:?}"),
+                Expr::Text(text) => write!(out, "{text:?}"),
+                Expr::Bool(bool) => write!(out, "{bool}"),
+                Expr::Nil => out.write_str("nil"),
+                Expr::Not(inner) | Expr::Negate(inner) => {
+                    let open = least > UNARY;
+                    out.write_str(if open { "(" } else { "" })?;
+                    out.write_str(if matches!(expr, Expr::Not(_)) { "not " } else { "-" })?;
+                    // `--` starts a comment.
+                    let negative = match &**inner {
+                        Expr::Negate(_) => true,
+                        Expr::Int(int) => *int < 0,
+                        Expr::Float(float) => float.is_sign_negative(),
+                        _ => false,
+                    };
+                    write(inner, if negative { UNARY + 1 } else { UNARY }, out)?;
+                    out.write_str(if open { ")" } else { "" })
+                }
+                Expr::Binary(op, left, right) => {
+                    let open = least > op.priority();
+                    out.write_str(if open { "(" } else { "" })?;
+                    // A side that binds as loosely as `op` is bracketed on the side `op`
+                    // does not join from, e.g. `a - (b - c)` and `(a .. b) .. c`.
+                    let (left_least, right_least) = match op.right() < op.priority() {
+                        true => (op.priority() + 1, op.priority()),
+                        false => (op.priority(), op.priority() + 1),
+                    };
+                    write(left, left_least, out)?;
+                    write!(out, " {} ", op.symbol())?;
+                    write(right, right_least, out)?;
+                    out.write_str(if open { ")" } else { "" })
+                }
+                Expr::Call(Function::Size, arguments) => {
+                    out.write_str("#")?;
+                    write(&arguments[0], UNARY + 1, out)
+                }
+                Expr::Call(function, arguments) => {
+                    let (library, name) = function.library().expect("only Size has no library");
+                    write!(out, "{library}.{name}(")?;
+                    for (at, argument) in arguments.iter().enumerate() {
+                        out.write_str(if at == 0 { "" } else { ", " })?;
+                        write(argument, 0, out)?;
+                    }
+                    out.write_str(")")
+                }
+            }
+        }
+        write(self, 0, formatter)
+    }
+}
+
 /// The names of the columns that `expr` reads, each once.
 pub fn columns(expr: &Expr) -> Vec<String> {
     fn gather(expr: &Expr, names: &mut Vec<String>) {
@@ -2544,6 +2628,42 @@ mod tests {
             "not (m <= 5 or m > 0)",
         ] {
             assert!(!excludes(body), "{body}");
+        }
+    }
+
+    #[test]
+    fn an_expression_is_written_as_it_is_read() {
+        for body in [
+            "a",
+            "-a",
+            "-(-a)",
+            "not a",
+            "a + b * 2",
+            "(a + b) * 2",
+            "a - (b - 1)",
+            "a - b - 1",
+            "a .. b .. \"x\"",
+            "(a .. b) .. \"x\"",
+            "a ^ b ^ 2",
+            "(a ^ b) ^ 2",
+            "(-a) ^ 2",
+            "-a ^ 2",
+            "not (a == 1)",
+            "a == nil or b ~= 1.5 and c >= -2",
+            "(a or b) and c",
+            "#name > 3",
+            "#(a .. b)",
+            "math.abs(a - 1) < 0.5",
+            "string.sub(name, 1, 3) == \"ann\"",
+            "math.max(a, b, 7) // 2 % 3",
+        ] {
+            let expr = parse(body, None, &[]).unwrap_or_else(|| panic!("{body} is native"));
+            let written = expr.to_string();
+            assert_eq!(
+                parse(&written, None, &[]),
+                Some(expr),
+                "{body} was written as {written}"
+            );
         }
     }
 

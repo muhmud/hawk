@@ -21,7 +21,7 @@ use regex::Regex;
 
 use super::row::{from_lua, to_lua};
 use crate::scalar;
-use crate::schema::{Callback, Check, Fill, Kind, Schema, Type};
+use crate::schema::{Callback, Check, Fill, Index, Kind, Schema, Type};
 
 /// A type as a Lua value, which can be refined.
 #[derive(Clone)]
@@ -91,9 +91,15 @@ fn schema(lua: &Lua, fields: Table, options: Option<Table>) -> mlua::Result<LuaS
             (key, value) if key == "description" || key == "key" => {
                 return Err(failed(format!("bad value for {key}: {}", value.type_name())))
             }
+            (key, value) if key == "unique" || key == "index" => {
+                let unique = key == "unique";
+                schema
+                    .indexes
+                    .extend(indexes(lua, value, unique).map_err(|message| failed(format!("{key}: {message}")))?)
+            }
             (key, _) => {
                 return Err(failed(format!(
-                    "unknown option \"{key}\"; it takes strict, check, key and description"
+                    "unknown option \"{key}\"; it takes strict, check, key, unique, index and description"
                 )))
             }
         }
@@ -103,7 +109,101 @@ fn schema(lua: &Lua, fields: Table, options: Option<Table>) -> mlua::Result<LuaS
             return Err(failed(format!("the key \"{name}\" is not a field")));
         }
     }
+    for index in &schema.indexes {
+        let kind = if index.unique { "unique" } else { "index" };
+        let fail = |message: String| failed(format!("{kind} {{ {} }}: {message}", index.name()));
+        for name in &index.fields {
+            let Some((_, field)) = schema.fields.iter().find(|(field, _)| field == name) else {
+                return Err(fail(format!("\"{name}\" is not a field")));
+            };
+            if matches!(field.kind, Kind::List(_) | Kind::Object(_)) {
+                return Err(fail(format!(
+                    "\"{name}\" is a {}, which cannot be indexed",
+                    field.name()
+                )));
+            }
+        }
+        for name in index.filter.iter().flat_map(crate::native::columns) {
+            if !schema.fields.iter().any(|(field, _)| *field == name) {
+                return Err(fail(format!("its test reads \"{name}\", which is not a field")));
+            }
+        }
+    }
+    let mut names: Vec<String> = schema.indexes.iter().map(|index| index.name()).collect();
+    names.sort();
+    if let Some(name) = names.windows(2).find(|pair| pair[0] == pair[1]) {
+        return Err(failed(format!("two indexes are on {}", name[0])));
+    }
     Ok(LuaSchema(Rc::new(schema)))
+}
+
+/// The indexes that a schema's `unique` or `index` option lists. The option is a
+/// field, or a list whose items are fields or lists of fields, or one list of fields
+/// with `where`, e.g.
+/// `{ "customer", { "customer", "day" }, { "email", where = |email ~= nil| } }`.
+fn indexes(lua: &Lua, value: Value, unique: bool) -> Result<Vec<Index>, String> {
+    let bad = || {
+        "expected a field, or a list of fields or of lists, e.g. { \"customer\", { \"customer\", \"day\" } }"
+            .to_string()
+    };
+    let failed = |error: mlua::Error| error.to_string();
+    let one = |table: &Table| -> Result<Index, String> {
+        let mut index = Index {
+            fields: Vec::new(),
+            unique,
+            filter: None,
+        };
+        for pair in table.pairs::<Value, Value>() {
+            match pair.map_err(failed)? {
+                (Value::Integer(_), Value::String(name)) => {
+                    index.fields.push(name.to_str().map_err(failed)?.to_string())
+                }
+                (Value::String(key), Value::Function(function)) if key.as_bytes() == b"where" => {
+                    let test = super::row::RowFunction::new(lua, function).map_err(failed)?;
+                    index.filter = Some(test.native().ok_or_else(|| {
+                        "where is a lambda that hawk works out itself, e.g. |email ~= nil|".to_string()
+                    })?);
+                }
+                (Value::String(key), _) if key.as_bytes() == b"where" => {
+                    return Err("where is a lambda, e.g. |email ~= nil|".to_string())
+                }
+                _ => return Err(bad()),
+            }
+        }
+        match index.fields.is_empty() {
+            true => Err(bad()),
+            false => Ok(index),
+        }
+    };
+    match value {
+        Value::String(name) => Ok(vec![Index {
+            fields: vec![name.to_str().map_err(failed)?.to_string()],
+            unique,
+            filter: None,
+        }]),
+        Value::Table(list) => {
+            // A list with `where` is one index. Otherwise each item is one, so
+            // `unique = { "region", "id" }` is two indexes and
+            // `unique = { { "region", "id" } }` is one.
+            if list.contains_key("where").map_err(failed)? {
+                return Ok(vec![one(&list)?]);
+            }
+            let mut found = Vec::new();
+            for item in list.sequence_values::<Value>() {
+                match item.map_err(failed)? {
+                    Value::String(name) => found.push(Index {
+                        fields: vec![name.to_str().map_err(failed)?.to_string()],
+                        unique,
+                        filter: None,
+                    }),
+                    Value::Table(fields) => found.push(one(&fields)?),
+                    _ => return Err(bad()),
+                }
+            }
+            Ok(found)
+        }
+        _ => Err(bad()),
+    }
 }
 
 /// A function of the program that a schema calls; see the glossary.

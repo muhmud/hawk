@@ -6,6 +6,9 @@
 //!   key     the bytes of a row's key fields, which order as the values do: numbers by
 //!           value, text by its bytes, and hawk's kinds by their text, so dates in
 //!           order. E.g. `[0x02, ...8 bytes]` for an integer
+//!   indexed the bytes of a field of an index, as `key()` writes them but for a null,
+//!           which is `[0x00]`, and a number, which is written so that an integer and a
+//!           float of the same value are the same bytes, e.g. `1` and `1.0`
 //!
 //! NOTE: the tags of `put()` and `key()` are written to files. Change one only with a
 //! new store version.
@@ -286,9 +289,85 @@ pub fn key(out: &mut Vec<u8>, value: &Value<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Appends the indexed form of `value`; see the glossary. A number is its nearest
+/// float, ordered as `key()` orders floats, then how far the number is from that float,
+/// as 2 bytes. Rounding to the nearest float keeps the order of numbers, and the
+/// distance orders those that round to the same float, so the bytes order as the
+/// numbers do.
+pub fn indexed(out: &mut Vec<u8>, value: &Value<'_>) -> Result<()> {
+    let number = |out: &mut Vec<u8>, float: f64, from: i32| {
+        // -0.0 is 0, as Lua finds them equal.
+        let bits = if float == 0.0 { 0 } else { float.to_bits() };
+        let ordered = match float < 0.0 {
+            true => !bits,
+            false => bits ^ (1 << 63),
+        };
+        out.push(2);
+        out.extend_from_slice(&ordered.to_be_bytes());
+        out.extend_from_slice(&((from as i16 as u16) ^ (1 << 15)).to_be_bytes());
+    };
+    match value {
+        Value::Null => out.push(0),
+        Value::Int(int) => {
+            let float = *int as f64;
+            // An integer is at most 2^10 from its float, half of the gap between floats
+            // near 2^63, so the distance fits in 2 bytes.
+            number(out, float, (i128::from(*int) - float as i128) as i32);
+        }
+        Value::Float(float) => number(out, *float, 0),
+        value => key(out, value)?,
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_numbers_order_as_their_values() {
+        let numbers = [
+            Value::Float(f64::NEG_INFINITY),
+            Value::Float(-9.3e18),
+            Value::Int(i64::MIN),
+            Value::Int(-(1 << 53) - 1),
+            Value::Float(-(2f64.powi(53))),
+            Value::Int(-7),
+            Value::Float(-6.5),
+            Value::Int(0),
+            Value::Float(0.5),
+            Value::Int(1),
+            Value::Float(1.5),
+            Value::Int(1 << 53),
+            Value::Int((1 << 53) + 1),
+            Value::Float(2f64.powi(53) + 2.0),
+            Value::Int(i64::MAX - 1),
+            Value::Int(i64::MAX),
+            Value::Float(2f64.powi(63)),
+            Value::Float(f64::INFINITY),
+        ];
+        let bytes: Vec<Vec<u8>> = numbers
+            .iter()
+            .map(|number| {
+                let mut out = Vec::new();
+                indexed(&mut out, number).unwrap();
+                out
+            })
+            .collect();
+        for pair in bytes.windows(2) {
+            assert!(pair[0] < pair[1], "{pair:?}");
+        }
+        let same = |a: Value, b: Value| {
+            let (mut x, mut y) = (Vec::new(), Vec::new());
+            indexed(&mut x, &a).unwrap();
+            indexed(&mut y, &b).unwrap();
+            x == y
+        };
+        assert!(same(Value::Int(1), Value::Float(1.0)));
+        assert!(same(Value::Float(0.0), Value::Float(-0.0)));
+        assert!(same(Value::Int(1 << 60), Value::Float(2f64.powi(60))));
+        assert!(!same(Value::Int((1 << 60) + 1), Value::Float(2f64.powi(60))));
+    }
 
     #[test]
     fn a_count_past_the_bytes_is_an_error() {

@@ -12,7 +12,7 @@ use anyhow::{bail, Result};
 
 use super::disk::Sim;
 use super::{Durability, Put, Store, Table};
-use crate::schema::{Kind, Schema, Type};
+use crate::schema::{Index, Kind, Schema, Type};
 use crate::value::Value;
 
 /// The rows of the table, by `id`.
@@ -34,6 +34,11 @@ fn schema() -> Rc<Schema> {
         strict: false,
         checks: Vec::new(),
         key: vec!["id".to_string()],
+        indexes: vec![Index {
+            fields: vec!["v".to_string()],
+            unique: false,
+            filter: None,
+        }],
         description: None,
     })
 }
@@ -44,7 +49,9 @@ fn open(sim: &Arc<Sim>) -> Result<(Store, Rc<Table>)> {
     Ok((store, table))
 }
 
+/// The rows of `table`, once its index is checked to hold what the rows give.
 fn rows(table: &Table) -> Rows {
+    table.check_indexes().unwrap();
     let mut rows = BTreeMap::new();
     table
         .scan(|_, row| {

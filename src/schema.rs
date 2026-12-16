@@ -16,6 +16,11 @@
 //!            gives false for a row that does not fit, e.g. `|v => v % 2 == 0|`
 //!   generated  a field the schema computes from the rest of the row, which a row cannot
 //!            give, e.g. `total = |qty * price|`
+//!   index    fields that a store's table finds rows by, besides its key, e.g.
+//!            `index = { "customer" }`. A unique one holds no two rows with the same
+//!            values, and a null is a value, so one row at most has none. A filtered
+//!            one holds only the rows that pass its test, e.g.
+//!            `unique = { { "email", where = |email ~= nil| } }`
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -414,7 +419,36 @@ pub struct Schema {
     pub checks: Vec<Check>,
     /// The fields that name a row, as a primary key does.
     pub key: Vec<String>,
+    pub indexes: Vec<Index>,
     pub description: Option<String>,
+}
+
+/// An index of a store's table; see the glossary.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Index {
+    pub fields: Vec<String>,
+    pub unique: bool,
+    /// The test a row passes to be held, which hawk works out itself.
+    pub filter: Option<crate::native::Expr>,
+}
+
+impl Index {
+    /// The name of the index, which is its fields, e.g. `customer, day`.
+    pub fn name(&self) -> String {
+        self.fields.join(", ")
+    }
+}
+
+impl fmt::Display for Index {
+    /// The index as a schema's `index` or `unique` lists it, e.g. `"customer"` or
+    /// `{ "email", where = |email ~= nil| }`.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (&self.filter, self.fields.as_slice()) {
+            (None, [field]) => write!(formatter, "{field:?}"),
+            (None, _) => write!(formatter, "{{ {} }}", quoted_list(&self.fields)),
+            (Some(filter), _) => write!(formatter, "{{ {}, where = |{filter}| }}", quoted_list(&self.fields)),
+        }
+    }
 }
 
 impl Schema {
@@ -643,6 +677,18 @@ impl fmt::Display for Schema {
         }
         if !self.key.is_empty() {
             options.push(format!("key = {{ {} }}", quoted_list(&self.key)));
+        }
+        for unique in [true, false] {
+            let listed: Vec<String> = self
+                .indexes
+                .iter()
+                .filter(|index| index.unique == unique)
+                .map(Index::to_string)
+                .collect();
+            if !listed.is_empty() {
+                let name = if unique { "unique" } else { "index" };
+                options.push(format!("{name} = {{ {} }}", listed.join(", ")));
+            }
         }
         if !self.checks.is_empty() {
             options.push(format!("check = {}", checks(&self.checks)));

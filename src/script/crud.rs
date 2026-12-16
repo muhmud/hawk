@@ -47,6 +47,31 @@ pub(super) struct Routes {
 /// The error that a write's transaction fails with when a key is taken.
 const CONFLICT: &str = "hawk: a row has this key";
 
+/// The start of the error that a write's transaction fails with when a unique index's
+/// values are taken. `Taken` follows it, which names the index's fields.
+const TAKEN: &str = "hawk: taken: ";
+
+/// The error of a write to the table `name`, which keeps a unique index's `Taken` for
+/// `conflicted()`.
+fn write_failed(name: &str) -> impl Fn(anyhow::Error) -> mlua::Error + '_ {
+    move |error| match error.downcast_ref::<store::Taken>() {
+        Some(taken) => mlua::Error::runtime(format!("{TAKEN}{taken}")),
+        None => failed(name)(error),
+    }
+}
+
+/// `written`, where a write refused as a key or a unique index's values are taken is
+/// answered with 409.
+fn conflicted(lua: &Lua, written: mlua::Result<Value>) -> mlua::Result<Value> {
+    match written {
+        Err(mlua::Error::RuntimeError(message)) if message == CONFLICT => refused(lua, 409, "a row has this key"),
+        Err(mlua::Error::RuntimeError(message)) if message.starts_with(TAKEN) => {
+            refused(lua, 409, &message[TAKEN.len()..])
+        }
+        written => written,
+    }
+}
+
 /// The error that undoes the transaction of a write made with `tx=rollback`.
 const ROLLBACK: &str = "hawk: rolled back as the request preferred";
 
@@ -248,7 +273,7 @@ pub(super) fn routes(lua: &Lua, table: &AnyUserData, base: &str) -> mlua::Result
                     }
                     this.store
                         .put(&this.table, row.clone(), Put::Insert)
-                        .map_err(failed(&this.table.name))?;
+                        .map_err(write_failed(&this.table.name))?;
                     made.push(row);
                 }
                 let mut headers = asked.applied();
@@ -269,12 +294,7 @@ pub(super) fn routes(lua: &Lua, table: &AnyUserData, base: &str) -> mlua::Result
                 };
                 respond(lua, 201, headers, body)
             });
-            match written {
-                Err(mlua::Error::RuntimeError(message)) if message == CONFLICT => {
-                    refused(lua, 409, "a row has this key")
-                }
-                written => written,
-            }
+            conflicted(lua, written)
         })?,
     ));
 
@@ -309,7 +329,7 @@ pub(super) fn routes(lua: &Lua, table: &AnyUserData, base: &str) -> mlua::Result
                     fields.retain(|(field, _)| field != name);
                     fields.push((name.clone(), Field::Text(value.into())));
                 }
-                writing(&this, asked.rollback, || {
+                let written = writing(&this, asked.rollback, || {
                     let stored = this.table.get(&key).map_err(failed(&this.table.name))?;
                     if let Some(given) = &asked.if_match {
                         if !stored.as_ref().is_some_and(|row| names(given, &store::tag(row))) {
@@ -323,14 +343,15 @@ pub(super) fn routes(lua: &Lua, table: &AnyUserData, base: &str) -> mlua::Result
                     };
                     this.store
                         .put(&this.table, row.clone(), Put::Upsert)
-                        .map_err(failed(&this.table.name))?;
+                        .map_err(write_failed(&this.table.name))?;
                     let mut headers = asked.applied();
                     headers.push(("etag".to_string(), store::tag(&row)));
                     match asked.minimal() {
                         true => respond(lua, 204, headers, Value::Nil),
                         false => respond(lua, 200, headers, this.object(lua, &row)?),
                     }
-                })
+                });
+                conflicted(lua, written)
             })?,
         ));
     }

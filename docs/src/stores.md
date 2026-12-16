@@ -25,6 +25,33 @@ orders:rows():where |qty > 2|:write()
   is filled in on the stored rows, by its default. A stored field the schema lacks
   is an error, so a field is not dropped by mistake. A `serial` field goes on from
   the largest value stored or written.
+- A schema's `index` lists fields that the table finds rows by, besides its key, and
+  `unique` lists fields that no two rows may share:
+
+  ```lua
+  local user = schema({
+    id    = types.integer { serial = true },
+    email = types.optional(types.text),
+    name  = types.text,
+  }, { key = "id", unique = { { "email", where = |email ~= nil| } }, index = { "name" } })
+  ```
+
+  - Each item is a field, a list of fields such as `{ "customer", "day" }`, or a list
+    with `where`, which holds only the rows that pass it. A `where` is a lambda that
+    hawk works out itself, as [Formats](formats.md) describes for Parquet, and
+    `--explain` names one that Lua would run.
+  - A null is a value, so a unique index holds one row at most without its fields. A
+    `where` such as `|email ~= nil|` leaves those rows out, so any number may have
+    none. A `where` also bounds what is unique, e.g. one open order per customer:
+    `unique = { { "customer", where = |status == "open"| } }`.
+  - A write that would give a unique index's values to a second row fails, e.g.
+    `users: a row has this email`, which `crud` answers with 409.
+  - An index is kept with the table, and changed in the same commit as its rows. An
+    index added to a schema is built from the rows when the table is declared, which
+    fails if the rows break it, leaving the table as it was. One dropped from a schema
+    is dropped.
+  - Integers and floats of the same value are the same in an index, so a unique
+    `types.number` field holds `1` or `1.0`, not both.
 - `t:insert(row)` adds a row, and fails if its key is there. `t:upsert(row)` adds it
   or replaces the row with its key. `t:update(row)` changes the fields `row` gives of
   the row with its key, and fails if there is none. Each gives the row as stored. A

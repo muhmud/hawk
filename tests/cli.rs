@@ -5902,6 +5902,151 @@ fn a_store_keeps_its_rows_and_undoes_a_failed_transaction() {
     assert_eq!(run.stdout, "3\t3\n");
 }
 
+const USER: &str = r#"
+    local user = schema({
+      id    = types.integer { serial = true },
+      email = types.optional(types.text),
+      name  = types.text,
+    }, { key = "id", unique = { { "email", where = |email ~= nil| } }, index = { "name" } })
+    local function first(ok, error) print(ok, (tostring(error):match("[^\n]*"))) end
+"#;
+
+#[test]
+fn a_unique_index_refuses_a_second_row_with_its_values() {
+    let dir = dir("store_unique");
+    let program = format!(
+        r#"{USER}
+        local shop = store(DIR)
+        local users = shop:table("users", user)
+        users:insert {{ email = "a@x", name = "ann" }}
+        first(pcall(users.insert, users, {{ email = "a@x", name = "bob" }}))
+        users:insert {{ name = "cy" }}
+        users:insert {{ name = "dee" }}
+        users:update {{ id = 1, email = "b@x" }}
+        users:insert {{ email = "a@x", name = "eve" }}
+        first(pcall(users.update, users, {{ id = 5, email = "b@x" }}))
+        first(pcall(users.update, users, |name ~= "ann"|, {{ email = "c@x" }}))
+        first(pcall(shop.transaction, shop, function()
+          users:delete(1)
+          users:update {{ id = 5, email = "b@x" }}
+          error("stop", 0)
+        end))
+        users:rows():write()
+        "#
+    );
+    let run = stored(&dir, &program);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "false\truntime error: users: a row has this email\n\
+         false\truntime error: users: a row has this email\n\
+         false\truntime error: users: a row has this email\n\
+         false\truntime error: stop\n\
+         {\"id\":1,\"email\":\"b@x\",\"name\":\"ann\"}\n\
+         {\"id\":3,\"email\":null,\"name\":\"cy\"}\n\
+         {\"id\":4,\"email\":null,\"name\":\"dee\"}\n\
+         {\"id\":5,\"email\":\"a@x\",\"name\":\"eve\"}\n"
+    );
+    // The index is kept with the rows, so it holds once the store is opened again.
+    let program = format!(
+        r#"{USER}
+        local users = store(DIR):table("users", user)
+        first(pcall(users.insert, users, {{ email = "b@x", name = "fay" }}))
+        users:delete(1)
+        print(users:insert {{ email = "b@x", name = "fay" }}.id)
+        "#
+    );
+    let run = stored(&dir, &program);
+    assert!(run.success, "{}", run.stderr);
+    // A serial number is taken by the insert that fails, as a sequence's is in SQL.
+    assert_eq!(run.stdout, "false\truntime error: users: a row has this email\n7\n");
+}
+
+#[test]
+fn a_unique_index_without_a_filter_holds_one_null() {
+    let program = r#"
+        local s = schema({ id = types.integer, code = types.optional(types.text) }, { key = "id", unique = "code" })
+        local t = store():table("t", s)
+        t:insert { id = 1 }
+        print(pcall(t.insert, t, { id = 2 }))
+    "#;
+    let run = hawk(&[program], "");
+    assert!(run.success, "{}", run.stderr);
+    assert!(
+        run.stdout.starts_with("false\truntime error: t: a row has this code"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn an_index_added_to_a_schema_is_built_from_the_rows() {
+    let dir = dir("store_index_added");
+    let plain = r#"local s = schema({ id = types.integer, code = types.text }, { key = "id" })"#;
+    let program = format!(
+        r#"{plain}
+        local t = store(DIR):table("t", s)
+        t:insert {{ id = 1, code = "a" }}
+        t:insert {{ id = 2, code = "a" }}
+        "#
+    );
+    let run = stored(&dir, &program);
+    assert!(run.success, "{}", run.stderr);
+    let unique = r#"local s = schema({ id = types.integer, code = types.text }, { key = "id", unique = "code" })"#;
+    let run = stored(&dir, &format!("{unique}\nstore(DIR):table(\"t\", s)"));
+    assert!(!run.success);
+    assert!(
+        run.stderr
+            .contains("t: cannot build the unique index on code, as two rows have the same values"),
+        "{}",
+        run.stderr
+    );
+    let program = format!(
+        r#"{plain}
+        local t = store(DIR):table("t", s)
+        t:update {{ id = 2, code = "b" }}
+        "#
+    );
+    let run = stored(&dir, &program);
+    assert!(run.success, "{}", run.stderr);
+    let program = format!(
+        r#"{unique}
+        local t = store(DIR):table("t", s)
+        print(pcall(t.insert, t, {{ id = 3, code = "b" }}))
+        "#
+    );
+    let run = stored(&dir, &program);
+    assert!(run.success, "{}", run.stderr);
+    assert!(
+        run.stdout.starts_with("false\truntime error: t: a row has this code"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_schema_refuses_an_index_it_cannot_keep() {
+    for (options, error) in [
+        (r#"index = { "nope" }"#, r#"index { nope }: "nope" is not a field"#),
+        (r#"index = { "tags" }"#, r#"index { tags }: "tags" is a list"#),
+        (
+            r#"unique = { { "id", where = function(r) return r.id > 1 end } }"#,
+            "where is a lambda that hawk works out itself",
+        ),
+        (
+            r#"unique = { { "id", where = |nope ~= nil| } }"#,
+            r#"its test reads "nope", which is not a field"#,
+        ),
+        (r#"index = { "id", { "id" } }"#, "two indexes are on id"),
+    ] {
+        let program =
+            format!("schema({{ id = types.integer, tags = types.list(types.text) }}, {{ key = \"id\", {options} }})");
+        let run = hawk(&[&program], "");
+        assert!(!run.success, "{options}");
+        assert!(run.stderr.contains(error), "{options}: {}", run.stderr);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_store_replays_its_log_after_a_crash() {
@@ -6452,6 +6597,35 @@ fn a_store_written_by_concurrent_requests_keeps_every_row() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&output.stdout), "{\"n\":200,\"last\":200}\n");
+}
+
+#[test]
+fn crud_answers_a_unique_index_broken_with_409() {
+    let program = r#"
+        local s = schema({ id = types.integer { serial = true }, email = types.text }, { key = "id", unique = "email" })
+        local users = store("shop"):table("users", s)
+        serve("http://127.0.0.1:0"):crud("/users", users)
+    "#;
+    let run = serving("crud_unique", program, |address| {
+        let call = |method: &str, path: &str, body: &str| {
+            let head = format!("{method} {path} HTTP/1.1\r\ncontent-type: application/json");
+            let (status, _, body) = request(address, &head, body);
+            (status, body)
+        };
+        assert_eq!(call("POST", "/users", r#"[{"email":"a@x"},{"email":"b@x"}]"#).0, 201);
+        let taken = (
+            409,
+            "{\"code\":\"conflict\",\"message\":\"a row has this email\",\"details\":null,\"hint\":null}\n".to_string(),
+        );
+        assert_eq!(call("POST", "/users", r#"[{"email":"c@x"},{"email":"a@x"}]"#), taken);
+        assert_eq!(call("PATCH", "/users/2", r#"{"email":"a@x"}"#), taken);
+        assert_eq!(call("PUT", "/users/2", r#"{"email":"a@x"}"#), taken);
+        assert_eq!(
+            call("GET", "/users", "").1,
+            "[{\"id\":1,\"email\":\"a@x\"},\n{\"id\":2,\"email\":\"b@x\"}]\n"
+        );
+    });
+    assert!(run.success, "{}", run.stderr);
 }
 
 #[test]

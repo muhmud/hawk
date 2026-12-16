@@ -1021,17 +1021,17 @@ fn openapi(routes: &[Route], title: &str, version: &str, host: Option<&str>) -> 
                     ("POST", _) => json!({
                         "summary": format!("adds rows to {name}"),
                         "requestBody": body(json!({ "oneOf": [row, { "type": "array", "items": row }] })),
-                        "responses": { "201": rows(json!({ "oneOf": [row, { "type": "array", "items": row }] })), "409": failure("a row has this key"), "422": failure("the rows do not fit the schema") },
+                        "responses": { "201": rows(json!({ "oneOf": [row, { "type": "array", "items": row }] })), "409": failure("a row has this key, or the values of a unique index"), "422": failure("the rows do not fit the schema") },
                     }),
                     ("PUT", _) => json!({
                         "summary": format!("adds or replaces a row of {name}"),
                         "requestBody": body(row.clone()),
-                        "responses": { "200": rows(row), "400": failure("the body's key differs from the path's"), "412": failure("the row is not the one If-Match names"), "422": failure("the row does not fit the schema") },
+                        "responses": { "200": rows(row), "400": failure("the body's key differs from the path's"), "409": failure("a row has the values of a unique index"), "412": failure("the row is not the one If-Match names"), "422": failure("the row does not fit the schema") },
                     }),
                     ("PATCH", _) => json!({
                         "summary": format!("changes fields of a row of {name}"),
                         "requestBody": body(json!({ "type": "object" })),
-                        "responses": { "200": rows(row), "404": failure("no row has this key"), "412": failure("the row is not the one If-Match names"), "422": failure("the row does not fit the schema") },
+                        "responses": { "200": rows(row), "404": failure("no row has this key"), "409": failure("a row has the values of a unique index"), "412": failure("the row is not the one If-Match names"), "422": failure("the row does not fit the schema") },
                     }),
                     _ => json!({
                         "summary": format!("removes a row of {name}"),

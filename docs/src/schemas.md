@@ -41,7 +41,8 @@ return input:schema(order)
   `types.decimal { places = 2 }` rounds to two places, half away from zero.
 - The second argument of `schema()` takes `strict`, `check` for checks of the whole
   row, e.g. `{ check = { dated = |ends >= starts| } }`, `key`, the field or list of
-  fields that names a row, and `description`.
+  fields that names a row, `unique` and `index`, which a store's table keeps (see
+  [Stores](stores.md)), and `description`.
 - Each row is filled in, converted and bounded, then its generated fields are
   computed, then its fields are checked, and then the row.
 - `types.optional(t)` may be missing or null; every other field is required unless it

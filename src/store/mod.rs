@@ -1320,7 +1320,15 @@ impl Store {
             None => 0,
         };
         if logged > LOG_BYTES || (lsn.is_multiple_of(1024) && self.dirty() > dirty_limit()) {
-            self.checkpoint()?;
+            // NOTE: a logged commit is replayed when the store opens, so it must succeed
+            // even when this checkpoint fails, and the next commit tries it again.
+            match (self.checkpoint(), &files.log) {
+                (Err(error), Some(_)) => eprintln!(
+                    "hawk: warning: {}: cannot checkpoint, so the log keeps growing: {error:#}",
+                    files.directory.display()
+                ),
+                (result, _) => result?,
+            }
         }
         Ok(())
     }

@@ -6,11 +6,16 @@
 //!           the payload is the LSN and the changes
 //!   LSN     the number of a record, which rises by one each commit
 //!   torn    a record that a crash cut short, so its length or its CRC is wrong. It
-//!           and anything after it are cut off when the log is opened
+//!           and anything after it are cut off when the log is opened. A record whose
+//!           CRC is right but that does not decode is not torn, and the log does not open
 //!   reserved the bytes of the file past the records, zeros that `reserve()` allocates
-//!           ahead, so that the sync of an append need not also record a new size
+//!           ahead, so that the sync of an append need not also record a new size. They
+//!           start where a length is 0, as no record is empty
 //!   pending a log whose last records are written but not yet synced, while syncs are
 //!           deferred; see `defer()`
+//!   failed  a log whose write could not be undone, or whose sync failed, so what its
+//!           file holds is unknown. It takes no more records until the store is opened
+//!           again
 //!
 //! Group commit: while hawk serves, a commit's sync is deferred, and `sync_pending()`
 //! syncs every pending log at once. `http::Reply` calls it before it sends the first
@@ -67,9 +72,16 @@ pub struct Log {
     end: u64,
     /// The size of the file, records and reserved bytes.
     size: u64,
-    /// The file again, which `PENDING` holds while it waits for a sync, and whether it
-    /// does.
-    shared: Arc<(File, AtomicBool)>,
+    shared: Arc<Shared>,
+}
+
+/// What `PENDING` holds of a log while it waits for a sync.
+struct Shared {
+    file: File,
+    /// Whether the log is in `PENDING`.
+    pending: AtomicBool,
+    /// Whether the log has failed; see the glossary.
+    failed: AtomicBool,
 }
 
 /// The bytes the log file grows by; see `reserve()`.
@@ -79,21 +91,26 @@ const RESERVED: u64 = 4 << 20;
 static DEFERRING: AtomicBool = AtomicBool::new(false);
 
 /// The logs that wait for a sync.
-static PENDING: Mutex<Vec<Arc<(File, AtomicBool)>>> = Mutex::new(Vec::new());
+static PENDING: Mutex<Vec<Arc<Shared>>> = Mutex::new(Vec::new());
 
 /// Defers the syncs of commits until `sync_pending()`, or syncs each commit again.
 pub fn defer(deferring: bool) {
     DEFERRING.store(deferring, Ordering::SeqCst);
 }
 
-/// Syncs every log that has records written since its last sync.
+/// Syncs every log that has records written since its last sync, and gives the first
+/// error. A log whose sync fails has failed; see the glossary.
 pub fn sync_pending() -> std::io::Result<()> {
     let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    let mut result = Ok(());
     for log in pending {
-        log.1.store(false, Ordering::SeqCst);
-        log.0.sync_data()?;
+        log.pending.store(false, Ordering::SeqCst);
+        if let Err(error) = log.file.sync_data() {
+            log.failed.store(true, Ordering::SeqCst);
+            result = result.and(Err(error));
+        }
     }
-    Ok(())
+    result
 }
 
 impl Log {
@@ -111,12 +128,17 @@ impl Log {
         file.read_to_end(&mut bytes)?;
         let mut records = Vec::new();
         let mut at = 0usize;
-        while let Some(record) = framed(&bytes[at..]) {
-            let (payload, size) = record;
-            match decoded(payload) {
-                Ok(record) => records.push(record),
-                Err(_) => break,
-            }
+        while bytes.get(at..at + 4).is_some_and(|length| length != [0; 4]) {
+            let Some((payload, size)) = framed(&bytes[at..]) else {
+                break;
+            };
+            let record = decoded(payload).with_context(|| {
+                format!(
+                    "{}: the record at byte {at} is whole but cannot be read, as if a newer hawk wrote it",
+                    path.display()
+                )
+            })?;
+            records.push(record);
             at += size;
         }
         let reserved = bytes[at..].iter().all(|byte| *byte == 0);
@@ -130,7 +152,11 @@ impl Log {
             file.sync_all()?;
         }
         file.seek(SeekFrom::Start(at as u64))?;
-        let shared = Arc::new((file.try_clone()?, AtomicBool::new(false)));
+        let shared = Arc::new(Shared {
+            file: file.try_clone()?,
+            pending: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        });
         Ok((
             Log {
                 file,
@@ -143,8 +169,12 @@ impl Log {
     }
 
     /// Appends `record`, and with `sync`, waits until it is on disk, or while syncs are
-    /// deferred, leaves the log pending.
+    /// deferred, leaves the log pending. A write that fails is cut off the file.
     pub fn append(&mut self, record: &Record, sync: bool) -> Result<()> {
+        anyhow::ensure!(
+            !self.shared.failed.load(Ordering::SeqCst),
+            "the store's log failed a write or a sync, so it takes no more commits until the store is opened again"
+        );
         let mut payload = Vec::new();
         payload.extend_from_slice(&record.lsn.to_le_bytes());
         codec::varint(&mut payload, record.ops.len() as u64);
@@ -175,13 +205,21 @@ impl Log {
         }
         let framed = frame(&payload);
         self.reserve(self.end + framed.len() as u64)?;
-        self.file.write_all(&framed)?;
+        if let Err(error) = self.file.write_all(&framed) {
+            self.cut_off();
+            return Err(error).context("cannot write to the store's log");
+        }
         self.end += framed.len() as u64;
         match (sync, DEFERRING.load(Ordering::SeqCst)) {
             (false, _) => {}
-            (true, false) => self.file.sync_data()?,
+            (true, false) => {
+                if let Err(error) = self.file.sync_data() {
+                    self.shared.failed.store(true, Ordering::SeqCst);
+                    return Err(error).context("cannot sync the store's log");
+                }
+            }
             (true, true) => {
-                if !self.shared.1.swap(true, Ordering::SeqCst) {
+                if !self.shared.pending.swap(true, Ordering::SeqCst) {
                     PENDING
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -190,6 +228,17 @@ impl Log {
             }
         }
         Ok(())
+    }
+
+    /// Cuts the file back to its whole records, after a write that may have left part
+    /// of a record, which would hide the records after it from `open()`. The log has
+    /// failed if this fails too.
+    fn cut_off(&mut self) {
+        let cut = self.file.set_len(self.end).and_then(|()| self.file.seek(SeekFrom::Start(self.end)));
+        match cut {
+            Ok(_) => self.size = self.end,
+            Err(_) => self.shared.failed.store(true, Ordering::SeqCst),
+        }
     }
 
     /// Empties the log, once a checkpoint holds every change in it.
@@ -325,5 +374,109 @@ mod tests {
         assert_eq!(records.iter().map(|record| record.lsn).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(log.len(), whole);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A log in a new directory named after `name`, and the path of its file.
+    fn new_log(name: &str) -> (Log, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("hawk-log-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log");
+        (Log::open(&path).unwrap().0, path)
+    }
+
+    fn record(lsn: u64) -> Record {
+        Record {
+            lsn,
+            ops: vec![Op::Delete {
+                table: "t".to_string(),
+                key: vec![lsn as u8],
+            }],
+        }
+    }
+
+    fn lsns(path: &Path) -> Vec<u64> {
+        Log::open(path).unwrap().1.iter().map(|record| record.lsn).collect()
+    }
+
+    #[test]
+    fn a_whole_record_that_does_not_decode_stops_the_open() {
+        let (mut log, path) = new_log("unknown");
+        log.append(&record(1), true).unwrap();
+        let mut payload = 2u64.to_le_bytes().to_vec();
+        codec::varint(&mut payload, 1);
+        payload.push(9);
+        codec::text(&mut payload, "t");
+        log.file.write_all(&frame(&payload)).unwrap();
+        log.end += frame(&payload).len() as u64;
+        log.append(&record(3), true).unwrap();
+        drop(log);
+        let size = std::fs::metadata(&path).unwrap().len();
+        let error = Log::open(&path).err().unwrap();
+        assert!(format!("{error:#}").contains("cannot be read"), "{error:#}");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The part of a record that a failed write left is cut off, so the records
+    /// appended after it are replayed.
+    #[test]
+    fn a_failed_write_is_cut_off() {
+        let (mut log, path) = new_log("cut");
+        log.append(&record(1), true).unwrap();
+        log.file.write_all(&[40, 0, 0, 0, 1, 2, 3]).unwrap();
+        log.cut_off();
+        log.append(&record(2), true).unwrap();
+        drop(log);
+        assert_eq!(lsns(&path), [1, 2]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A log that cannot cut off a failed write takes no more records.
+    #[test]
+    fn a_write_that_cannot_be_cut_off_fails_the_log() {
+        let (mut log, path) = new_log("uncut");
+        log.append(&record(1), true).unwrap();
+        log.file = File::open(&path).unwrap();
+        assert!(log.append(&record(2), true).is_err());
+        log.file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let error = log.append(&record(3), true).err().unwrap();
+        assert!(error.to_string().contains("no more commits"), "{error}");
+        drop(log);
+        assert_eq!(lsns(&path), [1]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A failed sync fails that log alone, and the other pending logs are still synced
+    /// and can be pending again.
+    #[test]
+    fn a_failed_sync_fails_its_log_alone() {
+        let (mut good, path) = new_log("sync");
+        good.append(&record(1), false).unwrap();
+        let bad = Arc::new(Shared {
+            file: OpenOptions::new().write(true).open("/dev/null").unwrap(),
+            pending: AtomicBool::new(true),
+            failed: AtomicBool::new(false),
+        });
+        good.shared.pending.store(true, Ordering::SeqCst);
+        PENDING.lock().unwrap().extend([bad.clone(), good.shared.clone()]);
+        assert!(sync_pending().is_err());
+        assert!(bad.failed.load(Ordering::SeqCst));
+        assert!(!good.shared.failed.load(Ordering::SeqCst));
+        assert!(!good.shared.pending.load(Ordering::SeqCst));
+        assert!(!PENDING.lock().unwrap().iter().any(|log| Arc::ptr_eq(log, &good.shared)));
+        good.append(&record(2), true).unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A sync that fails as a commit's own fails the log.
+    #[test]
+    fn a_failed_sync_of_a_commit_fails_the_log() {
+        let (mut log, path) = new_log("own-sync");
+        log.append(&record(1), true).unwrap();
+        log.file = OpenOptions::new().write(true).open("/dev/null").unwrap();
+        assert!(log.append(&record(2), true).is_err());
+        assert!(log.shared.failed.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

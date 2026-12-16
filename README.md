@@ -1,12 +1,59 @@
-# hawk
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.svg">
+  <img src="docs/banner-light.svg" alt="hawk: a fresh, birds-eye view of data" width="460">
+</picture>
 
-**A sharp eye for your data, scripted in Lua.**
+`hawk` is currently an experiment in response to questions like these:
 
-hawk is an awk for structured data. Point it at a CSV, JSON, YAML, Parquet or plain
-text file, write a line of Lua, and get back exactly the rows and columns you want.
+* Why does working with databases feel archaic?
+* Why are they monolithic, and why does it feel so cool to use things like `sqlite`?
+* Why do they exist in their own closed world, when I'd really like to use their power easily in my terminal?
+* Why are database command line tools generally underwhelming?
+* Why does it sometimes feel like I could do what they're doing faster in my own code?
+
+as well as thoughts like these:
+
+* `awk` would be great if it could just understand things like `csv` and `json` out of the box,
+  and didn't have so much historical baggage
+* `jq` syntax is perplexing
+* I need `yq` now as well
+* I want a uniform language for data access, kind of like SQL, but better
+
+## What can I do with hawk?
+
+For starters, you can use it to replace `awk`, and you'll probably find it more intuitive to use.
+
+If you used `awk` to get a report like this from a web log:
 
 ```sh
-hawk -o table 'where |qty > 1| { "customer", total = |qty * price| }' orders.csv
+awk '{ bytes[$1] += $10; hits[$1]++ }
+     END { for (ip in bytes) print ip, hits[ip], bytes[ip] }' access.log | sort -k3 -nr | head -3
+```
+
+you can do the same thing with `hawk`, and get the results back in a nice table (by default):
+
+```sh
+hawk 'select { ip = 1, hits = count(), bytes = sum(10) }:sort { desc "bytes" }:head(3)' access.log
+```
+
+```
+╭──────────┬──────┬───────╮
+│ ip       │ hits │ bytes │
+┝━━━━━━━━━━┿━━━━━━┿━━━━━━━┥
+│ 10.0.0.1 │    3 │ 97280 │
+│ 10.0.0.2 │    2 │ 20736 │
+│ 10.0.0.3 │    1 │   512 │
+╰──────────┴──────┴───────╯
+```
+
+As well as text, you can run the same kinds of queries against `CSV`, `TSV`, `JSON`, `YAML`,
+`TOML`, `XML`, `logfmt`, `.env` and `Parquet`.
+You can read SQLite databases and Excel spreadsheets too.
+
+For example:
+
+```sh
+hawk 'where |qty > 1| { "customer", total = |qty * price| }' orders.csv
 ```
 
 ```
@@ -20,85 +67,62 @@ hawk -o table 'where |qty > 1| { "customer", total = |qty * price| }' orders.csv
 ╰──────────┴───────╯
 ```
 
-## Why hawk
+## Features
 
-- **One tool, many formats.** Text, CSV, TSV, JSON, YAML, TOML, XML, logfmt, `.env`,
-  properties, SQLite, Excel and Parquet in; most of them out, plus drawn tables.
-- **Real programs when you need them.** The language is Lua, with short lambdas
-  such as `|qty * price|` for the everyday cases.
-- **Query, don't just filter.** Group and aggregate, sort, join, pivot, and window
-  functions like `rank()` and `lag()`.
-- **Exact numbers.** `2.50` stays `2.50`, money adds up to the cent, and integer
-  sums never overflow.
-- **Fast on columns.** Over Parquet, simple filters and aggregates run without Lua,
-  on every core, skipping the row groups that cannot match.
-- **Edits that respect your files.** YAML and TOML written back to themselves keep
-  their comments, quoting and layout.
+- Write queries in Lua, with support for lambdas, bringing in whatever libraries
+  or other functionality you need
+- Use parallel, SIMD-optimized aggregation, including windowed aggregates
+- Use decimals and integer sums that don't overflow
+- Use join, sort, pivot, etc.
+- Update CSV, JSON, YAML, TOML, etc. files, not just read them
+- Use a nice, modern-looking REPL
+- Serve your data as a REST API directly out of `hawk`
 
 ## Examples
 
-Text, awk style, with fields by position:
-
 ```sh
+# Access fields by position
 ps aux | hawk '{ 1, 2, 11 }'
+
+# Access by field name, and then filter, sort, head
+ps aux | hawk -H 'where |USER == "root"| { 1, 2, 3, 4 }:sort { desc(3) }:head(10)'
+
+# Change the field separator
 hawk -F: 'where |r => r[3] >= 1000| { 1, 6 }' /etc/passwd
-```
 
-Group, aggregate and sort:
+# Process JSON, output CSV
+hawk -o csv 'where |customer.country == "UK"| { "id", "customer.name" }' orders.json
 
-```sh
-hawk 'select { "customer", orders = count(), spent = sum(|qty * price|) }:sort { desc "spent" }' orders.csv
-```
+# Join a CSV file to a JSON file and produce a report
+hawk 'join(source("customers.json"), { left = "customer_id", right = "id" })
+        :select {
+            country = "address.country",
+            revenue = sum |qty * price|,
+            orders = count() }
+        :sort { desc "revenue" }' orders.csv
 
-Reach into nested JSON, and write CSV:
+# Add a rank column to an existing CSV
+hawk -u 'update {
+            place = rank():window { by = "customer", order = { desc("qty") } }
+         }' orders.csv
 
-```sh
-hawk -o csv 'where "customer.country == [[UK]]" { "id", "customer.name" }' orders.json
-```
+# Update a Kubernetes manifest
+hawk -u 'update |spec.replicas = 5|' deploy.yaml
 
-Join two files:
+# Crunch Parquet data in parallel
+hawk 'where |price > 10| { "day", revenue = sum(|price * qty|) }' sales.parquet
 
-```sh
-hawk 'input:join(source("people.csv"), "customer"):select { "id", "name", "country" }' orders.csv
-```
-
-Rank rows within each group:
-
-```sh
-hawk 'update { place = rank():window { by = "customer", order = { desc "qty" } } }' orders.csv
-```
-
-Edit a Kubernetes manifest in place, comments and all:
-
-```sh
-hawk 'update(function(r) r.spec.replicas = 5 end):write("deploy.yaml")' deploy.yaml
-```
-
-Crunch a large Parquet file on every core:
-
-```sh
-hawk -o table 'where |price > 10| { "day", revenue = sum(|price * qty|) }' sales.parquet
-```
-
-Read logs as they arrive over a socket:
-
-```sh
+# Read logs as they arrive over a socket
 hawk -i logfmt 'where |level == "error"| { "ts", "msg" }' tcp://:9000
 ```
 
-Explore interactively with `hawk --repl orders.csv`, or keep a longer program in a
-file and run it with `hawk -f report.lua`.
-
-## Install
-
-hawk is written in Rust and bundles its own Lua.
+Install it with `nix`, and start the REPL to give it a try:
 
 ```sh
-cargo install --path .     # needs a C compiler, for the bundled Lua
-nix build                  # or with Nix: result/bin/hawk
+nix profile install github:muhmud/hawk
+hawk --repl
 ```
 
 ## Learn more
 
-The [guide](docs/guide.md) covers the language, every format and option, how
-numbers and missing values behave, and what runs over columns.
+Check out the [guide](docs/guide.md) for the full documentation.

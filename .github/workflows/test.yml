@@ -1,0 +1,52 @@
+# Runs the tests on every push and pull request, and fuzzes hawk's readers each night.
+name: test
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - run: nix develop -c cargo test --release
+      # The property and crash tests, with more runs than a local `cargo test` makes.
+      - run: nix develop -c cargo test --release -- properties crash native_code_gives_what_lua_gives
+        env:
+          HAWK_SEEDS: "1000"
+          PROPTEST_CASES: "20000"
+
+  fuzz:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [decoded, formats, files, store]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - run: nix develop -c cargo build --release
+      - working-directory: fuzz
+        run: |
+          python3 seed.py ../target/release/hawk
+          nix develop .. -c nix-shell -p cargo-fuzz --run \
+            'RUSTC_BOOTSTRAP=1 CARGO_BUILD_JOBS=2 cargo fuzz build -O -s none ${{ matrix.target }}'
+          mkdir -p artifacts/${{ matrix.target }}
+          target/x86_64-unknown-linux-gnu/release/${{ matrix.target }} corpus/${{ matrix.target }} \
+            -artifact_prefix=artifacts/${{ matrix.target }}/ -max_total_time=1200 \
+            -rss_limit_mb=2048 -malloc_limit_mb=1024 -max_len=8192 -close_fd_mask=1
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}

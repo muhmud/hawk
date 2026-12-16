@@ -20,6 +20,7 @@
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 
@@ -159,6 +160,15 @@ impl Stream {
     pub fn read_as(path: impl AsRef<Path>, format: Format) -> Stream {
         Stream::new(Node::Source(Source {
             inputs: vec![Input::File(path.as_ref().to_path_buf())],
+            format: Some(format),
+            ..Default::default()
+        }))
+    }
+
+    /// The rows of `bytes`, in `format`, under the name `name` in messages.
+    pub fn read_bytes(name: &str, bytes: impl Into<Arc<[u8]>>, format: Format) -> Stream {
+        Stream::new(Node::Source(Source {
+            inputs: vec![Input::Bytes(name.to_string(), bytes.into())],
             format: Some(format),
             ..Default::default()
         }))

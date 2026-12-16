@@ -79,11 +79,39 @@ pub fn put(out: &mut Vec<u8>, value: &Value<'_>) {
 /// Reads what `put()` and the other writers here wrote, from the front of `bytes`.
 pub struct Reader<'a> {
     bytes: &'a [u8],
+    /// How many arrays and objects the value being read is within.
+    depth: usize,
 }
+
+/// The deepest arrays and objects nest in a value `Reader` reads, far past the 64 that
+/// values from Lua stop at; see `script::row::MAX_DEPTH`.
+const DEEPEST: usize = 512;
 
 impl<'a> Reader<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        Reader { bytes }
+        Reader { bytes, depth: 0 }
+    }
+
+    /// A number of items that follow, each of at least a byte. A count past the bytes
+    /// left fails, as it comes only from damage and would ask for memory to hold them.
+    pub fn count(&mut self) -> Result<usize> {
+        let count = self.varint()?;
+        if count > self.bytes.len() as u64 {
+            bail!("a count of {count} is past the end of the bytes");
+        }
+        Ok(count as usize)
+    }
+
+    /// Runs `read` within one more array or object, and fails past `DEEPEST`, as such
+    /// bytes would overflow the stack.
+    fn nested<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth == DEEPEST {
+            bail!("values are nested more than {DEEPEST} deep");
+        }
+        self.depth += 1;
+        let result = read(self);
+        self.depth -= 1;
+        result
     }
 
     #[cfg(test)]
@@ -154,17 +182,19 @@ impl<'a> Reader<'a> {
             5 => {
                 self.bytes()?;
             }
-            6 => {
-                for _ in 0..self.varint()? {
-                    self.skip()?;
+            6 => self.nested(|reader| {
+                for _ in 0..reader.count()? {
+                    reader.skip()?;
                 }
-            }
-            7 => {
-                for _ in 0..self.varint()? {
-                    self.bytes()?;
-                    self.skip()?;
+                Ok(())
+            })?,
+            7 => self.nested(|reader| {
+                for _ in 0..reader.count()? {
+                    reader.bytes()?;
+                    reader.skip()?;
                 }
-            }
+                Ok(())
+            })?,
             8 => {
                 self.bytes()?;
                 self.bytes()?;
@@ -187,20 +217,20 @@ impl<'a> Reader<'a> {
             3 => Value::Int(i64::from_le_bytes(self.take(8)?.try_into()?)),
             4 => Value::Float(f64::from_le_bytes(self.take(8)?.try_into()?)),
             5 => Value::Str(Cow::Owned(self.text()?.to_string())),
-            6 => {
-                let count = self.varint()? as usize;
-                let items = (0..count).map(|_| self.value()).collect::<Result<Vec<_>>>()?;
-                Value::Array(Cow::Owned(items))
-            }
-            7 => {
-                let count = self.varint()? as usize;
+            6 => self.nested(|reader| {
+                let count = reader.count()?;
+                let items = (0..count).map(|_| reader.value()).collect::<Result<Vec<_>>>()?;
+                Ok(Value::Array(Cow::Owned(items)))
+            })?,
+            7 => self.nested(|reader| {
+                let count = reader.count()?;
                 let mut fields = Vec::with_capacity(count);
                 for _ in 0..count {
-                    let name = self.text()?.to_string();
-                    fields.push((name, self.value()?));
+                    let name = reader.text()?.to_string();
+                    fields.push((name, reader.value()?));
                 }
-                Value::Object(Cow::Owned(fields))
-            }
+                Ok(Value::Object(Cow::Owned(fields)))
+            })?,
             8 => {
                 let name = self.text()?;
                 let kind = scalar::Kind::ALL
@@ -259,6 +289,22 @@ pub fn key(out: &mut Vec<u8>, value: &Value<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_count_past_the_bytes_is_an_error() {
+        let mut bytes = vec![6];
+        varint(&mut bytes, 1 << 50);
+        assert!(Reader::new(&bytes).value().is_err());
+        assert!(Reader::new(&bytes).skip().is_err());
+    }
+
+    #[test]
+    fn values_nested_past_the_deepest_are_an_error() {
+        let deep = |depth: usize| [[6u8, 1].repeat(depth), vec![0]].concat();
+        assert!(Reader::new(&deep(DEEPEST)).value().is_ok());
+        assert!(Reader::new(&deep(DEEPEST + 1)).value().is_err());
+        assert!(Reader::new(&deep(100_000)).skip().is_err());
+    }
 
     #[test]
     fn values_come_back_as_they_were_put() {

@@ -280,8 +280,8 @@ pub fn framed(bytes: &[u8]) -> Option<(&[u8], usize)> {
 fn decoded(payload: &[u8]) -> Result<Record> {
     let mut reader = Reader::new(payload);
     let lsn = reader.u64()?;
-    let count = reader.varint()?;
-    let mut ops = Vec::with_capacity(count as usize);
+    let count = reader.count()?;
+    let mut ops = Vec::with_capacity(count);
     for _ in 0..count {
         let tag = reader.byte()?;
         let table = reader.text()?.to_string();

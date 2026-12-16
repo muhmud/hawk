@@ -1,0 +1,49 @@
+[package]
+name = "hawk-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+anyhow = "1"
+hawk = { path = ".." }
+
+# NOTE: the same as hawk's own, as a patch applies only in the workspace it is in.
+[patch.crates-io]
+lua-src = { path = "../vendor/lua-src" }
+mlua = { path = "../vendor/mlua" }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "decoded"
+path = "fuzz_targets/decoded.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "formats"
+path = "fuzz_targets/formats.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "files"
+path = "fuzz_targets/files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "store"
+path = "fuzz_targets/store.rs"
+test = false
+doc = false
+bench = false

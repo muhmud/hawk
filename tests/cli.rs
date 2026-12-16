@@ -4289,6 +4289,17 @@ fn a_properties_file_is_one_row_with_dotted_keys_as_paths() {
     assert_eq!(run.stdout, "a.b.0=1\na.b.1.c=x y\nk\\ e\\ y=\\ v\n", "{}", run.stderr);
 }
 
+/// `tests/data/damaged.parquet` has a page coded with a dictionary that its column chunk
+/// does not have, which makes the `parquet` crate panic as it reads it.
+#[test]
+fn a_damaged_parquet_file_is_an_error() {
+    let damaged = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/damaged.parquet");
+    let run = hawk(&["-o", "csv", ".", damaged], "");
+    assert!(!run.success);
+    assert_eq!(run.code, Some(1));
+    assert!(run.stderr.contains("hawk: cannot read "), "{}", run.stderr);
+}
+
 /// `tests/data/book.xlsx` has a sheet `Orders` of three rows, one after an empty row,
 /// with a date, a datetime, a boolean and a formula that has no stored value, and a
 /// sheet `People`.

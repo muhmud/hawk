@@ -101,7 +101,7 @@ impl Page {
         if ended {
             reader.byte()?;
         }
-        let count = reader.varint()? as usize;
+        let count = reader.count()?;
         let mut slots = Vec::with_capacity(count);
         if ended {
             let ends = reader.take(count * 4)?;
@@ -112,6 +112,8 @@ impl Page {
                 if end < start || end as usize > payload.len() {
                     bail!("an entry ends outside its page");
                 }
+                // `entry_key()` takes every entry to start with its key.
+                Reader::new(&payload[start as usize..end as usize]).bytes()?;
                 slots.push((start, end - start));
                 start = end;
             }
@@ -119,7 +121,7 @@ impl Page {
             let mut start = payload.len() - reader.rest().len();
             for _ in 0..count {
                 reader.bytes()?;
-                for _ in 0..reader.varint()? {
+                for _ in 0..reader.count()? {
                     reader.skip()?;
                 }
                 let end = payload.len() - reader.rest().len();
@@ -1123,7 +1125,7 @@ impl Store {
             for at in 0..page.len() {
                 let mut reader = Reader::new(page.entry(at));
                 reader.bytes()?;
-                let width = reader.varint()? as usize;
+                let width = reader.count()?;
                 let mut object = Vec::with_capacity(width);
                 for name in fields.iter().take(width) {
                     object.push((name.clone(), reader.value()?));
@@ -1649,13 +1651,13 @@ fn manifested(bytes: &[u8]) -> Result<(u64, String, BTreeMap<String, Kept>)> {
     let lsn = reader.u64()?;
     let data = reader.text()?.to_string();
     let mut tables = BTreeMap::new();
-    for _ in 0..reader.varint()? {
+    for _ in 0..reader.count()? {
         let name = reader.text()?.to_string();
-        let fields = (0..reader.varint()?)
+        let fields = (0..reader.count()?)
             .map(|_| reader.text().map(str::to_string))
             .collect::<Result<_>>()?;
         let mut pages = Vec::new();
-        for _ in 0..reader.varint()? {
+        for _ in 0..reader.count()? {
             let first = reader.bytes()?.to_vec();
             let offset = reader.u64()?;
             let length = reader.u32()?;
@@ -1669,6 +1671,15 @@ fn manifested(bytes: &[u8]) -> Result<(u64, String, BTreeMap<String, Kept>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_whose_entry_has_no_key_is_damaged() {
+        // One entry of two bytes, whose key is longer than the entry.
+        let payload = [vec![0, 1], 2u32.to_le_bytes().to_vec(), vec![5, 0]].concat();
+        assert!(Page::parsed(payload).is_err());
+        let whole = [vec![0, 1], 2u32.to_le_bytes().to_vec(), vec![0, 0]].concat();
+        assert_eq!(entry_key(Page::parsed(whole).unwrap().entry(0)), b"");
+    }
 
     /// A page changed at random holds what a map changed the same way holds, in key
     /// order, through closed gaps, splits and both of the data file's forms.

@@ -529,7 +529,19 @@ fn leaf(
     rows: Option<&[u32]>,
     marks: &Marks,
 ) -> parquet::errors::Result<Column> {
-    unmarked(group, leaf, rows).map(|column| marks.apply(leaf, column))
+    guarded(|| unmarked(group, leaf, rows)).map(|column| marks.apply(leaf, column))
+}
+
+/// Runs `read`, which reads with the `parquet` crate, and gives a panic in it as an
+/// error. Some damaged files make the crate panic, such as a page coded with a
+/// dictionary that a column chunk does not have.
+fn guarded(read: impl FnOnce() -> parquet::errors::Result<Column>) -> parquet::errors::Result<Column> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_else(|panic| {
+        let message = (panic.downcast_ref::<&str>().copied())
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("the file is damaged");
+        Err(parquet::errors::ParquetError::General(message.to_string()))
+    })
 }
 
 /// The leaf column `leaf` of `group` as its type in the file says.
@@ -947,27 +959,29 @@ fn nested(
     field: usize,
     rows: Option<&[u32]>,
 ) -> parquet::errors::Result<Column> {
-    let only = Type::group_type_builder(schema.name())
-        .with_fields(vec![schema.get_fields()[field].clone()])
-        .build()?;
-    let values = group
-        .get_row_iter(Some(only))?
-        .map(|row| {
-            Ok(row?
-                .get_column_iter()
-                .next()
-                .map_or(Value::Null, |(_, field)| value(field)))
+    guarded(|| {
+        let only = Type::group_type_builder(schema.name())
+            .with_fields(vec![schema.get_fields()[field].clone()])
+            .build()?;
+        let values = group
+            .get_row_iter(Some(only))?
+            .map(|row| {
+                Ok(row?
+                    .get_column_iter()
+                    .next()
+                    .map_or(Value::Null, |(_, field)| value(field)))
+            })
+            .collect::<parquet::errors::Result<Vec<_>>>()?;
+        let values = match rows {
+            None => values,
+            Some(rows) => rows.iter().map(|row| values[*row as usize].clone()).collect(),
+        };
+        Ok(Column {
+            values: Values::Made(values),
+            places: None,
+            untyped: false,
+            coded: OnceCell::new(),
         })
-        .collect::<parquet::errors::Result<Vec<_>>>()?;
-    let values = match rows {
-        None => values,
-        Some(rows) => rows.iter().map(|row| values[*row as usize].clone()).collect(),
-    };
-    Ok(Column {
-        values: Values::Made(values),
-        places: None,
-        untyped: false,
-        coded: OnceCell::new(),
     })
 }
 

@@ -1550,7 +1550,7 @@ fn number(aggregate: &str, value: &Value<'_>) -> Result<Number> {
 /// `int` against `float` exactly, with floats in the order of `f64::total_cmp()`: -0.0
 /// before 0, and NaN at the ends. `sort::bytes` orders a whole number of at most 53 bits
 /// against a float the same way.
-fn int_float(int: i64, float: f64) -> Ordering {
+pub(crate) fn int_float(int: i64, float: f64) -> Ordering {
     if int.unsigned_abs() <= 1 << 53 || float.is_nan() {
         return (int as f64).total_cmp(&float);
     }

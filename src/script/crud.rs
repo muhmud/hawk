@@ -28,6 +28,7 @@ use mlua::{AnyUserData, Function, Lua, ObjectLike, Table, Value};
 use super::serve::{content_range, counted, preferences, refused, respond};
 use super::store::{failed, incoming, LuaTable};
 use super::stream::Stream;
+use crate::native::{Expr, Op};
 use crate::schema::Schema;
 use crate::store::{self, Put, Row};
 use crate::value::Value as Field;
@@ -187,6 +188,59 @@ fn count(query: &Table, name: &str) -> std::result::Result<Option<u64>, String> 
     }
 }
 
+/// A test that passes the rows whose field `name` is `value`, a value of the query
+/// string converted to the field's type, and the native expression the test agrees
+/// with, where there is one; see `Closure::Exact`. Gives why, as text, if `name` is
+/// not a field of `schema` or `value` does not fit it.
+#[allow(clippy::type_complexity)]
+fn equal(
+    schema: &Schema,
+    name: &str,
+    value: Value,
+) -> std::result::Result<
+    (
+        Box<dyn Fn(crate::record::Row<'_>) -> anyhow::Result<bool>>,
+        Option<Expr>,
+    ),
+    String,
+> {
+    let Some(at) = schema.fields.iter().position(|(field, _)| field == name) else {
+        return Err(format!(
+            "a table's rows take limit, offset and their fields, not \"{name}\""
+        ));
+    };
+    let given = super::row::from_lua(value, 1).map_err(|error| format!("{name}: {error}"))?;
+    let value = schema.fields[at]
+        .1
+        .converted(given)
+        .map_err(|message| format!("{name} {message}"))?;
+    // Values are equal where their indexed forms are, as an integer and a float of the
+    // same value are. A decimal, such as the query's 6.0, is compared as the nearest
+    // float.
+    let float = |value: Field<'static>| match crate::scalar::float(&value) {
+        Some(float) => Field::Float(float),
+        None => value,
+    };
+    let value = float(value);
+    let mut wanted = Vec::new();
+    store::codec::indexed(&mut wanted, &value).map_err(|error| format!("{name}: {error}"))?;
+    let constant = match &value {
+        Field::Null => Some(Expr::Nil),
+        Field::Bool(bool) => Some(Expr::Bool(*bool)),
+        Field::Int(int) => Some(Expr::Int(*int)),
+        Field::Float(float) => Some(Expr::Float(*float)),
+        Field::Str(text) | Field::Text(text) => Some(Expr::Text(text.to_string())),
+        _ => None,
+    };
+    let expr =
+        constant.map(|constant| Expr::Binary(Op::Eq, Box::new(Expr::Column(name.to_string())), Box::new(constant)));
+    let test = move |row: crate::record::Row<'_>| {
+        let mut held = Vec::new();
+        Ok(store::codec::indexed(&mut held, &float(row.at(at).owned())).is_ok() && held == wanted)
+    };
+    Ok((Box::new(test), expr))
+}
+
 /// The routes that `server:crud(base, table)` adds; see the module's table.
 pub(super) fn routes(lua: &Lua, table: &AnyUserData, base: &str) -> mlua::Result<Routes> {
     let (name, schema) = {
@@ -206,18 +260,21 @@ pub(super) fn routes(lua: &Lua, table: &AnyUserData, base: &str) -> mlua::Result
             let this = this.borrow::<LuaTable>()?;
             let asked = Asked::of(&req)?;
             let query: Table = req.get("query")?;
+            let mut whole = Stream::stored(&this.session, this.table.clone(), crate::store::plan::Choice::Auto);
             for pair in query.pairs::<String, Value>() {
-                let (name, _) = pair?;
-                if name != "limit" && name != "offset" {
-                    let message = format!("a table's rows take only limit and offset, not \"{name}\"");
-                    return refused(lua, 400, &message);
+                let (name, value) = pair?;
+                if name == "limit" || name == "offset" {
+                    continue;
+                }
+                match equal(&this.table.schema, &name, value) {
+                    Ok((test, expr)) => whole = whole.tested(test, expr),
+                    Err(message) => return refused(lua, 400, &message),
                 }
             }
             let (limit, offset) = match (count(&query, "limit"), count(&query, "offset")) {
                 (Ok(limit), Ok(offset)) => (limit, offset.unwrap_or(0)),
                 (Err(message), _) | (_, Err(message)) => return refused(lua, 400, &message),
             };
-            let whole = Stream::stored(&this.session, this.table.clone());
             let mut stream = whole.skip(offset);
             if let Some(limit) = limit {
                 stream = stream.head(limit);

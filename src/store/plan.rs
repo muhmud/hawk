@@ -1,0 +1,567 @@
+//! How a read of a table finds its rows: every page in key order, or the entries of an
+//! index between two bounds, chosen from the tests that the read's stream starts with.
+//!
+//! Glossary:
+//!   test       a native test that every row the read gives must pass, as
+//!              `Stage::tests()` gives them, e.g. `customer == "ann" and qty > 5`
+//!   condition  a comparison of a field with a constant within the tests, joined to the
+//!              rest by `and`, e.g. `qty > 5`
+//!   bounds     the least and the greatest key of the entries of an index that a read
+//!              takes
+//!   share      the pages of an index within its bounds, over all of its pages, which
+//!              stands for the share of the rows the read takes
+//!
+//! NOTE: an index only finds the rows to read. The tests still run on each, so bounds
+//! may take in rows that fail them, but must not leave out a row that passes.
+
+use anyhow::{bail, Result};
+
+use super::{codec, Indexed, Table};
+use crate::native::{Expr, Op};
+use crate::record::Record;
+use crate::schema::Kind;
+use crate::value::Value;
+
+/// The most share of an index whose pages a read takes in place of every row's.
+/// Reading by an index reads a page of rows for each row it finds, where a scan reads
+/// each page once and in order, so an index pays only for a small share.
+const SHARE: f64 = 0.2;
+
+/// How a read asks to find its rows, as `t:rows { index = ... }` gives it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Choice {
+    /// By the index that takes the least share, or every row if none takes little.
+    Auto,
+    /// Every row.
+    Scan,
+    /// By the index of this name, which must be of use to the tests.
+    Index(String),
+}
+
+/// How a read finds its rows.
+#[derive(Debug)]
+pub enum Plan {
+    /// Every row, in key order, and why.
+    Scan(String),
+    Index(Lookup),
+}
+
+/// The entries of an index that a read takes: those from `lower` on, and before
+/// `upper` if there is one.
+#[derive(Debug)]
+pub struct Lookup {
+    /// The index's place among the table's.
+    index: usize,
+    lower: Vec<u8>,
+    upper: Option<Vec<u8>>,
+    /// The conditions the bounds come from, as a lambda writes them.
+    conditions: Vec<String>,
+    /// Whether a condition sets each field of the index equal to a value.
+    whole: bool,
+    /// The pages of the index within the bounds, and all of its pages.
+    pages: usize,
+    total: usize,
+}
+
+/// A comparison of a field with a constant; see the glossary.
+struct Condition {
+    field: String,
+    /// `Eq`, `Lt`, `Le`, `Gt` or `Ge`, with the field on the left.
+    op: Op,
+    value: Value<'static>,
+    shown: String,
+}
+
+impl Table {
+    /// How a read with `tests` finds its rows, as `choice` asks.
+    pub fn plan(&self, tests: &[Expr], choice: &Choice) -> Result<Plan> {
+        let mut conjuncts = Vec::new();
+        for test in tests {
+            joined(test, &mut conjuncts);
+        }
+        let conditions: Vec<Condition> = conjuncts.iter().filter_map(|test| self.condition(test)).collect();
+        let usable = |at: usize| -> Option<Lookup> {
+            let indexed = &self.indexes[at];
+            if !filtered_in(indexed, &conjuncts, &conditions) {
+                return None;
+            }
+            let (lower, upper, used, whole) = bounds(indexed, &conditions)?;
+            let (pages, total) = indexed.tree.within(&lower, upper.as_deref());
+            Some(Lookup {
+                index: at,
+                lower,
+                upper,
+                conditions: used,
+                whole,
+                pages,
+                total,
+            })
+        };
+        match choice {
+            Choice::Scan => Ok(Plan::Scan("the read asks for every row".to_string())),
+            Choice::Index(name) => {
+                let Some(at) = self.indexes.iter().position(|indexed| indexed.index.name() == *name) else {
+                    let names: Vec<String> = self.indexes.iter().map(|indexed| indexed.index.name()).collect();
+                    match names.is_empty() {
+                        true => bail!("{}: has no index, so none is called {name}", self.name),
+                        false => bail!(
+                            "{}: no index is called {name}; there are {}",
+                            self.name,
+                            names.join("; ")
+                        ),
+                    }
+                };
+                match usable(at) {
+                    Some(lookup) => Ok(Plan::Index(lookup)),
+                    None => bail!(
+                        "{}: the index on {name} is of no use to the read, as no test it starts with compares {} with a value{}",
+                        self.name,
+                        self.indexes[at].index.fields[0],
+                        match self.indexes[at].index.filter {
+                            Some(_) => " and implies the index's where",
+                            None => "",
+                        }
+                    ),
+                }
+            }
+            Choice::Auto => {
+                // The fewest pages, and of those, the index the most conditions narrow.
+                let fewest = (0..self.indexes.len())
+                    .filter_map(usable)
+                    .min_by_key(|lookup| (lookup.pages, std::cmp::Reverse(lookup.conditions.len())));
+                let Some(best) = fewest else {
+                    return Ok(Plan::Scan(match self.indexes.is_empty() {
+                        true => "the table has no index".to_string(),
+                        false => "no index is of use to the tests the read starts with".to_string(),
+                    }));
+                };
+                let exact = best.whole && self.indexes[best.index].index.unique;
+                if exact || best.pages as f64 <= SHARE * best.total as f64 {
+                    return Ok(Plan::Index(best));
+                }
+                Ok(Plan::Scan(format!(
+                    "the index on {} would read about {} of its {} pages",
+                    self.indexes[best.index].index.name(),
+                    best.pages,
+                    best.total
+                )))
+            }
+        }
+    }
+
+    /// The plan as `explain()` gives it, e.g.
+    /// `orders by the index on customer: customer == "ann", about 1 of its 40 pages`.
+    pub fn explain(&self, plan: &Plan) -> String {
+        match plan {
+            Plan::Scan(why) => format!("{}, every row, as {why}", self.name),
+            Plan::Index(lookup) => format!(
+                "{} by the index on {}: {}, about {} of its {} pages",
+                self.name,
+                self.indexes[lookup.index].index.name(),
+                lookup.conditions.join(" and "),
+                lookup.pages,
+                lookup.total
+            ),
+        }
+    }
+
+    /// Calls `each` with the fields of each row that `lookup` finds, in key order, as
+    /// the table is when the call begins, until it gives false.
+    pub fn lookup(&self, lookup: &Lookup, mut each: impl FnMut(&dyn Record) -> Result<bool>) -> Result<()> {
+        struct Reading<'a>(&'a std::cell::Cell<usize>);
+        impl Drop for Reading<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() - 1);
+            }
+        }
+        self.reading.set(self.reading.get() + 1);
+        let _reading = Reading(&self.reading);
+        let indexed = &self.indexes[lookup.index];
+        // The versions of the index and of the rows are taken together, so that each
+        // key the index gives is that of a row of the same version.
+        let entries = indexed.tree.pages.borrow().clone();
+        let rows = self.tree.pages.borrow().clone();
+        let mut keys = Vec::new();
+        let fields = indexed.index.fields.len();
+        indexed.tree.keys_from(&entries, &lookup.lower, |key| {
+            let within = lookup.upper.as_ref().is_none_or(|upper| key < upper.as_slice());
+            if within {
+                let mut at = 0;
+                for _ in 0..fields {
+                    at += codec::indexed_length(&key[at..])?;
+                }
+                keys.push(key[at..].to_vec());
+            }
+            Ok(within)
+        })?;
+        drop(entries);
+        keys.sort_unstable();
+        for key in keys {
+            let Some((page, at)) = self.tree.find(&rows, &key)? else {
+                bail!(
+                    "{}: the index on {} names a row the table lacks",
+                    self.name,
+                    indexed.index.name()
+                );
+            };
+            let mut values = Vec::with_capacity(self.schema.fields.len());
+            self.values(page.entry(at), &mut values)?;
+            if !each(&values)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The condition that `test` is, for a field whose values an index orders as the
+    /// tests compare them: an integer, a number, text or a boolean.
+    fn condition(&self, test: &Expr) -> Option<Condition> {
+        let Expr::Binary(op, left, right) = test else {
+            return None;
+        };
+        let (field, constant, op) = match (&**left, &**right) {
+            (Expr::Column(field), constant) => (field, constant, *op),
+            (constant, Expr::Column(field)) => (
+                field,
+                constant,
+                match op {
+                    Op::Lt => Op::Gt,
+                    Op::Le => Op::Ge,
+                    Op::Gt => Op::Lt,
+                    Op::Ge => Op::Le,
+                    op => *op,
+                },
+            ),
+            _ => return None,
+        };
+        let value = match constant {
+            Expr::Int(int) => Value::Int(*int),
+            Expr::Float(float) => Value::Float(*float),
+            Expr::Text(text) => Value::Str(text.clone().into()),
+            Expr::Bool(bool) => Value::Bool(*bool),
+            Expr::Nil => Value::Null,
+            Expr::Negate(inner) => match &**inner {
+                Expr::Int(int) => Value::Int(int.checked_neg()?),
+                Expr::Float(float) => Value::Float(-float),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let (_, kind) = self.schema.fields.iter().find(|(name, _)| name == field)?;
+        let fits = match (&kind.kind, &value) {
+            (_, Value::Null) => op == Op::Eq,
+            (Kind::Integer | Kind::Number, Value::Int(_) | Value::Float(_)) => true,
+            (Kind::Text, Value::Str(_)) | (Kind::Boolean, Value::Bool(_)) => true,
+            _ => false,
+        };
+        (fits && matches!(op, Op::Eq | Op::Lt | Op::Le | Op::Gt | Op::Ge)).then(|| Condition {
+            field: field.clone(),
+            op,
+            value,
+            shown: test.to_string(),
+        })
+    }
+}
+
+/// Adds the parts of `test` joined by `and` to `conjuncts`.
+fn joined<'e>(test: &'e Expr, conjuncts: &mut Vec<&'e Expr>) {
+    match test {
+        Expr::Binary(Op::And, left, right) => {
+            joined(left, conjuncts);
+            joined(right, conjuncts);
+        }
+        test => conjuncts.push(test),
+    }
+}
+
+/// Whether every row that passes the tests is one that `indexed` holds: it holds every
+/// row, or its `where` is one of the tests, or its `where` is that a field is not nil
+/// and a condition compares that field with a value that is not nil.
+fn filtered_in(indexed: &Indexed, conjuncts: &[&Expr], conditions: &[Condition]) -> bool {
+    let Some(filter) = &indexed.index.filter else {
+        return true;
+    };
+    if conjuncts.contains(&filter) {
+        return true;
+    }
+    let not_nil = match filter {
+        Expr::Binary(Op::Ne, left, right) => match (&**left, &**right) {
+            (Expr::Column(field), Expr::Nil) | (Expr::Nil, Expr::Column(field)) => Some(field),
+            _ => None,
+        },
+        Expr::Not(inner) => match &**inner {
+            Expr::Binary(Op::Eq, left, right) => match (&**left, &**right) {
+                (Expr::Column(field), Expr::Nil) | (Expr::Nil, Expr::Column(field)) => Some(field),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    not_nil.is_some_and(|field| {
+        conditions
+            .iter()
+            .any(|condition| condition.field == *field && condition.value != Value::Null)
+    })
+}
+
+/// The bounds of the entries of `indexed` that `conditions` take, the conditions they
+/// come from, and whether every field of the index is set equal to a value: equal
+/// values for the index's first fields, then a range for the next. `None` if no
+/// condition is on the first field. The lower bound is included, and the upper
+/// excluded.
+fn bounds(indexed: &Indexed, conditions: &[Condition]) -> Option<Bounds> {
+    let mut prefix = Vec::new();
+    let mut used = Vec::new();
+    for field in &indexed.index.fields {
+        if let Some(equal) = conditions
+            .iter()
+            .find(|condition| condition.field == *field && condition.op == Op::Eq)
+        {
+            codec::indexed(&mut prefix, &equal.value).ok()?;
+            used.push(equal.shown.clone());
+            continue;
+        }
+        let ranges: Vec<&Condition> = conditions
+            .iter()
+            .filter(|condition| condition.field == *field && condition.op != Op::Eq)
+            .collect();
+        if ranges.is_empty() {
+            break;
+        }
+        // A comparison is false for a null, so the range starts after the nulls, whose
+        // tag is 0.
+        let mut lower = [prefix.as_slice(), &[1]].concat();
+        let mut upper = after(&prefix);
+        for range in ranges {
+            let mut bound = prefix.clone();
+            codec::indexed(&mut bound, &range.value).ok()?;
+            match range.op {
+                Op::Gt => lower = lower.max(after(&bound).expect("a value's bytes start with a tag below 255")),
+                Op::Ge => lower = lower.max(bound),
+                Op::Lt => upper = lowest(upper, Some(bound)),
+                _ => upper = lowest(upper, after(&bound)),
+            }
+            used.push(range.shown.clone());
+        }
+        return Some((lower, upper, used, false));
+    }
+    if used.is_empty() {
+        return None;
+    }
+    let upper = after(&prefix);
+    let whole = used.len() == indexed.index.fields.len();
+    Some((prefix, upper, used, whole))
+}
+
+/// What `bounds()` gives.
+type Bounds = (Vec<u8>, Option<Vec<u8>>, Vec<String>, bool);
+
+/// The least key after every key that starts with `prefix`: `prefix` with its last
+/// byte below 255 one more, and the bytes after it gone. `None` if every byte is 255.
+fn after(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut next = prefix.to_vec();
+    while let Some(last) = next.pop() {
+        if last < 255 {
+            next.push(last + 1);
+            return Some(next);
+        }
+    }
+    None
+}
+
+/// The lower of two upper bounds, where `None` is no bound.
+fn lowest(a: Option<Vec<u8>>, b: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cmp::Ordering;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::schema::{Index, Schema, Type};
+    use crate::store::{Durability, Put, Store};
+
+    /// How `a` compares with `b`, as Lua compares them, or `None` where Lua refuses to.
+    fn compared(a: &Value<'_>, b: &Value<'_>) -> Option<Ordering> {
+        match (a, b) {
+            (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
+            (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
+            (Value::Int(a), Value::Float(b)) if !b.is_nan() => Some(crate::group::int_float(*a, *b)),
+            (Value::Float(a), Value::Int(b)) if !a.is_nan() => Some(crate::group::int_float(*b, *a).reverse()),
+            (Value::Str(a), Value::Str(b)) => Some(a.as_bytes().cmp(b.as_bytes())),
+            _ => None,
+        }
+    }
+
+    /// Whether a row whose field is `value` passes `op` with `constant`, as Lua finds.
+    fn passes(value: &Value<'_>, op: Op, constant: &Value<'_>) -> bool {
+        match (value, constant, op) {
+            (Value::Null, Value::Null, Op::Eq) => true,
+            (Value::Null, _, _) | (_, Value::Null, _) => false,
+            _ => match (compared(value, constant), op) {
+                (Some(order), Op::Eq) => order == Ordering::Equal,
+                (Some(order), Op::Lt) => order == Ordering::Less,
+                (Some(order), Op::Le) => order != Ordering::Greater,
+                (Some(order), Op::Gt) => order == Ordering::Greater,
+                (Some(order), Op::Ge) => order != Ordering::Less,
+                _ => false,
+            },
+        }
+    }
+
+    /// A read by any index of use to random conditions finds every row that passes
+    /// them, once each and in key order, through integers and floats of the same
+    /// values, nulls, text that shares its start, and composite and filtered indexes.
+    #[test]
+    fn a_read_by_an_index_finds_every_row_that_passes() {
+        let number = |filter: Option<Expr>, fields: &[&str]| Index {
+            fields: fields.iter().map(|field| field.to_string()).collect(),
+            unique: false,
+            filter,
+        };
+        let not_nil = Expr::Binary(Op::Ne, Box::new(Expr::Column("t".to_string())), Box::new(Expr::Nil));
+        let optional = |kind: Kind| Type {
+            optional: true,
+            ..Type::new(kind)
+        };
+        let schema = Rc::new(Schema {
+            fields: vec![
+                ("id".to_string(), Type::new(Kind::Integer)),
+                ("n".to_string(), optional(Kind::Number)),
+                ("t".to_string(), optional(Kind::Text)),
+            ],
+            key: vec!["id".to_string()],
+            indexes: vec![
+                number(None, &["n"]),
+                number(None, &["t", "n"]),
+                number(Some(not_nil.clone()), &["t"]),
+            ],
+            ..Schema::default()
+        });
+        let store = Store::open(None, Durability::None).unwrap();
+        let table = store.table("t", schema).unwrap();
+        let mut seed = 5u64;
+        let mut random = |below: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % below
+        };
+        let value = |random: &mut dyn FnMut(u64) -> u64, text: bool| -> Value<'static> {
+            match (text, random(6)) {
+                (_, 0) => Value::Null,
+                (false, 1) => Value::Float(random(20) as f64 - 10.0 + 0.5),
+                (false, 2) => Value::Float(random(20) as f64 - 10.0),
+                (false, _) => Value::Int(random(20) as i64 - 10),
+                (true, _) => Value::Str(["", "a", "ab", "a\0", "b", "ba", "c"][random(7) as usize].into()),
+            }
+        };
+        let mut rows = Vec::new();
+        store
+            .transaction(|| {
+                for id in 0..400 {
+                    let row: Vec<Value<'static>> =
+                        vec![Value::Int(id), value(&mut random, false), value(&mut random, true)];
+                    store.put(&table, row.clone().into(), Put::Insert)?;
+                    rows.push(row);
+                }
+                Ok(())
+            })
+            .unwrap();
+        let constant = |value: &Value<'_>| match value {
+            Value::Null => Expr::Nil,
+            Value::Int(int) if *int < 0 => Expr::Negate(Box::new(Expr::Int(-int))),
+            Value::Int(int) => Expr::Int(*int),
+            Value::Float(float) if *float < 0.0 => Expr::Negate(Box::new(Expr::Float(-float))),
+            Value::Float(float) => Expr::Float(*float),
+            Value::Str(text) => Expr::Text(text.to_string()),
+            _ => unreachable!("only those are made"),
+        };
+        let ops = [Op::Eq, Op::Lt, Op::Le, Op::Gt, Op::Ge];
+        let mut used = 0;
+        for case in 0..600 {
+            let conditions: Vec<(usize, Op, Value<'static>)> = (0..1 + random(3))
+                .map(|_| {
+                    let field = 1 + random(2) as usize;
+                    let op = ops[random(5) as usize];
+                    let mut value = value(&mut random, field == 2);
+                    if op != Op::Eq && value == Value::Null {
+                        value = Value::Int(0);
+                    }
+                    (field, op, value)
+                })
+                .collect();
+            let names = ["id", "n", "t"];
+            let mut tests: Vec<Expr> = conditions
+                .iter()
+                .map(|(field, op, value)| {
+                    let column = Box::new(Expr::Column(names[*field].to_string()));
+                    match random(2) {
+                        0 => Expr::Binary(*op, column, Box::new(constant(value))),
+                        _ => {
+                            let flipped = match op {
+                                Op::Lt => Op::Gt,
+                                Op::Le => Op::Ge,
+                                Op::Gt => Op::Lt,
+                                Op::Ge => Op::Le,
+                                op => *op,
+                            };
+                            Expr::Binary(flipped, Box::new(constant(value)), column)
+                        }
+                    }
+                })
+                .collect();
+            if random(4) == 0 {
+                tests.push(not_nil.clone());
+            }
+            let wanted: Vec<i64> = rows
+                .iter()
+                .filter(|row| {
+                    conditions
+                        .iter()
+                        .all(|(field, op, value)| passes(&row[*field], *op, value))
+                })
+                .map(|row| match row[0] {
+                    Value::Int(id) => id,
+                    _ => unreachable!("an id is an integer"),
+                })
+                .collect();
+            let mut choices = vec![Choice::Auto, Choice::Scan];
+            choices.extend(["n", "t, n", "t"].map(|name| Choice::Index(name.to_string())));
+            for choice in choices {
+                let Ok(plan) = table.plan(&tests, &choice) else {
+                    continue;
+                };
+                let Plan::Index(lookup) = plan else {
+                    continue;
+                };
+                used += 1;
+                let mut found = Vec::new();
+                table
+                    .lookup(&lookup, |record| {
+                        let Value::Int(id) = record.get(0) else {
+                            panic!("an id is an integer")
+                        };
+                        found.push(id);
+                        Ok(true)
+                    })
+                    .unwrap();
+                assert!(
+                    found.is_sorted() && found.windows(2).all(|pair| pair[0] != pair[1]),
+                    "case {case}"
+                );
+                let missing: Vec<&i64> = wanted.iter().filter(|id| !found.contains(id)).collect();
+                assert!(
+                    missing.is_empty(),
+                    "case {case}: {} by {choice:?} misses {missing:?}",
+                    tests.iter().map(ToString::to_string).collect::<Vec<_>>().join(" and ")
+                );
+            }
+        }
+        assert!(used > 600, "indexes were used {used} times");
+    }
+}

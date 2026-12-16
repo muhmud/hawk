@@ -201,6 +201,7 @@ impl Stream {
         Stream::new(Node::Stored {
             parent: Rc::new(Node::Source(parent)),
             table,
+            choice: crate::store::plan::Choice::Auto,
         })
     }
 

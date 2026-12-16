@@ -29,6 +29,11 @@ pub enum Closure {
     /// What to pass on in place of the row, after the rows it adds to `emitted`; see
     /// `RowFunction::map()`.
     Map(Box<dyn Fn(Row<'_>, &mut Vec<Value<'static>>) -> Result<Acted>>),
+    /// A test that gives what the expression gives, for every row, so that a stage may
+    /// work the expression out where it can, and a reader of a store's table may find
+    /// rows by an index. The test also gives it for a row the expression gives up on,
+    /// such as one with a null.
+    Exact(Box<dyn Fn(Row<'_>) -> Result<bool>>, native::Expr),
 }
 
 impl From<RowFunction> for Code {
@@ -43,7 +48,7 @@ impl Code {
         match self {
             Code::Lua(function) => function.test(row),
             Code::Rust(closure) => match &**closure {
-                Closure::Test(test) => test(row),
+                Closure::Test(test) | Closure::Exact(test, _) => test(row),
                 Closure::Compute(compute) => Ok(truthy(&compute(row)?)),
                 Closure::Map(_) => bail!("a closure that maps a row cannot test one"),
             },
@@ -55,7 +60,7 @@ impl Code {
         match self {
             Code::Lua(function) => function.compute(row),
             Code::Rust(closure) => match &**closure {
-                Closure::Test(test) => Ok(Value::Bool(test(row)?)),
+                Closure::Test(test) | Closure::Exact(test, _) => Ok(Value::Bool(test(row)?)),
                 Closure::Compute(compute) => compute(row),
                 Closure::Map(_) => bail!("a closure that maps a row cannot give a value"),
             },
@@ -69,7 +74,7 @@ impl Code {
             Code::Rust(closure) => match &**closure {
                 Closure::Map(map) => map(row, emitted),
                 Closure::Compute(compute) => Ok(Acted::Row(compute(row)?)),
-                Closure::Test(_) => bail!("a closure that tests a row cannot map one"),
+                Closure::Test(_) | Closure::Exact(..) => bail!("a closure that tests a row cannot map one"),
             },
             Code::Native(_) => bail!("a native expression cannot map a row"),
         }
@@ -107,7 +112,10 @@ impl Code {
     pub fn native(&self) -> Option<native::Expr> {
         match self {
             Code::Lua(function) => function.native(),
-            Code::Rust(_) => None,
+            Code::Rust(closure) => match &**closure {
+                Closure::Exact(_, expr) => Some(expr.clone()),
+                _ => None,
+            },
             Code::Native(expr) => Some(expr.clone()),
         }
     }

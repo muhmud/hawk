@@ -62,8 +62,8 @@ impl Stream {
         }
     }
 
-    /// The rows of `table`, as it is when the stream runs.
-    pub fn stored(session: &Rc<Session>, table: Rc<crate::store::Table>) -> Self {
+    /// The rows of `table`, as it is when the stream runs, found as `choice` asks.
+    pub fn stored(session: &Rc<Session>, table: Rc<crate::store::Table>, choice: crate::store::plan::Choice) -> Self {
         let parent = Source {
             format: Some(Format::Json),
             ..Default::default()
@@ -72,6 +72,7 @@ impl Stream {
             node: Rc::new(Node::Stored {
                 parent: Rc::new(Node::Source(parent)),
                 table,
+                choice,
             }),
             session: session.clone(),
             matching: None,
@@ -301,6 +302,51 @@ impl Stream {
                 other.type_name()
             ))),
         }
+    }
+
+    /// `explain()`: how the stream finds the rows of the store's table it reads, as
+    /// the `where`s it starts with let it, e.g.
+    /// `orders by the index on customer: customer == "ann", about 1 of its 40 pages`.
+    /// NOTE: a stream that several others read at once is read with no tests, so it
+    /// reads every row whatever this gives.
+    pub fn explain(&self) -> mlua::Result<String> {
+        let mut chain = vec![&self.node];
+        while let Some(parent) = chain.last().and_then(|node| node.parent()) {
+            chain.push(parent);
+        }
+        chain.reverse();
+        let Node::Stored { table, choice, .. } = &***chain.first().expect("a stream has a source") else {
+            return Ok("the stream reads no store's table".to_string());
+        };
+        let tests: Vec<crate::native::Expr> = chain[1..]
+            .iter()
+            .map_while(|node| match &***node {
+                Node::Where { test, .. } => test.native(),
+                _ => None,
+            })
+            .collect();
+        let plan = table
+            .plan(&tests, choice)
+            .map_err(|error| Error::runtime(format!("explain: {error:#}")))?;
+        Ok(table.explain(&plan))
+    }
+
+    /// The rows that `test` passes. With `expr`, `test` gives what `expr` gives; see
+    /// `Closure::Exact`.
+    pub(super) fn tested(
+        &self,
+        test: impl Fn(crate::record::Row<'_>) -> anyhow::Result<bool> + 'static,
+        expr: Option<crate::native::Expr>,
+    ) -> Self {
+        use super::code::{Closure, Code};
+        let closure = match expr {
+            Some(expr) => Closure::Exact(Box::new(test), expr),
+            None => Closure::Test(Box::new(test)),
+        };
+        self.derive(Node::Where {
+            parent: self.node.clone(),
+            test: Code::Rust(Rc::new(closure)),
+        })
     }
 
     /// `where(function)` or `where("expression")`.
@@ -1714,6 +1760,7 @@ impl UserData for Stream {
             this.subtotals("grouping_sets", Sets::Named(named))
         });
         methods.add_method("head", |_, this, count: u64| Ok(this.head(count)));
+        methods.add_method("explain", |_, this, ()| this.explain());
         methods.add_method("threads", |_, this, count: i64| {
             this.unconfined("threads")?;
             this.threads(count)

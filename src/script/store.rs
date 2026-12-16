@@ -19,6 +19,7 @@ use super::plan::Session;
 use super::row::{from_lua, present, to_lua};
 use super::stream::Stream;
 use crate::schema::Invalid;
+use crate::store::plan::Choice;
 use crate::store::{self, Durability, Put, Row, Store};
 use crate::value::Value as Field;
 
@@ -530,7 +531,7 @@ impl LuaTable {
         // NOTE: the filter runs here, so it is not a stream that the program built and
         // left unused; see `Session::derived`.
         let derived = self.session.derived.get();
-        let passed = Stream::stored(&self.session, self.table.clone()).filter(lua, filter)?;
+        let passed = Stream::stored(&self.session, self.table.clone(), Choice::Auto).filter(lua, filter)?;
         self.session.derived.set(derived);
         let read = Rc::new(RefCell::new(Vec::new()));
         let kept = read.clone();
@@ -710,9 +711,25 @@ impl UserData for LuaTable {
             }
         });
         // `t:rows()`: a stream of the rows in key order, as the table is when the
-        // stream runs.
-        methods.add_method("rows", |_, this, ()| {
-            Ok(Stream::stored(&this.session, this.table.clone()))
+        // stream runs. `t:rows { index = "customer" }` finds them by that index, and
+        // `{ index = false }` reads every row.
+        methods.add_method("rows", |_, this, options: Option<Table>| {
+            let mut choice = Choice::Auto;
+            for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
+                match pair? {
+                    (name, Value::String(index)) if name == "index" => {
+                        choice = Choice::Index(index.to_str()?.to_string())
+                    }
+                    (name, Value::Boolean(false)) if name == "index" => choice = Choice::Scan,
+                    (name, _) if name == "index" => {
+                        return Err(mlua::Error::runtime(
+                            "rows: index is the name of an index, e.g. \"customer\", or false",
+                        ))
+                    }
+                    (name, _) => return Err(mlua::Error::runtime(format!("rows: no option is called \"{name}\""))),
+                }
+            }
+            Ok(Stream::stored(&this.session, this.table.clone(), choice))
         });
         methods.add_meta_method(mlua::MetaMethod::ToString, |_, this, ()| {
             Ok(format!("table {}", this.table.name))

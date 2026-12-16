@@ -52,6 +52,20 @@ orders:rows():where |qty > 2|:write()
     is dropped.
   - Integers and floats of the same value are the same in an index, so a unique
     `types.number` field holds `1` or `1.0`, not both.
+  - A read finds its rows by an index when the `where`s that follow `t:rows()`
+    compare its first fields with values, e.g. `orders:rows():where |customer == "ann"|`
+    by an index on `customer`, or `|customer == "ann" and day >= 20|` by one on
+    `{ "customer", "day" }`. A field of an index is compared with `==`, and the last
+    one it uses may be compared with `<`, `<=`, `>` or `>=`. The fields must be
+    integers, numbers, text or booleans. An index with a `where` is used when the
+    read's `where`s imply it. Rows still come in key order, and each still passes the
+    `where`s.
+  - Of the indexes a read can use, hawk takes the one whose rows fill the fewest of
+    its pages, and reads every row instead where that index would read more than a
+    fifth of its pages. `stream:explain()` gives what it chose, e.g.
+    `orders by the index on customer: customer == "ann", about 1 of its 40 pages`.
+    `t:rows { index = "customer, day" }` names the index to use, and fails if the
+    `where`s do not let it, and `t:rows { index = false }` reads every row.
 - `t:insert(row)` adds a row, and fails if its key is there. `t:upsert(row)` adds it
   or replaces the row with its key. `t:update(row)` changes the fields `row` gives of
   the row with its key, and fails if there is none. Each gives the row as stored. A
@@ -84,7 +98,7 @@ orders:rows():where |qty > 2|:write()
 
   | route | does |
   | --- | --- |
-  | `GET /orders` | the rows, in the format `Accept` asks for; `limit` and `offset` page them |
+  | `GET /orders` | the rows, in the format `Accept` asks for; `limit` and `offset` page them, and `?customer=ann` gives the rows whose field is that |
   | `GET /orders/5` | the row, or 404 |
   | `POST /orders` | adds the row or rows of the body in one transaction: 201 with them, or 409 if a key is taken |
   | `PUT /orders/5` | adds or replaces the row |
@@ -94,6 +108,9 @@ orders:rows():where |qty > 2|:write()
   A row that does not fit the schema gets 422, and a body whose key differs from
   the path's gets 400.
 
+  - A field in the query of `GET /orders` is converted to its type, as a body's are,
+    so `?qty=6` gives the rows whose `qty` is `6` or `6.0`. Several fields give the
+    rows that have all of them, by an index where one fits.
   - `Prefer: count=exact` on `GET /orders` adds `Content-Range`, as a model's pages
     do.
   - `Prefer: return=minimal` leaves the rows out of a write's response, and

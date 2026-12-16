@@ -320,6 +320,31 @@ pub fn indexed(out: &mut Vec<u8>, value: &Value<'_>) -> Result<()> {
     Ok(())
 }
 
+/// The length of the indexed form that `bytes` starts with; see `indexed()`.
+pub fn indexed_length(bytes: &[u8]) -> Result<usize> {
+    let length = match bytes.first() {
+        Some(0) => 1,
+        Some(1) => 2,
+        Some(2) => 11,
+        Some(4 | 5) => {
+            let mut at = 1;
+            loop {
+                match (bytes.get(at), bytes.get(at + 1)) {
+                    (Some(0), Some(1)) => break at + 2,
+                    (Some(0), Some(255)) => at += 2,
+                    (Some(0), _) | (None, _) => bail!("an index's text is not ended"),
+                    _ => at += 1,
+                }
+            }
+        }
+        _ => bail!("no indexed value starts with {:?}", bytes.first()),
+    };
+    match length <= bytes.len() {
+        true => Ok(length),
+        false => bail!("an index's value is cut short"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,6 +392,19 @@ mod tests {
         assert!(same(Value::Float(0.0), Value::Float(-0.0)));
         assert!(same(Value::Int(1 << 60), Value::Float(2f64.powi(60))));
         assert!(!same(Value::Int((1 << 60) + 1), Value::Float(2f64.powi(60))));
+        for value in [
+            Value::Null,
+            Value::Bool(true),
+            Value::Int(-3),
+            Value::Str("a\0b".into()),
+            Value::Str("".into()),
+        ] {
+            let mut out = Vec::new();
+            indexed(&mut out, &value).unwrap();
+            let length = out.len();
+            out.extend_from_slice(b"rest");
+            assert_eq!(indexed_length(&out).unwrap(), length, "{value:?}");
+        }
     }
 
     #[test]

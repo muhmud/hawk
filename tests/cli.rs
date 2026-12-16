@@ -6025,6 +6025,99 @@ fn an_index_added_to_a_schema_is_built_from_the_rows() {
 }
 
 #[test]
+fn a_read_of_a_table_finds_its_rows_by_an_index_and_explains_how() {
+    let program = r#"
+        local s = schema({
+          id = types.integer { serial = true },
+          customer = types.text,
+          qty = types.number,
+          email = types.optional(types.text),
+        }, { key = "id", index = { "customer", { "customer", "qty" } }, unique = { { "email", where = |email ~= nil| } } })
+        local t = store():table("orders", s)
+        local rows = {}
+        for i = 1, 20000 do
+          rows[#rows + 1] = { customer = "c" .. (i % 500), qty = (i % 2 == 0) and (i % 50) or (i % 50 + 0.0), email = (i % 3 == 0) and ("e" .. i) or nil }
+        end
+        t:insert(rows)
+        for _, read in ipairs {
+          t:rows():where |customer == "c7"|,
+          t:rows():where |customer == "c7" and qty >= 40|,
+          t:rows():where |40 < qty|,
+          t:rows():where |customer > "c1"|,
+          t:rows():where |email == "e99"|,
+          t:rows { index = false }:where |customer == "c7"|,
+          t:rows { index = "customer" }:where |customer >= "c1"|,
+          source("-"),
+        } do print(read:explain()) end
+        local function failed(f)
+          local _, message = pcall(f)
+          print((tostring(message):match "[^\n]*"))
+        end
+        failed(function() return t:rows { index = "email" }:where(|qty > 1|):explain() end)
+        failed(function() return t:rows { index = "nope" }:explain() end)
+        -- The same rows come by an index as by every row, in key order.
+        local function ids(read)
+          local found = {}
+          read:each(function(row) found[#found + 1] = row.id end)
+          return found
+        end
+        for _, test in ipairs { |customer == "c7" and qty == 7|, |customer == "c7" and qty > 6.5|, |email == "e99"| } do
+          local by_index, by_rows = ids(t:rows():where(test)), ids(t:rows { index = false }:where(test))
+          print(#by_index, table.concat(by_index, ",") == table.concat(by_rows, ","))
+        end
+        print(t:update(|customer == "c7" and qty == 7|, { qty = 70 }), t:delete |customer == "c8"|)
+        print(#ids(t:rows():where |customer == "c7" and qty == 70|), #ids(t:rows():where |customer == "c8"|))
+    "#;
+    let run = hawk(&[program], "");
+    assert!(run.success, "{}", run.stderr);
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    assert!(
+        lines[0].starts_with(r#"orders by the index on customer: customer == "c7", about 1 of its "#),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1]
+            .starts_with(r#"orders by the index on customer, qty: customer == "c7" and qty >= 40, about 1 of its "#),
+        "{}",
+        lines[1]
+    );
+    assert_eq!(
+        lines[2],
+        "orders, every row, as no index is of use to the tests the read starts with"
+    );
+    assert!(
+        lines[3].starts_with("orders, every row, as the index on customer would read about"),
+        "{}",
+        lines[3]
+    );
+    assert!(
+        lines[4].starts_with(r#"orders by the index on email: email == "e99", about 1 of its "#),
+        "{}",
+        lines[4]
+    );
+    assert_eq!(lines[5], "orders, every row, as the read asks for every row");
+    assert!(
+        lines[6].starts_with(r#"orders by the index on customer: customer >= "c1", about "#),
+        "{}",
+        lines[6]
+    );
+    assert_eq!(lines[7], "the stream reads no store's table");
+    assert!(
+        lines[8].contains("the index on email is of no use to the read"),
+        "{}",
+        lines[8]
+    );
+    assert!(
+        lines[9].contains("no index is called nope; there are customer; customer, qty; email"),
+        "{}",
+        lines[9]
+    );
+    assert_eq!(&lines[10..13], ["40\ttrue", "40\ttrue", "1\ttrue"]);
+    assert_eq!(&lines[13..], ["40\t40", "40\t0"]);
+}
+
+#[test]
 fn a_schema_refuses_an_index_it_cannot_keep() {
     for (options, error) in [
         (r#"index = { "nope" }"#, r#"index { nope }: "nope" is not a field"#),
@@ -6623,6 +6716,49 @@ fn crud_answers_a_unique_index_broken_with_409() {
         assert_eq!(
             call("GET", "/users", "").1,
             "[{\"id\":1,\"email\":\"a@x\"},\n{\"id\":2,\"email\":\"b@x\"}]\n"
+        );
+    });
+    assert!(run.success, "{}", run.stderr);
+}
+
+#[test]
+fn crud_gives_the_rows_whose_fields_the_query_names() {
+    let program = r#"
+        local s = schema({
+          id = types.integer { serial = true },
+          customer = types.text,
+          qty = types.number,
+          note = types.optional(types.text),
+        }, { key = "id", index = { "customer" } })
+        local orders = store():table("orders", s)
+        for i = 1, 3000 do orders:insert { customer = "c" .. (i % 300), qty = i % 7, note = (i % 2 == 0) and "x" or nil } end
+        serve("http://127.0.0.1:0"):crud("/orders", orders)
+    "#;
+    let run = serving("crud_query", program, |address| {
+        let get = |path: &str| {
+            let (status, head, body) = request(address, &format!("GET {path} HTTP/1.1\r\nprefer: count=exact"), "");
+            (status, head, body)
+        };
+        let (status, head, body) = get("/orders?customer=c7&limit=2");
+        assert_eq!(status, 200, "{body}");
+        assert!(head.contains("content-range: 0-1/10"), "{head}");
+        assert_eq!(
+            body,
+            "[{\"id\":7,\"customer\":\"c7\",\"qty\":0,\"note\":null},\n{\"id\":307,\"customer\":\"c7\",\"qty\":6,\"note\":null}]\n"
+        );
+        // A number in the query is a number of the field's type, and an integer is equal
+        // to a float of the same value.
+        let (_, head, _) = get("/orders?customer=c7&qty=6.0");
+        assert!(head.contains("content-range: 0-1/2"), "{head}");
+        let (_, head, _) = get("/orders?note=x&qty=3");
+        assert!(head.contains("/214"), "{head}");
+        let (status, _, body) = get("/orders?qty=lots");
+        assert_eq!(status, 400, "{body}");
+        let (status, _, body) = get("/orders?colour=red");
+        assert_eq!(status, 400);
+        assert!(
+            body.contains("a table's rows take limit, offset and their fields, not \\\"colour\\\""),
+            "{body}"
         );
     });
     assert!(run.success, "{}", run.stderr);

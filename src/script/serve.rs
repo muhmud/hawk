@@ -1013,6 +1013,9 @@ fn openapi(routes: &[Route], title: &str, version: &str, host: Option<&str>) -> 
                     ("GET", false) => {
                         parameters.push(count("limit", "the most rows"));
                         parameters.push(count("offset", "the rows to skip"));
+                        for (field, kind) in &schema.fields {
+                            parameters.push(json!({ "name": field, "in": "query", "description": format!("only the rows whose {field} is this"), "schema": kind.json() }));
+                        }
                         json!({ "summary": format!("the rows of {name}"), "responses": { "200": rows(json!({ "type": "array", "items": row })), "400": failure("the query string is refused") } })
                     }
                     ("GET", true) => {

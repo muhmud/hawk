@@ -33,6 +33,8 @@ pub enum Node {
     Stored {
         parent: Rc<Node>,
         table: Rc<crate::store::Table>,
+        /// How the read finds its rows; see `store::plan`.
+        choice: crate::store::plan::Choice,
     },
     /// Joins the rows of `parent`, the left side, to those of `other`; see `pair::Join`.
     Join {
@@ -733,9 +735,18 @@ impl Session {
                     held.rows.replay(&mut *stage, &held.layout)?;
                     stage.finish()?;
                 }
-                Node::Stored { table, .. } => {
+                Node::Stored { table, choice, .. } => {
                     stage.start(&Layout::named(table.fields()))?;
                     let cursor = &self.cursor;
+                    if let crate::store::plan::Plan::Index(lookup) = table.plan(&stage.tests(), choice)? {
+                        table.lookup(&lookup, |record| {
+                            cursor.advance();
+                            stage.push(record)?;
+                            Ok(!stage.done())
+                        })?;
+                        stage.finish()?;
+                        continue;
+                    }
                     table.pages(|columns| {
                         let batch = Page {
                             columns,

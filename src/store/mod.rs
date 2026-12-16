@@ -32,6 +32,7 @@ pub mod codec;
 mod crash;
 pub mod disk;
 pub mod log;
+pub mod plan;
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -827,6 +828,20 @@ impl Tree {
         };
         let page = self.page(slot)?;
         Ok(page.find(key).ok().map(|at| (page, at)))
+    }
+
+    /// The pages that hold keys from `lower` on, and before `upper` if there is one, and
+    /// all of the tree's pages, which are one at least.
+    fn within(&self, lower: &[u8], upper: Option<&[u8]>) -> (usize, usize) {
+        let pages = self.pages.borrow();
+        let total = pages.len().max(1);
+        if upper.is_some_and(|upper| upper <= lower) {
+            return (0, total);
+        }
+        let end = upper.map_or(Bound::Unbounded, Bound::Excluded);
+        // The page that `lower` falls in, and those that start after it.
+        let after = pages.range::<[u8], _>((Bound::Excluded(lower), end)).count();
+        ((after + 1).min(total), total)
     }
 
     /// Calls `each` with the key of each entry of `pages`, a version of the tree, from

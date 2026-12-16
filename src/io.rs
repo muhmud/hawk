@@ -146,6 +146,9 @@ impl Output {
 
     /// Finishes an `Output::Replace`: on `success` the temporary file takes the place of
     /// the target, and otherwise it is removed and the target is left as it was.
+    ///
+    /// NOTE: the temporary file is synced before the rename and the folder after it, so a
+    /// crash leaves the old file or the whole new one, never an empty or partial one.
     pub fn replace(&self, success: bool) -> Result<()> {
         let Output::Replace { target, temp } = self else {
             return Ok(());
@@ -156,7 +159,13 @@ impl Output {
         if !success {
             return std::fs::remove_file(temp).with_context(|| format!("cannot remove {}", temp.display()));
         }
-        std::fs::rename(temp, target).with_context(|| format!("cannot replace {}", target.display()))
+        let replaced = || -> io::Result<()> {
+            File::open(temp)?.sync_all()?;
+            std::fs::rename(temp, target)?;
+            let folder = target.parent().filter(|folder| !folder.as_os_str().is_empty());
+            File::open(folder.unwrap_or(Path::new(".")))?.sync_all()
+        };
+        replaced().with_context(|| format!("cannot replace {}", target.display()))
     }
 
     pub fn create(&self) -> Result<Box<dyn Write>> {

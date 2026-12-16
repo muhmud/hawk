@@ -1,7 +1,9 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.svg">
-  <img src="docs/banner-light.svg" alt="hawk: a fresh, birds-eye view of data" width="460">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.svg">
+    <img src="docs/banner-light.svg" alt="hawk: a fresh, birds-eye view of data" width="460">
+  </picture>
+</p>
 
 `hawk` is currently an experiment in response to questions like these:
 

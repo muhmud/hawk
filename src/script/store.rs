@@ -32,6 +32,8 @@ pub(super) struct LuaTable {
     pub(super) store: Rc<Store>,
     pub(super) table: Rc<store::Table>,
     pub(super) session: Rc<Session>,
+    /// The names of the table's fields as a Lua array, made once; see `object()`.
+    names: std::cell::OnceCell<Table>,
 }
 
 pub(super) fn failed(name: &str) -> impl Fn(anyhow::Error) -> mlua::Error + '_ {
@@ -78,6 +80,7 @@ impl UserData for LuaStore {
                 store: this.store.clone(),
                 table,
                 session: this.session.clone(),
+                names: Default::default(),
             })
         });
         // `shop:transaction(fn)`: calls `fn`, whose writes are one commit if it returns
@@ -127,8 +130,7 @@ impl LuaTable {
         let fail = |message: String| mlua::Error::runtime(format!("{}: {message}", self.table.name));
         let mut values: Vec<Option<Field<'static>>> = vec![None; schema.fields.len()];
         let mut problems = Vec::new();
-        for pair in given.pairs::<Value, Value>() {
-            let (name, value) = pair?;
+        given.for_each::<Value, Value>(|name, value| {
             let Value::String(name) = name else {
                 return Err(fail("a row is a table of fields".to_string()));
             };
@@ -146,7 +148,8 @@ impl LuaTable {
                     message: "is not in the schema".to_string(),
                 }),
             }
-        }
+            Ok(())
+        })?;
         if let Some(stored) = stored {
             for (((_, kind), value), old) in schema.fields.iter().zip(values.iter_mut()).zip(stored.iter()) {
                 if kind.generated.is_none() && value.is_none() {
@@ -195,8 +198,78 @@ impl LuaTable {
         Ok(fields.into_owned().into_iter().map(|(_, value)| value).collect())
     }
 
+    /// `row` as a Lua table of its fields, each as `to_lua()` gives it, but for a
+    /// null, which is `null`.
+    pub(super) fn object(&self, lua: &Lua, row: &[Field<'_>]) -> mlua::Result<Value> {
+        let names = match self.names.get() {
+            Some(names) => names,
+            None => {
+                let names = lua.create_sequence_from(self.table.schema.fields.iter().map(|(name, _)| name.as_str()))?;
+                self.names.get_or_init(|| names)
+            }
+        };
+        let plain = row.iter().all(|value| {
+            matches!(
+                value,
+                Field::Null | Field::Bool(_) | Field::Int(_) | Field::Float(_) | Field::Str(_)
+            )
+        });
+        if !plain {
+            let table = lua.create_table_with_capacity(0, row.len())?;
+            for (at, value) in row.iter().enumerate() {
+                let value = match value {
+                    Field::Null => Value::NULL,
+                    value => to_lua(lua, value.borrowed())?,
+                };
+                table.raw_set(names.raw_get::<Value>(at + 1)?, value)?;
+            }
+            return Ok(Value::Table(table));
+        }
+        use mlua::ffi;
+        // SAFETY: the closure holds only borrows, so an error that a push raises skips
+        // nothing that must be dropped. It leaves the new table alone on the stack.
+        unsafe {
+            lua.exec_raw::<Value>(names, |state| {
+                ffi::lua_createtable(state, 0, row.len() as i32);
+                for (at, value) in row.iter().enumerate() {
+                    ffi::lua_rawgeti(state, -2, at as ffi::lua_Integer + 1);
+                    match value {
+                        Field::Null => ffi::lua_pushlightuserdata(state, std::ptr::null_mut()),
+                        Field::Bool(value) => ffi::lua_pushboolean(state, *value as i32),
+                        Field::Int(value) => ffi::lua_pushinteger(state, *value),
+                        Field::Float(value) => ffi::lua_pushnumber(state, *value),
+                        Field::Str(value) => {
+                            ffi::lua_pushlstring(state, value.as_ptr().cast(), value.len());
+                        }
+                        _ => unreachable!("only a plain row is pushed"),
+                    }
+                    ffi::lua_rawset(state, -3);
+                }
+                ffi::lua_remove(state, -2);
+            })
+        }
+    }
+
     /// The key that `value` gives; see the glossary.
     pub(super) fn key(&self, value: Value) -> mlua::Result<Vec<u8>> {
+        // A row of Lua that has every field of the key gives it with no need to read
+        // its other fields.
+        if let Value::Table(given) = &value {
+            let names = &self.table.schema.key;
+            let mut values = Vec::with_capacity(names.len());
+            for name in names {
+                match given.raw_get::<Value>(name.as_str())? {
+                    Value::Nil => break,
+                    field => values.push(
+                        from_lua(field, 1)
+                            .map_err(|error| mlua::Error::runtime(format!("{}: {error}", self.table.name)))?,
+                    ),
+                }
+            }
+            if values.len() == names.len() {
+                return self.key_of(Field::Array(values.into()), names);
+            }
+        }
         let given =
             from_lua(value, 0).map_err(|error| mlua::Error::runtime(format!("{}: {error}", self.table.name)))?;
         self.key_of(given, &self.table.schema.key)
@@ -404,7 +477,7 @@ impl LuaTable {
                 (Some(row), Policy::Take, _) => Some(self.filled(new, Some(row))?),
                 (None, _, Policy::Take) => Some(self.filled(new, None)?),
                 (Some(row), Policy::Function(_, function), _) => {
-                    let old = to_lua(lua, store::object(&self.table, row))?;
+                    let old = self.object(lua, row)?;
                     match function.call::<Value>((old, to_lua(lua, new)?))? {
                         Value::Nil | Value::Boolean(false) => None,
                         changes @ Value::Table(_) => Some(self.row(changes, Some(row))?),
@@ -479,12 +552,11 @@ impl LuaTable {
 
     fn delete_where(&self, lua: &Lua, filter: Value) -> mlua::Result<usize> {
         let rows = self.passing(lua, filter, false)?;
+        let keys = rows.into_iter().map(|(key, _)| key).collect();
         self.atomically(|| {
-            let mut deleted = 0;
-            for (key, _) in rows {
-                deleted += self.store.delete(&self.table, key).map_err(failed(&self.table.name))? as usize;
-            }
-            Ok(deleted)
+            self.store
+                .delete_sorted(&self.table, keys)
+                .map_err(failed(&self.table.name))
         })
     }
 
@@ -492,7 +564,8 @@ impl LuaTable {
         let changes = Changes::new(lua, self, changes)?;
         let rows = self.passing(lua, filter, true)?;
         self.atomically(|| {
-            let mut updated = 0;
+            let mut keys = Vec::with_capacity(rows.len());
+            let mut changed = Vec::with_capacity(rows.len());
             for (key, stored) in rows {
                 let row = changes.apply(lua, self, &stored)?;
                 if self.table.key(&row).map_err(failed(&self.table.name))? != key {
@@ -501,11 +574,13 @@ impl LuaTable {
                         self.table.name
                     )));
                 }
-                self.store
-                    .put(&self.table, row, Put::Update)
-                    .map_err(failed(&self.table.name))?;
-                updated += 1;
+                keys.push(key);
+                changed.push(row);
             }
+            let updated = changed.len();
+            self.store
+                .update_sorted(&self.table, keys, changed)
+                .map_err(failed(&self.table.name))?;
             Ok(updated)
         })
     }
@@ -514,7 +589,7 @@ impl LuaTable {
         self.store
             .put(&self.table, row.clone(), put)
             .map_err(failed(&self.table.name))?;
-        to_lua(lua, store::object(&self.table, &row))
+        self.object(lua, &row)
     }
 }
 
@@ -630,7 +705,7 @@ impl UserData for LuaTable {
         methods.add_method("get", |lua, this, key: Value| {
             let key = this.key(key)?;
             match this.table.get(&key).map_err(failed(&this.table.name))? {
-                Some(row) => to_lua(lua, store::object(&this.table, &row)),
+                Some(row) => this.object(lua, &row),
                 None => Ok(Value::Nil),
             }
         });
@@ -763,7 +838,7 @@ impl Changes {
         let schema = &this.table.schema;
         let fail = |error: anyhow::Error| mlua::Error::runtime(format!("{}: {error}", this.table.name));
         let copy = || -> mlua::Result<Table> {
-            match to_lua(lua, store::object(&this.table, stored))? {
+            match this.object(lua, stored)? {
                 Value::Table(copy) => Ok(copy),
                 _ => unreachable!("a row is an object"),
             }

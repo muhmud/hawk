@@ -6064,6 +6064,124 @@ fn a_store_in_memory_writes_its_pages_under_the_temp_dir_and_removes_them() {
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
 }
 
+/// A filtered delete across many pages takes the rows it passes, is undone with a
+/// transaction that fails, and is what the store holds when it is opened again.
+#[test]
+fn a_filtered_delete_across_pages_is_undone_and_kept() {
+    let dir = dir("store_delete_pages");
+    let program = r#"
+        local shop = store(DIR)
+        local t = shop:table("t", schema({ id = types.integer, name = types.text }, { key = "id" }))
+        local rows = {}
+        for i = 1, 20000 do rows[i] = { id = i, name = string.rep("x", i % 50) } end
+        t:insert(rows)
+        print(pcall(shop.transaction, shop, function()
+          t:delete(|id % 3 == 0|)
+          error("stop")
+        end))
+        print(t:delete(|id % 3 == 0 or id > 19990|))
+        t:rows():select { n = count(), s = sum("id") }:write()
+    "#;
+    let run = stored(&dir, program);
+    assert!(run.success, "{}", run.stderr);
+    assert!(run.stdout.starts_with("false\t"), "{}", run.stdout);
+    let (n, s) = (1..=20000)
+        .filter(|i| !(i % 3 == 0 || *i > 19990))
+        .fold((0, 0), |(n, s), i| (n + 1, s + i));
+    let expected = format!("{{\"n\":{n},\"s\":{s}}}\n");
+    assert!(
+        run.stdout.ends_with(&format!("{}\n{expected}", 20000 - n)),
+        "{}",
+        run.stdout
+    );
+    let again = stored(
+        &dir,
+        r#"store(DIR):table("t", schema({ id = types.integer, name = types.text }, { key = "id" })):rows():select { n = count(), s = sum("id") }:write()"#,
+    );
+    assert_eq!(again.stdout, expected, "{}", again.stderr);
+}
+
+/// A filtered update across many pages that makes rows larger is undone with a
+/// transaction that fails, and is what the store holds when it is opened again.
+#[test]
+fn a_filtered_update_across_pages_is_undone_and_kept() {
+    let dir = dir("store_update_pages");
+    let program = r#"
+        local shop = store(DIR)
+        local t = shop:table("t", schema({ id = types.integer, name = types.text }, { key = "id" }))
+        local rows = {}
+        for i = 1, 20000 do rows[i] = { id = i, name = "x" } end
+        t:insert(rows)
+        print(pcall(shop.transaction, shop, function()
+          t:update(|id % 2 == 0|, { name = "gone" })
+          error("stop")
+        end))
+        print(t:update(|id % 3 == 0|, { name = |string.rep("y", id % 200)| }))
+        t:rows():select { n = count(), l = sum(|#name|) }:write()
+    "#;
+    let run = stored(&dir, program);
+    assert!(run.success, "{}", run.stderr);
+    assert!(run.stdout.starts_with("false\t"), "{}", run.stdout);
+    let length: usize = (1..=20000).map(|i| if i % 3 == 0 { i % 200 } else { 1 }).sum();
+    let expected = format!("{{\"n\":20000,\"l\":{length}}}\n");
+    assert!(run.stdout.ends_with(&format!("6666\n{expected}")), "{}", run.stdout);
+    let again = stored(
+        &dir,
+        r#"store(DIR):table("t", schema({ id = types.integer, name = types.text }, { key = "id" })):rows():select { n = count(), l = sum(|#name|) }:write()"#,
+    );
+    assert_eq!(again.stdout, expected, "{}", again.stderr);
+}
+
+/// A data file that rewrites have made over twice its live pages is written anew,
+/// with the pages of a table the run did not declare, and the old file is removed.
+#[test]
+fn a_rewritten_store_is_written_to_a_new_data_file() {
+    let dir = dir("store_fresh");
+    let s = r#"local s = schema({ id = types.integer, name = types.text }, { key = "id" })"#;
+    let first = format!(
+        r#"{s}
+        local shop = store(DIR)
+        local rows = {{}}
+        for i = 1, 20000 do rows[i] = {{ id = i, name = string.rep("a", 200) }} end
+        shop:table("a", s):insert(rows)
+        shop:table("b", s):insert {{ {{ id = 1, name = "kept" }}, {{ id = 2, name = "also" }} }}
+        "#
+    );
+    assert!(stored(&dir, &first).success);
+    for round in 0..4 {
+        let program = format!(
+            r#"{s}
+            store(DIR):table("a", s):update(|id > 0|, {{ name = string.rep("{round}", 200) }})
+            "#
+        );
+        let run = stored(&dir, &program);
+        assert!(run.success, "{}", run.stderr);
+    }
+    let files: Vec<_> = fs::read_dir(dir.join("shop"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("data."))
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_ne!(files[0], "data.0");
+    let last = format!(
+        r#"{s}
+        local shop = store(DIR)
+        shop:table("a", s):rows():select {{ n = count(), l = sum(|#name|), f = first('name') }}:write()
+        shop:table("b", s):rows():write()
+        "#
+    );
+    let run = stored(&dir, &last);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        format!(
+            "{{\"n\":20000,\"l\":4000000,\"f\":\"{}\"}}\n{{\"id\":1,\"name\":\"kept\"}}\n{{\"id\":2,\"name\":\"also\"}}\n",
+            "3".repeat(200)
+        )
+    );
+}
+
 #[test]
 fn a_store_written_by_concurrent_requests_keeps_every_row() {
     let program = r#"

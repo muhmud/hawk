@@ -25,7 +25,6 @@ use std::rc::Rc;
 
 use mlua::{AnyUserData, Function, Lua, ObjectLike, Table, Value};
 
-use super::row::to_lua;
 use super::serve::{content_range, counted, preferences, refused, respond};
 use super::store::{failed, incoming, LuaTable};
 use super::stream::Stream;
@@ -224,7 +223,7 @@ pub(super) fn routes(lua: &Lua, table: &AnyUserData, base: &str) -> mlua::Result
             if asked.if_none_match.is_some_and(|given| names(&given, &tag)) {
                 return respond(lua, 304, headers, Value::Nil);
             }
-            respond(lua, 200, headers, to_lua(lua, store::object(&this.table, &row))?)
+            respond(lua, 200, headers, this.object(lua, &row)?)
         })?,
     ));
 
@@ -262,7 +261,7 @@ pub(super) fn routes(lua: &Lua, table: &AnyUserData, base: &str) -> mlua::Result
                 }
                 let objects: Vec<Value> = made
                     .iter()
-                    .map(|row| to_lua(lua, store::object(&this.table, row)))
+                    .map(|row| this.object(lua, row))
                     .collect::<mlua::Result<_>>()?;
                 let body = match one {
                     true => objects.into_iter().next().unwrap_or(Value::Nil),
@@ -329,7 +328,7 @@ pub(super) fn routes(lua: &Lua, table: &AnyUserData, base: &str) -> mlua::Result
                     headers.push(("etag".to_string(), store::tag(&row)));
                     match asked.minimal() {
                         true => respond(lua, 204, headers, Value::Nil),
-                        false => respond(lua, 200, headers, to_lua(lua, store::object(&this.table, &row))?),
+                        false => respond(lua, 200, headers, this.object(lua, &row)?),
                     }
                 })
             })?,
@@ -360,9 +359,7 @@ pub(super) fn routes(lua: &Lua, table: &AnyUserData, base: &str) -> mlua::Result
                     .map_err(failed(&this.table.name))?;
                 let headers = asked.applied();
                 match asked.returning.as_deref() {
-                    Some("representation") => {
-                        respond(lua, 200, headers, to_lua(lua, store::object(&this.table, &row))?)
-                    }
+                    Some("representation") => respond(lua, 200, headers, this.object(lua, &row)?),
                     _ => respond(lua, 204, headers, Value::Nil),
                 }
             })

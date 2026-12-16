@@ -118,6 +118,8 @@ hawk 'where |price > 10| { "day", revenue = sum(|price * qty|) }' sales.parquet
 hawk -i logfmt 'where |level == "error"| { "ts", "msg" }' tcp://:9000
 ```
 
+## Install
+
 Install it with `nix`, and start the REPL to give it a try:
 
 ```sh

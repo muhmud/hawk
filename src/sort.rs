@@ -314,23 +314,22 @@ impl Sort {
                     })
                     .collect();
                 let keys = |place: usize| &values[place * width..(place + 1) * width];
-                let mut failure = None;
                 let mut places: Vec<usize> = (0..values.len() / width.max(1)).collect();
-                // Once the entry is cancelled every pair compares equal, which ends the
-                // sort soon.
-                places.sort_by(|a, b| {
-                    if crate::io::cancelled() {
-                        return Ordering::Equal;
-                    }
-                    order("sort", keys(*a), keys(*b), &self.descending).unwrap_or_else(|error| {
-                        failure.get_or_insert(error);
-                        Ordering::Equal
+                // A pair that cannot be ordered, or a cancel, stops the sort by unwinding
+                // out of `sort_by()`, as any answer would make the order inconsistent.
+                // `resume_unwind()` passes over the panic hook, so nothing is printed.
+                let sorted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    places.sort_by(|a, b| {
+                        let ordered =
+                            crate::io::check().and_then(|()| order("sort", keys(*a), keys(*b), &self.descending));
+                        ordered.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(error)))
                     })
-                });
-                if let Some(failure) = failure {
-                    return Err(failure);
+                }));
+                if let Err(stopped) = sorted {
+                    return Err(*stopped
+                        .downcast::<anyhow::Error>()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
                 }
-                crate::io::check()?;
                 places
             }
         };

@@ -1145,6 +1145,21 @@ fn sort_orders_rows_and_keeps_text_lines() {
         "id,qty\n3,4\n1,2\n2,1\n4,\n"
     );
     assert!(failure(&["sort { 'v' }"], "{\"v\":1}\n{\"v\":[2]}\n").contains("sort: cannot order"));
+    // Enough rows that the sort meets the pair it cannot order part way, which stops it.
+    let mut many: String = (0..3000).map(|v| format!("{{\"v\":{v}}}\n")).collect();
+    many += "{\"v\":[1]}\n";
+    let stopped = failure(&["sort { 'v' }"], &many);
+    assert!(
+        stopped.contains("sort: cannot order") && !stopped.contains("panicked"),
+        "{stopped}"
+    );
+    // Whole numbers past 2^53 against floats, which order exactly.
+    let numbers = "{\"v\":9007199254740993}\n{\"v\":9007199254740992.0}\n{\"v\":9007199254740991}\n\
+                   {\"v\":9007199254740994.0}\n{\"v\":9007199254740992}\n";
+    assert_eq!(
+        hawk(&["-o", "csv", "sort { 'v' }"], numbers).stdout,
+        "v\n9007199254740991\n9007199254740992.0\n9007199254740992\n9007199254740993\n9007199254740994.0\n"
+    );
     assert!(failure(&["sort {}"], SALES).contains("sort: no columns given"));
 }
 

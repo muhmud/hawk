@@ -1547,6 +1547,24 @@ fn number(aggregate: &str, value: &Value<'_>) -> Result<Number> {
     }
 }
 
+/// `int` against `float` exactly, with floats in the order of `f64::total_cmp()`: -0.0
+/// before 0, and NaN at the ends. `sort::bytes` orders a whole number of at most 53 bits
+/// against a float the same way.
+fn int_float(int: i64, float: f64) -> Ordering {
+    if int.unsigned_abs() <= 1 << 53 || float.is_nan() {
+        return (int as f64).total_cmp(&float);
+    }
+    if float >= 9_223_372_036_854_775_808.0 {
+        return Ordering::Less;
+    }
+    if float < -9_223_372_036_854_775_808.0 {
+        return Ordering::Greater;
+    }
+    // A float of a whole number past 2^53 has no fraction, and a smaller one is on the
+    // same side of `int` as its whole part.
+    int.cmp(&(float as i64))
+}
+
 /// Orders two inferred values, for the stage or aggregate called `user`. Numbers are
 /// ordered by value, text by its bytes, false before true, and scalars as
 /// `scalar::compare()` orders them.
@@ -1555,14 +1573,9 @@ fn number(aggregate: &str, value: &Value<'_>) -> Result<Number> {
 pub fn compare(user: &str, a: &Value<'_>, b: &Value<'_>) -> Result<Ordering> {
     Ok(match (a, b) {
         (Value::Int(a), Value::Int(b)) => a.cmp(b),
-        (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => {
-            let float = |value: &Value| match value {
-                Value::Int(value) => *value as f64,
-                Value::Float(value) => *value,
-                _ => unreachable!("both values are numbers"),
-            };
-            float(a).total_cmp(&float(b))
-        }
+        (Value::Int(a), Value::Float(b)) => int_float(*a, *b),
+        (Value::Float(a), Value::Int(b)) => int_float(*b, *a).reverse(),
+        (Value::Float(a), Value::Float(b)) => a.total_cmp(b),
         (Value::Str(a), Value::Str(b)) => a.cmp(b),
         (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
         (Value::Int(_) | Value::Float(_), Value::Str(_)) => Ordering::Less,
@@ -1641,6 +1654,30 @@ impl Stage for Distinct {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_numbers_and_floats_order_exactly() {
+        let (above, float, below) = (
+            Value::Int((1 << 53) + 1),
+            Value::Float(9007199254740992.0),
+            Value::Int(1 << 53),
+        );
+        assert_eq!(compare("t", &above, &float).unwrap(), Ordering::Greater);
+        assert_eq!(compare("t", &float, &below).unwrap(), Ordering::Equal);
+        assert_eq!(compare("t", &above, &below).unwrap(), Ordering::Greater);
+        assert_eq!(
+            compare("t", &Value::Int(i64::MAX), &Value::Float(9.223372036854775807e18)).unwrap(),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare("t", &Value::Int(0), &Value::Float(-0.0)).unwrap(),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare("t", &Value::Float(-0.0), &Value::Float(0.0)).unwrap(),
+            Ordering::Less
+        );
+    }
 
     /// `add_decimal()` gives what `step()` gives with the same total as a decimal, from
     /// a small total, across the largest small mantissa, and from a big one.

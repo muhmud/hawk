@@ -20,6 +20,12 @@
 //!            key fields, so that a segment can be read without the store
 //!   open     the segment records are appended to. The others are closed, and change
 //!            no more
+//!   zipped   a closed segment as `close()` compresses it, `<first LSN>.hlog`: the
+//!            same header, then frames of zstd, each the record frames of about
+//!            `FRAME` bytes, then a footer frame of each zstd frame's first LSN, time
+//!            and offset, then the footer's offset as a u64 and `END`. It is written
+//!            as `.hlog.tmp` and renamed, and the `.log` is removed after, so a crash
+//!            may leave both, and the log keeps the `.hlog` only if it reads whole
 //!   torn     a record that a crash cut short, so its length or its CRC is wrong. It
 //!            and anything after it are cut off the open segment when the log is
 //!            opened. A record whose CRC is right but that does not decode is not torn,
@@ -230,6 +236,13 @@ struct Shared {
 
 const MAGIC: &[u8; 8] = b"HAWKLOG\0";
 
+/// The last bytes of a zipped segment; see the glossary.
+const END: &[u8; 8] = b"HLOGEND\0";
+
+/// The bytes of record frames that one zstd frame of a compressed segment holds, at
+/// least.
+const FRAME: usize = 1 << 20;
+
 /// The version of the format of segments, which a reader checks.
 const FORMAT: u32 = 1;
 
@@ -267,17 +280,87 @@ fn segment_name(first: u64) -> String {
     format!("{first:020}.log")
 }
 
-/// The segments in `directory`, in LSN order, by their names.
+/// The segments in `directory`, in LSN order, by their names, a compressed one before
+/// a `.log` with the same first LSN.
 pub fn segments(disk: &dyn Disk, directory: &Path) -> Result<Vec<(u64, PathBuf)>> {
     let mut found = Vec::new();
     for name in disk.list(directory)? {
-        let Some(first) = name.strip_suffix(".log").and_then(|first| first.parse::<u64>().ok()) else {
+        let first = name.strip_suffix(".log").or_else(|| name.strip_suffix(".hlog"));
+        let Some(first) = first.and_then(|first| first.parse::<u64>().ok()) else {
             continue;
         };
         found.push((first, directory.join(name)));
     }
     found.sort();
     Ok(found)
+}
+
+/// Whether `path` is a compressed segment; see the glossary.
+fn is_compressed(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "hlog")
+}
+
+/// The compressed form of the closed segment `bytes`; see the glossary.
+fn compress(path: &Path, bytes: &[u8]) -> Result<Vec<u8>> {
+    let (_, mut at) = framed(bytes).with_context(|| format!("{}: the segment's header is damaged", path.display()))?;
+    let mut out = bytes[..at].to_vec();
+    let mut footer = Vec::new();
+    let mut frames = 0u64;
+    let mut chunk = Vec::new();
+    let mut first = None;
+    let mut flush = |chunk: &mut Vec<u8>, first: &mut Option<(u64, i64)>, out: &mut Vec<u8>| -> Result<()> {
+        let Some((lsn, time)) = first.take() else {
+            return Ok(());
+        };
+        footer.extend_from_slice(&lsn.to_le_bytes());
+        footer.extend_from_slice(&time.to_le_bytes());
+        footer.extend_from_slice(&(out.len() as u64).to_le_bytes());
+        out.extend_from_slice(&frame(&zstd::encode_all(&chunk[..], 1)?));
+        chunk.clear();
+        frames += 1;
+        Ok(())
+    };
+    while bytes.get(at..at + 4).is_some_and(|length| length != [0; 4]) {
+        let (payload, size) = framed(&bytes[at..])
+            .with_context(|| format!("{}: a closed segment ends in a torn record", path.display()))?;
+        let mut reader = Reader::new(payload);
+        let lsn = reader.u64()?;
+        let time = reader.u64()? as i64;
+        first.get_or_insert((lsn, time));
+        chunk.extend_from_slice(&bytes[at..at + size]);
+        at += size;
+        if chunk.len() >= FRAME {
+            flush(&mut chunk, &mut first, &mut out)?;
+        }
+    }
+    flush(&mut chunk, &mut first, &mut out)?;
+    let mut index = Vec::new();
+    codec::varint(&mut index, frames);
+    index.extend_from_slice(&footer);
+    let offset = out.len() as u64;
+    out.extend_from_slice(&frame(&index));
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(END);
+    Ok(out)
+}
+
+/// The record frames of the compressed segment `bytes`, decompressed.
+fn decompressed(path: &Path, bytes: &[u8]) -> Result<Vec<u8>> {
+    let damaged = || format!("{}: the compressed segment is damaged", path.display());
+    let tail = bytes.len().checked_sub(16).with_context(damaged)?;
+    if &bytes[tail + 8..] != END {
+        bail!("{}", damaged());
+    }
+    let offset = u64::from_le_bytes(bytes[tail..tail + 8].try_into()?) as usize;
+    let (index, _) = bytes.get(offset..).and_then(framed).with_context(damaged)?;
+    let mut reader = Reader::new(index);
+    let mut records = Vec::new();
+    for _ in 0..reader.varint()? {
+        let (_, _, at) = (reader.u64()?, reader.u64()?, reader.u64()? as usize);
+        let (compressed, _) = bytes.get(at..).and_then(framed).with_context(damaged)?;
+        records.extend_from_slice(&zstd::decode_all(compressed).with_context(damaged)?);
+    }
+    Ok(records)
 }
 
 /// What a segment's bytes hold.
@@ -295,9 +378,17 @@ pub struct Read {
 /// Reads the segment `bytes` from `path`, keeping the records after `after`. A torn
 /// record ends it.
 pub fn read(path: &Path, bytes: &[u8], after: u64) -> Result<Read> {
-    let (payload, mut at) =
+    let (payload, size) =
         framed(bytes).with_context(|| format!("{}: the segment's header is damaged", path.display()))?;
     let header = header(payload).with_context(|| format!("{}: the segment's header cannot be read", path.display()))?;
+    let held;
+    let (bytes, mut at) = match is_compressed(path) {
+        true => {
+            held = decompressed(path, bytes)?;
+            (&held[..], 0)
+        }
+        false => (bytes, size),
+    };
     let mut records = Vec::new();
     let (mut first, mut last) = (None, None);
     while bytes.get(at..at + 4).is_some_and(|length| length != [0; 4]) {
@@ -316,6 +407,9 @@ pub fn read(path: &Path, bytes: &[u8], after: u64) -> Result<Read> {
             records.push(record);
         }
         at += size;
+    }
+    if is_compressed(path) && at != bytes.len() {
+        bail!("{}: the compressed segment holds a torn record", path.display());
     }
     Ok(Read {
         header,
@@ -339,7 +433,33 @@ impl Log {
     ) -> Result<(Log, Vec<Record>)> {
         disk.create_dir_all(directory)
             .with_context(|| format!("cannot make {}", directory.display()))?;
-        let found = segments(&*disk, directory)?;
+        for name in disk.list(directory)? {
+            if name.ends_with(".hlog.tmp") {
+                disk.remove(&directory.join(name))?;
+            }
+        }
+        let mut found = segments(&*disk, directory)?;
+        // A segment both compressed and not, as a crash in `close()` leaves it, keeps
+        // the compressed one if it reads whole.
+        let mut at = 0;
+        while at + 1 < found.len() {
+            if found[at].0 != found[at + 1].0 {
+                at += 1;
+                continue;
+            }
+            let (compressed, plain) = (found[at].1.clone(), found[at + 1].1.clone());
+            let whole = disk
+                .read(&compressed)
+                .ok()
+                .is_some_and(|bytes| read(&compressed, &bytes, u64::MAX).is_ok());
+            let (removed, kept) = match whole {
+                true => (plain, at),
+                false => (compressed, at + 1),
+            };
+            disk.remove(&removed)?;
+            disk.sync_dir(directory)?;
+            found.remove(if kept == at { at + 1 } else { at });
+        }
         let mut log = Log {
             disk: disk.clone(),
             directory: directory.to_path_buf(),
@@ -355,7 +475,7 @@ impl Log {
             let bytes = disk
                 .read(path)
                 .with_context(|| format!("cannot read {}", path.display()))?;
-            if last && framed(&bytes).is_none() {
+            if last && !is_compressed(path) && framed(&bytes).is_none() {
                 eprintln!(
                     "hawk: {}: removed a segment whose header a crash left unfinished",
                     path.display()
@@ -365,13 +485,16 @@ impl Log {
                 break;
             }
             let read = read(path, &bytes, after)?;
+            let (tail, end) = match is_compressed(path) {
+                true => (&[][..], bytes.len()),
+                false => (&bytes[read.end..], read.end),
+            };
             if read.header.store != store {
                 bail!("{}: the segment is of another store", path.display());
             }
             if read.header.first != *first {
                 bail!("{}: the segment's header gives it another first LSN", path.display());
             }
-            let tail = &bytes[read.end..];
             let reserved = tail.iter().all(|byte| *byte == 0);
             let previous = log
                 .closed
@@ -400,7 +523,7 @@ impl Log {
                 }
                 records.push(record);
             }
-            if !last {
+            if !last || is_compressed(path) {
                 if !reserved {
                     bail!("{}: a closed segment ends in a torn record", path.display());
                 }
@@ -414,13 +537,13 @@ impl Log {
                     path.display(),
                     tail.len()
                 );
-                file.set_len(read.end as u64)?;
+                file.set_len(end as u64)?;
                 file.sync(true)?;
             }
             log.open = Some(Open {
                 placed,
-                end: read.end as u64,
-                size: if reserved { bytes.len() as u64 } else { read.end as u64 },
+                end: end as u64,
+                size: if reserved { bytes.len() as u64 } else { end as u64 },
                 shared: Arc::new(Shared {
                     file,
                     pending: AtomicBool::new(false),
@@ -526,7 +649,9 @@ impl Log {
         Ok(())
     }
 
-    /// Closes the open segment: cuts off its reserved bytes and syncs it.
+    /// Closes the open segment: cuts off its reserved bytes, syncs it and compresses
+    /// it; see `zipped` in the glossary. A segment that cannot be compressed is
+    /// kept as it is, with a warning.
     fn close(&mut self) -> Result<()> {
         let Some(open) = self.open.take() else {
             return Ok(());
@@ -541,8 +666,35 @@ impl Log {
             self.open = Some(open);
             return Err(error).context("cannot close a segment of the store's log");
         }
-        self.closed.push(open.placed);
+        let mut placed = open.placed;
+        match self.compressed(&placed.path) {
+            Ok(path) => placed.path = path,
+            Err(error) => eprintln!(
+                "hawk: warning: {}: cannot compress the segment, which is kept as it is: {error:#}",
+                placed.path.display()
+            ),
+        }
+        self.closed.push(placed);
         Ok(())
+    }
+
+    /// Writes the compressed form of the closed segment at `path`, syncs it, removes
+    /// `path`, and gives the compressed one's path.
+    fn compressed(&self, path: &Path) -> Result<PathBuf> {
+        let bytes = self.disk.read(path)?;
+        let compressed = compress(path, &bytes)?;
+        let target = path.with_extension("hlog");
+        let temporary = path.with_extension("hlog.tmp");
+        let file = self.disk.open(&temporary)?;
+        file.set_len(0)?;
+        file.write_at(&compressed, 0)?;
+        file.sync(true)?;
+        drop(file);
+        self.disk.rename(&temporary, &target)?;
+        self.disk.sync_dir(&self.directory)?;
+        self.disk.remove(path)?;
+        self.disk.sync_dir(&self.directory)?;
+        Ok(target)
     }
 
     /// Removes the segments a checkpoint at `lsn` makes needless, at `now`: every one
@@ -1076,6 +1228,9 @@ mod tests {
         let placed = log.placed();
         assert!(placed.len() > 2, "{}", placed.len());
         assert!(placed.windows(2).all(|pair| pair[0].last.0 + 1 == pair[1].first));
+        let (closed, last) = placed.split_at(placed.len() - 1);
+        assert!(closed.iter().all(|placed| is_compressed(&placed.path)));
+        assert!(!is_compressed(&last[0].path));
         drop(log);
         let (mut log, records) = open(&sim, settings);
         assert_eq!(
@@ -1089,6 +1244,46 @@ mod tests {
         drop(log);
         let (_, records) = Log::open(Arc::new(sim.clone()), Path::new("/log"), STORE, settings, 20).unwrap();
         assert_eq!(records.iter().map(|record| record.lsn).collect::<Vec<_>>(), [21]);
+    }
+
+    /// A crash in `close()` that leaves a segment both compressed and not keeps the
+    /// compressed one if it reads whole, and the other if not.
+    #[test]
+    fn a_segment_left_both_compressed_and_not_keeps_one() {
+        let settings = Settings {
+            keep: None,
+            segment: Segment::Bytes(200),
+        };
+        for torn in [false, true] {
+            let sim = Sim::new();
+            let (mut log, _) = open(&sim, settings);
+            for lsn in 1..=20 {
+                append(&mut log, lsn).unwrap();
+            }
+            let compressed = log.placed()[0].path.clone();
+            drop(log);
+            let plain = compressed.with_extension("log");
+            let bytes = sim.read(&compressed).unwrap();
+            let read = read(&compressed, &bytes, 0).unwrap();
+            let mut original = frame(&header_bytes(&read.header));
+            for record in &read.records {
+                original.extend_from_slice(&frame(&encoded(record)));
+            }
+            let file = sim.open(&plain).unwrap();
+            file.write_at(&original, 0).unwrap();
+            if torn {
+                sim.open(&compressed).unwrap().set_len(bytes.len() as u64 - 3).unwrap();
+            }
+            let (_, records) = open(&sim, settings);
+            assert_eq!(
+                records.iter().map(|record| record.lsn).collect::<Vec<_>>(),
+                (1..=20).collect::<Vec<_>>()
+            );
+            let names = segments(&sim, Path::new("/log")).unwrap();
+            let kept = names.iter().filter(|(first, _)| *first == 1).collect::<Vec<_>>();
+            assert_eq!(kept.len(), 1);
+            assert_eq!(is_compressed(&kept[0].1), !torn);
+        }
     }
 
     /// With `keep`, a checkpoint removes only the closed segments whose last record is

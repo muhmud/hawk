@@ -7209,7 +7209,7 @@ fn segments_in(directory: &Path) -> usize {
                 .unwrap()
                 .path()
                 .extension()
-                .is_some_and(|extension| extension == "log")
+                .is_some_and(|extension| extension == "log" || extension == "hlog")
         })
         .count()
 }

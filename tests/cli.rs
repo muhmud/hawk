@@ -7542,3 +7542,102 @@ fn archive_needs_keep_and_a_store_on_disk() {
         run.stderr
     );
 }
+
+#[test]
+fn a_schedule_runs_when_it_is_due_and_keeps_its_last_run_in_the_store() {
+    let directory = dir("schedule");
+    let program = |every: &str| {
+        format!(
+            r#"local shop = store("{}")
+            shop:schedule("tidy", "{every}", function() print("tidied") end)
+            print("done")"#,
+            directory.join("shop").display()
+        )
+    };
+    let run = hawk(&[&program("1d")], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "tidied\ndone\n");
+    let run = hawk(&[&program("1d")], "");
+    assert_eq!(run.stdout, "done\n");
+    let run = hawk(&[&program("1ms")], "");
+    assert!(
+        run.stdout.starts_with("tidied\n") && run.stdout.ends_with("done\n"),
+        "{}",
+        run.stdout
+    );
+    let run = hawk(&[r#"store():schedule("x", "every day", function() end)"#], "");
+    assert!(
+        run.stderr.contains("schedule: \"every day\" is not a schedule"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_store_writes_bases_on_the_schedule_it_is_given() {
+    let directory = dir("scheduled_bases");
+    let bases = directory.join("bases");
+    let program = format!(
+        r#"local shop = store("{}", {{ bases = {{ every = "7d", to = "{}" }} }})
+        local t = shop:table("t", schema({{ id = types.integer }}, {{ key = "id" }}))
+        t:upsert {{ id = 1 }}"#,
+        directory.join("shop").display(),
+        bases.display()
+    );
+    assert!(hawk(&[&program], "").success);
+    assert!(hawk(&[&program], "").success);
+    let written: Vec<_> = fs::read_dir(&bases)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(written.len(), 1, "{written:?}");
+    assert!(written[0].join("base.json").exists());
+}
+
+#[test]
+fn logs_replays_from_a_base_once_the_segments_before_it_are_gone() {
+    let directory = dir("bases_and_logs");
+    let (backups, bases) = (directory.join("log"), directory.join("bases"));
+    let program = format!(
+        r#"local shop = store("{}", {{ keep = "0s", segment = "1KB", archive = archive.to("{}") }})
+        local t = shop:table("t", schema({{ id = types.integer, v = types.text }}, {{ key = "id" }}))
+        for id = 1, 10 do t:insert {{ id = id, v = "a" }} end
+        print(shop:lsn())
+        shop:base("{}")
+        t:update {{ id = 2, v = "b" }}
+        t:delete(10)
+        shop:archive()
+        shop:checkpoint()
+        print(shop:lsn())"#,
+        directory.join("shop").display(),
+        backups.display(),
+        bases.display()
+    );
+    let run = hawk(&[&program], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "11\n13\n");
+    let past = format!(r#"logs {{ "{}", "{}" }}"#, backups.display(), bases.display());
+    let program = format!(
+        r#"local need = ({past}):needed {{ from = 12 }}
+        print(#need.needed, #need.unneeded)
+        for _, path in ipairs(need.unneeded) do os.remove(path) end
+        local past = {past}
+        print(past:describe():match("restorable[^\n]*") ~= nil)
+        local n = 0
+        past:at(13):table("t"):each(function(row) n = n + 1 end)
+        print(n)
+        past:at(12):table("t"):where(function(row) return row.id == 2 end):write()
+        past:history("t"):where(function(row) return row.id == 2 end):select {{ "v" }}:write()"#
+    );
+    let run = hawk(&[&program], "");
+    assert!(run.success, "{}", run.stderr);
+    let expected = [
+        "3\t11",
+        "true",
+        "9",
+        r#"{"id":2,"v":"b"}"#,
+        r#"{"v":"a"}"#,
+        r#"{"v":"b"}"#,
+    ];
+    assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected);
+}

@@ -262,7 +262,27 @@ orders:rows():where |qty > 2|:write()
   - `past:history(name)` gives each version of each row, with `valid_from`, when it
     was written, and `valid_to`, when it was replaced or deleted, or null. The table
     at time `t` is `where(|r| r.valid_from <= t and (r.valid_to == nil or t < r.valid_to))`.
-  - `at()` and `history()` replay from LSN 1, so they need the segments from the
-    store's start. A read that crosses a gap fails, naming the LSNs missing.
+  - `at()` and `history()` replay from the latest base before where they go, or from
+    LSN 1 when there is none. A read that crosses a gap fails, naming the LSNs
+    missing.
+  - `past:needed { from = "2026-06-01" }` gives `{ needed = paths, unneeded = paths }`:
+    the base and segments that a replay to any time from then on needs, and the rest,
+    which you may delete.
+- `shop:base(dir)` writes a base, every declared table as it is now, into `dir` and
+  gives its path, e.g. `dir/7f3a…-00000000000000001042-20261217T100411Z.base`. A base
+  is a directory of `base.json` and a Parquet file of each table in key order, which
+  DuckDB, pandas and `hawk` read as they are. A store in memory writes one too.
+  `store(dir, { bases = { every = "30d", to = "/backups/bases" } })` writes one on a
+  schedule.
+- `shop:schedule(name, when, fn)` runs `fn` whenever `when` is due: an interval such as
+  `"1d"`, or a cron expression in UTC such as `"0 2 1 * *"`, 02:00 on the first of each
+  month. The store keeps when it last ran, so a program that starts again does not
+  run it again too soon.
+  - Schedules are checked when they are made, after each write, and every second
+    while the program serves. They do not keep a program running: run one that
+    serves, or run a script from cron, which works as well.
+  - An interval that is overdue runs at once. A cron run that was due over a minute
+    ago, as while no program had the store open, is skipped, and the schedule runs at
+    its next time. `{ catch_up = true }` runs it once instead.
 - A table can be larger than memory. Its rows are kept in pages, and pages that have
   not changed since they were written share `--memory` with snapshots.

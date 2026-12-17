@@ -149,11 +149,19 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
     env.set(
         "store",
         lua.create_function(move |lua, (directory, options): (Option<String>, Option<Table>)| {
-            let (options, archive) = match options {
+            let Opened {
+                options,
+                archive,
+                bases,
+            } = match options {
                 Some(options) => {
                     store_options(&options).map_err(|error| mlua::Error::runtime(format!("store: {error}")))?
                 }
-                None => (Options::new(Durability::Commit), None),
+                None => Opened {
+                    options: Options::new(Durability::Commit),
+                    archive: None,
+                    bases: None,
+                },
             };
             if archive.is_some() && directory.is_none() {
                 return Err(mlua::Error::runtime("store: archive is for a store on disk"));
@@ -164,8 +172,18 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
                 store.set_archiver(archiver(lua, function));
                 store.dispatch().map_err(failed("store"))?;
             }
+            let store = Rc::new(store);
+            if let Some((when, destination, catch_up)) = bases {
+                let weak = Rc::downgrade(&store);
+                let run: store::schedule::Run = Rc::new(move || {
+                    let store = weak.upgrade().ok_or_else(|| anyhow::anyhow!("the store is closed"))?;
+                    store::base::write(&store, Path::new(&destination)).map(|_| ())
+                });
+                store::schedule::watch(&store);
+                store.schedule(":base", when, catch_up, run).map_err(failed("store"))?;
+            }
             Ok(LuaStore {
-                store: Rc::new(store),
+                store,
                 session: opened.clone(),
             })
         })?,
@@ -255,8 +273,26 @@ struct LuaLogs {
 
 impl UserData for LuaLogs {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        // `past:describe()`: the stores, runs and gaps the sources hold, as text.
+        // `past:describe()`: the stores, bases, runs and gaps the sources hold, as text.
         methods.add_method("describe", |_, this, ()| Ok(this.logs.describe()));
+        // `past:needed { from = time or lsn }`: `{ needed = paths, unneeded = paths }`,
+        // the bases and segments that a replay to any time from `from` on needs, and
+        // the rest; see `Archived::needed()`.
+        methods.add_method("needed", |lua, this, options: Table| {
+            let from = position(options.get::<Value>("from")?).map_err(failed("needed"))?;
+            let (needed, unneeded) = this
+                .logs
+                .one()
+                .and_then(|archived| archived.needed(from))
+                .map_err(failed("needed"))?;
+            let list = |paths: Vec<std::path::PathBuf>| {
+                lua.create_sequence_from(paths.into_iter().map(|path| path.to_string_lossy().into_owned()))
+            };
+            let result = lua.create_table()?;
+            result.set("needed", list(needed)?)?;
+            result.set("unneeded", list(unneeded)?)?;
+            Ok(result)
+        });
         // `past:log { from, to, tables }`: the changes, as `shop:log()` gives them.
         methods.add_method("log", |_, this, options: Option<Table>| {
             let (from, to, tables) = log_options(options)?;
@@ -374,10 +410,12 @@ fn log_options(
 ///   the clock as the store opens,
 /// - `log = false`, which leaves a store in memory without a log,
 /// - `archive = function(segment) ... end`, which the store gives each segment of its
-///   log once it closes, e.g. `archive.to("/backups/shop")`; see `Store::archive()`.
-fn store_options(table: &Table) -> Result<(Options, Option<Function>), String> {
+///   log once it closes, e.g. `archive.to("/backups/shop")`; see `Store::archive()`,
+/// - `bases = { every = "30d", to = "/backups/bases", catch_up = true }`, a schedule
+///   that writes a base; see `store::base` and `store::schedule`.
+fn store_options(table: &Table) -> Result<Opened, String> {
     let mut options = Options::new(Durability::Commit);
-    let mut archive = None;
+    let (mut archive, mut bases) = (None, None);
     for pair in table.pairs::<String, Value>() {
         let (name, value) = pair.map_err(|error| error.to_string())?;
         let text = match &value {
@@ -422,6 +460,21 @@ fn store_options(table: &Table) -> Result<(Options, Option<Function>), String> {
                     }
                 }
             }
+            ("bases", _) => {
+                let Value::Table(table) = &value else {
+                    return Err("\"bases\" is a table, e.g. { every = \"30d\", to = \"/backups/bases\" }".to_string());
+                };
+                let text = |name: &str| table.get::<Option<String>>(name).map_err(|error| error.to_string());
+                let (Some(every), Some(to)) = (text("every")?, text("to")?) else {
+                    return Err("\"bases\" needs every, e.g. \"30d\", and to, a directory".to_string());
+                };
+                let when =
+                    store::schedule::When::parse(&every, duration).map_err(|error| format!("bases: {error:#}"))?;
+                let catch_up = table
+                    .get::<Option<bool>>("catch_up")
+                    .map_err(|error| error.to_string())?;
+                bases = Some((when, to, catch_up.unwrap_or(false)));
+            }
             ("archive", _) => {
                 let Value::Function(function) = value else {
                     return Err("\"archive\" is a function, e.g. archive.to(\"/backups/shop\")".to_string());
@@ -439,7 +492,19 @@ fn store_options(table: &Table) -> Result<(Options, Option<Function>), String> {
         }
         options.log.archive = true;
     }
-    Ok((options, archive))
+    Ok(Opened {
+        options,
+        archive,
+        bases,
+    })
+}
+
+/// What `store_options()` reads.
+struct Opened {
+    options: Options,
+    archive: Option<Function>,
+    /// When to write a base, where, and whether a missed one is written at open.
+    bases: Option<(store::schedule::When, String, bool)>,
 }
 
 /// The place in the log that `value` names: an LSN, or a time such as
@@ -634,6 +699,38 @@ impl UserData for LuaStore {
                 rows,
             ))
         });
+        // `shop:base(dir)`: writes a base of the store's declared tables as they are now
+        // into `dir`, and gives its path; see `store::base`.
+        methods.add_method("base", |_, this, destination: String| {
+            let path = store::base::write(&this.store, Path::new(&destination)).map_err(failed("base"))?;
+            Ok(path.to_string_lossy().into_owned())
+        });
+        // `shop:schedule(name, when, fn, { catch_up = true })`: runs `fn` whenever `when`
+        // is due, an interval such as "1d" or a cron expression such as "0 2 * * *",
+        // while a program has the store open; see `store::schedule`.
+        methods.add_method(
+            "schedule",
+            |_, this, (name, when, function, options): (String, String, Function, Option<Table>)| {
+                if name.starts_with(':') {
+                    return Err(mlua::Error::runtime(
+                        "schedule: a name that starts with \":\" is hawk's",
+                    ));
+                }
+                let when = store::schedule::When::parse(&when, duration).map_err(failed("schedule"))?;
+                let catch_up = match &options {
+                    Some(options) => options.get::<Option<bool>>("catch_up")?.unwrap_or(false),
+                    None => false,
+                };
+                let run: store::schedule::Run =
+                    Rc::new(move || function.call::<()>(()).map_err(|error| anyhow::anyhow!("{error}")));
+                store::schedule::watch(&this.store);
+                let result = this
+                    .store
+                    .schedule(&name, when, catch_up, run)
+                    .map_err(failed("schedule"));
+                dispatched(&this.store, result)
+            },
+        );
         // `shop:archive()`: closes the open segment of the log and gives each segment
         // that is not archived to the store's archive; see `Store::archive()`.
         methods.add_method("archive", |_, this, ()| {

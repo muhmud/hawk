@@ -2,14 +2,15 @@
 //! `copy_to()`, and read back with `Logs` without the store.
 //!
 //! Glossary:
-//!   source   where `Logs` looks for segments: a file, or a directory, which it walks
-//!            whole, e.g. `/backups/shop` or `/backups/shop/**`
+//!   source   where `Logs` looks for segments and bases: a file, or a directory, which
+//!            it walks whole, e.g. `/backups/shop` or `/backups/shop/**`. A base is
+//!            not walked into; see `base`
 //!   run      segments whose LSNs follow on without a gap, e.g. LSN 1 – 9 000
 //!   gap      LSNs that no segment holds between two runs, e.g. LSN 9 001 – 12 000.
 //!            A read that crosses one fails, naming it
 //!
-//! NOTE: `Archived::at()` and `Archived::history()` replay from LSN 1, so they need
-//! the segments from the store's start.
+//! A replay starts from the latest base at or before where it goes, or from LSN 1 when
+//! there is none, so it needs the segments from there on; see `Archived::needed()`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 
+use super::base::{self, Base};
 use super::codec;
 use super::disk::{Disk, Real};
 use super::log::{self, Described, Kind, Placed, Tx};
@@ -64,10 +66,12 @@ struct Found {
     described: Described,
 }
 
-/// The segments of one store that the sources hold, in LSN order, each LSN once.
+/// The segments and bases of one store that the sources hold, in LSN order, each LSN
+/// once.
 pub struct Archived {
     pub store: u128,
     segments: Vec<Found>,
+    bases: Vec<Base>,
 }
 
 /// The segments that sources hold, by store; see the glossary.
@@ -81,12 +85,13 @@ impl Logs {
     /// logs.
     pub fn open(sources: &[String], live: Option<&Store>) -> Result<Logs> {
         let mut found: Vec<Found> = Vec::new();
+        let mut bases: Vec<Base> = Vec::new();
         let disk: Arc<dyn Disk> = Arc::new(Real);
         for source in sources {
             let root = source.trim_end_matches("**").trim_end_matches('/');
             let root = if root.is_empty() { "/" } else { root };
             let mut paths = Vec::new();
-            walk(Path::new(root), &mut paths).with_context(|| format!("cannot read {source}"))?;
+            walk(Path::new(root), &mut paths, &mut bases).with_context(|| format!("cannot read {source}"))?;
             for path in paths {
                 let bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
                 match log::describe(&path, &bytes) {
@@ -111,18 +116,23 @@ impl Logs {
                 }
             }
         }
-        let mut stores: BTreeMap<u128, Vec<Found>> = BTreeMap::new();
+        let mut stores: BTreeMap<u128, (Vec<Found>, Vec<Base>)> = BTreeMap::new();
         for segment in found {
-            stores.entry(segment.described.store).or_default().push(segment);
+            stores.entry(segment.described.store).or_default().0.push(segment);
+        }
+        for base in bases {
+            stores.entry(base.store).or_default().1.push(base);
         }
         let stores = stores
             .into_iter()
-            .map(|(store, mut segments)| {
+            .map(|(store, (mut segments, mut bases))| {
                 segments.sort_by_key(|segment| (segment.described.first.0, u64::MAX - segment.described.last.0));
                 segments.dedup_by_key(|segment| segment.described.first.0);
                 // A segment with no records says nothing a reader needs.
                 segments.retain(|segment| segment.described.last.0 >= segment.described.first.0);
-                Archived { store, segments }
+                bases.sort_by_key(|base| base.lsn);
+                bases.dedup_by_key(|base| base.lsn);
+                Archived { store, segments, bases }
             })
             .collect();
         Ok(Logs { stores })
@@ -142,6 +152,14 @@ impl Logs {
         }
         for archived in &self.stores {
             out.push_str(&format!("store {:032x}\n", archived.store));
+            if !archived.bases.is_empty() {
+                let bases: Vec<String> = archived
+                    .bases
+                    .iter()
+                    .map(|base| format!("{} (LSN {})", time(base.at), base.lsn))
+                    .collect();
+                out.push_str(&format!("  bases {}\n", bases.join(", ")));
+            }
             let runs = archived.runs();
             for (at, run) in runs.iter().enumerate() {
                 if at > 0 {
@@ -167,6 +185,15 @@ impl Logs {
                         ""
                     }
                 ));
+            }
+            for run in &runs {
+                if let Some(from) = archived.start(run) {
+                    out.push_str(&format!(
+                        "  restorable to any time in {} – {}\n",
+                        time(from),
+                        time(run.last.1)
+                    ));
+                }
             }
         }
         out
@@ -197,6 +224,56 @@ struct Run {
 }
 
 impl Archived {
+    /// The time from which `run` can be replayed: its first, if it starts at LSN 1, or
+    /// that of the earliest base it carries on from.
+    fn start(&self, run: &Run) -> Option<i64> {
+        if run.first.0 == 1 {
+            return Some(run.first.1);
+        }
+        self.bases
+            .iter()
+            .find(|base| base.lsn + 1 >= run.first.0 && base.lsn <= run.last.0)
+            .map(|base| base.at)
+    }
+
+    /// The base a replay to the LSN `to` starts from: the latest at or before it, if
+    /// there is one.
+    fn base(&self, to: u64) -> Option<&Base> {
+        self.bases.iter().rev().find(|base| base.lsn <= to)
+    }
+
+    /// The bases and segments that a replay to any time from `from` on needs, and those
+    /// it does not: the base it starts from and the segments after it, and newer
+    /// bases. The rest are not needed. Deleting them is the caller's choice.
+    pub fn needed(&self, from: Position) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        let to = self.lsn(from, true)?;
+        let start = match self.base(to) {
+            Some(base) => base.lsn,
+            None if self
+                .segments
+                .first()
+                .is_some_and(|segment| segment.described.first.0 == 1) =>
+            {
+                0
+            }
+            None => bail!("no base is at or before LSN {to}, and the segments do not start at LSN 1"),
+        };
+        let (mut needed, mut unneeded) = (Vec::new(), Vec::new());
+        for base in &self.bases {
+            match base.lsn >= start {
+                true => needed.push(base.path.clone()),
+                false => unneeded.push(base.path.clone()),
+            }
+        }
+        for segment in &self.segments {
+            match segment.described.last.0 > start {
+                true => needed.push(segment.described.path.clone()),
+                false => unneeded.push(segment.described.path.clone()),
+            }
+        }
+        Ok((needed, unneeded))
+    }
+
     fn runs(&self) -> Vec<Run> {
         let mut runs: Vec<Run> = Vec::new();
         for segment in &self.segments {
@@ -218,20 +295,30 @@ impl Archived {
         runs
     }
 
-    /// The catalog entry of the table `name` in the last segment that names it.
+    /// The catalog entry of the table `name` in the last segment that names it, or the
+    /// last base that has it.
     pub fn table(&self, name: &str) -> Result<log::Entry> {
-        self.segments
-            .iter()
-            .rev()
-            .find_map(|segment| {
-                segment
-                    .described
-                    .catalog
-                    .values()
-                    .find(|entry| entry.name == name)
-                    .cloned()
+        let logged = self.segments.iter().rev().find_map(|segment| {
+            segment
+                .described
+                .catalog
+                .values()
+                .find(|entry| entry.name == name)
+                .cloned()
+        });
+        let based = || {
+            self.bases.iter().rev().find_map(|base| {
+                let table = base.tables.iter().find(|table| table.name == name)?;
+                Some(log::Entry {
+                    name: table.name.clone(),
+                    fields: table.fields.clone(),
+                    key: table.key.clone(),
+                })
             })
-            .ok_or_else(|| anyhow!("no segment names the table {name}"))
+        };
+        logged
+            .or_else(based)
+            .ok_or_else(|| anyhow!("no segment or base names the table {name}"))
     }
 
     /// The LSN of the first record at `time` or after it, or one past the last.
@@ -334,7 +421,8 @@ impl Archived {
     }
 
     /// Gives `each` the rows of the table `name` in key order as they were after every
-    /// commit up to `position`, replayed from LSN 1, until it gives false.
+    /// commit up to `position`, replayed from the latest base before it, or from LSN 1,
+    /// until it gives false.
     pub fn at(
         &self,
         position: Position,
@@ -344,8 +432,17 @@ impl Archived {
         let entry = self.table(name)?;
         let to = self.lsn(position, true)?;
         let mut rows: BTreeMap<Vec<u8>, Named> = BTreeMap::new();
-        if to > 0 {
-            self.transactions(Some(Position::Lsn(1)), Some(Position::Lsn(to)), &mut |tx| {
+        let mut from = 1;
+        if let Some(base) = self.base(to) {
+            from = base.lsn + 1;
+            base.rows(name, &mut |row| {
+                let named: Named = entry.fields.iter().cloned().zip(row).collect();
+                rows.insert(key(&keyed(&entry.key, &named))?, named);
+                Ok(true)
+            })?;
+        }
+        if to >= from {
+            self.transactions(Some(Position::Lsn(from)), Some(Position::Lsn(to)), &mut |tx| {
                 for change in tx.changes.into_iter().filter(|change| change.table == name) {
                     let key = key(&change.key)?;
                     match change.after {
@@ -364,13 +461,29 @@ impl Archived {
         Ok(())
     }
 
-    /// Gives `each` every version of every row of the table `name`, replayed from LSN
-    /// 1: its fields, as `table()` names them, then `valid_from`, the time of the commit
-    /// that wrote it, and `valid_to`, the time of the one that replaced or deleted it,
-    /// or null for a row that is there still. A version is given once it is replaced,
+    /// Gives `each` every version of every row of the table `name`, replayed from LSN 1,
+    /// or from the earliest base the segments carry on from: its fields, as `table()`
+    /// names them, then `valid_from`, the time of the commit that wrote it, and
+    /// `valid_to`, the time of the one that replaced or deleted it, or null for a row
+    /// that is there still. A row of the base is valid from the base's time, as the
+    /// base does not say when it was written. A version is given once it is replaced,
     /// and the rows there still come last, in key order.
     pub fn history(&self, name: &str, each: &mut dyn FnMut(Vec<Value<'static>>) -> Result<bool>) -> Result<()> {
         let entry = self.table(name)?;
+        let first = self
+            .segments
+            .first()
+            .map(|segment| segment.described.first.0)
+            .unwrap_or(1);
+        let base = match first {
+            1 => None,
+            _ => Some(self.bases.iter().find(|base| base.lsn + 1 >= first).ok_or_else(|| {
+                anyhow!(
+                    "the segments start at LSN {first}, and no base is at or after LSN {}",
+                    first - 1
+                )
+            })?),
+        };
         let time = |at: i64| {
             jiff::Timestamp::from_microsecond(at)
                 .map(|at| Value::Scalar(crate::scalar::Scalar::Timestamp(at)))
@@ -383,8 +496,16 @@ impl Archived {
             values
         };
         let mut rows: BTreeMap<Vec<u8>, (Named, i64)> = BTreeMap::new();
+        if let Some(base) = base {
+            base.rows(name, &mut |row| {
+                let named: Named = entry.fields.iter().cloned().zip(row).collect();
+                rows.insert(key(&keyed(&entry.key, &named))?, (named, base.at));
+                Ok(true)
+            })?;
+        }
+        let from = base.map(|base| base.lsn + 1).unwrap_or(1);
         let mut going = true;
-        self.transactions(Some(Position::Lsn(1)), None, &mut |tx| {
+        self.transactions(Some(Position::Lsn(from)), None, &mut |tx| {
             for change in tx.changes.into_iter().filter(|change| change.table == name) {
                 let key = key(&change.key)?;
                 let replaced = match change.after {
@@ -412,11 +533,15 @@ impl Archived {
 }
 
 /// Every file under `path` whose name ends in `.hlog` or `.log`, or `path` itself if it
-/// is a file.
-fn walk(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+/// is a file, and every base under it.
+fn walk(path: &Path, out: &mut Vec<PathBuf>, bases: &mut Vec<Base>) -> Result<()> {
     if !path.is_dir() {
         std::fs::metadata(path)?;
         out.push(path.to_path_buf());
+        return Ok(());
+    }
+    if let Some(found) = base::open(path)? {
+        bases.push(found);
         return Ok(());
     }
     let mut entries: Vec<_> = std::fs::read_dir(path)?.collect::<std::io::Result<_>>()?;
@@ -424,7 +549,7 @@ fn walk(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in entries {
         let path = entry.path();
         if path.is_dir() {
-            walk(&path, out)?;
+            walk(&path, out, bases)?;
         } else if path
             .extension()
             .is_some_and(|extension| extension == "hlog" || extension == "log")
@@ -453,6 +578,20 @@ fn key(key: &[(String, Value<'static>)]) -> Result<Vec<u8>> {
         codec::key(&mut out, value)?;
     }
     Ok(out)
+}
+
+/// The key fields `names` of `row`, in their order.
+fn keyed(names: &[String], row: &Named) -> Named {
+    names
+        .iter()
+        .map(|name| {
+            let value = row
+                .iter()
+                .find(|(field, _)| field == name)
+                .map(|(_, value)| value.clone());
+            (name.clone(), value.unwrap_or(Value::Null))
+        })
+        .collect()
 }
 
 /// The values of `row` in the order of `fields`, with null for a field it lacks.

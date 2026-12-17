@@ -38,6 +38,7 @@
 //! other threads.
 
 pub mod archive;
+pub mod base;
 pub mod codec;
 pub mod columns;
 #[cfg(test)]
@@ -45,6 +46,7 @@ mod crash;
 pub mod disk;
 pub mod log;
 pub mod plan;
+pub mod schedule;
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -1475,6 +1477,9 @@ pub struct Store {
     /// The id the next listener takes.
     listened: Cell<usize>,
     archiver: RefCell<Option<Archiver>>,
+    schedules: RefCell<Vec<Rc<schedule::Scheduled>>>,
+    /// Whether `run_due()` is running, so that a schedule's writes do not run it again.
+    scheduling: Cell<bool>,
     /// The first LSN of the segment the archiver last failed on, so that it warns once
     /// for each.
     unarchived: Cell<u64>,
@@ -1497,7 +1502,9 @@ pub type Handler = Rc<dyn Fn(&log::Tx) -> Result<()>>;
 pub type Archiver = Rc<dyn Fn(&log::Described) -> Result<()>>;
 
 /// The reader whose position is the last LSN of the segments archived; see
-/// `Log::archived`. A user's reader cannot have a name that starts with `:`.
+/// `Log::archived`. A user's reader cannot have a name that starts with `:`, as
+/// hawk's are: this one, and `:schedule:<name>`, whose position is the time of the
+/// schedule's last run, in microseconds since 1970; see `Store::schedule()`.
 pub const ARCHIVED: &str = ":archive";
 
 impl Store {
@@ -1531,6 +1538,8 @@ impl Store {
             dispatching: Cell::new(false),
             listened: Cell::new(0),
             archiver: RefCell::new(None),
+            schedules: RefCell::default(),
+            scheduling: Cell::new(false),
             unarchived: Cell::new(0),
         };
         let Some(directory) = directory else {
@@ -2195,6 +2204,21 @@ impl Store {
         self.lsn.get()
     }
 
+    /// The time of the last commit; see `time` in `log`.
+    pub fn time(&self) -> i64 {
+        self.time.get()
+    }
+
+    /// See `store` in the glossary.
+    pub fn id(&self) -> u128 {
+        self.id.get()
+    }
+
+    /// The tables the program has declared, by name.
+    pub fn declared(&self) -> Vec<Rc<Table>> {
+        self.tables.borrow().values().cloned().collect()
+    }
+
     /// Gives `each` the changes to rows that the log holds from `from` to `to`, both
     /// included, until it gives false; see `log::Change`. Without `from`, they start
     /// with the first the log holds, and without `to`, they end with the last commit.
@@ -2408,6 +2432,66 @@ impl Store {
         Some(log.borrow().reading())
     }
 
+    /// Adds the schedule `name`, which runs `run` when `when` is due; see `schedule`.
+    /// The time of its last run is kept as the reader `:schedule:<name>`, so a missed
+    /// run is known across restarts. With `catch_up`, a missed cron run runs once now.
+    /// Runs what is due at once.
+    pub fn schedule(&self, name: &str, when: schedule::When, catch_up: bool, run: schedule::Run) -> Result<()> {
+        if self.schedules.borrow().iter().any(|scheduled| scheduled.name == name) {
+            bail!("the store has a schedule called {name:?}");
+        }
+        let now = now();
+        let last = self.reader(&format!(":schedule:{name}")).map(|last| last as i64);
+        let next = match (last, &when) {
+            (None, schedule::When::Every(_)) => now,
+            (None, schedule::When::Cron(_)) => when.after(now),
+            (Some(last), schedule::When::Every(_)) => when.after(last),
+            (Some(last), schedule::When::Cron(_)) => match when.after(last) {
+                due if due < now - schedule::GRACE && !catch_up => when.after(now),
+                due => due,
+            },
+        };
+        self.schedules.borrow_mut().push(Rc::new(schedule::Scheduled {
+            name: name.to_string(),
+            when,
+            run,
+            next: Cell::new(next),
+        }));
+        self.run_due()
+    }
+
+    /// Runs each schedule that is due, keeps the time it ran, and makes it due next
+    /// at the time its `when` gives after now. Fails with the first that fails, after
+    /// running the rest.
+    pub fn run_due(&self) -> Result<()> {
+        if self.scheduling.replace(true) {
+            return Ok(());
+        }
+        let now = now();
+        let due: Vec<_> = self
+            .schedules
+            .borrow()
+            .iter()
+            .filter(|scheduled| scheduled.next.get() <= now)
+            .cloned()
+            .collect();
+        let (mut failed, ran) = (None, !due.is_empty());
+        for scheduled in due {
+            let result = (scheduled.run)().with_context(|| format!("the schedule {:?} failed", scheduled.name));
+            self.seek(&format!(":schedule:{}", scheduled.name), now as u64);
+            scheduled.next.set(scheduled.when.after(now));
+            if let Err(error) = result {
+                failed.get_or_insert(error);
+            }
+        }
+        self.scheduling.set(false);
+        let saved = if ran { self.save() } else { Ok(()) };
+        match failed {
+            Some(error) => Err(error),
+            None => saved,
+        }
+    }
+
     /// Makes `archiver` the store's; see `Archiver`.
     pub fn set_archiver(&self, archiver: Archiver) {
         *self.archiver.borrow_mut() = Some(archiver);
@@ -2492,6 +2576,9 @@ impl Store {
         }
         if let Err(error) = self.archive(false) {
             eprintln!("hawk: warning: {error:#}; the log keeps the segment, and grows, until it is archived");
+        }
+        if let Err(error) = self.run_due() {
+            eprintln!("hawk: warning: {error:#}");
         }
         let result = (|| -> Result<()> {
             loop {
@@ -3230,6 +3317,29 @@ mod tests {
         assert_eq!(store.lsn(), logged);
         follow(&store, &t);
         assert_eq!(ints(&seen.borrow()), [3]);
+    }
+
+    /// A cron run missed while no program had the store open is skipped, unless the
+    /// schedule catches up, which runs it once. A schedule first made runs at its next
+    /// time.
+    #[test]
+    fn a_missed_cron_run_runs_only_when_the_schedule_catches_up() {
+        for (last, catch_up, runs) in [(None, false, 0), (Some(2), false, 0), (Some(2), true, 1)] {
+            let store = Store::open(None, Durability::Commit).unwrap();
+            if let Some(days) = last {
+                store.seek(":schedule:nightly", (now() - days * 86_400_000_000) as u64);
+            }
+            let ran = Rc::new(Cell::new(0));
+            let counted = ran.clone();
+            let run: schedule::Run = Rc::new(move || {
+                counted.set(counted.get() + 1);
+                Ok(())
+            });
+            let when = schedule::When::parse("0 0 * * *", |_| Err(String::new())).unwrap();
+            store.schedule("nightly", when, catch_up, run).unwrap();
+            store.run_due().unwrap();
+            assert_eq!(ran.get(), runs, "{last:?} {catch_up}");
+        }
     }
 
     /// A store whose last commit is ahead of the clock by more than `Options::ahead`

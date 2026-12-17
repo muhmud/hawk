@@ -848,9 +848,25 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             },
-            (false, true) => match events.recv() {
+            (false, true) => match events.recv_timeout(std::time::Duration::from_secs(1)) {
                 Ok(event) => event,
-                Err(_) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    for error in crate::store::schedule::run_due() {
+                        note(&serving, Note::Failed(format!("hawk: schedule: {error:#}")));
+                    }
+                    if let Err(error) = session.execute() {
+                        note(&serving, Note::Failed(format!("hawk: schedule: {error:#}")));
+                    }
+                    session.forget();
+                    if let Err(error) = crate::store::log::sync_pending() {
+                        note(
+                            &serving,
+                            Note::Failed(format!("hawk: schedule: cannot sync a store: {error}")),
+                        );
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             },
         };
         match event {

@@ -22,10 +22,11 @@
 //!            no more
 //!   zipped   a closed segment as `close()` compresses it, `<first LSN>.hlog`: the
 //!            same header, then frames of zstd, each the record frames of about
-//!            `FRAME` bytes, then a footer frame of each zstd frame's first LSN, time
-//!            and offset, then the footer's offset as a u64 and `END`. It is written
-//!            as `.hlog.tmp` and renamed, and the `.log` is removed after, so a crash
-//!            may leave both, and the log keeps the `.hlog` only if it reads whole
+//!            `FRAME` bytes, then a footer frame of the last record's LSN and time,
+//!            and each zstd frame's first LSN, time and offset, then the footer's
+//!            offset as a u64 and `END`. It is written as `.hlog.tmp` and renamed,
+//!            and the `.log` is removed after, so a crash may leave both, and the
+//!            log keeps the `.hlog` only if it reads whole
 //!   reader   a program that reads the records in order, e.g. `shop:reader("archive")`.
 //!            A named reader's position, the LSN it has handled, is logged as a
 //!            `Reader` op in the next record, and the manifest holds it. A record its
@@ -307,6 +308,8 @@ pub struct Settings {
     /// See `keep` in the glossary, in microseconds.
     pub keep: Option<i64>,
     pub segment: Segment,
+    /// Whether the store archives its closed segments; see `Log::archived`.
+    pub archive: bool,
 }
 
 impl Default for Settings {
@@ -314,6 +317,7 @@ impl Default for Settings {
         Settings {
             keep: None,
             segment: Segment::Bytes(64 << 20),
+            archive: false,
         }
     }
 }
@@ -340,6 +344,79 @@ pub struct Log {
     open: Option<Open>,
     /// The bytes appended since the last checkpoint.
     since: u64,
+    /// The last LSN of the segments archived, when the store archives its log. A
+    /// checkpoint removes no segment that is not archived.
+    pub archived: Option<u64>,
+}
+
+/// A segment as its header and footer describe it, which `describe()` gives.
+#[derive(Clone, Debug)]
+pub struct Described {
+    pub path: PathBuf,
+    pub store: u128,
+    /// The LSN and time of its first and last records. A segment with no records has
+    /// a last LSN one before its first.
+    pub first: (u64, i64),
+    pub last: (u64, i64),
+    pub size: u64,
+    /// The tables its header names.
+    pub catalog: Catalog,
+}
+
+impl Described {
+    /// The name `archive.to()` gives the segment, e.g.
+    /// `7f3a…-00000000000000001042-20261217T100411Z.hlog`.
+    pub fn name(&self) -> String {
+        let time = jiff::Timestamp::from_microsecond(self.first.1)
+            .map(|at| at.strftime("%Y%m%dT%H%M%SZ").to_string())
+            .unwrap_or_default();
+        let extension = self
+            .path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("hlog");
+        format!("{:032x}-{:020}-{time}.{extension}", self.store, self.first.0)
+    }
+}
+
+/// Describes the segment `bytes` at `path`, from its header and, when it is zipped,
+/// its footer; see the glossary.
+pub fn describe(path: &Path, bytes: &[u8]) -> Result<Described> {
+    let (header_bytes, _) =
+        framed(bytes).with_context(|| format!("{}: the segment's header is damaged", path.display()))?;
+    let header =
+        header(header_bytes).with_context(|| format!("{}: it is not a segment of a hawk log", path.display()))?;
+    let (first, last) = match is_compressed(path) {
+        true => {
+            let damaged = || format!("{}: the compressed segment is damaged", path.display());
+            let tail = bytes.len().checked_sub(16).with_context(damaged)?;
+            let offset = u64::from_le_bytes(bytes[tail..tail + 8].try_into()?) as usize;
+            let (index, _) = bytes.get(offset..).and_then(framed).with_context(damaged)?;
+            let mut reader = Reader::new(index);
+            let last = (reader.u64()?, reader.u64()? as i64);
+            let first = match reader.varint()? {
+                0 => (header.first, header.at),
+                _ => (reader.u64()?, reader.u64()? as i64),
+            };
+            (first, last)
+        }
+        false => {
+            let read = read(path, bytes, u64::MAX)?;
+            let none = (header.first.saturating_sub(1), header.at);
+            (
+                read.first.unwrap_or((header.first, header.at)),
+                read.last.unwrap_or(none),
+            )
+        }
+    };
+    Ok(Described {
+        path: path.to_path_buf(),
+        store: header.store,
+        first,
+        last,
+        size: bytes.len() as u64,
+        catalog: header.catalog,
+    })
 }
 
 /// The open segment; see the glossary.
@@ -462,7 +539,13 @@ fn compress(path: &Path, bytes: &[u8]) -> Result<Vec<u8>> {
         }
     }
     flush(&mut chunk, &mut first, &mut out)?;
+    let read = read(path, bytes, u64::MAX)?;
+    let last = read
+        .last
+        .unwrap_or((read.header.first.saturating_sub(1), read.header.at));
     let mut index = Vec::new();
+    index.extend_from_slice(&last.0.to_le_bytes());
+    index.extend_from_slice(&last.1.to_le_bytes());
     codec::varint(&mut index, frames);
     index.extend_from_slice(&footer);
     let offset = out.len() as u64;
@@ -482,6 +565,7 @@ fn decompressed(path: &Path, bytes: &[u8]) -> Result<Vec<u8>> {
     let offset = u64::from_le_bytes(bytes[tail..tail + 8].try_into()?) as usize;
     let (index, _) = bytes.get(offset..).and_then(framed).with_context(damaged)?;
     let mut reader = Reader::new(index);
+    let _last = (reader.u64()?, reader.u64()?);
     let mut records = Vec::new();
     for _ in 0..reader.varint()? {
         let (_, _, at) = (reader.u64()?, reader.u64()?, reader.u64()? as usize);
@@ -596,6 +680,7 @@ impl Log {
             closed: Vec::new(),
             open: None,
             since: 0,
+            archived: None,
         };
         let mut records = Vec::new();
         for (at, (first, path)) in found.iter().enumerate() {
@@ -829,8 +914,11 @@ impl Log {
     /// without `keep`, and those whose last record is older than it with it.
     pub fn checkpointed(&mut self, lsn: u64, now: i64) -> Result<()> {
         self.since = 0;
-        let removable =
-            |placed: &Placed| placed.last.0 <= lsn && self.settings.keep.is_none_or(|keep| placed.last.1 < now - keep);
+        let removable = |placed: &Placed| {
+            placed.last.0 <= lsn
+                && self.settings.keep.is_none_or(|keep| placed.last.1 < now - keep)
+                && self.archived.is_none_or(|archived| placed.last.0 <= archived)
+        };
         if self.open.as_ref().is_some_and(|open| removable(&open.placed)) && self.settings.keep.is_none() {
             let open = self.open.take().expect("a segment is open");
             self.closed.push(open.placed);
@@ -847,6 +935,34 @@ impl Log {
             self.disk.sync_dir(&self.directory)?;
         }
         Ok(())
+    }
+
+    /// The closed segments that are not archived, oldest first; see `archived`.
+    pub fn unarchived(&self) -> Vec<Placed> {
+        let archived = self.archived.unwrap_or(0);
+        self.closed
+            .iter()
+            .filter(|placed| placed.last.0 > archived)
+            .cloned()
+            .collect()
+    }
+
+    /// Closes the open segment if it holds a record, so that the next record begins
+    /// a new one.
+    pub fn rotate(&mut self) -> Result<()> {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.placed.last.0 >= open.placed.first)
+        {
+            self.close()?;
+        }
+        Ok(())
+    }
+
+    /// The disk the log is on.
+    pub fn disk(&self) -> Arc<dyn Disk> {
+        self.disk.clone()
     }
 
     /// The LSN and time of the first record the log holds, if it holds one.
@@ -1299,6 +1415,7 @@ mod tests {
         let settings = Settings {
             keep: None,
             segment: Segment::Bytes(200),
+            archive: false,
         };
         let (mut log, _) = open(&sim, settings);
         for lsn in 1..=20 {
@@ -1332,6 +1449,7 @@ mod tests {
         let settings = Settings {
             keep: None,
             segment: Segment::Bytes(200),
+            archive: false,
         };
         for torn in [false, true] {
             let sim = Sim::new();
@@ -1373,6 +1491,7 @@ mod tests {
         let settings = Settings {
             keep: Some(5_000_000),
             segment: Segment::Period(3_000_000),
+            archive: false,
         };
         let (mut log, _) = open(&sim, settings);
         for lsn in 1..=12 {

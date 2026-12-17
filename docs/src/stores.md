@@ -222,5 +222,47 @@ orders:rows():where |qty > 2|:write()
   - A reader needs the store to keep its log, with `keep`. A reader whose position is
     older than the log fails with where the log starts, and starts again from a base
     and `seek()`.
+- `store(dir, { keep = "30d", archive = fn })` gives `fn` each segment of the log once
+  it closes, and `keep` then drops the segment only once `fn` has taken it. Hawk never
+  deletes from an archive: what to keep there is yours to decide.
+
+  ```lua
+  store("data", { keep = "7d", archive = archive.to("/backups/shop/{yyyy}/{mm}") })
+  store("data", { keep = "0s", archive = function(segment)
+    archive.to("/backups/shop")(segment)
+    print("archived LSN " .. segment.first .. " to " .. segment.last)
+  end })
+  ```
+
+  - A segment has `path`, `store`, `first` and `last` (LSNs), `first_time`,
+    `last_time`, `size`, and `name`, e.g.
+    `7f3a…-00000000000000001042-20261217T100411Z.hlog`.
+  - `archive.to(dir)` copies a segment into `dir` under its `name`. `{yyyy}`, `{mm}`
+    and `{dd}` in `dir` are the date of its first record, and `{store}` is the
+    store's id.
+  - `fn` runs after a write returns, not within it. If it fails, hawk warns, keeps the
+    segment, and offers it again after the next write, so a failed copy never loses a
+    segment. `shop:archive()` closes the open segment and archives every segment now.
+- `logs(sources)` reads archived segments without the store. A source is a file or a
+  directory, which is read with every directory under it. `logs(sources, shop)` adds
+  the store's own log.
+
+  ```lua
+  local past = logs { "/backups/shop", "/mnt/old" }
+  print(past:describe())
+  -- store 7f3a…
+  --   logs  LSN 1 – 9 000   2026-01-01 00:00:00 – 2026-02-03 10:00:00   140 segments, from the store's start
+  --   gap   LSN 9 001 – 12 000   2026-02-03 10:00:00 – 2026-02-05 08:00:00
+  --   logs  LSN 12 001 – 40 000   ...
+  past:at("2026-02-01"):table("orders"):write()       -- the table then
+  past:history("orders"):write()                      -- every version of every row
+  past:log { from = 9000, tables = { "orders" } }     -- the changes, as shop:log() gives them
+  ```
+
+  - `past:history(name)` gives each version of each row, with `valid_from`, when it
+    was written, and `valid_to`, when it was replaced or deleted, or null. The table
+    at time `t` is `where(|r| r.valid_from <= t and (r.valid_to == nil or t < r.valid_to))`.
+  - `at()` and `history()` replay from LSN 1, so they need the segments from the
+    store's start. A read that crosses a gap fails, naming the LSNs missing.
 - A table can be larger than memory. Its rows are kept in pages, and pages that have
   not changed since they were written share `--memory` with snapshots.

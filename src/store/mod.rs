@@ -37,6 +37,7 @@
 //! NOTE: everything here runs on the program's thread. A `Table` is not shared with
 //! other threads.
 
+pub mod archive;
 pub mod codec;
 pub mod columns;
 #[cfg(test)]
@@ -1473,6 +1474,10 @@ pub struct Store {
     dispatching: Cell<bool>,
     /// The id the next listener takes.
     listened: Cell<usize>,
+    archiver: RefCell<Option<Archiver>>,
+    /// The first LSN of the segment the archiver last failed on, so that it warns once
+    /// for each.
+    unarchived: Cell<u64>,
 }
 
 /// A handler of commits, which `on_commit()` or `follow()` adds.
@@ -1486,6 +1491,14 @@ struct Listener {
 
 /// What a listener runs for each commit.
 pub type Handler = Rc<dyn Fn(&log::Tx) -> Result<()>>;
+
+/// What a store that archives its log runs for each closed segment, in order; see
+/// `Store::archive()`.
+pub type Archiver = Rc<dyn Fn(&log::Described) -> Result<()>>;
+
+/// The reader whose position is the last LSN of the segments archived; see
+/// `Log::archived`. A user's reader cannot have a name that starts with `:`.
+pub const ARCHIVED: &str = ":archive";
 
 impl Store {
     /// The store in `directory`, made if there is none, or one in memory for `None`.
@@ -1517,6 +1530,8 @@ impl Store {
             running: RefCell::new(None),
             dispatching: Cell::new(false),
             listened: Cell::new(0),
+            archiver: RefCell::new(None),
+            unarchived: Cell::new(0),
         };
         let Some(directory) = directory else {
             let directory = cache::directory().join(format!("hawk-store-{}-{}", std::process::id(), cache::number()));
@@ -1623,6 +1638,9 @@ impl Store {
         // A new store's manifest holds its id, which its segments must match.
         if !made {
             store.manifest(&files, &BTreeMap::new())?;
+        }
+        if let (true, Some(log)) = (options.log.archive, &files.log) {
+            log.borrow_mut().archived = Some(store.reader(ARCHIVED).unwrap_or(0));
         }
         store.files = Some(files);
         Ok(store)
@@ -2384,6 +2402,59 @@ impl Store {
         }
     }
 
+    /// The disk of the store's log and its segments, if it keeps a log.
+    pub fn segments(&self) -> Option<(Arc<dyn Disk>, Vec<log::Placed>)> {
+        let log = self.files.as_ref()?.log.as_ref()?;
+        Some(log.borrow().reading())
+    }
+
+    /// Makes `archiver` the store's; see `Archiver`.
+    pub fn set_archiver(&self, archiver: Archiver) {
+        *self.archiver.borrow_mut() = Some(archiver);
+    }
+
+    /// Gives the archiver each closed segment that is not archived, in order, and
+    /// moves the archived position past each it takes. With `now`, it first closes
+    /// the open segment, so that every record is archived. Fails with the first
+    /// segment it cannot archive, which is offered again next time.
+    pub fn archive(&self, now: bool) -> Result<()> {
+        let Some(archiver) = self.archiver.borrow().clone() else {
+            match now {
+                true => {
+                    bail!("the store has no archive; store() takes one, e.g. archive = archive.to(\"/backups/shop\")")
+                }
+                false => return Ok(()),
+            }
+        };
+        let Some(log) = self.files.as_ref().and_then(|files| files.log.as_ref()) else {
+            return Ok(());
+        };
+        if now {
+            log.borrow_mut().rotate()?;
+        }
+        let (disk, segments) = {
+            let log = log.borrow();
+            (log.disk(), log.unarchived())
+        };
+        for placed in segments {
+            let described = disk
+                .read(&placed.path)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| log::describe(&placed.path, &bytes))
+                .and_then(|described| archiver(&described));
+            if let Err(error) = described {
+                let first = self.unarchived.replace(placed.first);
+                if now || first != placed.first {
+                    return Err(error.context(format!("cannot archive {}", placed.path.display())));
+                }
+                return Ok(());
+            }
+            self.seek(ARCHIVED, placed.last.0);
+            log.borrow_mut().archived = Some(placed.last.0);
+        }
+        Ok(())
+    }
+
     /// Whether the store keeps its log past a checkpoint; see `log::Settings::keep`.
     pub fn keeps_log(&self) -> bool {
         self.options.log.keep.is_some()
@@ -2413,9 +2484,14 @@ impl Store {
     /// past it. A commit a handler makes is queued and given in turn, so it does not
     /// run within another handler. Fails with the first handler that fails, leaving
     /// the commits after it queued.
+    ///
+    /// It archives the closed segments first, warning once for a segment that fails.
     pub fn dispatch(&self) -> Result<()> {
         if self.dispatching.replace(true) {
             return Ok(());
+        }
+        if let Err(error) = self.archive(false) {
+            eprintln!("hawk: warning: {error:#}; the log keeps the segment, and grows, until it is archived");
         }
         let result = (|| -> Result<()> {
             loop {

@@ -1,5 +1,5 @@
-//! The Lua side of stores: `store()`, a store's `table()` and `transaction()`, and the
-//! writes and reads of a table.
+//! The Lua side of stores: `store()`, a store's `table()` and `transaction()`, the
+//! writes and reads of a table, and archives of the log: `archive.to()` and `logs()`.
 //!
 //! Glossary:
 //!   shop    a store, as `local shop = store("data/shop")` names it in examples
@@ -145,25 +145,225 @@ fn timestamp(at: i64) -> Field<'static> {
 }
 
 pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Result<()> {
-    let session = session.clone();
+    let opened = session.clone();
     env.set(
         "store",
-        lua.create_function(move |_, (directory, options): (Option<String>, Option<Table>)| {
-            let options = match options {
+        lua.create_function(move |lua, (directory, options): (Option<String>, Option<Table>)| {
+            let (options, archive) = match options {
                 Some(options) => {
                     store_options(&options).map_err(|error| mlua::Error::runtime(format!("store: {error}")))?
                 }
-                None => Options::new(Durability::Commit),
+                None => (Options::new(Durability::Commit), None),
             };
+            if archive.is_some() && directory.is_none() {
+                return Err(mlua::Error::runtime("store: archive is for a store on disk"));
+            }
             let disk: std::sync::Arc<dyn store::disk::Disk> = std::sync::Arc::new(store::disk::Real);
             let store = Store::open_on(disk, directory.as_deref().map(Path::new), options).map_err(failed("store"))?;
+            if let Some(function) = archive {
+                store.set_archiver(archiver(lua, function));
+                store.dispatch().map_err(failed("store"))?;
+            }
             Ok(LuaStore {
                 store: Rc::new(store),
-                session: session.clone(),
+                session: opened.clone(),
+            })
+        })?,
+    )?;
+    // `archive.to(destination)`: a function that copies the segment it is given into
+    // `destination`; see `store::archive::copy_to()`.
+    let archive = lua.create_table()?;
+    archive.set(
+        "to",
+        lua.create_function(|lua, destination: String| {
+            lua.create_function(move |_, segment: AnyUserData| {
+                let segment = segment.borrow::<LuaSegment>()?;
+                let disk = store::disk::Real;
+                store::archive::copy_to(&destination, &segment.0, &disk).map_err(failed("archive.to"))?;
+                Ok(())
+            })
+        })?,
+    )?;
+    env.set("archive", archive)?;
+    // `logs(sources, shop)`: the segments in `sources`, a path or a list of them, and
+    // in the log of `shop` if it is given; see `LuaLogs`.
+    let read = session.clone();
+    env.set(
+        "logs",
+        lua.create_function(move |_, (sources, live): (Value, Option<AnyUserData>)| {
+            let sources: Vec<String> = match sources {
+                Value::String(source) => vec![source.to_str()?.to_string()],
+                Value::Table(sources) => sources.sequence_values::<String>().collect::<mlua::Result<_>>()?,
+                _ => return Err(mlua::Error::runtime("logs: sources are a path or a list of paths")),
+            };
+            let live = live
+                .map(|live| live.borrow::<LuaStore>().map(|live| live.store.clone()))
+                .transpose()?;
+            let logs = store::archive::Logs::open(&sources, live.as_deref()).map_err(failed("logs"))?;
+            Ok(LuaLogs {
+                logs: Rc::new(logs),
+                session: read.clone(),
             })
         })?,
     )?;
     Ok(())
+}
+
+/// A segment that a store gives its archiver: `path`, `store`, `first`, `last`,
+/// `first_time`, `last_time`, `size` and `name`; see `store::log::Described`.
+struct LuaSegment(store::log::Described);
+
+impl UserData for LuaSegment {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(mlua::MetaMethod::Index, |lua, this, name: String| {
+            let segment = &this.0;
+            Ok(match name.as_str() {
+                "path" => Value::String(lua.create_string(segment.path.to_string_lossy().as_bytes())?),
+                "store" => Value::String(lua.create_string(format!("{:032x}", segment.store))?),
+                "first" => Value::Integer(segment.first.0 as i64),
+                "last" => Value::Integer(segment.last.0 as i64),
+                "first_time" => to_lua(lua, timestamp(segment.first.1))?,
+                "last_time" => to_lua(lua, timestamp(segment.last.1))?,
+                "size" => Value::Integer(segment.size as i64),
+                "name" => Value::String(lua.create_string(segment.name())?),
+                _ => Value::Nil,
+            })
+        });
+    }
+}
+
+/// The archiver that calls `function` with each segment, as `LuaSegment`.
+fn archiver(lua: &Lua, function: Function) -> store::Archiver {
+    let lua = lua.weak();
+    Rc::new(move |segment| {
+        let lua = lua
+            .try_upgrade()
+            .ok_or_else(|| anyhow::anyhow!("the program has ended"))?;
+        let segment = lua
+            .create_userdata(LuaSegment(segment.clone()))
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        function.call::<()>(segment).map_err(|error| anyhow::anyhow!("{error}"))
+    })
+}
+
+/// `logs(sources)`: the segments that sources hold, read without the store; see
+/// `store::archive`.
+struct LuaLogs {
+    logs: Rc<store::archive::Logs>,
+    session: Rc<Session>,
+}
+
+impl UserData for LuaLogs {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        // `past:describe()`: the stores, runs and gaps the sources hold, as text.
+        methods.add_method("describe", |_, this, ()| Ok(this.logs.describe()));
+        // `past:log { from, to, tables }`: the changes, as `shop:log()` gives them.
+        methods.add_method("log", |_, this, options: Option<Table>| {
+            let (from, to, tables) = log_options(options)?;
+            let logs = this.logs.clone();
+            let rows: super::plan::Generator = Rc::new(move |give| {
+                let mut each = |tx: store::log::Tx| {
+                    for change in tx.changes {
+                        if tables.as_ref().is_some_and(|tables| !tables.contains(&change.table)) {
+                            continue;
+                        }
+                        if !give(change_row(change))? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                };
+                logs.one()?
+                    .transactions(from, to, &mut each)
+                    .map_err(|error| error.context("log"))
+            });
+            Ok(Stream::generated(
+                &this.session,
+                CHANGE.map(str::to_string).to_vec(),
+                rows,
+            ))
+        });
+        // `past:at(lsn or time):table(name)`: the rows of the table as they were then,
+        // replayed from the first segment, as a stream.
+        methods.add_method("at", |_, this, place: Value| {
+            Ok(LuaLogsAt {
+                logs: this.logs.clone(),
+                position: position(place).map_err(failed("at"))?,
+                session: this.session.clone(),
+            })
+        });
+        // `past:history(name)`: every version of every row of the table, with
+        // `valid_from` and `valid_to`, as a stream; see `Archived::history()`.
+        methods.add_method("history", |_, this, name: String| {
+            let mut fields = this
+                .logs
+                .one()
+                .and_then(|archived| archived.table(&name))
+                .map_err(failed("history"))?
+                .fields;
+            fields.extend(["valid_from".to_string(), "valid_to".to_string()]);
+            let logs = this.logs.clone();
+            let rows: super::plan::Generator = Rc::new(move |give| {
+                logs.one()?
+                    .history(&name, give)
+                    .map_err(|error| error.context("history"))
+            });
+            Ok(Stream::generated(&this.session, fields, rows))
+        });
+    }
+}
+
+/// `past:at(position)`, whose `table(name)` gives the table's rows then.
+struct LuaLogsAt {
+    logs: Rc<store::archive::Logs>,
+    position: store::Position,
+    session: Rc<Session>,
+}
+
+impl UserData for LuaLogsAt {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("table", |_, this, name: String| {
+            let fields = this
+                .logs
+                .one()
+                .and_then(|archived| archived.table(&name))
+                .map_err(failed("at"))?
+                .fields;
+            let (logs, position) = (this.logs.clone(), this.position);
+            let rows: super::plan::Generator = Rc::new(move |give| {
+                logs.one()?
+                    .at(position, &name, give)
+                    .map_err(|error| error.context("at"))
+            });
+            Ok(Stream::generated(&this.session, fields, rows))
+        });
+    }
+}
+
+/// The fields of the rows that `shop:log()` gives; see `change_row()`.
+const CHANGE: [&str; 8] = ["lsn", "at", "tag", "table", "op", "key", "before", "after"];
+
+/// The `from`, `to` and `tables` options of `shop:log()` and `past:log()`.
+#[allow(clippy::type_complexity)]
+fn log_options(
+    options: Option<Table>,
+) -> mlua::Result<(Option<store::Position>, Option<store::Position>, Option<Vec<String>>)> {
+    let (mut from, mut to, mut tables) = (None, None, None);
+    for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
+        let (name, value) = pair?;
+        match name.as_str() {
+            "from" => from = Some(position(value).map_err(failed("log"))?),
+            "to" => to = Some(position(value).map_err(failed("log"))?),
+            "tables" => {
+                let Value::Table(names) = value else {
+                    return Err(mlua::Error::runtime("log: tables is a list of names"));
+                };
+                tables = Some(names.sequence_values::<String>().collect::<mlua::Result<Vec<_>>>()?);
+            }
+            name => return Err(mlua::Error::runtime(format!("log: no option is called \"{name}\""))),
+        }
+    }
+    Ok((from, to, tables))
 }
 
 /// The options of `store(directory, options)`:
@@ -172,9 +372,12 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
 /// - `segment = "64MB" | "1d"`, when a segment of the log is closed, by size or by age,
 /// - `clock = { ahead = "1h" | "any" }`, how far the last commit's time may be ahead of
 ///   the clock as the store opens,
-/// - `log = false`, which leaves a store in memory without a log.
-fn store_options(table: &Table) -> Result<Options, String> {
+/// - `log = false`, which leaves a store in memory without a log,
+/// - `archive = function(segment) ... end`, which the store gives each segment of its
+///   log once it closes, e.g. `archive.to("/backups/shop")`; see `Store::archive()`.
+fn store_options(table: &Table) -> Result<(Options, Option<Function>), String> {
     let mut options = Options::new(Durability::Commit);
+    let mut archive = None;
     for pair in table.pairs::<String, Value>() {
         let (name, value) = pair.map_err(|error| error.to_string())?;
         let text = match &value {
@@ -219,10 +422,24 @@ fn store_options(table: &Table) -> Result<Options, String> {
                     }
                 }
             }
+            ("archive", _) => {
+                let Value::Function(function) = value else {
+                    return Err("\"archive\" is a function, e.g. archive.to(\"/backups/shop\")".to_string());
+                };
+                archive = Some(function);
+            }
             (name, _) => return Err(format!("no option is called \"{name}\"")),
         }
     }
-    Ok(options)
+    if archive.is_some() {
+        if options.log.keep.is_none() {
+            return Err(
+                "archive needs keep, e.g. keep = \"0s\", which drops each segment once it is archived".to_string(),
+            );
+        }
+        options.log.archive = true;
+    }
+    Ok((options, archive))
 }
 
 /// The place in the log that `value` names: an LSN, or a time such as
@@ -400,23 +617,8 @@ impl UserData for LuaStore {
         // time, as a stream of rows: `lsn`, `at`, `tag`, `table`, `op`, `key`, `before`
         // and `after`; see `store::log::Change`. The log is read when the stream runs.
         methods.add_method("log", |_, this, options: Option<Table>| {
-            let (mut from, mut to, mut tables) = (None, None, None);
-            for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
-                let (name, value) = pair?;
-                match name.as_str() {
-                    "from" => from = Some(position(value).map_err(failed("log"))?),
-                    "to" => to = Some(position(value).map_err(failed("log"))?),
-                    "tables" => {
-                        let Value::Table(names) = value else {
-                            return Err(mlua::Error::runtime("log: tables is a list of names"));
-                        };
-                        tables = Some(names.sequence_values::<String>().collect::<mlua::Result<Vec<_>>>()?);
-                    }
-                    name => return Err(mlua::Error::runtime(format!("log: no option is called \"{name}\""))),
-                }
-            }
+            let (from, to, tables) = log_options(options)?;
             let store = this.store.clone();
-            let fields = ["lsn", "at", "tag", "table", "op", "key", "before", "after"];
             let rows: super::plan::Generator = Rc::new(move |give| {
                 let mut each = |change: store::log::Change| {
                     if tables.as_ref().is_some_and(|tables| !tables.contains(&change.table)) {
@@ -428,9 +630,14 @@ impl UserData for LuaStore {
             });
             Ok(Stream::generated(
                 &this.session,
-                fields.map(str::to_string).to_vec(),
+                CHANGE.map(str::to_string).to_vec(),
                 rows,
             ))
+        });
+        // `shop:archive()`: closes the open segment of the log and gives each segment
+        // that is not archived to the store's archive; see `Store::archive()`.
+        methods.add_method("archive", |_, this, ()| {
+            this.store.archive(true).map_err(failed("archive"))
         });
         // `shop:on_commit(function(tx) ... end)`: calls the function with each later
         // commit that changes a row, once the write that made it returns, except those
@@ -443,6 +650,12 @@ impl UserData for LuaStore {
         // `shop:reader(name)`: the reader `name`, whose position the store keeps; see
         // `LuaReader`.
         methods.add_method("reader", |_, this, name: String| {
+            if name.starts_with(':') {
+                return Err(mlua::Error::runtime(format!(
+                    "reader: a name that starts with \":\" is hawk's, e.g. \"{}\"",
+                    store::ARCHIVED
+                )));
+            }
             Ok(LuaReader {
                 store: this.store.clone(),
                 name,

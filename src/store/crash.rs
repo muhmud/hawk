@@ -184,6 +184,7 @@ fn a_store_keeps_what_it_acknowledged_through_failures_and_crashes() {
         let settings = Settings {
             keep: [None, Some(1), Some(i64::MAX / 4)][random(3) as usize],
             segment: Segment::Bytes(1 << (10 + random(6))),
+            archive: false,
         };
         let mut sim = Sim::new();
         let (mut store, mut table) = open(&sim, settings).unwrap();

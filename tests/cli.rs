@@ -7427,3 +7427,118 @@ fn at_gives_a_table_as_it_was_at_an_lsn_or_a_time() {
     assert!(!run.success);
     assert!(run.stderr.contains("at: t: the log holds no rows"), "{}", run.stderr);
 }
+
+#[test]
+fn a_store_archives_its_closed_segments_and_logs_reads_them_back() {
+    let directory = dir("archive");
+    let backups = directory.join("backups");
+    let program = format!(
+        r#"local shop = store("{}", {{ keep = "0s", segment = "1KB", archive = archive.to("{}/{{yyyy}}") }})
+        local t = shop:table("t", schema({{ id = types.integer, v = types.text }}, {{ key = "id" }}))
+        for id = 1, 30 do t:insert {{ id = id, v = "a" }} end
+        for id = 1, 10 do t:update {{ id = id, v = "b" }} end
+        for id = 1, 5 do t:delete(id) end
+        shop:archive()
+        shop:checkpoint()
+        local past = logs("{}/**")
+        local n = 0
+        past:at(31):table("t"):each(function() n = n + 1 end)
+        print(n)
+        past:history("t"):where(function(r) return r.id == 3 end):select {{ "id", "v" }}:write()
+        past:log {{ from = 41, to = 42 }}:select {{ "lsn", "op", "key" }}:write()
+        t:insert {{ id = 100, v = "live" }}
+        logs("{}", shop):log {{ from = 46 }}:select {{ "lsn", "op", "key" }}:write()"#,
+        directory.join("shop").display(),
+        backups.display(),
+        backups.display(),
+        backups.display()
+    );
+    let run = hawk(&[&program], "");
+    assert!(run.success, "{}", run.stderr);
+    let expected = [
+        "30",
+        r#"{"id":3,"v":"a"}"#,
+        r#"{"id":3,"v":"b"}"#,
+        r#"{"lsn":41,"op":"update","key":{"id":10}}"#,
+        r#"{"lsn":42,"op":"delete","key":{"id":1}}"#,
+        r#"{"lsn":46,"op":"delete","key":{"id":5}}"#,
+        r#"{"lsn":47,"op":"insert","key":{"id":100}}"#,
+    ];
+    assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected);
+    assert_eq!(segments_in(&directory.join("shop").join("log")), 1);
+    let year = fs::read_dir(&backups).unwrap().next().unwrap().unwrap().path();
+    let mut archived: Vec<_> = fs::read_dir(&year)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    archived.sort();
+    assert!(archived.len() > 40, "{}", archived.len());
+    fs::remove_file(&archived[20]).unwrap();
+    let program = format!(
+        r#"local past = logs("{}")
+        print(past:describe())
+        past:log():write()"#,
+        backups.display()
+    );
+    let run = hawk(&[&program], "");
+    assert!(!run.success);
+    assert!(run.stdout.contains("  gap   LSN 21 – 21"), "{}", run.stdout);
+    assert!(
+        run.stderr.contains("log: the segments lack LSN 21 – 21"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_segment_whose_archive_fails_stays_until_it_is_archived() {
+    let directory = dir("archive_failing");
+    let program = |fail: bool| {
+        format!(
+            r#"local copied = 0
+            local shop = store("{}", {{ keep = "0s", segment = "1KB", archive = function(segment)
+              if {fail} then error("the backup disk is full") end
+              copied = copied + 1
+            end }})
+            local t = shop:table("t", schema({{ id = types.integer }}, {{ key = "id" }}))
+            t:upsert {{ id = 1 }}
+            t:upsert {{ id = 2 }}
+            shop:checkpoint()
+            print(copied)"#,
+            directory.join("shop").display()
+        )
+    };
+    let run = hawk(&[&program(true)], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.stderr.matches("the backup disk is full").count(),
+        1,
+        "{}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("the log keeps the segment"), "{}", run.stderr);
+    let kept = segments_in(&directory.join("shop").join("log"));
+    assert!(kept > 1, "{kept}");
+    let run = hawk(&[&program(false)], "");
+    assert!(run.success, "{}", run.stderr);
+    let copied: usize = run.stdout.trim().parse().unwrap();
+    assert!(copied >= kept, "{copied} {kept}");
+}
+
+#[test]
+fn archive_needs_keep_and_a_store_on_disk() {
+    let run = hawk(&[r#"store("data", { archive = archive.to("/tmp") })"#], "");
+    assert!(run.stderr.contains("store: archive needs keep"), "{}", run.stderr);
+    let run = hawk(&[r#"store(nil, { keep = "1d", archive = archive.to("/tmp") })"#], "");
+    assert!(
+        run.stderr.contains("store: archive is for a store on disk"),
+        "{}",
+        run.stderr
+    );
+    let run = hawk(&[r#"store():reader(":archive")"#], "");
+    assert!(
+        run.stderr.contains("reader: a name that starts with \":\" is hawk's"),
+        "{}",
+        run.stderr
+    );
+}

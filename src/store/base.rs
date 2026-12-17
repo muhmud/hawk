@@ -55,6 +55,8 @@ pub struct Based {
     pub file: String,
     pub fields: Vec<String>,
     pub key: Vec<String>,
+    /// See `store::shape`.
+    pub shape: serde_json::Value,
 }
 
 /// Writes a base of `store`'s declared tables as they are now into `destination`, a
@@ -120,7 +122,10 @@ fn written(store: &Store, destination: &Path) -> Result<PathBuf> {
         })?;
         sink.finish()?;
         output.sync_all()?;
-        tables.push(json!({ "name": table.name, "file": file, "fields": fields, "key": table.schema.key }));
+        let shape = super::shape::of(&table.schema);
+        tables.push(
+            json!({ "name": table.name, "file": file, "fields": fields, "key": table.schema.key, "shape": shape }),
+        );
     }
     let description = json!({
         "store": format!("{:032x}", store.id()),
@@ -186,6 +191,7 @@ fn described(path: &Path, text: &[u8], remote: Option<Remote>) -> Result<Base> {
                 file: table["file"].as_str()?.to_string(),
                 fields: names(&table["fields"]),
                 key: names(&table["key"]),
+                shape: table["shape"].clone(),
             })
         })
         .collect::<Option<Vec<_>>>()

@@ -610,13 +610,14 @@ impl UserData for LuaStore {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         // `shop:table(name, schema, options)`: the table `name`, whose rows fit `schema`.
         // `{ engine = "columns", order = "ts" }` makes it a column table, whose rows are
-        // appended, ordered by `ts`; see `store::columns`.
+        // appended, ordered by `ts`; see `store::columns`. `{ migrate = true }` converts
+        // the stored rows to a schema they do not fit; see `Store::declare()`.
         methods.add_method(
             "table",
             |lua, this, (name, schema, options): (String, AnyUserData, Option<Table>)| {
                 let schema = super::schema::schema_of(&schema)
                     .ok_or_else(|| mlua::Error::runtime("table: expected a schema, as schema() makes"))?;
-                let (mut columns, mut order) = (false, None);
+                let (mut columns, mut order, mut migrate) = (false, None, false);
                 for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
                     match pair? {
                         (name, Value::String(engine)) if name == "engine" => match &*engine.to_str()? {
@@ -629,6 +630,10 @@ impl UserData for LuaStore {
                             }
                         },
                         (name, Value::String(field)) if name == "order" => order = Some(field.to_str()?.to_string()),
+                        (name, Value::Boolean(on)) if name == "migrate" => migrate = on,
+                        (name, _) if name == "migrate" => {
+                            return Err(mlua::Error::runtime("table: migrate is true or false"))
+                        }
                         (name, _) if name == "engine" || name == "order" => {
                             return Err(mlua::Error::runtime(format!("table: {name} is a name")))
                         }
@@ -652,7 +657,8 @@ impl UserData for LuaStore {
                         "table: order is for a column table, which engine = \"columns\" makes; a table of rows is in key order",
                     ));
                 }
-                let table = this.store.table(&name, schema).map_err(failed("table"))?;
+                let declared = this.store.declare(&name, schema, migrate).map_err(failed("table"));
+                let table = dispatched(&this.store, declared)?;
                 let table = LuaTable {
                     store: this.store.clone(),
                     table,

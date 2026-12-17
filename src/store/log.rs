@@ -111,12 +111,13 @@ pub enum Before {
 }
 
 /// A table as the log names it: its name, its fields in the order its rows are logged
-/// with, and its key fields.
+/// with, its key fields, and its shape as JSON text; see `store::shape`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub name: String,
     pub fields: Vec<String>,
     pub key: Vec<String>,
+    pub shape: String,
 }
 
 pub struct Record {
@@ -193,6 +194,8 @@ impl Tx {
         for op in record.ops {
             let (id, kind, key, before, after) = match op {
                 Op::Table { id, table } => {
+                    tx.changes.push(Change::table(&tx, id, &table, catalog));
+                    catalog.retain(|_, entry| entry.name != table.name);
                     catalog.insert(id, table);
                     continue;
                 }
@@ -240,13 +243,55 @@ impl Tx {
                 key,
                 before,
                 after,
+                declared: None,
             });
         }
         Ok(tx)
     }
 }
 
-/// A change to a row as a reader of the log sees it, with the row's fields named.
+impl Change {
+    /// The change `table`, a `Table` op for the id `id`, makes to the table it names,
+    /// as `catalog` gives the tables before it. Its `before` and `after` are the
+    /// table's shapes, and `before` is none for a table the op declares first.
+    fn table(tx: &Tx, id: u64, table: &Entry, catalog: &Catalog) -> Change {
+        // A segment's header holds the catalog as of its first record, which may be
+        // this op's.
+        let was = catalog
+            .iter()
+            .find(|(was, entry)| entry.name == table.name && (**was != id || *entry != table));
+        let shape = |text: &str| match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(serde_json::Value::Object(fields)) => fields
+                .iter()
+                .map(|(name, field)| (name.clone(), super::shape::value(field)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        Change {
+            lsn: tx.lsn,
+            at: tx.at,
+            tag: tx.tag.clone(),
+            id,
+            table: table.name.clone(),
+            kind: match was {
+                Some((was, _)) if *was != id => Kind::Migrate,
+                _ => Kind::Schema,
+            },
+            key: Vec::new(),
+            before: was.map(|(_, entry)| shape(&entry.shape)),
+            after: Some(shape(&table.shape)),
+            declared: Some(table.clone()),
+        }
+    }
+
+    /// Whether the change is to a row, not to the table.
+    pub fn of_row(&self) -> bool {
+        matches!(self.kind, Kind::Insert | Kind::Update | Kind::Delete)
+    }
+}
+
+/// A change to a row as a reader of the log sees it, with the row's fields named, or
+/// to a table's schema; see `Kind`.
 #[derive(Clone, Debug)]
 pub struct Change {
     pub lsn: u64,
@@ -263,6 +308,8 @@ pub struct Change {
     pub before: Option<Vec<(String, Value<'static>)>>,
     /// The row the change left, or none for a delete.
     pub after: Option<Vec<(String, Value<'static>)>>,
+    /// The table as a schema or migrate change leaves it.
+    pub declared: Option<Entry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -270,6 +317,11 @@ pub enum Kind {
     Insert,
     Update,
     Delete,
+    /// A table declared, or its schema changed in place.
+    Schema,
+    /// A table rewritten under a new id, whose rows follow as inserts. The changes
+    /// before it are to the table that it replaced.
+    Migrate,
 }
 
 impl Kind {
@@ -278,6 +330,8 @@ impl Kind {
             Kind::Insert => "insert",
             Kind::Update => "update",
             Kind::Delete => "delete",
+            Kind::Schema => "schema",
+            Kind::Migrate => "migrate",
         }
     }
 }
@@ -475,7 +529,7 @@ const END: &[u8; 8] = b"HLOGEND\0";
 const FRAME: usize = 1 << 20;
 
 /// The version of the format of segments, which a reader checks.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// The bytes the open segment grows by; see `reserve()`.
 const RESERVED: u64 = 4 << 20;
@@ -1182,6 +1236,7 @@ fn entry_of(out: &mut Vec<u8>, entry: &Entry) {
             codec::text(out, name);
         }
     }
+    codec::text(out, &entry.shape);
 }
 
 fn read_entry(reader: &mut Reader<'_>) -> Result<Entry> {
@@ -1189,6 +1244,7 @@ fn read_entry(reader: &mut Reader<'_>) -> Result<Entry> {
         name: reader.text()?.to_string(),
         fields: read_fields(reader)?,
         key: read_fields(reader)?,
+        shape: reader.text()?.to_string(),
     })
 }
 

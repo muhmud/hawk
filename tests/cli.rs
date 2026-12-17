@@ -6309,7 +6309,7 @@ fn a_store_table_takes_a_new_field_with_its_default() {
     assert!(run.success, "{}", run.stderr);
     assert_eq!(
         run.stdout,
-        "{\"id\":1,\"name\":\"ann\",\"qty\":1,\"status\":\"paid\",\"total\":100}\n"
+        "{\"id\":1,\"name\":\"ann\",\"qty\":1,\"total\":100,\"status\":\"paid\"}\n"
     );
     let program = r#"
         local order = schema({ id = types.integer, name = types.text }, { key = "id" })
@@ -6317,7 +6317,7 @@ fn a_store_table_takes_a_new_field_with_its_default() {
     "#;
     let error = stored(&dir, program).stderr;
     assert!(
-        error.contains("table: orders: qty: is stored, and not in the schema"),
+        error.contains("table: orders: the schema does not fit the rows stored: qty is dropped"),
         "{error}"
     );
 }
@@ -6334,7 +6334,7 @@ fn a_store_refuses_what_it_cannot_keep() {
         ("store(DIR); store(DIR)", "is open in another process"),
         ("store(DIR, { sync = 'sometimes' })", "\"sync\" is \"commit\" or \"none\""),
         (
-            "store(DIR):table('t', schema({ id = types.integer, name = types.text }, { key = 'id' })):get { 1, 2 }",
+            "store(DIR):table('u', schema({ id = types.integer, name = types.text }, { key = 'id' })):get { 1, 2 }",
             "the key is 1 value(s), of id",
         ),
     ];
@@ -7282,9 +7282,12 @@ fn the_log_gives_each_commits_changes_with_the_rows_they_replaced() {
     let run = hawk(&[&program], "");
     assert!(run.success, "{}", run.stderr);
     let expected = [
+        r#"{"lsn":1,"tag":null,"op":"schema","key":{},"before":null,"after":{"fields":[{"kind":"integer","name":"id"},{"kind":"text","name":"status"}],"key":["id"]}}"#,
         r#"{"lsn":3,"tag":null,"op":"insert","key":{"id":1},"before":null,"after":{"id":1,"status":"open"}}"#,
         r#"{"lsn":5,"tag":"close","op":"update","key":{"id":1},"before":{"id":1,"status":"open"},"after":{"id":1,"status":"closed"}}"#,
         r#"{"lsn":6,"tag":null,"op":"delete","key":{"id":1},"before":{"id":1,"status":"closed"},"after":null}"#,
+        r#"{"lsn":1,"table":"orders"}"#,
+        r#"{"lsn":2,"table":"notes"}"#,
         r#"{"lsn":3,"table":"orders"}"#,
     ];
     assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected, "{}", run.stdout);
@@ -7336,6 +7339,8 @@ fn a_reader_resumes_where_it_stopped_and_on_commit_skips_its_own_commits() {
     let run = hawk(&[&program("one")], "");
     assert!(run.success, "{}", run.stderr);
     let expected = [
+        "archive\t\torders\tschema",
+        "archive\t\taudit\tschema",
         "on_commit\tinsert\t1",
         "archive\t\torders\tinsert",
         "archive\t\taudit\tinsert",
@@ -7720,5 +7725,90 @@ fn archives_and_bases_go_to_an_object_store_and_logs_reads_them_from_it() {
         run.stderr.contains("hawk reaches s3:// and file:// urls, not gs://"),
         "{}",
         run.stderr
+    );
+}
+
+#[test]
+fn a_schema_changes_in_place_when_stored_rows_fit_it_and_migrates_when_asked() {
+    let directory = dir("schema_changes");
+    let shop = directory.join("shop");
+    let first = format!(
+        r#"local shop = store("{}", {{ keep = "1d" }})
+        local t = shop:table("t", schema({{ id = types.integer, qty = types.integer }}, {{ key = "id" }}))
+        for id = 1, 3 do t:insert {{ id = id, qty = id * 10 }} end"#,
+        shop.display()
+    );
+    let run = hawk(&[&first], "");
+    assert!(run.success, "{}", run.stderr);
+    let changed = |fields: &str, options: &str| {
+        format!(
+            r#"local shop = store("{}", {{ keep = "1d" }})
+            local ok, t = pcall(function()
+              return shop:table("t", schema({{ {fields} }}, {{ key = "id" }}), {options})
+            end)
+            if not ok then print((tostring(t):gsub("\n.*", ""))) return end
+            t:rows():write()"#,
+            shop.display()
+        )
+    };
+    let lines = |run: Run| -> Vec<String> {
+        assert!(run.success, "{}", run.stderr);
+        run.stdout.lines().map(str::to_string).collect()
+    };
+    let added = changed(
+        "note = types.optional(types.text), qty = types.integer { min = 10 }, id = types.integer",
+        "{}",
+    );
+    assert_eq!(
+        lines(hawk(&[&added], "")),
+        [
+            r#"{"id":1,"qty":10,"note":null}"#,
+            r#"{"id":2,"qty":20,"note":null}"#,
+            r#"{"id":3,"qty":30,"note":null}"#
+        ]
+    );
+    let tightened = changed(
+        "id = types.integer, qty = types.integer { min = 15 }, note = types.optional(types.text)",
+        "{}",
+    );
+    let refused = lines(hawk(&[&tightened], ""));
+    assert!(
+        refused[0].contains("t: 1 stored rows do not fit the schema, where qty's min is 15"),
+        "{refused:?}"
+    );
+    let retyped = "id = types.integer, qty = types.text, note = types.optional(types.text)";
+    let refused = lines(hawk(&[&changed(retyped, "{}")], ""));
+    assert!(
+        refused[0].contains("qty changes from integer to text. Declare it with { migrate = true }"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        lines(hawk(&[&changed(retyped, "{ migrate = true }")], "")),
+        [
+            r#"{"id":1,"qty":"10","note":null}"#,
+            r#"{"id":2,"qty":"20","note":null}"#,
+            r#"{"id":3,"qty":"30","note":null}"#
+        ]
+    );
+    let read = format!(
+        r#"local shop = store("{}", {{ keep = "1d" }})
+        shop:log {{ tables = {{ "t" }} }}:where(|op ~= "insert"|):select {{ "lsn", "op", "before" }}:write()
+        local past = logs({{}}, shop)
+        past:at(4):table("t"):write()
+        past:history("t"):where(|id == 1|):select {{ "qty", "note" }}:write()"#,
+        shop.display()
+    );
+    assert_eq!(
+        lines(hawk(&[&read], "")),
+        [
+            r#"{"lsn":1,"op":"schema","before":null}"#,
+            r#"{"lsn":5,"op":"schema","before":{"fields":[{"kind":"integer","name":"id"},{"kind":"integer","name":"qty"}],"key":["id"]}}"#,
+            r#"{"lsn":6,"op":"migrate","before":{"fields":[{"kind":"integer","name":"id"},{"kind":"integer","min":10.0,"name":"qty"},{"kind":"text","name":"note","optional":true}],"key":["id"]}}"#,
+            r#"{"id":1,"qty":10,"note":null}"#,
+            r#"{"id":2,"qty":20,"note":null}"#,
+            r#"{"id":3,"qty":30,"note":null}"#,
+            r#"{"qty":10,"note":null}"#,
+            r#"{"qty":"10","note":null}"#,
+        ]
     );
 }

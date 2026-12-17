@@ -27,10 +27,29 @@ orders:rows():where |qty > 2|:write()
   records of its log. It refuses writes, changes no file, and keeps readers' and
   schedules' positions only while it is open. Open it again for a newer state.
 - `shop:table(name, schema)` declares a table. Its rows fit the schema, which fills
-  them in and checks them as [Schemas](schemas.md) says. A field added to the schema
-  is filled in on the stored rows, by its default. A stored field the schema lacks
-  is an error, so a field is not dropped by mistake. A `serial` field goes on from
+  them in and checks them as [Schemas](schemas.md) says. A `serial` field goes on from
   the largest value stored or written.
+- The store keeps each table's schema: each field's type and the constraints that
+  have values, such as `min` and `matches`, and its key. Checks, defaults and
+  generated fields are functions of the program, so the store does not keep them. A
+  declaration that differs from the stored schema:
+  - applies in place when every stored row still fits it: an optional field added,
+    a field made optional, a bound widened or dropped, an enum given more labels, or
+    an index added or dropped. A stored row reads `null` for a field added after it.
+    A field added with a default, or generated, is filled in on the stored rows.
+  - applies in place once every stored row passes it, when a stored row might not:
+    a field made required, a bound narrowed, a pattern added, an enum's labels
+    removed. Otherwise it fails, e.g. `t: 2 stored rows do not fit the schema, where
+    qty's min is 15: ...`, naming some of them.
+  - fails when it changes what stored rows mean: a field's type, dropped or renamed,
+    a required field added without a default, fewer decimal places, or the key, e.g.
+    `t: the schema does not fit the rows stored: qty changes from integer to text`.
+    `shop:table(name, schema, { migrate = true })` converts the rows to the schema
+    instead, in one commit, as `schema` converts any row, and fails if one does not
+    convert. The log treats the migrated table as a new one, so `t:at()` cannot reach
+    before the migration.
+  - A table's fields keep the order they were stored in, and fields added come after
+    them, so that no stored row is rewritten for a change in order.
 - A schema's `index` lists fields that the table finds rows by, besides its key, and
   `unique` lists fields that no two rows may share:
 
@@ -187,6 +206,11 @@ orders:rows():where |qty > 2|:write()
 
   - `op` is `insert`, `update` or `delete`. `before` is the row a change replaced,
     which the log holds when the store has `keep`, and `after` the row it left.
+  - A declaration that changes a table's schema gives `op = "schema"`, whose
+    `before` and `after` are the schemas, as `{ fields = { { name = "qty", kind =
+    "integer", min = 1 }, ... }, key = { "id" } }`. `before` is null for a table's
+    first. A migration gives `op = "migrate"`, then each row it converted as an
+    `insert`.
   - `from` and `to` are each an LSN or a time, and both are included. Without them,
     the stream starts with the first record the log holds and ends with the last
     commit as the stream runs. A `from` before the first record fails, e.g. `log: the

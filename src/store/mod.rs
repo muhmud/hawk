@@ -48,6 +48,7 @@ pub mod log;
 pub mod plan;
 pub mod remote;
 pub mod schedule;
+pub mod shape;
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -88,7 +89,7 @@ fn dirty_limit() -> usize {
     DIRTY_BYTES.min(cache::held().1 / 2)
 }
 
-const MAGIC: &[u8; 8] = b"HAWKST03";
+const MAGIC: &[u8; 8] = b"HAWKST04";
 
 /// How far behind the last commit's time the clock may be before a commit warns; see
 /// `Store::commit()`.
@@ -629,6 +630,8 @@ impl Table {
         for field in 0..width.min(self.schema.fields.len()) {
             values.push(self.field(field, reader.borrowed()?)?);
         }
+        // A row stored before fields were added lacks them; see `store::shape`.
+        values.resize(self.schema.fields.len(), Value::Null);
         Ok(key)
     }
 
@@ -1401,6 +1404,11 @@ struct Known {
     id: u64,
     fields: Vec<String>,
     key: Vec<String>,
+    /// See `store::shape`.
+    shape: String,
+    /// The LSN of the commit that last migrated the table, before which `at()` cannot
+    /// reach, or 0.
+    migrated: u64,
 }
 
 impl Known {
@@ -1409,6 +1417,7 @@ impl Known {
             name: name.to_string(),
             fields: self.fields.clone(),
             key: self.key.clone(),
+            shape: self.shape.clone(),
         }
     }
 }
@@ -1716,10 +1725,24 @@ impl Store {
         };
         let (name, change) = match op {
             Op::Table { id, table } => {
+                let was = self.catalog.borrow().get(&table.name).cloned();
+                let mut migrated = was.as_ref().map_or(0, |was| was.migrated);
+                // A migration's rows follow it in the log, so those the manifest holds
+                // and those replayed before it are the table it replaced.
+                if was.is_some_and(|was| was.id != id) {
+                    migrated = self.lsn.get();
+                    let prefix = format!("{}\0", table.name);
+                    self.kept
+                        .borrow_mut()
+                        .retain(|kept, _| *kept != table.name && !kept.starts_with(&prefix));
+                    self.pending.borrow_mut().remove(&table.name);
+                }
                 let known = Known {
                     id,
                     fields: table.fields,
                     key: table.key,
+                    shape: table.shape,
+                    migrated,
                 };
                 self.catalog.borrow_mut().insert(table.name, known);
                 return Ok(());
@@ -1762,6 +1785,16 @@ impl Store {
     /// the log. Stored rows whose fields differ from the schema's are filled in by it
     /// again; a field the schema lacks fails.
     pub fn table(&self, name: &str, schema: Rc<Schema>) -> Result<Rc<Table>> {
+        self.declare(name, schema, false)
+    }
+
+    /// Declares the table `name`, as `table()` does. A schema that changes what its
+    /// stored rows mean, as `shape::compare()` refuses, fails unless `migrate` is set,
+    /// which migrates the table: its rows are converted to `schema` and logged under a
+    /// new id, and `at()` cannot reach back before it. A change that stored rows may
+    /// not fit applies once every stored row passes `schema`. A field added with a
+    /// default or generated is filled in every stored row, which the log does not hold.
+    pub fn declare(&self, name: &str, schema: Rc<Schema>, migrate: bool) -> Result<Rc<Table>> {
         if schema.key.is_empty() {
             bail!("{name}: a table's schema has a key, e.g. schema({{ ... }}, {{ key = \"id\" }})");
         }
@@ -1771,11 +1804,40 @@ impl Store {
         if self.tables.borrow().contains_key(name) || self.columns.borrow().contains_key(name) {
             bail!("{name}: the table is declared already");
         }
-        let fields: Vec<String> = schema.fields.iter().map(|(field, _)| field.clone()).collect();
         let known = self.catalog.borrow().get(name).cloned();
+        let stored: Option<serde_json::Value> = match &known {
+            Some(known) => Some(
+                serde_json::from_str(&known.shape).with_context(|| format!("{name}: the stored schema is damaged"))?,
+            ),
+            None => None,
+        };
+        let declared = shape::of(&schema);
+        let difference = stored
+            .as_ref()
+            .map(|stored| shape::compare(stored, &declared))
+            .unwrap_or_default();
+        let migrating = !difference.refused.is_empty();
+        if migrating && !migrate {
+            bail!(
+                "{name}: the schema does not fit the rows stored: {}. Declare it with {{ migrate = true }} to convert the rows, which ends the table's history",
+                difference.refused.join(", ")
+            );
+        }
+        let schema = match (&stored, migrating) {
+            (Some(stored), false) => {
+                let names = shape::ordered(stored, &schema);
+                ordered(schema, &names)
+            }
+            _ => schema,
+        };
+        let shape = match (&stored, migrating) {
+            (Some(_), false) => shape::of(&schema).to_string(),
+            _ => declared.to_string(),
+        };
+        let fields: Vec<String> = schema.fields.iter().map(|(field, _)| field.clone()).collect();
         let id = match &known {
-            Some(known) => known.id,
-            None => self.catalog.borrow().values().map(|known| known.id).max().unwrap_or(0) + 1,
+            Some(known) if !migrating => known.id,
+            _ => self.catalog.borrow().values().map(|known| known.id).max().unwrap_or(0) + 1,
         };
         let indexes = schema
             .indexes
@@ -1810,38 +1872,62 @@ impl Store {
         let rows = kept.get(name).cloned();
         // The indexes stored for the table. Those that the schema no longer has are
         // dropped with the rest, and their pages with the next compaction.
-        let stored: BTreeMap<String, Kept> = kept
+        let stored_indexes: BTreeMap<String, Kept> = kept
             .range::<String, _>(prefix.clone()..)
             .take_while(|(known, _)| known.starts_with(&prefix))
             .map(|(known, pages)| (known.clone(), pages.clone()))
             .collect();
         drop(kept);
-        if let Some(rows) = rows {
-            table.tree.load(&rows.pages);
-            if rows.fields != fields {
-                // Every row is put again, which fills in each index.
-                self.migrate(&table, &rows.fields)?;
-                table.indexes.iter().for_each(|indexed| indexed.built.set(true));
-            }
-        }
-        for indexed in table.indexes.iter().filter(|indexed| !indexed.built.get()) {
-            if let Some(pages) = stored.get(&indexed.stored_name(name)) {
-                indexed.tree.load(&pages.pages);
-                indexed.built.set(true);
-            }
-        }
         let pending = self.pending.borrow().get(name).cloned().unwrap_or_default();
-        for change in pending {
-            match change {
-                Change::Put(row) => {
-                    let row = self.filled(&table, &row)?;
-                    let key = table.key(&row)?;
-                    table.put(key.clone(), entry(&key, &row), Put::Replay)?;
+        // The rows of a table being migrated, by their stored key.
+        let mut moving: BTreeMap<Vec<u8>, Value<'static>> = BTreeMap::new();
+        if migrating {
+            let known = known.as_ref().expect("a migrated table is known");
+            let old_key = |row: &Value<'_>| -> Result<Vec<u8>> {
+                let mut key = Vec::new();
+                for field in &known.key {
+                    codec::indexed(&mut key, &row.borrowed().field(field).unwrap_or(Value::Null))?;
                 }
-                Change::Delete(key) => {
-                    let key =
-                        table.key_of(|at| key.borrowed().field(&table.schema.fields[at].0).unwrap_or(Value::Null))?;
-                    table.remove(&key)?;
+                Ok(key)
+            };
+            if let Some(rows) = &rows {
+                for row in self.stored_rows(&rows.pages, &rows.fields)? {
+                    moving.insert(old_key(&row)?, row);
+                }
+            }
+            for change in pending.iter().cloned() {
+                match change {
+                    Change::Put(row) => moving.insert(old_key(&row)?, row),
+                    Change::Delete(key) => moving.remove(&old_key(&key)?),
+                };
+            }
+        } else {
+            if let Some(rows) = &rows {
+                table.tree.load(&rows.pages);
+                if !fields.starts_with(&rows.fields) || !difference.filled.is_empty() {
+                    // Every row is put again, which fills in each index.
+                    self.rewrite(&table, &rows.fields)?;
+                    table.indexes.iter().for_each(|indexed| indexed.built.set(true));
+                }
+            }
+            for indexed in table.indexes.iter().filter(|indexed| !indexed.built.get()) {
+                if let Some(pages) = stored_indexes.get(&indexed.stored_name(name)) {
+                    indexed.tree.load(&pages.pages);
+                    indexed.built.set(true);
+                }
+            }
+            for change in pending {
+                match change {
+                    Change::Put(row) => {
+                        let row = self.filled(&table, &row)?;
+                        let key = table.key(&row)?;
+                        table.put(key.clone(), entry(&key, &row), Put::Replay)?;
+                    }
+                    Change::Delete(key) => {
+                        let key = table
+                            .key_of(|at| key.borrowed().field(&table.schema.fields[at].0).unwrap_or(Value::Null))?;
+                        table.remove(&key)?;
+                    }
                 }
             }
         }
@@ -1851,21 +1937,33 @@ impl Store {
                 indexed.built.set(true);
             }
         }
-        self.serials(&table)?;
+        if !difference.tightened.is_empty() {
+            self.fits(&table, &difference.tightened)?;
+        }
         // The rows that follow are logged with the schema's fields. The catalog takes
         // them before the commit, as the commit may checkpoint, which empties the log.
         let key = schema.key.clone();
-        if known
+        let changed = known
             .as_ref()
-            .is_none_or(|known| known.fields != fields || known.key != key)
-        {
-            let now = Known { id, fields, key };
+            .is_none_or(|known| known.fields != fields || known.key != key || known.shape != shape);
+        if changed {
+            let now = Known {
+                id,
+                fields,
+                key,
+                shape,
+                migrated: known.as_ref().map_or(0, |known| known.migrated),
+            };
             let op = Op::Table {
                 id,
                 table: now.entry(name),
             };
             self.catalog.borrow_mut().insert(name.to_string(), now);
-            if let Err(error) = self.commit(vec![op], &[], None) {
+            let committed = match migrating {
+                true => self.moved(&table, op, moving),
+                false => self.commit(vec![op], &[], None),
+            };
+            if let Err(error) = committed {
                 let mut catalog = self.catalog.borrow_mut();
                 match known {
                     Some(known) => catalog.insert(name.to_string(), known),
@@ -1873,10 +1971,17 @@ impl Store {
                 };
                 return Err(error);
             }
+            if migrating {
+                let lsn = self.lsn.get();
+                if let Some(known) = self.catalog.borrow_mut().get_mut(name) {
+                    known.migrated = lsn;
+                }
+            }
         }
+        self.serials(&table)?;
         let mut kept = self.kept.borrow_mut();
         kept.remove(name);
-        for known in stored.keys() {
+        for known in stored_indexes.keys() {
             kept.remove(known);
         }
         self.pending.borrow_mut().remove(name);
@@ -1884,16 +1989,62 @@ impl Store {
         Ok(table)
     }
 
-    /// Rewrites every row of `table`, stored with `fields`, as its schema fills it.
-    fn migrate(&self, table: &Table, fields: &[String]) -> Result<()> {
+    /// Commits `op`, the `Table` op of `table` migrated, with `rows`, its rows as they
+    /// were stored, converted by its schema, in one transaction.
+    fn moved(&self, table: &Rc<Table>, op: Op, rows: BTreeMap<Vec<u8>, Value<'static>>) -> Result<()> {
+        self.transaction(|| {
+            if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
+                transaction.ops.push(op);
+            }
+            for row in rows.into_values() {
+                let filled = self.filled(table, &row).with_context(|| {
+                    format!("{}: a row cannot be migrated, {}", table.name, crate::json::text(&row))
+                })?;
+                self.put(table, filled, Put::Insert)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Fails unless every row of `table` passes its schema, naming a few that do not,
+    /// as after the changes `tightened`.
+    fn fits(&self, table: &Table, tightened: &[String]) -> Result<()> {
+        let (mut failed, mut examples) = (0usize, Vec::new());
+        table.scan(|_, values| {
+            let row: Vec<_> = table
+                .schema
+                .fields
+                .iter()
+                .map(|(name, _)| name.clone())
+                .zip(values.iter().map(Value::owned))
+                .collect();
+            let row = Value::Object(row.into());
+            if let Err(error) = self.filled(table, &row) {
+                failed += 1;
+                if examples.len() < 3 {
+                    examples.push(format!("{}: {error:#}", crate::json::text(&row)));
+                }
+            }
+            Ok(true)
+        })?;
+        if failed > 0 {
+            bail!(
+                "{}: {} stored rows do not fit the schema, where {}: {}",
+                table.name,
+                failed,
+                tightened.join(", "),
+                examples.join("; ")
+            );
+        }
+        Ok(())
+    }
+
+    /// The rows stored in `pages` with `fields`, as objects.
+    fn stored_rows(&self, pages: &[(Vec<u8>, Place)], fields: &[String]) -> Result<Vec<Value<'static>>> {
         let mut rows = Vec::new();
-        let pages = table.tree.pages.borrow().clone();
-        for slot in pages.values() {
-            let payload = read(
-                &*self.files.as_ref().expect("stored pages have files").data.borrow().1,
-                slot.place.get().expect("a stored page has a place"),
-            )?;
-            let page = Page::parsed(payload)?;
+        let files = self.files.as_ref().expect("stored pages have files");
+        for (_, place) in pages {
+            let page = Page::parsed(read(&*files.data.borrow().1, *place)?)?;
             for at in 0..page.len() {
                 let mut reader = Reader::new(page.entry(at));
                 reader.bytes()?;
@@ -1905,7 +2056,19 @@ impl Store {
                 rows.push(Value::Object(object.into()));
             }
         }
-        drop(pages);
+        Ok(rows)
+    }
+
+    /// Rewrites every row of `table`, stored with `fields`, as its schema fills it.
+    fn rewrite(&self, table: &Table, fields: &[String]) -> Result<()> {
+        let pages: Vec<(Vec<u8>, Place)> = table
+            .tree
+            .pages
+            .borrow()
+            .iter()
+            .map(|(first, slot)| (first.clone(), slot.place.get().expect("a stored page has a place")))
+            .collect();
+        let rows = self.stored_rows(&pages, fields)?;
         *table.tree.pages.borrow_mut() = Rc::default();
         for row in rows {
             let row = self.filled(table, &row)?;
@@ -2379,6 +2542,13 @@ impl Store {
             Position::Lsn(lsn) => lsn,
             Position::Time(_) => self.bounds(None, Some(position))?.2,
         };
+        let migrated = self.catalog.borrow().get(&table.name).map_or(0, |known| known.migrated);
+        if target < migrated {
+            bail!(
+                "{}: the table was migrated at LSN {migrated}, before which at() cannot reach",
+                table.name
+            );
+        }
         let now = self.lsn.get();
         // The row each key had at `target`, from the first change to it after `target`,
         // or none for a key that change inserted.
@@ -2386,7 +2556,11 @@ impl Store {
         if target < now {
             let fields = &table.schema.fields;
             let mut undo = |tx: log::Tx| {
-                for change in tx.changes.into_iter().filter(|change| change.id == table.id) {
+                for change in tx
+                    .changes
+                    .into_iter()
+                    .filter(|change| change.id == table.id && change.of_row())
+                {
                     let field = |pairs: &[(String, Value<'static>)], at: usize| {
                         pairs
                             .iter()
@@ -2874,6 +3048,8 @@ impl Store {
                     codec::text(&mut out, name);
                 }
             }
+            codec::text(&mut out, &known.shape);
+            codec::varint(&mut out, known.migrated);
         }
         let readers = self.readers.borrow();
         codec::varint(&mut out, readers.len() as u64);
@@ -2929,6 +3105,30 @@ fn undo(undo: Vec<Undo>) {
 /// removed again is left out. With `before`, each change holds the row it replaced,
 /// and otherwise whether it replaced one; see `log::Before`. Each `Remove` becomes a
 /// `Delete` of its key's values.
+/// `schema` with its fields in the order of `names`, which `shape::ordered()` gives.
+fn ordered(schema: Rc<Schema>, names: &[String]) -> Rc<Schema> {
+    let same = schema.fields.iter().map(|(name, _)| name).eq(names.iter());
+    if same {
+        return schema;
+    }
+    let field = |name: &String| {
+        schema
+            .fields
+            .iter()
+            .find(|(field, _)| field == name)
+            .cloned()
+            .expect("the names are the schema's fields")
+    };
+    Rc::new(Schema {
+        fields: names.iter().map(field).collect(),
+        strict: schema.strict,
+        checks: schema.checks.clone(),
+        key: schema.key.clone(),
+        indexes: schema.indexes.clone(),
+        description: schema.description.clone(),
+    })
+}
+
 fn net(ops: Vec<Op>, undo: &[Undo], before: bool) -> Result<Vec<Op>> {
     let mut replaced = undo.iter().filter_map(|undone| match undone {
         Undo::Row(table, _, old) => Some((table, old)),
@@ -3106,7 +3306,18 @@ fn manifested(bytes: &[u8]) -> Result<Manifested> {
                 .collect()
         };
         let (fields, key) = (names()?, names()?);
-        catalog.insert(name, Known { id, fields, key });
+        let shape = reader.text()?.to_string();
+        let migrated = reader.varint()?;
+        catalog.insert(
+            name,
+            Known {
+                id,
+                fields,
+                key,
+                shape,
+                migrated,
+            },
+        );
     }
     let mut readers = BTreeMap::new();
     for _ in 0..reader.count()? {
@@ -3216,6 +3427,59 @@ mod tests {
         let b = store.table("b", texts(&["v"])).unwrap();
         assert_eq!(listed(&a), ["1 a1 -", "3 a3 w3"]);
         assert_eq!(listed(&b), ["1 b1"]);
+    }
+
+    /// A migration is one commit of the new schema and every row converted to it, so
+    /// that after a crash before a checkpoint the log replays it over the rows the
+    /// manifest holds, which it replaces.
+    #[test]
+    fn a_migration_replays_after_a_crash_in_place_of_the_rows_it_replaced() {
+        use crate::schema::Type;
+        let text = |text: &str| Value::Str(text.to_string().into());
+        let numbers = Rc::new(Schema {
+            fields: vec![
+                ("id".to_string(), Type::new(Kind::Integer)),
+                ("v".to_string(), Type::new(Kind::Integer)),
+            ],
+            strict: false,
+            checks: Vec::new(),
+            key: vec!["id".to_string()],
+            indexes: Vec::new(),
+            description: None,
+        });
+        let sim = disk::Sim::new();
+        let store = on(&sim);
+        let t = store.table("t", texts(&["v"])).unwrap();
+        store.put(&t, row(&[Value::Int(1), text("10")]), Put::Insert).unwrap();
+        store.put(&t, row(&[Value::Int(2), text("20")]), Put::Insert).unwrap();
+        store.checkpoint().unwrap();
+        store.put(&t, row(&[Value::Int(3), text("30")]), Put::Insert).unwrap();
+        store
+            .delete(&t, t.key(&row(&[Value::Int(1), Value::Null])).unwrap())
+            .unwrap();
+        drop((t, store));
+        let store = on(&sim);
+        let refused = store.table("t", numbers.clone()).err().expect("the change is refused");
+        assert!(
+            format!("{refused:#}").contains("v changes from text to integer"),
+            "{refused:#}"
+        );
+        let t = store.declare("t", numbers.clone(), true).unwrap();
+        assert_eq!(listed(&t), ["2 20", "3 30"]);
+        let migrated = store.lsn();
+        let sim = sim.crashed(&mut |_| 0);
+        drop((t, store));
+        let store = on(&sim);
+        let t = store.table("t", numbers.clone()).unwrap();
+        assert_eq!(listed(&t), ["2 20", "3 30"]);
+        assert!(
+            matches!(t.get(&t.key(&row(&[Value::Int(2), Value::Null])).unwrap()).unwrap(), Some(row) if row[1] == Value::Int(20))
+        );
+        let early = store
+            .at(&t, Position::Lsn(migrated - 1), &mut |_| Ok(true))
+            .unwrap_err();
+        assert!(format!("{early}").contains("migrated at LSN"), "{early}");
+        store.at(&t, Position::Lsn(migrated), &mut |_| Ok(true)).unwrap();
     }
 
     /// A commit that swaps two rows' values of a unique index replays after a crash,
@@ -3352,7 +3616,7 @@ mod tests {
             let (seen, writer, t) = (seen.clone(), Rc::downgrade(store), t.clone());
             let handle: Handler = Rc::new(move |tx| {
                 let store = writer.upgrade().expect("the store is open");
-                for change in &tx.changes {
+                for change in tx.changes.iter().filter(|change| change.of_row()) {
                     let id = change.key[0].1.clone();
                     seen.borrow_mut().push(id.clone());
                     if let Value::Int(id) = id {

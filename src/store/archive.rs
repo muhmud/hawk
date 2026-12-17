@@ -384,9 +384,24 @@ impl Archived {
         runs
     }
 
-    /// The catalog entry of the table `name` in the last segment that names it, or the
-    /// last base that has it.
+    /// The catalog entry of the table `name` as the last segment leaves it, or as the
+    /// last segment that names it or the last base that has it gives it.
     pub fn table(&self, name: &str) -> Result<log::Entry> {
+        let mut declared = None;
+        if let Some(last) = self.segments.last() {
+            let (first, to) = (last.described.first.0, last.described.last.0);
+            self.transactions(Some(Position::Lsn(first)), Some(Position::Lsn(to)), &mut |tx| {
+                for change in tx.changes.into_iter().filter(|change| change.table == name) {
+                    if let Some(entry) = change.declared {
+                        declared = Some(entry);
+                    }
+                }
+                Ok(true)
+            })?;
+        }
+        if let Some(entry) = declared {
+            return Ok(entry);
+        }
         let logged = self.segments.iter().rev().find_map(|segment| {
             segment
                 .described
@@ -402,6 +417,7 @@ impl Archived {
                     name: table.name.clone(),
                     fields: table.fields.clone(),
                     key: table.key.clone(),
+                    shape: table.shape.to_string(),
                 })
             })
         };
@@ -533,6 +549,13 @@ impl Archived {
         if to >= from {
             self.transactions(Some(Position::Lsn(from)), Some(Position::Lsn(to)), &mut |tx| {
                 for change in tx.changes.into_iter().filter(|change| change.table == name) {
+                    // A migration's rows follow it as inserts.
+                    if change.kind == Kind::Migrate {
+                        rows.clear();
+                    }
+                    if !change.of_row() {
+                        continue;
+                    }
                     let key = key(&change.key)?;
                     match change.after {
                         Some(after) => rows.insert(key, after),
@@ -596,6 +619,18 @@ impl Archived {
         let mut going = true;
         self.transactions(Some(Position::Lsn(from)), None, &mut |tx| {
             for change in tx.changes.into_iter().filter(|change| change.table == name) {
+                // A migration ends every version, and its rows follow as inserts.
+                if change.kind == Kind::Migrate {
+                    for (row, from) in std::mem::take(&mut rows).into_values() {
+                        going = each(version(&row, from, Some(tx.at)))?;
+                        if !going {
+                            return Ok(false);
+                        }
+                    }
+                }
+                if !change.of_row() {
+                    continue;
+                }
                 let key = key(&change.key)?;
                 let replaced = match change.after {
                     Some(after) => rows.insert(key, (after, tx.at)),

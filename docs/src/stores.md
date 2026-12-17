@@ -177,6 +177,22 @@ orders:rows():where |qty > 2|:write()
     Without `order`, rows are read as they were appended.
   - `t:freeze()` moves the rows held since the last block into a block, and `#t` is
     how many rows there are.
+- `shop:view(name, fn)` declares a view: a named stream that `fn` makes each time
+  the view is read. `v:rows()` gives it, which `where`, `select` and the rest take
+  further, as they do a table's rows, and an index serves it as it would the stream
+  `fn` returns. `shop:view(name)` gives the view declared. The store does not keep a
+  view, as `fn` is a function of the program, so a script declares it on each run.
+
+  ```lua
+  local open = shop:view("open_orders", function()
+    return orders:rows():where |status == "open"|
+  end)
+  open:rows():where(|customer == "ann"|):write()
+  api:crud("/open", open)
+  ```
+
+  `api:crud()` serves a view with `GET` alone, paged by `limit` and `offset`. Its
+  function filters it, so another field in the query gets 400.
 - `api:crud("/orders", orders)` serves a table over HTTP. Its key follows the path,
   one segment for each key field, as in `/orders/5`. `{ only = { "get" } }` serves
   only the methods listed.

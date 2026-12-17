@@ -26,7 +26,7 @@ use std::rc::Rc;
 use mlua::{AnyUserData, Function, Lua, ObjectLike, Table, Value};
 
 use super::serve::{content_range, counted, preferences, refused, respond};
-use super::store::{failed, incoming, LuaTable};
+use super::store::{failed, incoming, LuaTable, LuaView};
 use super::stream::Stream;
 use crate::native::{Expr, Op};
 use crate::schema::Schema;
@@ -241,8 +241,73 @@ fn equal(
     Ok((Box::new(test), expr))
 }
 
+/// The rows of `whole` that `req`'s query asks for, paged by `limit` and `offset`,
+/// with `filter` giving the stream that a query field's value keeps, or why it cannot.
+fn listed(
+    lua: &Lua,
+    req: &Table,
+    mut whole: Stream,
+    filter: &dyn Fn(Stream, &str, Value) -> Result<Stream, String>,
+) -> mlua::Result<Value> {
+    let asked = Asked::of(req)?;
+    let query: Table = req.get("query")?;
+    for pair in query.pairs::<String, Value>() {
+        let (name, value) = pair?;
+        if name == "limit" || name == "offset" {
+            continue;
+        }
+        match filter(whole, &name, value) {
+            Ok(kept) => whole = kept,
+            Err(message) => return refused(lua, 400, &message),
+        }
+    }
+    let (limit, offset) = match (count(&query, "limit"), count(&query, "offset")) {
+        (Ok(limit), Ok(offset)) => (limit, offset.unwrap_or(0)),
+        (Err(message), _) | (_, Err(message)) => return refused(lua, 400, &message),
+    };
+    let mut stream = whole.skip(offset);
+    if let Some(limit) = limit {
+        stream = stream.head(limit);
+    }
+    let mut headers = Vec::new();
+    if asked.count {
+        let total = counted(&whole)?;
+        headers.push(("content-range".to_string(), content_range(offset, limit, total)));
+        headers.push(("preference-applied".to_string(), "count=exact".to_string()));
+    }
+    respond(lua, 200, headers, Value::UserData(lua.create_userdata(stream)?))
+}
+
+/// The routes that `server:crud(base, view)` adds for a view: `GET base` alone, as a
+/// view is read only. A view is filtered by its function, so a query field other than
+/// `limit` and `offset` is answered with 400.
+fn view_routes(lua: &Lua, view: &AnyUserData) -> mlua::Result<Routes> {
+    let name = view.borrow::<LuaView>()?.name.clone();
+    let this = view.clone();
+    let list = lua.create_function(move |lua, req: Table| {
+        let this = this.borrow::<LuaView>()?;
+        let whole = this.stream()?.borrow::<Stream>()?.clone();
+        let refuse = |_: Stream, field: &str, _: Value| -> Result<Stream, String> {
+            Err(format!(
+                "{}: a view is filtered by its function, not by {field}",
+                this.name
+            ))
+        };
+        listed(lua, &req, whole, &refuse)
+    })?;
+    Ok(Routes {
+        name,
+        schema: Rc::new(Schema::default()),
+        key: Vec::new(),
+        routes: vec![("GET", false, list)],
+    })
+}
+
 /// The routes that `server:crud(base, table)` adds; see the module's table.
 pub(super) fn routes(lua: &Lua, table: &AnyUserData, base: &str) -> mlua::Result<Routes> {
+    if table.is::<LuaView>() {
+        return view_routes(lua, table);
+    }
     let (name, schema) = {
         let this = table
             .borrow::<LuaTable>()
@@ -258,34 +323,13 @@ pub(super) fn routes(lua: &Lua, table: &AnyUserData, base: &str) -> mlua::Result
         false,
         lua.create_function(move |lua, req: Table| {
             let this = this.borrow::<LuaTable>()?;
-            let asked = Asked::of(&req)?;
-            let query: Table = req.get("query")?;
-            let mut whole = Stream::stored(&this.session, this.table.clone(), crate::store::plan::Choice::Auto);
-            for pair in query.pairs::<String, Value>() {
-                let (name, value) = pair?;
-                if name == "limit" || name == "offset" {
-                    continue;
-                }
-                match equal(&this.table.schema, &name, value) {
-                    Ok((test, expr)) => whole = whole.tested(test, expr),
-                    Err(message) => return refused(lua, 400, &message),
-                }
-            }
-            let (limit, offset) = match (count(&query, "limit"), count(&query, "offset")) {
-                (Ok(limit), Ok(offset)) => (limit, offset.unwrap_or(0)),
-                (Err(message), _) | (_, Err(message)) => return refused(lua, 400, &message),
+            let whole = this.stream(crate::store::plan::Choice::Auto);
+            let schema = this.table.schema.clone();
+            let filter = move |whole: Stream, name: &str, value: Value| -> Result<Stream, String> {
+                let (test, expr) = equal(&schema, name, value)?;
+                Ok(whole.tested(test, expr))
             };
-            let mut stream = whole.skip(offset);
-            if let Some(limit) = limit {
-                stream = stream.head(limit);
-            }
-            let mut headers = Vec::new();
-            if asked.count {
-                let total = counted(&whole)?;
-                headers.push(("content-range".to_string(), content_range(offset, limit, total)));
-                headers.push(("preference-applied".to_string(), "count=exact".to_string()));
-            }
-            respond(lua, 200, headers, Value::UserData(lua.create_userdata(stream)?))
+            listed(lua, &req, whole, &filter)
         })?,
     ));
 
@@ -297,7 +341,7 @@ pub(super) fn routes(lua: &Lua, table: &AnyUserData, base: &str) -> mlua::Result
             let this = this.borrow::<LuaTable>()?;
             let asked = Asked::of(&req)?;
             let key = this.key(Value::Table(req.get("params")?))?;
-            let Some(row) = this.table.get(&key).map_err(failed(&this.table.name))? else {
+            let Some(row) = this.store.get(&this.table, &key).map_err(failed(&this.table.name))? else {
                 return refused(lua, 404, "no row has this key");
             };
             let tag = store::tag(&row);
@@ -325,7 +369,12 @@ pub(super) fn routes(lua: &Lua, table: &AnyUserData, base: &str) -> mlua::Result
                 for row in rows {
                     let row = this.filled(row, None)?;
                     let key = this.table.key(&row).map_err(failed(&this.table.name))?;
-                    if this.table.get(&key).map_err(failed(&this.table.name))?.is_some() {
+                    if this
+                        .store
+                        .get(&this.table, &key)
+                        .map_err(failed(&this.table.name))?
+                        .is_some()
+                    {
                         return Err(mlua::Error::runtime(CONFLICT));
                     }
                     this.store
@@ -387,7 +436,7 @@ pub(super) fn routes(lua: &Lua, table: &AnyUserData, base: &str) -> mlua::Result
                     fields.push((name.clone(), Field::Text(value.into())));
                 }
                 let written = writing(&this, asked.rollback, || {
-                    let stored = this.table.get(&key).map_err(failed(&this.table.name))?;
+                    let stored = this.store.get(&this.table, &key).map_err(failed(&this.table.name))?;
                     if let Some(given) = &asked.if_match {
                         if !stored.as_ref().is_some_and(|row| names(given, &store::tag(row))) {
                             return refused(lua, 412, "the row is not the one If-Match names");
@@ -422,7 +471,7 @@ pub(super) fn routes(lua: &Lua, table: &AnyUserData, base: &str) -> mlua::Result
             let asked = Asked::of(&req)?;
             let key = this.key(Value::Table(req.get("params")?))?;
             writing(&this, asked.rollback, || {
-                let Some(row) = this.table.get(&key).map_err(failed(&this.table.name))? else {
+                let Some(row) = this.store.get(&this.table, &key).map_err(failed(&this.table.name))? else {
                     return refused(lua, 404, "no row has this key");
                 };
                 if asked

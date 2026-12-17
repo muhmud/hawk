@@ -7931,3 +7931,46 @@ fn reference_rows_match_the_script_seeds_start_a_table_and_once_runs_once() {
     let unchanged = lines(hawk(&[&program(edited, "three")], ""));
     assert_eq!(unchanged[..3], ["false", "true\tnil", "0"]);
 }
+
+#[test]
+fn a_view_is_a_named_stream_read_like_a_table_and_served_by_crud() {
+    let program = r#"
+        local shop = store("shop")
+        local orders = shop:table("orders", schema({
+          id = types.integer, customer = types.text, status = types.text,
+        }, { key = "id", index = { "status" } }))
+        orders:insert { { id = 1, customer = "ann", status = "open" }, { id = 2, customer = "bob", status = "paid" }, { id = 3, customer = "ann", status = "open" } }
+        local open = shop:view("open_orders", function() return orders:rows():where(|status == "open"|) end)
+        print(shop:view("open_orders") == open, tostring(open))
+        print(open:rows():where(|customer == "ann"|):explain():match("the index on status") ~= nil)
+        print(pcall(function() shop:view("orders", function() end) end))
+        serve("http://127.0.0.1:0"):crud("/open", open)
+    "#;
+    let run = serving("views", program, |address| {
+        let get = |path: &str| {
+            let (status, _, body) = request(address, &format!("GET {path} HTTP/1.1"), "");
+            (status, body)
+        };
+        assert_eq!(
+            get("/open?limit=1&offset=1"),
+            (
+                200,
+                "[{\"id\":3,\"customer\":\"ann\",\"status\":\"open\"}]\n".to_string()
+            )
+        );
+        let (status, body) = get("/open?customer=ann");
+        assert_eq!(status, 400, "{body}");
+        assert!(
+            body.contains("a view is filtered by its function, not by customer"),
+            "{body}"
+        );
+        assert_eq!(request(address, "POST /open HTTP/1.1", "{}").0, 405);
+    });
+    let lines: Vec<_> = run.stdout.lines().collect();
+    assert_eq!(lines[..2], ["true\tview open_orders", "true"]);
+    assert!(
+        lines[2].starts_with("false") && lines[2].contains("orders is a view or a table already"),
+        "{}",
+        run.stdout
+    );
+}

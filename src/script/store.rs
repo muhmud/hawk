@@ -28,6 +28,40 @@ struct LuaStore {
     store: Rc<Store>,
     /// The session whose streams read the store's tables.
     session: Rc<Session>,
+    /// The views declared, by name; see `LuaView`.
+    views: RefCell<std::collections::HashMap<String, AnyUserData>>,
+}
+
+/// `shop:view(name, fn)`: a named stream, which `fn` makes each time the view is read.
+/// It is not stored, as `fn` is a function of the program.
+pub(super) struct LuaView {
+    pub(super) name: String,
+    function: Function,
+}
+
+impl LuaView {
+    /// The stream of the view's rows, as its function makes it now.
+    pub(super) fn stream(&self) -> mlua::Result<AnyUserData> {
+        match self.function.call::<Value>(())? {
+            Value::UserData(data) if data.is::<Stream>() => Ok(data),
+            other => Err(mlua::Error::runtime(format!(
+                "{}: a view's function returns a stream, not {}",
+                self.name,
+                other.type_name()
+            ))),
+        }
+    }
+}
+
+impl UserData for LuaView {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        // `v:rows()`: the view's stream, which `where` and `select` take further as
+        // they do a table's rows.
+        methods.add_method("rows", |_, this, ()| this.stream());
+        methods.add_meta_method(mlua::MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("view {}", this.name))
+        });
+    }
 }
 
 pub(super) struct LuaTable {
@@ -185,6 +219,7 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
             Ok(LuaStore {
                 store,
                 session: opened.clone(),
+                views: RefCell::default(),
             })
         })?,
     )?;
@@ -741,6 +776,27 @@ impl UserData for LuaStore {
                 lua.create_userdata(table).map(Value::UserData)
             },
         );
+        // `shop:view(name, fn)` declares a view, and `shop:view(name)` gives the one
+        // declared; see `LuaView`.
+        methods.add_method("view", |lua, this, (name, function): (String, Option<Function>)| {
+            let Some(function) = function else {
+                return match this.views.borrow().get(&name) {
+                    Some(view) => Ok(Value::UserData(view.clone())),
+                    None => Err(mlua::Error::runtime(format!("view: no view is called {name}"))),
+                };
+            };
+            if this.views.borrow().contains_key(&name) || this.store.holds(&name) {
+                return Err(mlua::Error::runtime(format!(
+                    "view: {name} is a view or a table already"
+                )));
+            }
+            let view = lua.create_userdata(LuaView {
+                name: name.clone(),
+                function,
+            })?;
+            this.views.borrow_mut().insert(name, view.clone());
+            Ok(Value::UserData(view))
+        });
         // `shop:once(name, fn)`: calls `fn` as one transaction unless the store has run
         // `name` before, and gives whether it ran; see `Store::once()`.
         methods.add_method("once", |_, this, (name, body): (String, Function)| {
@@ -1477,7 +1533,7 @@ impl LuaTable {
 
     /// The stream of the table's rows, as `t:rows()` gives it, which for a table with
     /// other versions declared has theirs converted; see `Store::versions_rows()`.
-    fn stream(&self, choice: Choice) -> Stream {
+    pub(super) fn stream(&self, choice: Choice) -> Stream {
         if !self.store.versioned(&self.table) {
             return Stream::stored(&self.session, self.table.clone(), choice);
         }

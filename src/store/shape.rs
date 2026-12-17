@@ -72,6 +72,13 @@ fn typed(kind: &Type) -> Map<String, Json> {
     shape
 }
 
+/// The kind of the field `field` of `schema`, as its shape gives it, or none if it has
+/// no such field.
+pub fn kind(schema: &Schema, field: &str) -> Option<Json> {
+    let (_, found) = schema.fields.iter().find(|(name, _)| name == field)?;
+    typed(found).remove("kind")
+}
+
 /// How a declaration's shape differs from the stored one; see the glossary.
 #[derive(Debug, Default)]
 pub struct Difference {
@@ -141,7 +148,7 @@ fn changed(name: &str, old: &Json, new: &Json, difference: &mut Difference) {
             (Some(_), Some(_)) => difference.tightened.push(format!("{name} takes fewer labels")),
             _ => difference
                 .refused
-                .push(format!("{name} changes from {} to {}", kind(was), kind(now))),
+                .push(format!("{name} changes from {} to {}", named(was), named(now))),
         }
     }
     let optional = |field: &Json| field["optional"] == json!(true);
@@ -177,7 +184,7 @@ fn changed(name: &str, old: &Json, new: &Json, difference: &mut Difference) {
 }
 
 /// The kind `shape` names, as a schema writes it, e.g. `integer` or `list`.
-fn kind(shape: &Json) -> String {
+fn named(shape: &Json) -> String {
     match shape {
         Json::String(name) => name.clone(),
         Json::Object(kind) => kind.keys().next().cloned().unwrap_or_default(),

@@ -24,6 +24,12 @@
 //!   catalog     each table's id, the fields its rows are logged with and its key
 //!               fields, e.g. `orders = { id = 3, fields = [id, total], key = [id] }`.
 //!               The manifest holds it, and the log's `Table` ops change it
+//!   family      the versions of a table's schema that `Store::version()` declares,
+//!               each a table of its own: `orders` is version 1, `orders@2` version 2.
+//!               A read of one gives the others' rows too, converted by the `up` and
+//!               `down` of each version between, and a key is in one version at most.
+//!               Versions whose key fields are the same, with the same kinds, hold a
+//!               row by the same key bytes, so a delete by key reaches each of them
 //!
 //! Opening rolls forward only: the manifest, then the log records after its LSN. Only
 //! committed changes are logged, so nothing is undone. A transaction's changes are
@@ -1499,6 +1505,24 @@ pub struct Store {
     /// The first LSN of the segment the archiver last failed on, so that it warns once
     /// for each.
     unarchived: Cell<u64>,
+    /// The versions declared of each family, by its name; see `family` in the
+    /// glossary.
+    versions: RefCell<HashMap<String, BTreeMap<u32, Version>>>,
+    /// The family and version of each table declared, by the table's name.
+    families: RefCell<HashMap<String, (String, u32)>>,
+}
+
+/// A function that converts a row, as an object, to the next version or back; see
+/// `family` in the glossary.
+pub type Convert = Rc<dyn Fn(Value<'static>) -> Result<Value<'static>>>;
+
+/// A version of a table, with `up`, which converts a row of the version before it to
+/// this one, and `down`, which converts back.
+#[derive(Clone)]
+struct Version {
+    table: Rc<Table>,
+    up: Option<Convert>,
+    down: Option<Convert>,
 }
 
 /// A handler of commits, which `on_commit()` or `follow()` adds.
@@ -1581,6 +1605,8 @@ impl Store {
             schedules: RefCell::default(),
             scheduling: Cell::new(false),
             unarchived: Cell::new(0),
+            versions: RefCell::default(),
+            families: RefCell::default(),
         };
         let Some(directory) = directory else {
             let directory = cache::directory().join(format!("hawk-store-{}-{}", std::process::id(), cache::number()));
@@ -1795,6 +1821,64 @@ impl Store {
     /// not fit applies once every stored row passes `schema`. A field added with a
     /// default or generated is filled in every stored row, which the log does not hold.
     pub fn declare(&self, name: &str, schema: Rc<Schema>, migrate: bool) -> Result<Rc<Table>> {
+        if name.contains('@') {
+            bail!("{name:?}: a table's name has no @ in it, which names its versions");
+        }
+        self.version(name, schema, 1, None, None, &[], migrate)
+    }
+
+    /// Declares version `version` of the table `name`, whose rows are stored apart
+    /// from the other versions', as the table `name@version` past the first; see
+    /// `family` in the glossary. Version 1 is `declare()`. A later version needs the
+    /// one before it declared, and takes its indexes whose fields it has with the same
+    /// kinds, but those named in `dropped`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn version(
+        &self,
+        name: &str,
+        schema: Rc<Schema>,
+        version: u32,
+        up: Option<Convert>,
+        down: Option<Convert>,
+        dropped: &[String],
+        migrate: bool,
+    ) -> Result<Rc<Table>> {
+        let (table, previous) = match version {
+            0 => bail!("{name}: versions count from 1"),
+            1 if up.is_some() || down.is_some() => bail!("{name}: version 1 has no up or down"),
+            1 => (name.to_string(), None),
+            _ => {
+                let previous = self
+                    .versions
+                    .borrow()
+                    .get(name)
+                    .and_then(|versions| versions.get(&(version - 1)))
+                    .map(|previous| previous.table.clone());
+                let Some(previous) = previous else {
+                    bail!("{name}: version {version} needs version {} declared first", version - 1);
+                };
+                (format!("{name}@{version}"), Some(previous))
+            }
+        };
+        let schema = match previous {
+            Some(previous) => carried(&previous.schema, schema, dropped).with_context(|| table.clone())?,
+            None => schema,
+        };
+        let declared = self.declared_as(&table, schema, migrate)?;
+        let mut versions = self.versions.borrow_mut();
+        versions.entry(name.to_string()).or_default().insert(
+            version,
+            Version {
+                table: declared.clone(),
+                up,
+                down,
+            },
+        );
+        self.families.borrow_mut().insert(table, (name.to_string(), version));
+        Ok(declared)
+    }
+
+    fn declared_as(&self, name: &str, schema: Rc<Schema>, migrate: bool) -> Result<Rc<Table>> {
         if schema.key.is_empty() {
             bail!("{name}: a table's schema has a key, e.g. schema({{ ... }}, {{ key = \"id\" }})");
         }
@@ -2135,8 +2219,39 @@ impl Store {
     /// Puts `row` into `table` as `put` says, as a commit of its own or as part of the
     /// transaction running. A serial field's sequence goes on after the value `row`
     /// gives it.
+    ///
+    /// A put to a version of a table removes the row with its key from the other
+    /// versions, so that a key is in one version at most, and an insert fails if one
+    /// has it; see `family` in the glossary.
     pub fn put(&self, table: &Rc<Table>, row: Row, put: Put) -> Result<()> {
         self.writable()?;
+        let others = self.others(table);
+        if others.is_empty() {
+            return self.put_in(table, row, put);
+        }
+        self.transaction(|| {
+            let mut put = put;
+            let mut moved = false;
+            for (version, other) in &others {
+                let Some(key) = self.key_in(table, *version, other, &row)? else {
+                    continue;
+                };
+                if other.get(&key)?.is_none() {
+                    continue;
+                }
+                if put == Put::Insert {
+                    bail!("a row has this key");
+                }
+                moved |= self.delete_in(other, key)?;
+            }
+            if moved && put == Put::Update && table.get(&table.key(&row)?)?.is_none() {
+                put = Put::Upsert;
+            }
+            self.put_in(table, row, put)
+        })
+    }
+
+    fn put_in(&self, table: &Rc<Table>, row: Row, put: Put) -> Result<()> {
         let key = table.key(&row)?;
         let old = table.put(key.clone(), entry(&key, &row), put)?;
         for ((_, kind), value) in table.schema.fields.iter().zip(row.iter()) {
@@ -2153,8 +2268,24 @@ impl Store {
     }
 
     /// Removes the row of `table` whose key is `key`, and gives whether there was one.
+    /// It is removed from the versions whose key is the same too; see `family` in the
+    /// glossary.
     pub fn delete(&self, table: &Rc<Table>, key: Vec<u8>) -> Result<bool> {
         self.writable()?;
+        let others = self.same_keys(table);
+        if others.is_empty() {
+            return self.delete_in(table, key);
+        }
+        self.transaction(|| {
+            let mut deleted = self.delete_in(table, key.clone())?;
+            for other in &others {
+                deleted |= self.delete_in(other, key.clone())?;
+            }
+            Ok(deleted)
+        })
+    }
+
+    fn delete_in(&self, table: &Rc<Table>, key: Vec<u8>) -> Result<bool> {
         let Some(old) = table.remove(&key)? else {
             return Ok(false);
         };
@@ -2181,16 +2312,161 @@ impl Store {
             }
             return Ok(deleted);
         }
-        let removed = table.remove_sorted(&keys)?;
-        let count = removed.len();
-        for (key, old) in removed {
-            let op = Op::Remove {
-                table: table.clone(),
-                key: key.clone(),
-            };
-            self.changed(table, key, Some(old), op)?;
+        let mut count = 0;
+        for table in std::iter::once(table.clone()).chain(self.same_keys(table)) {
+            let removed = table.remove_sorted(&keys)?;
+            count += removed.len();
+            for (key, old) in removed {
+                let op = Op::Remove {
+                    table: table.clone(),
+                    key: key.clone(),
+                };
+                self.changed(&table, key, Some(old), op)?;
+            }
         }
         Ok(count)
+    }
+
+    /// The row of `table` whose key is `key`, or else that of a version whose key is
+    /// the same, converted to `table`'s; see `family` in the glossary.
+    pub fn get(&self, table: &Rc<Table>, key: &[u8]) -> Result<Option<Row>> {
+        if let Some(row) = table.get(key)? {
+            return Ok(Some(row));
+        }
+        let family = self.families.borrow().get(&table.name).cloned();
+        let Some((family, version)) = family else {
+            return Ok(None);
+        };
+        for (other, found) in self.others(table) {
+            if !same_key(table, &found) {
+                continue;
+            }
+            let Some(row) = found.get(key)? else {
+                continue;
+            };
+            if let Some(converted) = self.converted(&family, other, version, object(&found, &row))? {
+                return self.filled(table, &converted).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether `table` is a version of a table that has others declared.
+    pub fn versioned(&self, table: &Table) -> bool {
+        !self.others(table).is_empty()
+    }
+
+    /// Gives `each` the rows of `table`, and those of its other versions that convert
+    /// to it, in key order, until it gives false. A row of `table` comes before one of
+    /// another version with its key.
+    ///
+    /// NOTE: the rows are held in memory, as a conversion may give a row any key.
+    pub fn versions_rows(&self, table: &Rc<Table>, each: &mut dyn FnMut(Row) -> Result<bool>) -> Result<()> {
+        let mut rows: BTreeMap<Vec<u8>, Row> = BTreeMap::new();
+        table.scan(|key, values| {
+            rows.insert(key.to_vec(), values.iter().map(Value::owned).collect());
+            Ok(true)
+        })?;
+        let family = self.families.borrow().get(&table.name).cloned();
+        if let Some((family, version)) = family {
+            for (other, found) in self.others(table) {
+                let mut objects = Vec::new();
+                found.scan(|_, values| {
+                    objects.push(object(&found, values));
+                    Ok(true)
+                })?;
+                for row in objects {
+                    let Some(converted) = self.converted(&family, other, version, row)? else {
+                        break;
+                    };
+                    let row = self.filled(table, &converted)?;
+                    rows.entry(table.key(&row)?).or_insert(row);
+                }
+            }
+        }
+        for row in rows.into_values() {
+            if !each(row)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The other versions declared of the table `table` is a version of.
+    fn others(&self, table: &Table) -> Vec<(u32, Rc<Table>)> {
+        let families = self.families.borrow();
+        let Some((family, version)) = families.get(&table.name) else {
+            return Vec::new();
+        };
+        let versions = self.versions.borrow();
+        versions
+            .get(family)
+            .into_iter()
+            .flatten()
+            .filter(|(other, _)| *other != version)
+            .map(|(other, found)| (*other, found.table.clone()))
+            .collect()
+    }
+
+    /// The other versions of `table` whose key is the same, which hold a row by the
+    /// same bytes.
+    fn same_keys(&self, table: &Table) -> Vec<Rc<Table>> {
+        self.others(table)
+            .into_iter()
+            .map(|(_, other)| other)
+            .filter(|other| same_key(table, other))
+            .collect()
+    }
+
+    /// The key in `other`, version `version`, of `row`, a row of `table`: its own when
+    /// the key is the same, or that of `row` converted, or none if it does not convert.
+    fn key_in(&self, table: &Table, version: u32, other: &Table, row: &[Value<'_>]) -> Result<Option<Vec<u8>>> {
+        if same_key(table, other) {
+            return table.key(row).map(Some);
+        }
+        let family = self.families.borrow().get(&table.name).cloned();
+        let Some((family, from)) = family else {
+            return Ok(None);
+        };
+        let Some(converted) = self.converted(&family, from, version, object(table, row))? else {
+            return Ok(None);
+        };
+        let field = |at: usize| {
+            converted
+                .borrowed()
+                .field(&other.schema.fields[at].0)
+                .unwrap_or(Value::Null)
+                .owned()
+        };
+        other.key_of(field).map(Some)
+    }
+
+    /// `row`, a row of version `from` of `family` as an object, converted to version
+    /// `to` by each `up()` or `down()` between them, or none if one is missing.
+    fn converted(&self, family: &str, from: u32, to: u32, row: Value<'static>) -> Result<Option<Value<'static>>> {
+        let steps: Vec<Option<Convert>> = {
+            let versions = self.versions.borrow();
+            let Some(versions) = versions.get(family) else {
+                return Ok(None);
+            };
+            match from <= to {
+                true => (from + 1..=to)
+                    .map(|at| versions.get(&at).and_then(|version| version.up.clone()))
+                    .collect(),
+                false => (to + 1..=from)
+                    .rev()
+                    .map(|at| versions.get(&at).and_then(|version| version.down.clone()))
+                    .collect(),
+            }
+        };
+        let mut row = row;
+        for step in steps {
+            let Some(step) = step else {
+                return Ok(None);
+            };
+            row = step(row)?;
+        }
+        Ok(Some(row))
     }
 
     /// Puts each of `rows`, rows of `table` with the keys `keys`, in place of the row
@@ -3105,6 +3381,64 @@ fn undo(undo: Vec<Undo>) {
 /// removed again is left out. With `before`, each change holds the row it replaced,
 /// and otherwise whether it replaced one; see `log::Before`. Each `Remove` becomes a
 /// `Delete` of its key's values.
+/// `schema` with the indexes of `previous`, the schema of the version before it, whose
+/// fields it has with the same kinds, but those named in `dropped`.
+fn carried(previous: &Schema, schema: Rc<Schema>, dropped: &[String]) -> Result<Rc<Schema>> {
+    for name in dropped {
+        if !previous.indexes.iter().any(|index| index.name() == *name) {
+            bail!("the version before has no index on {name} to drop");
+        }
+    }
+    let kind = |schema: &Schema, field: &str| shape::kind(schema, field);
+    let taken: Vec<_> = previous
+        .indexes
+        .iter()
+        .filter(|index| !dropped.contains(&index.name()))
+        .filter(|index| !schema.indexes.iter().any(|own| own.name() == index.name()))
+        .filter(|index| {
+            index
+                .fields
+                .iter()
+                .all(|field| kind(&schema, field).is_some() && kind(&schema, field) == kind(previous, field))
+        })
+        .cloned()
+        .collect();
+    if taken.is_empty() {
+        return Ok(schema);
+    }
+    Ok(Rc::new(Schema {
+        fields: schema.fields.clone(),
+        strict: schema.strict,
+        checks: schema.checks.clone(),
+        key: schema.key.clone(),
+        indexes: schema.indexes.iter().cloned().chain(taken).collect(),
+        description: schema.description.clone(),
+    }))
+}
+
+/// Whether `table` and `other` have the same key fields, of the same kinds, so that a
+/// row's key is the same bytes in both.
+fn same_key(table: &Table, other: &Table) -> bool {
+    table.schema.key == other.schema.key
+        && table
+            .schema
+            .key
+            .iter()
+            .all(|field| shape::kind(&table.schema, field) == shape::kind(&other.schema, field))
+}
+
+/// The row `row` of `table` as an object.
+fn object(table: &Table, row: &[Value<'_>]) -> Value<'static> {
+    let fields: Vec<_> = table
+        .schema
+        .fields
+        .iter()
+        .map(|(name, _)| name.clone())
+        .zip(row.iter().map(Value::owned))
+        .collect();
+    Value::Object(fields.into())
+}
+
 /// `schema` with its fields in the order of `names`, which `shape::ordered()` gives.
 fn ordered(schema: Rc<Schema>, names: &[String]) -> Rc<Schema> {
     let same = schema.fields.iter().map(|(name, _)| name).eq(names.iter());

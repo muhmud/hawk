@@ -7812,3 +7812,70 @@ fn a_schema_changes_in_place_when_stored_rows_fit_it_and_migrates_when_asked() {
         ]
     );
 }
+
+#[test]
+fn a_table_version_reads_the_others_through_up_and_down_and_keeps_keys_unique() {
+    let directory = dir("versions");
+    let shop = directory.join("shop");
+    let v1 = r#"local v1 = shop:table("people", schema({ id = types.integer, name = types.text, email = types.optional(types.text) }, { key = "id", unique = { "email" } }))"#;
+    let first = format!(
+        r#"local shop = store("{}")
+        {v1}
+        v1:insert {{ id = 1, name = "Ann Lee", email = "ann@x" }}
+        v1:insert {{ id = 2, name = "Bob Ray" }}"#,
+        shop.display()
+    );
+    let run = hawk(&[&first], "");
+    assert!(run.success, "{}", run.stderr);
+    let second = format!(
+        r#"local shop = store("{}")
+        {v1}
+        local people = shop:table("people", schema({{ id = types.integer, first = types.text, last = types.text, email = types.optional(types.text) }}, {{ key = "id" }}), {{
+          version = 2,
+          up = function(r)
+            local first, last = r.name:match("(%S+) (%S+)")
+            return {{ id = r.id, first = first, last = last, email = r.email }}
+          end,
+          down = function(r) return {{ id = r.id, name = r.first .. " " .. r.last, email = r.email }} end,
+        }})
+        people:insert {{ id = 3, first = "Cy", last = "Dee", email = "cy@x" }}
+        people:rows():write()
+        v1:rows():select {{ "id", "name" }}:write()
+        local _, taken = pcall(function() people:insert {{ id = 1, first = "X", last = "Y" }} end)
+        print((tostring(taken):gsub("\n.*", "")))
+        local _, unique = pcall(function() people:insert {{ id = 4, first = "X", last = "Y", email = "cy@x" }} end)
+        print((tostring(unique):gsub("\n.*", "")))
+        people:update {{ id = 1, last = "Smith" }}
+        local n = 0
+        v1:rows():where(|id == 1|):each(function() n = n + 1 end)
+        print(v1:get(1).name, n)
+        v1:delete(3)
+        print(people:get(3))"#,
+        shop.display()
+    );
+    let run = hawk(&[&second], "");
+    assert!(run.success, "{}", run.stderr);
+    // The streams are written as the program ends, after the rest.
+    let expected = [
+        "runtime error: people@2: a row has this key",
+        "runtime error: people@2: a row has this email",
+        "Ann Smith\t1",
+        "nil",
+        r#"{"id":1,"first":"Ann","last":"Smith","email":"ann@x"}"#,
+        r#"{"id":2,"first":"Bob","last":"Ray","email":null}"#,
+        r#"{"id":1,"name":"Ann Smith"}"#,
+        r#"{"id":2,"name":"Bob Ray"}"#,
+    ];
+    assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected, "{}", run.stdout);
+    let refused = format!(
+        r#"local shop = store("{}")
+        shop:table("people", schema({{ id = types.integer }}, {{ key = "id" }}), {{ version = 3 }})"#,
+        shop.display()
+    );
+    let run = hawk(&[&refused], "");
+    assert!(
+        run.stderr.contains("people: version 3 needs version 2 declared first"),
+        "{}",
+        run.stderr
+    );
+}

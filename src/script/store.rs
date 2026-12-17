@@ -273,6 +273,20 @@ fn archiver(lua: &Lua, function: Function) -> store::Archiver {
     })
 }
 
+/// `function` as a `store::Convert`, which gives it a row as a table and takes the row it
+/// returns.
+fn converter(lua: &Lua, function: Function) -> store::Convert {
+    let lua = lua.weak();
+    Rc::new(move |row| {
+        let lua = lua
+            .try_upgrade()
+            .ok_or_else(|| anyhow::anyhow!("the program has ended"))?;
+        let given = to_lua(&lua, row).map_err(|error| anyhow::anyhow!("{error}"))?;
+        let returned: Value = function.call(given).map_err(|error| anyhow::anyhow!("{error}"))?;
+        super::row::from_lua(returned, 0)
+    })
+}
+
 /// `logs(sources)`: the segments that sources hold, read without the store; see
 /// `store::archive`.
 struct LuaLogs {
@@ -618,6 +632,7 @@ impl UserData for LuaStore {
                 let schema = super::schema::schema_of(&schema)
                     .ok_or_else(|| mlua::Error::runtime("table: expected a schema, as schema() makes"))?;
                 let (mut columns, mut order, mut migrate) = (false, None, false);
+                let (mut version, mut up, mut down, mut dropped) = (1, None, None, Vec::new());
                 for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
                     match pair? {
                         (name, Value::String(engine)) if name == "engine" => match &*engine.to_str()? {
@@ -631,6 +646,20 @@ impl UserData for LuaStore {
                         },
                         (name, Value::String(field)) if name == "order" => order = Some(field.to_str()?.to_string()),
                         (name, Value::Boolean(on)) if name == "migrate" => migrate = on,
+                        (name, Value::Integer(number)) if name == "version" && number >= 1 => version = number as u32,
+                        (name, _) if name == "version" => {
+                            return Err(mlua::Error::runtime("table: version is a whole number from 1"))
+                        }
+                        (name, Value::Function(function)) if name == "up" => up = Some(converter(lua, function)),
+                        (name, Value::Function(function)) if name == "down" => down = Some(converter(lua, function)),
+                        (name, _) if name == "up" || name == "down" => {
+                            return Err(mlua::Error::runtime(format!(
+                                "table: {name} is a function of a row"
+                            )))
+                        }
+                        (name, Value::Table(names)) if name == "drop" => {
+                            dropped = names.sequence_values::<String>().collect::<mlua::Result<_>>()?
+                        }
                         (name, _) if name == "migrate" => {
                             return Err(mlua::Error::runtime("table: migrate is true or false"))
                         }
@@ -657,7 +686,11 @@ impl UserData for LuaStore {
                         "table: order is for a column table, which engine = \"columns\" makes; a table of rows is in key order",
                     ));
                 }
-                let declared = this.store.declare(&name, schema, migrate).map_err(failed("table"));
+                let declared = match version {
+                    1 if up.is_none() && down.is_none() && dropped.is_empty() => this.store.declare(&name, schema, migrate),
+                    _ => this.store.version(&name, schema, version, up, down, &dropped, migrate),
+                }
+                .map_err(failed("table"));
                 let table = dispatched(&this.store, declared)?;
                 let table = LuaTable {
                     store: this.store.clone(),
@@ -955,7 +988,7 @@ impl LuaTable {
                 .map(|count| Value::Integer(count as i64));
         }
         let key = self.key(row.clone())?;
-        let Some(stored) = self.table.get(&key).map_err(failed(&self.table.name))? else {
+        let Some(stored) = self.store.get(&self.table, &key).map_err(failed(&self.table.name))? else {
             return Err(mlua::Error::runtime(format!(
                 "{}: no row has this key",
                 self.table.name
@@ -1205,7 +1238,7 @@ impl LuaTable {
             let mut written = 0;
             if names == self.table.schema.key {
                 for key in &order {
-                    let stored = self.table.get(key).map_err(failed(&self.table.name))?;
+                    let stored = self.store.get(&self.table, key).map_err(failed(&self.table.name))?;
                     let news = by_key.remove(key).expect("each key has its rows");
                     written += self.merged(lua, stored, news, &matched, &unmatched)?;
                 }
@@ -1327,7 +1360,7 @@ impl LuaTable {
         // NOTE: the filter runs here, so it is not a stream that the program built and
         // left unused; see `Session::derived`.
         let derived = self.session.derived.get();
-        let passed = Stream::stored(&self.session, self.table.clone(), Choice::Auto).filter(lua, filter)?;
+        let passed = self.stream(Choice::Auto).filter(lua, filter)?;
         self.session.derived.set(derived);
         let read = Rc::new(RefCell::new(Vec::new()));
         let kept = read.clone();
@@ -1375,11 +1408,33 @@ impl LuaTable {
                 changed.push(row);
             }
             let updated = changed.len();
+            // A row read from another version is moved to this one; see `Store::put()`.
+            if self.store.versioned(&self.table) {
+                for row in changed {
+                    self.store
+                        .put(&self.table, row, Put::Upsert)
+                        .map_err(failed(&self.table.name))?;
+                }
+                return Ok(updated);
+            }
             self.store
                 .update_sorted(&self.table, keys, changed)
                 .map_err(failed(&self.table.name))?;
             Ok(updated)
         })
+    }
+
+    /// The stream of the table's rows, as `t:rows()` gives it, which for a table with
+    /// other versions declared has theirs converted; see `Store::versions_rows()`.
+    fn stream(&self, choice: Choice) -> Stream {
+        if !self.store.versioned(&self.table) {
+            return Stream::stored(&self.session, self.table.clone(), choice);
+        }
+        let (store, table) = (self.store.clone(), self.table.clone());
+        let fields = table.schema.fields.iter().map(|(name, _)| name.clone()).collect();
+        let rows: super::plan::Generator =
+            Rc::new(move |give| store.versions_rows(&table, &mut |row| give(row.to_vec())));
+        Stream::generated(&self.session, fields, rows)
     }
 
     fn put(&self, lua: &Lua, row: Row, put: Put) -> mlua::Result<Value> {
@@ -1495,7 +1550,7 @@ impl UserData for LuaTable {
         // `t:get(key)`: the row with `key`, or nil.
         methods.add_method("get", |lua, this, key: Value| {
             let key = this.key(key)?;
-            match this.table.get(&key).map_err(failed(&this.table.name))? {
+            match this.store.get(&this.table, &key).map_err(failed(&this.table.name))? {
                 Some(row) => this.object(lua, &row),
                 None => Ok(Value::Nil),
             }
@@ -1519,7 +1574,12 @@ impl UserData for LuaTable {
                     (name, _) => return Err(mlua::Error::runtime(format!("rows: no option is called \"{name}\""))),
                 }
             }
-            Ok(Stream::stored(&this.session, this.table.clone(), choice))
+            if !matches!(choice, Choice::Auto) && this.store.versioned(&this.table) {
+                return Err(mlua::Error::runtime(
+                    "rows: a table with other versions declared reads every version's rows, by no index",
+                ));
+            }
+            Ok(this.stream(choice))
         });
         methods.add_meta_method(mlua::MetaMethod::ToString, |_, this, ()| {
             Ok(format!("table {}", this.table.name))

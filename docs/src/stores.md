@@ -50,6 +50,40 @@ orders:rows():where |qty > 2|:write()
     before the migration.
   - A table's fields keep the order they were stored in, and fields added come after
     them, so that no stored row is rewritten for a change in order.
+- A version changes what a table's rows mean without converting the stored ones, e.g.
+  a name split in two. Version 1 is the table as `shop:table(name, schema)` declares
+  it. A later one names how a row converts from the version before it and back:
+
+  ```lua
+  local v1 = shop:table("people", schema({ id = types.integer, name = types.text }, { key = "id" }))
+  local people = shop:table("people", schema({
+    id = types.integer, first = types.text, last = types.text,
+  }, { key = "id" }), {
+    version = 2,
+    up = function(r)
+      local first, last = r.name:match("(%S+) (%S+)")
+      return { id = r.id, first = first, last = last }
+    end,
+    down = function(r) return { id = r.id, name = r.first .. " " .. r.last } end,
+  })
+  ```
+
+  - Each version holds its own rows, as the table `people@2` for version 2, and starts
+    empty. A program declares each version it uses, each after the one before it.
+  - A write lands in the version it is made through. An insert fails if any version
+    declared has the key, e.g. `people@2: a row has this key`. An upsert or update
+    moves the row: it is written to this version and removed from the one that had
+    it. A delete by key removes the row from every version whose key fields are the
+    same, with the same types.
+  - `t:rows()` and `t:get(key)` of a version give its own rows and the others'
+    converted: an older version's through `up()` of each version after it, a newer
+    one's through `down()`. A version whose `up` or `down` is missing on the way is
+    left out. Such a read holds the rows in memory and uses no index.
+  - A version takes the indexes of the version before it whose fields it has, with
+    the same types, besides those its schema gives. `drop = { "email" }` leaves one
+    out. A unique index holds within each version.
+  - `people:upsert(people:rows())` moves every row into the version `people` is, e.g.
+    before the older ones are no longer declared.
 - A schema's `index` lists fields that the table finds rows by, besides its key, and
   `unique` lists fields that no two rows may share:
 

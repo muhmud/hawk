@@ -177,7 +177,7 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
                 let weak = Rc::downgrade(&store);
                 let run: store::schedule::Run = Rc::new(move || {
                     let store = weak.upgrade().ok_or_else(|| anyhow::anyhow!("the store is closed"))?;
-                    store::base::write(&store, Path::new(&destination)).map(|_| ())
+                    store::base::write(&store, &destination).map(|_| ())
                 });
                 store::schedule::watch(&store);
                 store.schedule(":base", when, catch_up, run).map_err(failed("store"))?;
@@ -200,6 +200,15 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
                 store::archive::copy_to(&destination, &segment.0, &disk).map_err(failed("archive.to"))?;
                 Ok(())
             })
+        })?,
+    )?;
+    // `archive.remove(where)`: removes a segment or a base, as `past:needed()` names
+    // them; see `store::archive::remove()`.
+    archive.set(
+        "remove",
+        lua.create_function(|_, location: String| {
+            store::archive::remove(&location).map_err(failed("archive.remove"))?;
+            Ok(())
         })?,
     )?;
     env.set("archive", archive)?;
@@ -275,7 +284,7 @@ impl UserData for LuaLogs {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         // `past:describe()`: the stores, bases, runs and gaps the sources hold, as text.
         methods.add_method("describe", |_, this, ()| Ok(this.logs.describe()));
-        // `past:needed { from = time or lsn }`: `{ needed = paths, unneeded = paths }`,
+        // `past:needed { from = time or lsn }`: `{ needed = where, unneeded = where }`,
         // the bases and segments that a replay to any time from `from` on needs, and
         // the rest; see `Archived::needed()`.
         methods.add_method("needed", |lua, this, options: Table| {
@@ -285,9 +294,7 @@ impl UserData for LuaLogs {
                 .one()
                 .and_then(|archived| archived.needed(from))
                 .map_err(failed("needed"))?;
-            let list = |paths: Vec<std::path::PathBuf>| {
-                lua.create_sequence_from(paths.into_iter().map(|path| path.to_string_lossy().into_owned()))
-            };
+            let list = |locations: Vec<String>| lua.create_sequence_from(locations);
             let result = lua.create_table()?;
             result.set("needed", list(needed)?)?;
             result.set("unneeded", list(unneeded)?)?;
@@ -713,8 +720,8 @@ impl UserData for LuaStore {
         // `shop:base(dir)`: writes a base of the store's declared tables as they are now
         // into `dir`, and gives its path; see `store::base`.
         methods.add_method("base", |_, this, destination: String| {
-            let path = store::base::write(&this.store, Path::new(&destination)).map_err(failed("base"))?;
-            Ok(path.to_string_lossy().into_owned())
+            let path = store::base::write(&this.store, &destination).map_err(failed("base"))?;
+            Ok(path)
         });
         // `shop:schedule(name, when, fn, { catch_up = true })`: runs `fn` whenever `when`
         // is due, an interval such as "1d" or a cron expression such as "0 2 * * *",

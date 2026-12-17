@@ -37,6 +37,17 @@ pub trait Disk: Send + Sync {
     fn open(&self, path: &Path) -> io::Result<Arc<dyn Handle>>;
     fn exists(&self, path: &Path) -> bool;
     fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
+    /// The bytes of the file at `path` from `start` to `end`, or to its end. An object
+    /// store fetches only those.
+    fn read_range(&self, path: &Path, start: u64, end: Option<u64>) -> io::Result<Vec<u8>> {
+        let bytes = self.read(path)?;
+        let end = end.map(|end| end as usize).unwrap_or(bytes.len()).min(bytes.len());
+        Ok(bytes.get(start as usize..end).unwrap_or_default().to_vec())
+    }
+    /// The size of the file at `path`.
+    fn size_of(&self, path: &Path) -> io::Result<u64> {
+        self.read(path).map(|bytes| bytes.len() as u64)
+    }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn remove(&self, path: &Path) -> io::Result<()>;
     fn remove_dir_all(&self, path: &Path) -> io::Result<()>;
@@ -113,6 +124,21 @@ impl Disk for Real {
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         std::fs::read(path)
+    }
+
+    fn read_range(&self, path: &Path, start: u64, end: Option<u64>) -> io::Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(path)?;
+        let size = file.metadata()?.len();
+        let end = end.unwrap_or(size).min(size);
+        let mut bytes = vec![0; end.saturating_sub(start) as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn size_of(&self, path: &Path) -> io::Result<u64> {
+        std::fs::metadata(path).map(|found| found.len())
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {

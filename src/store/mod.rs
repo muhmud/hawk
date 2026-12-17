@@ -46,6 +46,7 @@ mod crash;
 pub mod disk;
 pub mod log;
 pub mod plan;
+pub mod remote;
 pub mod schedule;
 
 use std::any::Any;

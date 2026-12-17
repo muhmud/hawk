@@ -244,13 +244,14 @@ orders:rows():where |qty > 2|:write()
     `7f3a…-00000000000000001042-20261217T100411Z.hlog`.
   - `archive.to(dir)` copies a segment into `dir` under its `name`. `{yyyy}`, `{mm}`
     and `{dd}` in `dir` are the date of its first record, and `{store}` is the
-    store's id.
+    store's id. `dir` may be an S3 url, e.g. `archive.to("s3://acme-backups/{store}")`;
+    see Object stores below.
   - `fn` runs after a write returns, not within it. If it fails, hawk warns, keeps the
     segment, and offers it again after the next write, so a failed copy never loses a
     segment. `shop:archive()` closes the open segment and archives every segment now.
 - `logs(sources)` reads archived segments without the store. A source is a file or a
-  directory, which is read with every directory under it. `logs(sources, shop)` adds
-  the store's own log.
+  directory, which is read with every directory under it, or an S3 url, which is read
+  with every key under it. `logs(sources, shop)` adds the store's own log.
 
   ```lua
   local past = logs { "/backups/shop", "/mnt/old" }
@@ -270,15 +271,26 @@ orders:rows():where |qty > 2|:write()
   - `at()` and `history()` replay from the latest base before where they go, or from
     LSN 1 when there is none. A read that crosses a gap fails, naming the LSNs
     missing.
-  - `past:needed { from = "2026-06-01" }` gives `{ needed = paths, unneeded = paths }`:
+  - `past:needed { from = "2026-06-01" }` gives `{ needed = where, unneeded = where }`:
     the base and segments that a replay to any time from then on needs, and the rest,
-    which you may delete.
+    which you may delete. Each is a path, or a url when it is in an object store.
+    `archive.remove(where)` removes one, local or not.
 - `shop:base(dir)` writes a base, every declared table as it is now, into `dir` and
   gives its path, e.g. `dir/7f3a…-00000000000000001042-20261217T100411Z.base`. A base
   is a directory of `base.json` and a Parquet file of each table in key order, which
   DuckDB, pandas and `hawk` read as they are. A store in memory writes one too.
   `store(dir, { bases = { every = "30d", to = "/backups/bases" } })` writes one on a
-  schedule.
+  schedule. `dir` takes the placeholders that `archive.to()` does, with the time of the
+  store's last commit, and may be an S3 url. A base in S3 is written to the local disk
+  first, then put a file at a time with `base.json` last, so a base with `base.json`
+  is whole.
+- Object stores: `archive.to()`, `logs()`, `shop:base()` and `bases.to` take an
+  `s3://bucket/prefix` url. The credentials, region and endpoint come from the
+  environment, as the AWS tools read them: `AWS_ACCESS_KEY_ID`,
+  `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, and `AWS_ENDPOINT` with
+  `AWS_ALLOW_HTTP=true` for a local S3 such as SeaweedFS. A `file:///path` url goes
+  through the same code to a local directory. `logs()` fetches a compressed segment's
+  header and footer to describe it, and the rest only when a read needs it.
 - `shop:schedule(name, when, fn)` runs `fn` whenever `when` is due: an interval such as
   `"1d"`, or a cron expression in UTC such as `"0 2 1 * *"`, 02:00 on the first of each
   month. The store keeps when it last ran, so a program that starts again does not

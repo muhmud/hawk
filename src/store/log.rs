@@ -379,6 +379,32 @@ impl Described {
     }
 }
 
+/// Describes the segment at `path` on `disk`, as `describe()` does, reading only its
+/// header and footer when it is zipped, as an object store fetches them by range.
+pub fn describe_on(disk: &dyn Disk, path: &Path) -> Result<Described> {
+    if !is_compressed(path) {
+        return describe(path, &disk.read(path)?);
+    }
+    let damaged = || format!("{}: the compressed segment is damaged", path.display());
+    let size = disk.size_of(path)?;
+    let length = disk.read_range(path, 0, Some(8))?;
+    let length = u32::from_le_bytes(length.get(..4).with_context(damaged)?.try_into()?) as u64;
+    let header = disk.read_range(path, 0, Some(8 + length))?;
+    let tail = disk.read_range(path, size.checked_sub(16).with_context(damaged)?, None)?;
+    let offset = u64::from_le_bytes(tail[..8].try_into()?);
+    let footer = disk.read_range(path, offset, Some(size - 16))?;
+    // A segment of only the header and the footer, whose offset is moved to where the
+    // footer now starts, which `describe()` reads as it reads a whole one.
+    let mut bytes = header;
+    let at = bytes.len() as u64;
+    bytes.extend_from_slice(&footer);
+    bytes.extend_from_slice(&at.to_le_bytes());
+    bytes.extend_from_slice(&tail[8..]);
+    let mut described = describe(path, &bytes)?;
+    described.size = size;
+    Ok(described)
+}
+
 /// Describes the segment `bytes` at `path`, from its header and, when it is zipped,
 /// its footer; see the glossary.
 pub fn describe(path: &Path, bytes: &[u8]) -> Result<Described> {

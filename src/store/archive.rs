@@ -22,29 +22,40 @@ use super::base::{self, Base};
 use super::codec;
 use super::disk::{Disk, Real};
 use super::log::{self, Described, Kind, Placed, Tx};
+use super::remote::{self, Remote};
 use super::{Position, Store};
 use crate::value::Value;
 
 /// A row with its fields named, as `log::Change` gives it.
 type Named = Vec<(String, Value<'static>)>;
 
-/// Copies the segment `segment` on `disk` into `destination`, a directory, under
-/// `Described::name()`. `{yyyy}`, `{mm}` and `{dd}` in `destination` are the date of
-/// the segment's first record, and `{store}` is the store's id. The copy is synced
-/// before it takes its name, and a copy of the same size that is there already is
-/// kept. Gives the copy's path.
-pub fn copy_to(destination: &str, segment: &Described, disk: &dyn Disk) -> Result<PathBuf> {
-    let date = jiff::Timestamp::from_microsecond(segment.first.1)?;
-    let directory = destination
-        .replace("{yyyy}", &date.strftime("%Y").to_string())
-        .replace("{mm}", &date.strftime("%m").to_string())
-        .replace("{dd}", &date.strftime("%d").to_string())
-        .replace("{store}", &format!("{:032x}", segment.store));
+/// Copies the segment `segment` on `disk` into `destination`, a directory or a url of
+/// an object store, under `Described::name()`. `{yyyy}`, `{mm}` and `{dd}` in
+/// `destination` are the date of the segment's first record, and `{store}` is the
+/// store's id. A copy on disk is synced before it takes its name, and an object is
+/// written whole. A copy of the same size that is there already is kept. Gives where
+/// the copy is.
+pub fn copy_to(destination: &str, segment: &Described, disk: &dyn Disk) -> Result<String> {
+    let directory = expand(destination, segment.store, segment.first.1)?;
+    if let Some((remote, prefix)) = remote::parse(&directory)? {
+        let target = match prefix.is_empty() {
+            true => segment.name(),
+            false => format!("{prefix}/{}", segment.name()),
+        };
+        if remote
+            .size_of(Path::new(&target))
+            .is_ok_and(|size| size == segment.size)
+        {
+            return Ok(remote.url(&target));
+        }
+        remote.put(&target, disk.read(&segment.path)?)?;
+        return Ok(remote.url(&target));
+    }
     let directory = PathBuf::from(directory);
     std::fs::create_dir_all(&directory).with_context(|| format!("cannot make {}", directory.display()))?;
     let target = directory.join(segment.name());
     if std::fs::metadata(&target).is_ok_and(|found| found.len() == segment.size) {
-        return Ok(target);
+        return Ok(target.to_string_lossy().into_owned());
     }
     let bytes = disk.read(&segment.path)?;
     let temporary = directory.join(format!("{}.tmp", segment.name()));
@@ -56,7 +67,45 @@ pub fn copy_to(destination: &str, segment: &Described, disk: &dyn Disk) -> Resul
     drop(file);
     real.rename(&temporary, &target)?;
     real.sync_dir(&directory)?;
-    Ok(target)
+    Ok(target.to_string_lossy().into_owned())
+}
+
+/// `destination` with `{yyyy}`, `{mm}` and `{dd}` as the date of the time `at`, and
+/// `{store}` as the store's id `store`.
+pub fn expand(destination: &str, store: u128, at: i64) -> Result<String> {
+    let date = jiff::Timestamp::from_microsecond(at)?;
+    Ok(destination
+        .replace("{yyyy}", &date.strftime("%Y").to_string())
+        .replace("{mm}", &date.strftime("%m").to_string())
+        .replace("{dd}", &date.strftime("%d").to_string())
+        .replace("{store}", &format!("{store:032x}")))
+}
+
+/// Removes the archived segment or base at `location`, a path or a url of an object
+/// store, as `Archived::needed()` names them.
+pub fn remove(location: &str) -> Result<()> {
+    let Some((remote, key)) = remote::parse(location)? else {
+        let path = Path::new(location);
+        return match path.is_dir() {
+            true => std::fs::remove_dir_all(path),
+            false => std::fs::remove_file(path),
+        }
+        .with_context(|| format!("cannot remove {location}"));
+    };
+    if key.ends_with(".base") {
+        // `base.json` goes first, so a base that is partly removed is not one.
+        let mut objects = remote.walk(&key)?;
+        objects.sort_by_key(|(object, _)| !object.ends_with(base::DESCRIPTION));
+        for (object, _) in objects {
+            remote
+                .remove(Path::new(&object))
+                .with_context(|| format!("cannot remove {}", remote.url(&object)))?;
+        }
+        return Ok(());
+    }
+    remote
+        .remove(Path::new(&key))
+        .with_context(|| format!("cannot remove {location}"))
 }
 
 /// A segment that `Logs` found, and the disk it is on.
@@ -64,6 +113,19 @@ pub fn copy_to(destination: &str, segment: &Described, disk: &dyn Disk) -> Resul
 struct Found {
     disk: Arc<dyn Disk>,
     described: Described,
+    /// The object store `disk` is, if it is one, for naming the segment.
+    remote: Option<Remote>,
+}
+
+impl Found {
+    /// Where the segment is: its url in an object store, or its path.
+    fn location(&self) -> String {
+        let path = self.described.path.to_string_lossy();
+        match &self.remote {
+            Some(remote) => remote.url(&path),
+            None => path.into_owned(),
+        }
+    }
 }
 
 /// The segments and bases of one store that the sources hold, in LSN order, each LSN
@@ -88,16 +150,42 @@ impl Logs {
         let mut bases: Vec<Base> = Vec::new();
         let disk: Arc<dyn Disk> = Arc::new(Real);
         for source in sources {
+            if let Some((remote, prefix)) = remote::parse(source.trim_end_matches("**"))? {
+                let objects = remote.walk(&prefix)?;
+                let shared: Arc<dyn Disk> = Arc::new(remote.clone());
+                for (key, _) in &objects {
+                    let path = Path::new(key);
+                    if let Some(directory) = key.strip_suffix("/base.json") {
+                        if directory.ends_with(".base") {
+                            bases.extend(base::open_on(&remote, directory)?);
+                        }
+                        continue;
+                    }
+                    if !(key.ends_with(".hlog") || key.ends_with(".log")) || key.contains(".base/") {
+                        continue;
+                    }
+                    match log::describe_on(&*shared, path) {
+                        Ok(described) => found.push(Found {
+                            disk: shared.clone(),
+                            described,
+                            remote: Some(remote.clone()),
+                        }),
+                        Err(_) if key.ends_with(".log") => {}
+                        Err(error) => return Err(error.context(remote.url(key))),
+                    }
+                }
+                continue;
+            }
             let root = source.trim_end_matches("**").trim_end_matches('/');
             let root = if root.is_empty() { "/" } else { root };
             let mut paths = Vec::new();
             walk(Path::new(root), &mut paths, &mut bases).with_context(|| format!("cannot read {source}"))?;
             for path in paths {
-                let bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
-                match log::describe(&path, &bytes) {
+                match log::describe_on(&*disk, &path) {
                     Ok(described) => found.push(Found {
                         disk: disk.clone(),
                         described,
+                        remote: None,
                     }),
                     Err(_) if path.extension().is_some_and(|extension| extension == "log") => {}
                     Err(error) => return Err(error),
@@ -112,6 +200,7 @@ impl Logs {
                     found.push(Found {
                         disk: disk.clone(),
                         described,
+                        remote: None,
                     });
                 }
             }
@@ -245,7 +334,7 @@ impl Archived {
     /// The bases and segments that a replay to any time from `from` on needs, and those
     /// it does not: the base it starts from and the segments after it, and newer
     /// bases. The rest are not needed. Deleting them is the caller's choice.
-    pub fn needed(&self, from: Position) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    pub fn needed(&self, from: Position) -> Result<(Vec<String>, Vec<String>)> {
         let to = self.lsn(from, true)?;
         let start = match self.base(to) {
             Some(base) => base.lsn,
@@ -261,14 +350,14 @@ impl Archived {
         let (mut needed, mut unneeded) = (Vec::new(), Vec::new());
         for base in &self.bases {
             match base.lsn >= start {
-                true => needed.push(base.path.clone()),
-                false => unneeded.push(base.path.clone()),
+                true => needed.push(base.location()),
+                false => unneeded.push(base.location()),
             }
         }
         for segment in &self.segments {
             match segment.described.last.0 > start {
-                true => needed.push(segment.described.path.clone()),
-                false => unneeded.push(segment.described.path.clone()),
+                true => needed.push(segment.location()),
+                false => unneeded.push(segment.location()),
             }
         }
         Ok((needed, unneeded))

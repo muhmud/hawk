@@ -7680,3 +7680,45 @@ fn a_store_opens_read_only_while_another_process_writes_it() {
     let run = hawk(&[r#"store("nowhere", { read_only = true })"#], "");
     assert!(run.stderr.contains("nowhere holds no store"), "{}", run.stderr);
 }
+
+#[test]
+fn archives_and_bases_go_to_an_object_store_and_logs_reads_them_from_it() {
+    let directory = dir("object_store");
+    let place = |name: &str| format!("file://{}/{{store}}/{name}", directory.join("bucket").display());
+    let (backups, bases) = (place("log"), place("bases"));
+    let program = format!(
+        r#"local shop = store("{}", {{ keep = "0s", segment = "1KB", archive = archive.to("{backups}") }})
+        local t = shop:table("t", schema({{ id = types.integer, v = types.text }}, {{ key = "id" }}))
+        for id = 1, 10 do t:insert {{ id = id, v = "a" }} end
+        print(shop:base("{bases}"):match("^file://") ~= nil)
+        t:update {{ id = 2, v = "b" }}
+        t:delete(10)
+        shop:archive()
+        shop:checkpoint()
+        print(shop:lsn())"#,
+        directory.join("shop").display(),
+    );
+    let run = hawk(&[&program], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "true\n13\n");
+    let bucket = format!("file://{}", directory.join("bucket").display());
+    let program = format!(
+        r#"local need = logs("{bucket}"):needed {{ from = 12 }}
+        print(#need.needed, #need.unneeded)
+        for _, where in ipairs(need.unneeded) do archive.remove(where) end
+        local past = logs("{bucket}")
+        print(#past:needed({{ from = 12 }}).unneeded)
+        past:at(12):table("t"):where(function(row) return row.id == 2 end):write()
+        past:history("t"):where(function(row) return row.id == 2 end):select {{ "v" }}:write()"#
+    );
+    let run = hawk(&[&program], "");
+    assert!(run.success, "{}", run.stderr);
+    let expected = ["3\t11", "0", r#"{"id":2,"v":"b"}"#, r#"{"v":"a"}"#, r#"{"v":"b"}"#];
+    assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected);
+    let run = hawk(&[r#"logs("gs://somewhere")"#], "");
+    assert!(
+        run.stderr.contains("hawk reaches s3:// and file:// urls, not gs://"),
+        "{}",
+        run.stderr
+    );
+}

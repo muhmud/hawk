@@ -25,6 +25,7 @@ fn schema() -> Rc<Schema> {
         strict: false,
         checks: Vec::new(),
         key: vec!["id".to_string()],
+        indexes: Vec::new(),
         description: None,
     })
 }

@@ -21,6 +21,11 @@ orders:rows():where |qty > 2|:write()
   program: its log is kept in memory, and pages that do not fit `--memory` go to a
   file under `--temp-dir`, which is removed at the end. `store(nil, { log = false })`
   keeps no log, for tables that are only changed in place.
+- `store(dir, { read_only = true })` opens a store that another process may have open
+  for writing, e.g. to report on it or take a base from a script that cron runs. It
+  is the store as of when it opens: what the writer had checkpointed, and the whole
+  records of its log. It refuses writes, changes no file, and keeps readers' and
+  schedules' positions only while it is open. Open it again for a newer state.
 - `shop:table(name, schema)` declares a table. Its rows fit the schema, which fills
   them in and checks them as [Schemas](schemas.md) says. A field added to the schema
   is filled in on the stored rows, by its default. A stored field the schema lacks

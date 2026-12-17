@@ -643,14 +643,46 @@ impl Log {
         settings: Settings,
         after: u64,
     ) -> Result<(Log, Vec<Record>)> {
-        disk.create_dir_all(directory)
-            .with_context(|| format!("cannot make {}", directory.display()))?;
-        for name in disk.list(directory)? {
-            if name.ends_with(".hlog.tmp") {
+        Log::opened(disk, directory, store, settings, after, false)
+    }
+
+    /// Reads the log in `directory`, as `open()` does, without changing a file, as
+    /// for a store that another process writes. A torn record ends the records, as
+    /// it may be one being written, and every segment is closed, so nothing can be
+    /// appended.
+    pub fn open_read_only(
+        disk: Arc<dyn Disk>,
+        directory: &Path,
+        store: u128,
+        settings: Settings,
+        after: u64,
+    ) -> Result<(Log, Vec<Record>)> {
+        Log::opened(disk, directory, store, settings, after, true)
+    }
+
+    fn opened(
+        disk: Arc<dyn Disk>,
+        directory: &Path,
+        store: u128,
+        settings: Settings,
+        after: u64,
+        read_only: bool,
+    ) -> Result<(Log, Vec<Record>)> {
+        if !read_only {
+            disk.create_dir_all(directory)
+                .with_context(|| format!("cannot make {}", directory.display()))?;
+        }
+        for name in disk.list(directory).unwrap_or_default() {
+            if name.ends_with(".hlog.tmp") && !read_only {
                 disk.remove(&directory.join(name))?;
             }
         }
-        let mut found = segments(&*disk, directory)?;
+        let mut found = match segments(&*disk, directory) {
+            Ok(found) => found,
+            // A store whose log directory is not there yet has no records.
+            Err(_) if read_only => Vec::new(),
+            Err(error) => return Err(error),
+        };
         // A segment both compressed and not, as a crash in `close()` leaves it, keeps
         // the compressed one if it reads whole.
         let mut at = 0;
@@ -668,8 +700,10 @@ impl Log {
                 true => (plain, at),
                 false => (compressed, at + 1),
             };
-            disk.remove(&removed)?;
-            disk.sync_dir(directory)?;
+            if !read_only {
+                disk.remove(&removed)?;
+                disk.sync_dir(directory)?;
+            }
             found.remove(if kept == at { at + 1 } else { at });
         }
         let mut log = Log {
@@ -689,6 +723,9 @@ impl Log {
                 .read(path)
                 .with_context(|| format!("cannot read {}", path.display()))?;
             if last && !is_compressed(path) && framed(&bytes).is_none() {
+                if read_only {
+                    break;
+                }
                 eprintln!(
                     "hawk: {}: removed a segment whose header a crash left unfinished",
                     path.display()
@@ -736,8 +773,8 @@ impl Log {
                 }
                 records.push(record);
             }
-            if !last || is_compressed(path) {
-                if !reserved {
+            if !last || is_compressed(path) || read_only {
+                if !reserved && !(last && read_only) {
                     bail!("{}: a closed segment ends in a torn record", path.display());
                 }
                 log.closed.push(placed);

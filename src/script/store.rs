@@ -409,6 +409,8 @@ fn log_options(
 /// - `clock = { ahead = "1h" | "any" }`, how far the last commit's time may be ahead of
 ///   the clock as the store opens,
 /// - `log = false`, which leaves a store in memory without a log,
+/// - `read_only = true`, which opens a store that another process may be writing; see
+///   `Store::open_on()`,
 /// - `archive = function(segment) ... end`, which the store gives each segment of its
 ///   log once it closes, e.g. `archive.to("/backups/shop")`; see `Store::archive()`,
 /// - `bases = { every = "30d", to = "/backups/bases", catch_up = true }`, a schedule
@@ -426,6 +428,12 @@ fn store_options(table: &Table) -> Result<Opened, String> {
             ("sync", Some("commit")) => options.sync = Durability::Commit,
             ("sync", Some("none")) => options.sync = Durability::None,
             ("sync", _) => return Err("\"sync\" is \"commit\" or \"none\"".to_string()),
+            ("read_only", _) => {
+                let Value::Boolean(read_only) = value else {
+                    return Err("\"read_only\" is true or false".to_string());
+                };
+                options.read_only = read_only;
+            }
             ("log", _) => {
                 let Value::Boolean(logged) = value else {
                     return Err("\"log\" is true or false".to_string());
@@ -485,6 +493,9 @@ fn store_options(table: &Table) -> Result<Opened, String> {
         }
     }
     if archive.is_some() {
+        if options.read_only {
+            return Err("a store open read-only does not archive its log; the process that writes it does".to_string());
+        }
         if options.log.keep.is_none() {
             return Err(
                 "archive needs keep, e.g. keep = \"0s\", which drops each segment once it is archived".to_string(),

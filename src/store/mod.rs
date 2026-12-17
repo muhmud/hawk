@@ -105,6 +105,9 @@ pub struct Options {
     /// Whether a store in memory keeps a log, which it holds in memory; see
     /// `disk::Memory`. A store on disk always does.
     pub logged: bool,
+    /// Whether the store is opened only to be read, as while another process writes
+    /// it; see `Store::open_on()`.
+    pub read_only: bool,
 }
 
 impl Options {
@@ -114,6 +117,7 @@ impl Options {
             log: log::Settings::default(),
             ahead: Some(3_600_000_000),
             logged: true,
+            read_only: false,
         }
     }
 }
@@ -435,6 +439,8 @@ struct Files {
     data: RefCell<(String, Arc<dyn Handle>)>,
     /// Whether the store is in memory, whose files are removed with it.
     memory: bool,
+    /// See `Options::read_only`.
+    read_only: bool,
     /// The log, which a store in memory without one lacks; see `Options::logged`.
     log: Option<RefCell<Log>>,
     /// Data files that a compaction replaced, removed once a manifest no longer names
@@ -1515,7 +1521,31 @@ impl Store {
 
     /// The store in `directory` of `disk`, as `open()` gives it, opened as `options`
     /// says.
+    ///
+    /// A store opened read-only takes no lock, so another process may be writing it.
+    /// It is the store as of its manifest and the whole records of its log when it
+    /// opens. It refuses writes, and changes no file. A compaction that removes the
+    /// data file it would read makes it read the new manifest, a few times over.
     pub fn open_on(disk: Arc<dyn Disk>, directory: Option<&Path>, options: Options) -> Result<Store> {
+        if !options.read_only {
+            return Store::opened(disk, directory, options);
+        }
+        let Some(directory) = directory else {
+            bail!("a store in memory is read-only only to the program that has it");
+        };
+        let mut tries = 0;
+        loop {
+            match Store::opened(disk.clone(), Some(directory), options) {
+                Err(_) if tries < 5 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn opened(disk: Arc<dyn Disk>, directory: Option<&Path>, options: Options) -> Result<Store> {
         let mut store = Store {
             files: None,
             sync: options.sync,
@@ -1560,6 +1590,7 @@ impl Store {
                 disk,
                 directory,
                 memory: true,
+                read_only: false,
                 data: RefCell::new(("data.0".to_string(), file)),
                 log,
                 old: RefCell::default(),
@@ -1573,12 +1604,19 @@ impl Store {
                 directory.display()
             );
         }
-        disk.create_dir_all(directory)
-            .with_context(|| format!("cannot make {}", directory.display()))?;
-        let lock = disk
-            .lock(&directory.join("lock"))
-            .map_err(|_| anyhow!("{} is open in another process", directory.display()))?;
         let manifest = directory.join("manifest");
+        let lock = match options.read_only {
+            true if !disk.exists(&manifest) => bail!("{} holds no store", directory.display()),
+            true => None,
+            false => {
+                disk.create_dir_all(directory)
+                    .with_context(|| format!("cannot make {}", directory.display()))?;
+                let lock = disk
+                    .lock(&directory.join("lock"))
+                    .map_err(|_| anyhow!("{} is open in another process", directory.display()))?;
+                Some(lock)
+            }
+        };
         let mut data = "data.0".to_string();
         let made = disk.exists(&manifest);
         if made {
@@ -1592,8 +1630,15 @@ impl Store {
             *store.catalog.borrow_mut() = manifested.catalog;
             *store.readers.borrow_mut() = manifested.readers;
         }
+        if options.read_only && !disk.exists(&directory.join(&data)) {
+            bail!("{}: {data} is gone, as a compaction replaced it", directory.display());
+        }
         let file = disk.open(&directory.join(&data))?;
-        let (log, records) = Log::open(
+        let open = match options.read_only {
+            true => Log::open_read_only,
+            false => Log::open,
+        };
+        let (log, records) = open(
             disk.clone(),
             &directory.join("log"),
             store.id.get(),
@@ -1603,9 +1648,11 @@ impl Store {
         // NOTE: a file whose name is not synced may be lost in a crash with all that
         // was synced in it, so the names of a new store's directory and files are synced
         // before a commit is acknowledged.
-        let parent = directory.parent().filter(|parent| !parent.as_os_str().is_empty());
-        disk.sync_dir(parent.unwrap_or(Path::new(".")))?;
-        disk.sync_dir(directory)?;
+        if !options.read_only {
+            let parent = directory.parent().filter(|parent| !parent.as_os_str().is_empty());
+            disk.sync_dir(parent.unwrap_or(Path::new(".")))?;
+            disk.sync_dir(directory)?;
+        }
         for record in records {
             store.lsn.set(record.lsn);
             store.time.set(store.time.get().max(record.at));
@@ -1639,10 +1686,11 @@ impl Store {
             disk,
             directory: directory.to_path_buf(),
             memory: false,
+            read_only: options.read_only,
             data: RefCell::new((data, file)),
             log: Some(RefCell::new(log)),
             old: RefCell::default(),
-            _lock: Some(lock),
+            _lock: lock,
         });
         // A new store's manifest holds its id, which its segments must match.
         if !made {
@@ -1924,6 +1972,7 @@ impl Store {
     /// transaction running. A serial field's sequence goes on after the value `row`
     /// gives it.
     pub fn put(&self, table: &Rc<Table>, row: Row, put: Put) -> Result<()> {
+        self.writable()?;
         let key = table.key(&row)?;
         let old = table.put(key.clone(), entry(&key, &row), put)?;
         for ((_, kind), value) in table.schema.fields.iter().zip(row.iter()) {
@@ -1941,6 +1990,7 @@ impl Store {
 
     /// Removes the row of `table` whose key is `key`, and gives whether there was one.
     pub fn delete(&self, table: &Rc<Table>, key: Vec<u8>) -> Result<bool> {
+        self.writable()?;
         let Some(old) = table.remove(&key)? else {
             return Ok(false);
         };
@@ -1956,6 +2006,7 @@ impl Store {
     /// were. Keys in key order, as a scan gives them, are removed a page at a time.
     /// Outside a transaction each is its own commit.
     pub fn delete_sorted(&self, table: &Rc<Table>, mut keys: Vec<Vec<u8>>) -> Result<usize> {
+        self.writable()?;
         if !keys.is_sorted() {
             keys.sort();
         }
@@ -1982,6 +2033,7 @@ impl Store {
     /// with its key, and fails if one has none. Keys in key order, as a scan gives
     /// them, are put a page at a time. Outside a transaction each is its own commit.
     pub fn update_sorted(&self, table: &Rc<Table>, keys: Vec<Vec<u8>>, rows: Vec<Row>) -> Result<()> {
+        self.writable()?;
         if self.transaction.borrow().is_none() || !keys.is_sorted() {
             for row in rows {
                 self.put(table, row, Put::Update)?;
@@ -2014,6 +2066,19 @@ impl Store {
             Some(_) => bail!("no row has this key"),
             None => Ok(()),
         }
+    }
+
+    /// Fails if the store is open read-only, before a write changes a table.
+    fn writable(&self) -> Result<()> {
+        match &self.files {
+            Some(files) if files.read_only => bail!("{}: the store is open read-only", files.directory.display()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the store is open read-only; see `Options::read_only`.
+    pub fn read_only(&self) -> bool {
+        self.files.as_ref().is_some_and(|files| files.read_only)
     }
 
     fn changed(&self, table: &Rc<Table>, key: Vec<u8>, old: Option<Vec<u8>>, op: Op) -> Result<()> {
@@ -2104,6 +2169,13 @@ impl Store {
         let Some(files) = &self.files else {
             return Ok(());
         };
+        // A read-only store keeps a declaration and the readers' positions in memory.
+        if files.read_only {
+            match changed {
+                true => bail!("{}: the store is open read-only", files.directory.display()),
+                false => return Ok(()),
+            }
+        }
         let (now, last) = (now(), self.time.get());
         if now < last - BEHIND && !self.warned.replace(true) {
             eprintln!(
@@ -2626,7 +2698,7 @@ impl Store {
     /// the program has not declared. A store in memory only writes its dirty pages, so
     /// that the run's cache can let them go.
     pub fn checkpoint(&self) -> Result<()> {
-        let Some(files) = &self.files else {
+        let Some(files) = self.files.as_ref().filter(|files| !files.read_only) else {
             return Ok(());
         };
         let durable = !files.memory;
@@ -2827,7 +2899,7 @@ impl Drop for Store {
     /// Checkpoints, so that the next open has no log to replay. A failure leaves the
     /// log, which that open replays.
     fn drop(&mut self) {
-        if self.files.as_ref().is_none_or(|files| files.memory) {
+        if self.files.as_ref().is_none_or(|files| files.memory || files.read_only) {
             return;
         }
         if let Err(error) = self.checkpoint() {
@@ -3317,6 +3389,70 @@ mod tests {
         assert_eq!(store.lsn(), logged);
         follow(&store, &t);
         assert_eq!(ints(&seen.borrow()), [3]);
+    }
+
+    /// A store opened read-only while another has it open for writing sees what that
+    /// one committed, its log included, refuses writes, and changes no file.
+    #[test]
+    fn a_store_opened_read_only_reads_what_the_writer_committed_and_changes_nothing() {
+        let sim = disk::Sim::new();
+        let writer = Store::open_on(
+            Arc::new(sim.clone()),
+            Some(Path::new("/store")),
+            Options::new(Durability::Commit),
+        )
+        .unwrap();
+        let t = writer.table("t", texts(&["v"])).unwrap();
+        for id in 1..=3 {
+            writer
+                .put(&t, row(&[Value::Int(id), Value::Str("a".into())]), Put::Insert)
+                .unwrap();
+        }
+        writer.checkpoint().unwrap();
+        writer
+            .put(&t, row(&[Value::Int(4), Value::Str("b".into())]), Put::Insert)
+            .unwrap();
+        let files = |sim: &Arc<disk::Sim>| -> Vec<(PathBuf, Vec<u8>)> {
+            let mut found = Vec::new();
+            for directory in ["/store", "/store/log"] {
+                for name in sim.list(Path::new(directory)).unwrap() {
+                    let path = Path::new(directory).join(name);
+                    if let Ok(bytes) = sim.read(&path) {
+                        found.push((path, bytes));
+                    }
+                }
+            }
+            found
+        };
+        let before = files(&sim);
+        let options = Options {
+            read_only: true,
+            ..Options::new(Durability::Commit)
+        };
+        let reader = Store::open_on(Arc::new(sim.clone()), Some(Path::new("/store")), options).unwrap();
+        let read = reader.table("t", texts(&["v"])).unwrap();
+        let mut ids = Vec::new();
+        read.scan(|_, values| {
+            ids.push(values[0].owned());
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(ids, (1..=4).map(Value::Int).collect::<Vec<_>>());
+        let refused = reader
+            .put(&read, row(&[Value::Int(5), Value::Null]), Put::Insert)
+            .unwrap_err();
+        assert!(
+            format!("{refused}").contains("the store is open read-only"),
+            "{refused}"
+        );
+        assert!(read
+            .get(&read.key(&row(&[Value::Int(5), Value::Null])).unwrap())
+            .unwrap()
+            .is_none());
+        reader.checkpoint().unwrap();
+        drop(reader);
+        assert!(files(&sim) == before);
+        writer.put(&t, row(&[Value::Int(5), Value::Null]), Put::Insert).unwrap();
     }
 
     /// A cron run missed while no program had the store open is skipped, unless the

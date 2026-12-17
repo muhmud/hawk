@@ -7641,3 +7641,42 @@ fn logs_replays_from_a_base_once_the_segments_before_it_are_gone() {
     ];
     assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected);
 }
+
+#[test]
+fn a_store_opens_read_only_while_another_process_writes_it() {
+    let directory = dir("read_only");
+    let shop = directory.join("shop");
+    let reader = format!(
+        r#"local s = store("{}", {{ read_only = true }})
+        local t = s:table("t", schema({{ id = types.integer, v = types.text }}, {{ key = "id" }}))
+        t:rows():each(function(row) print(row.id, row.v) end)
+        print(pcall(function() t:upsert {{ id = 9, v = "x" }} end))"#,
+        shop.display()
+    );
+    let reading = directory.join("reader.lua");
+    fs::write(&reading, reader).unwrap();
+    let program = format!(
+        r#"local shop = store("{}")
+        local t = shop:table("t", schema({{ id = types.integer, v = types.text }}, {{ key = "id" }}))
+        for id = 1, 3 do t:insert {{ id = id, v = "a" }} end
+        shop:checkpoint()
+        t:insert {{ id = 4, v = "b" }}
+        local child = io.popen([[{} -f {}]])
+        io.write(child:read("a"))
+        child:close()"#,
+        shop.display(),
+        env!("CARGO_BIN_EXE_hawk"),
+        reading.display()
+    );
+    let run = hawk(&[&program], "");
+    assert!(run.success, "{}", run.stderr);
+    let lines: Vec<_> = run.stdout.lines().collect();
+    assert_eq!(lines[..4], ["1\ta", "2\ta", "3\ta", "4\tb"]);
+    assert!(
+        lines[4].starts_with("false") && lines[4].contains("the store is open read-only"),
+        "{}",
+        run.stdout
+    );
+    let run = hawk(&[r#"store("nowhere", { read_only = true })"#], "");
+    assert!(run.stderr.contains("nowhere holds no store"), "{}", run.stderr);
+}

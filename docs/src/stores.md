@@ -191,5 +191,31 @@ orders:rows():where |qty > 2|:write()
     is about a tenth of its size. `hawk` reads both forms.
   - `shop:lsn()` is the LSN of the last commit, which a reader can note and give as
     `from` next time.
+- `shop:on_commit(fn)` calls `fn` with each later commit that changes a row, once the
+  write that made it returns. The commit has stood by then, so `fn` cannot undo it,
+  and a commit `fn` makes does not reach `fn` again:
+
+  ```lua
+  shop:on_commit(function(tx)
+    for change in tx:changes { table = "orders" } do
+      if change.op == "update" and change.after.status == "closed" then
+        notify(change.after)
+      end
+    end
+  end)
+  ```
+
+  `tx` has `lsn`, `at`, `tag` and `changes`, which gives the changes of every table,
+  or of one with `{ table = name }`. A change has `table`, `op`, `key`, `before` and
+  `after`, as `shop:log()` gives them. Appends to column tables are not given yet.
+- `shop:reader(name)` is a named reader, whose position, the LSN it has handled, the
+  store keeps. `reader:follow(fn)` gives `fn` each transaction after the position,
+  then each later commit, as `on_commit` does, so a program that stops and starts
+  again carries on where it stopped. After a crash, the transactions since the
+  position was last logged come again, so `fn` must be idempotent, e.g. by upserting
+  by key. `reader:lsn()` is the position, and `reader:seek(lsn)` moves it.
+  - A reader needs the store to keep its log, with `keep`. A reader whose position is
+    older than the log fails with where the log starts, and starts again from a base
+    and `seek()`.
 - A table can be larger than memory. Its rows are kept in pages, and pages that have
   not changed since they were written share `--memory` with snapshots.

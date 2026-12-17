@@ -48,7 +48,7 @@ pub mod plan;
 use std::any::Any;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -1460,7 +1460,32 @@ pub struct Store {
     /// The LSN of the last commit.
     lsn: Cell<u64>,
     transaction: RefCell<Option<Transaction>>,
+    /// The LSN each named reader has handled; see `reader` in `log`. The next commit
+    /// logs the positions in `unsaved`.
+    readers: RefCell<BTreeMap<String, u64>>,
+    unsaved: RefCell<BTreeSet<String>>,
+    listeners: RefCell<Vec<Listener>>,
+    /// The commits that `dispatch()` has yet to give the listeners, each with the id
+    /// of the listener whose handler made it.
+    queue: RefCell<VecDeque<(Rc<log::Tx>, Option<usize>)>>,
+    /// The listener whose handler is running, and the reader it is, if it is one.
+    running: RefCell<Option<(usize, Option<String>)>>,
+    dispatching: Cell<bool>,
+    /// The id the next listener takes.
+    listened: Cell<usize>,
 }
+
+/// A handler of commits, which `on_commit()` or `follow()` adds.
+#[derive(Clone)]
+struct Listener {
+    id: usize,
+    /// The named reader it is, if it is one.
+    reader: Option<String>,
+    handle: Handler,
+}
+
+/// What a listener runs for each commit.
+pub type Handler = Rc<dyn Fn(&log::Tx) -> Result<()>>;
 
 impl Store {
     /// The store in `directory`, made if there is none, or one in memory for `None`.
@@ -1485,6 +1510,13 @@ impl Store {
             pending: RefCell::default(),
             lsn: Cell::new(0),
             transaction: RefCell::new(None),
+            readers: RefCell::default(),
+            unsaved: RefCell::default(),
+            listeners: RefCell::default(),
+            queue: RefCell::default(),
+            running: RefCell::new(None),
+            dispatching: Cell::new(false),
+            listened: Cell::new(0),
         };
         let Some(directory) = directory else {
             let directory = cache::directory().join(format!("hawk-store-{}-{}", std::process::id(), cache::number()));
@@ -1534,6 +1566,7 @@ impl Store {
             data = manifested.data;
             *store.kept.borrow_mut() = manifested.kept;
             *store.catalog.borrow_mut() = manifested.catalog;
+            *store.readers.borrow_mut() = manifested.readers;
         }
         let file = disk.open(&directory.join(&data))?;
         let (log, records) = Log::open(
@@ -1638,6 +1671,10 @@ impl Store {
                 }
                 let key: Vec<_> = known.key.into_iter().zip(key).collect();
                 (name, Change::Delete(Value::Object(key.into())))
+            }
+            Op::Reader { name, lsn, .. } => {
+                self.readers.borrow_mut().insert(name, lsn);
+                return Ok(());
             }
             Op::Row { .. } | Op::Remove { .. } => unreachable!("a record read from the log holds no `Row` or `Remove`"),
         };
@@ -2002,8 +2039,38 @@ impl Store {
     /// it, so that times never go backwards. If the last commit's time is ahead of the
     /// clock by more than `BEHIND`, as after the clock is set back, the first such
     /// commit warns.
+    ///
+    /// The record also logs the readers' positions in `unsaved`, and, while a reader's
+    /// handler runs, that the record is its own. With listeners, the commit is queued
+    /// for `dispatch()`.
     fn commit(&self, ops: Vec<Op>, undo: &[Undo], tag: Option<String>) -> Result<()> {
-        let ops = net(ops, undo, self.options.log.keep.is_some())?;
+        let mut ops = net(ops, undo, self.options.log.keep.is_some())?;
+        let changed = ops
+            .iter()
+            .any(|op| matches!(op, Op::Row { .. } | Op::Put { .. } | Op::Delete { .. }));
+        let running = self.running.borrow().clone();
+        let readers = self.readers.borrow();
+        for name in self.unsaved.borrow().iter() {
+            let own = changed
+                && running
+                    .as_ref()
+                    .is_some_and(|(_, reader)| reader.as_ref() == Some(name));
+            ops.push(Op::Reader {
+                name: name.clone(),
+                lsn: readers.get(name).copied().unwrap_or(0),
+                own,
+            });
+        }
+        if let Some((_, Some(name))) = &running {
+            if changed && !self.unsaved.borrow().contains(name) {
+                ops.push(Op::Reader {
+                    name: name.clone(),
+                    lsn: readers.get(name).copied().unwrap_or(0),
+                    own: true,
+                });
+            }
+        }
+        drop(readers);
         if ops.is_empty() {
             return Ok(());
         }
@@ -2020,9 +2087,10 @@ impl Store {
         }
         let lsn = self.lsn.get() + 1;
         let at = now.max(last);
+        let listened = changed && !self.listeners.borrow().is_empty();
+        let record = Record { lsn, at, tag, ops };
         let logged = match &files.log {
             Some(log) => {
-                let record = Record { lsn, at, tag, ops };
                 let catalog = || {
                     self.catalog
                         .borrow()
@@ -2038,6 +2106,18 @@ impl Store {
         };
         self.lsn.set(lsn);
         self.time.set(at);
+        self.unsaved.borrow_mut().clear();
+        if listened {
+            let mut catalog = self
+                .catalog
+                .borrow()
+                .iter()
+                .map(|(name, known)| (known.id, known.entry(name)))
+                .collect();
+            let tx = log::Tx::of(record, &mut catalog)?;
+            let origin = running.map(|(id, _)| id);
+            self.queue.borrow_mut().push_back((Rc::new(tx), origin));
+        }
         if logged > LOG_BYTES || (lsn.is_multiple_of(1024) && self.dirty() > dirty_limit()) {
             // NOTE: a logged commit is replayed when the store opens, so it must succeed
             // even when this checkpoint fails, and the next commit tries it again.
@@ -2108,12 +2188,25 @@ impl Store {
         to: Option<Position>,
         each: &mut dyn FnMut(log::Change) -> Result<bool>,
     ) -> Result<()> {
-        let log = self
+        let mut each = |tx: log::Tx| {
+            for change in tx.changes {
+                if !each(change)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        self.transactions(from, to, &mut each)
+    }
+
+    /// The store's log, and the LSNs that `from` and `to` name; see `changes()`.
+    fn bounds(&self, from: Option<Position>, to: Option<Position>) -> Result<(&RefCell<Log>, u64, u64)> {
+        let cell = self
             .files
             .as_ref()
             .and_then(|files| files.log.as_ref())
             .ok_or_else(|| anyhow!("the store keeps no log, as log = false asks"))?;
-        let log = log.borrow();
+        let log = cell.borrow();
         let next = self.lsn.get() + 1;
         let start = log.start();
         let first = start.map(|(lsn, _)| lsn).unwrap_or(next);
@@ -2140,7 +2233,141 @@ impl Store {
             Some(Position::Lsn(lsn)) => lsn,
             Some(Position::Time(at)) => log.at(at.saturating_add(1))?.unwrap_or(next) - 1,
         };
-        log.changes(from, to, each)
+        Ok((cell, from, to))
+    }
+
+    /// Gives `each` the transactions that the log holds from `from` to `to`, as
+    /// `changes()` bounds them.
+    pub fn transactions(
+        &self,
+        from: Option<Position>,
+        to: Option<Position>,
+        each: &mut dyn FnMut(log::Tx) -> Result<bool>,
+    ) -> Result<()> {
+        let (log, from, to) = self.bounds(from, to)?;
+        let (disk, placed) = log.borrow().reading();
+        log::transactions(&*disk, &placed, from, to, each)
+    }
+
+    /// Adds `handle` as a listener, which `dispatch()` gives each later commit that a
+    /// row changed, except those its own handler makes; see `log::Tx`.
+    pub fn on_commit(&self, handle: Handler) {
+        let id = self.listened.get();
+        self.listened.set(id + 1);
+        self.listeners.borrow_mut().push(Listener {
+            id,
+            reader: None,
+            handle,
+        });
+    }
+
+    /// Gives `handle` each transaction after the named reader's position, as a
+    /// listener once it has caught up, and moves the position past each it handles;
+    /// see `reader` in `log`. A transaction is given again if the store is opened
+    /// before the position is logged, so a handler must be idempotent.
+    pub fn follow(&self, name: &str, handle: Handler) -> Result<()> {
+        let id = self.listened.get();
+        self.listened.set(id + 1);
+        let previous = self.running.replace(Some((id, Some(name.to_string()))));
+        let result = self.caught_up(name, &handle);
+        *self.running.borrow_mut() = previous;
+        let saved = self.save();
+        result?;
+        saved?;
+        self.listeners.borrow_mut().push(Listener {
+            id,
+            reader: Some(name.to_string()),
+            handle,
+        });
+        Ok(())
+    }
+
+    /// Gives `handle` the transactions after the reader `name`'s position until it is
+    /// at the last commit, skipping those its handler made.
+    fn caught_up(&self, name: &str, handle: &Handler) -> Result<()> {
+        loop {
+            let from = self.reader(name).map(|lsn| Position::Lsn(lsn + 1));
+            let to = self.lsn.get();
+            if from.is_some_and(|from| matches!(from, Position::Lsn(lsn) if lsn > to)) {
+                return Ok(());
+            }
+            let mut each = |tx: log::Tx| {
+                if !tx.own.iter().any(|own| own == name) && !tx.changes.is_empty() {
+                    handle(&tx)?;
+                }
+                self.seek(name, tx.lsn);
+                Ok(true)
+            };
+            self.transactions(from, Some(Position::Lsn(to)), &mut each)?;
+            if self.lsn.get() == to {
+                self.seek(name, to);
+                return Ok(());
+            }
+        }
+    }
+
+    /// Whether the store keeps its log past a checkpoint; see `log::Settings::keep`.
+    pub fn keeps_log(&self) -> bool {
+        self.options.log.keep.is_some()
+    }
+
+    /// The LSN the reader `name` has handled, if it has handled any.
+    pub fn reader(&self, name: &str) -> Option<u64> {
+        self.readers.borrow().get(name).copied()
+    }
+
+    /// Moves the reader `name` to `lsn`, which the next commit logs.
+    pub fn seek(&self, name: &str, lsn: u64) {
+        self.readers.borrow_mut().insert(name.to_string(), lsn);
+        self.unsaved.borrow_mut().insert(name.to_string());
+    }
+
+    /// Logs the readers' positions that no commit has logged yet, unless a transaction
+    /// is running, whose commit logs them.
+    pub fn save(&self) -> Result<()> {
+        if self.unsaved.borrow().is_empty() || self.transaction.borrow().is_some() {
+            return Ok(());
+        }
+        self.commit(Vec::new(), &[], None)
+    }
+
+    /// Gives each queued commit to the listeners, and moves each reader's position
+    /// past it. A commit a handler makes is queued and given in turn, so it does not
+    /// run within another handler. Fails with the first handler that fails, leaving
+    /// the commits after it queued.
+    pub fn dispatch(&self) -> Result<()> {
+        if self.dispatching.replace(true) {
+            return Ok(());
+        }
+        let result = (|| -> Result<()> {
+            loop {
+                let next = self.queue.borrow_mut().pop_front();
+                let Some((tx, origin)) = next else {
+                    return Ok(());
+                };
+                let listeners = self.listeners.borrow().clone();
+                for listener in listeners {
+                    let reader = listener.reader.clone();
+                    if reader
+                        .as_ref()
+                        .is_some_and(|name| self.reader(name).is_some_and(|lsn| lsn >= tx.lsn))
+                    {
+                        continue;
+                    }
+                    if origin != Some(listener.id) {
+                        let previous = self.running.replace(Some((listener.id, reader.clone())));
+                        let result = (listener.handle)(&tx);
+                        *self.running.borrow_mut() = previous;
+                        result?;
+                    }
+                    if let Some(name) = &reader {
+                        self.seek(name, tx.lsn);
+                    }
+                }
+            }
+        })();
+        self.dispatching.set(false);
+        result
     }
 
     /// Names the commit of the transaction running `tag`; see `tag` in `log`.
@@ -2334,6 +2561,12 @@ impl Store {
                 }
             }
         }
+        let readers = self.readers.borrow();
+        codec::varint(&mut out, readers.len() as u64);
+        for (name, lsn) in readers.iter() {
+            codec::text(&mut out, name);
+            codec::varint(&mut out, *lsn);
+        }
         let framed = log::frame(&out);
         let temporary = files.directory.join("manifest.tmp");
         let file = files.disk.open(&temporary)?;
@@ -2391,7 +2624,7 @@ fn net(ops: Vec<Op>, undo: &[Undo], before: bool) -> Result<Vec<Op>> {
     let mut at: HashMap<(u64, Vec<u8>), usize> = HashMap::new();
     for op in ops {
         let (id, key) = match &op {
-            Op::Table { .. } | Op::Put { .. } | Op::Delete { .. } => {
+            Op::Table { .. } | Op::Put { .. } | Op::Delete { .. } | Op::Reader { .. } => {
                 order.push((None, op));
                 continue;
             }
@@ -2519,6 +2752,7 @@ struct Manifested {
     data: String,
     kept: BTreeMap<String, Kept>,
     catalog: BTreeMap<String, Known>,
+    readers: BTreeMap<String, u64>,
 }
 
 fn manifested(bytes: &[u8]) -> Result<Manifested> {
@@ -2560,6 +2794,11 @@ fn manifested(bytes: &[u8]) -> Result<Manifested> {
         let (fields, key) = (names()?, names()?);
         catalog.insert(name, Known { id, fields, key });
     }
+    let mut readers = BTreeMap::new();
+    for _ in 0..reader.count()? {
+        let name = reader.text()?.to_string();
+        readers.insert(name, reader.varint()?);
+    }
     Ok(Manifested {
         lsn,
         id,
@@ -2567,6 +2806,7 @@ fn manifested(bytes: &[u8]) -> Result<Manifested> {
         data,
         kept: tables,
         catalog,
+        readers,
     })
 }
 
@@ -2761,7 +3001,7 @@ mod tests {
                             format!("{:?} delete {key:?} from {before:?}", record.tag)
                         }
                         Op::Table { table, .. } => format!("table {}", table.name),
-                        Op::Row { .. } | Op::Remove { .. } => unreachable!(),
+                        Op::Row { .. } | Op::Remove { .. } | Op::Reader { .. } => unreachable!(),
                     });
                 }
             }
@@ -2773,6 +3013,69 @@ mod tests {
             r#"None delete [Int(1)] from Row([Int(1), Str("c")])"#,
         ];
         assert_eq!(changes, expected);
+    }
+
+    /// A named reader is given each transaction after its position, but not those its
+    /// handler made, and a crash before its position is logged gives it the
+    /// transactions after the logged one again, losing none.
+    #[test]
+    fn a_reader_resumes_after_a_crash_without_losing_a_transaction() {
+        let sim = disk::Sim::new();
+        let options = || Options {
+            log: log::Settings {
+                keep: Some(i64::MAX / 4),
+                ..log::Settings::default()
+            },
+            ..Options::new(Durability::Commit)
+        };
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let open = |disk: Arc<disk::Sim>| {
+            let store = Rc::new(Store::open_on(Arc::new(disk), Some(Path::new("/store")), options()).unwrap());
+            let t = store.table("t", texts(&["v"])).unwrap();
+            (store, t)
+        };
+        let follow = |store: &Rc<Store>, t: &Rc<Table>| {
+            let (seen, writer, t) = (seen.clone(), Rc::downgrade(store), t.clone());
+            let handle: Handler = Rc::new(move |tx| {
+                let store = writer.upgrade().expect("the store is open");
+                for change in &tx.changes {
+                    let id = change.key[0].1.clone();
+                    seen.borrow_mut().push(id.clone());
+                    if let Value::Int(id) = id {
+                        if id < 100 {
+                            store.put(&t, row(&[Value::Int(id + 100), Value::Null]), Put::Upsert)?;
+                        }
+                    }
+                }
+                Ok(())
+            });
+            store.follow("copy", handle).unwrap();
+        };
+        let (store, t) = open(sim.clone());
+        follow(&store, &t);
+        for id in 1..=3 {
+            store.put(&t, row(&[Value::Int(id), Value::Null]), Put::Insert).unwrap();
+            store.dispatch().unwrap();
+        }
+        let ints = |values: &[Value<'static>]| -> Vec<i64> {
+            values
+                .iter()
+                .map(|value| match value {
+                    Value::Int(id) => *id,
+                    _ => panic!("{value:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(ints(&seen.borrow()), [1, 2, 3]);
+        // The position after 3 is held in memory, as no commit has logged it.
+        let logged = store.lsn();
+        let crashed = sim.crashed(&mut |_| 0);
+        std::mem::forget(store);
+        seen.borrow_mut().clear();
+        let (store, t) = open(crashed);
+        assert_eq!(store.lsn(), logged);
+        follow(&store, &t);
+        assert_eq!(ints(&seen.borrow()), [3]);
     }
 
     /// A store whose last commit is ahead of the clock by more than `Options::ahead`

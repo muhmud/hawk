@@ -26,6 +26,10 @@
 //!            and offset, then the footer's offset as a u64 and `END`. It is written
 //!            as `.hlog.tmp` and renamed, and the `.log` is removed after, so a crash
 //!            may leave both, and the log keeps the `.hlog` only if it reads whole
+//!   reader   a program that reads the records in order, e.g. `shop:reader("archive")`.
+//!            A named reader's position, the LSN it has handled, is logged as a
+//!            `Reader` op in the next record, and the manifest holds it. A record its
+//!            handler makes carries a `Reader` op with `own`, so that it skips it
 //!   torn     a record that a crash cut short, so its length or its CRC is wrong. It
 //!            and anything after it are cut off the open segment when the log is
 //!            opened. A record whose CRC is right but that does not decode is not torn,
@@ -90,6 +94,9 @@ pub enum Op {
         table: std::rc::Rc<super::Table>,
         key: Vec<u8>,
     },
+    /// The reader `name` has handled the records up to `lsn`. With `own`, the record
+    /// is one its handler made; see `reader` in the glossary.
+    Reader { name: String, lsn: u64, own: bool },
 }
 
 /// What a change replaced; see `before` in the glossary.
@@ -117,6 +124,124 @@ pub struct Record {
     pub at: i64,
     pub tag: Option<String>,
     pub ops: Vec<Op>,
+}
+
+/// Gives `each` the transactions of the records from LSN `from` to `to`, both included,
+/// in order, until it gives false, from the segments `placed` on `disk`, as
+/// `Log::reading()` gives them. A segment that commits made by `each` close is read
+/// compressed; see `zipped` in the glossary.
+pub fn transactions(
+    disk: &dyn Disk,
+    placed: &[Placed],
+    from: u64,
+    to: u64,
+    each: &mut dyn FnMut(Tx) -> Result<bool>,
+) -> Result<()> {
+    for placed in placed {
+        if placed.last.0 < from.max(placed.first) || placed.first > to {
+            continue;
+        }
+        let mut path = placed.path.clone();
+        let bytes = match disk.read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !is_compressed(&path) => {
+                path = path.with_extension("hlog");
+                disk.read(&path)?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let read = read(&path, &bytes, 0)?;
+        let mut catalog = read.header.catalog;
+        for record in read.records {
+            let lsn = record.lsn;
+            if lsn > to {
+                return Ok(());
+            }
+            let tx = Tx::of(record, &mut catalog).with_context(|| format!("{}", path.display()))?;
+            if lsn >= from && !each(tx)? {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A record as a reader of the log sees it: its changes to rows, and the readers whose
+/// handlers made it; see `reader` in the glossary.
+#[derive(Clone, Debug)]
+pub struct Tx {
+    pub lsn: u64,
+    /// See `time` in the glossary.
+    pub at: i64,
+    pub tag: Option<String>,
+    pub changes: Vec<Change>,
+    pub own: Vec<String>,
+}
+
+impl Tx {
+    /// The transaction `record` is, with its tables named by `catalog`, which takes
+    /// its `Table` ops.
+    pub fn of(record: Record, catalog: &mut Catalog) -> Result<Tx> {
+        let mut tx = Tx {
+            lsn: record.lsn,
+            at: record.at,
+            tag: record.tag,
+            changes: Vec::new(),
+            own: Vec::new(),
+        };
+        for op in record.ops {
+            let (id, kind, key, before, after) = match op {
+                Op::Table { id, table } => {
+                    catalog.insert(id, table);
+                    continue;
+                }
+                Op::Reader { name, own, .. } => {
+                    if own {
+                        tx.own.push(name);
+                    }
+                    continue;
+                }
+                Op::Put { id, values, before } => (id, None, None, before, Some(values)),
+                Op::Row { table, row, before } => (table.id, None, None, before, Some(row.to_vec())),
+                Op::Delete { id, key, before } => (id, Some(Kind::Delete), Some(key), before, None),
+                Op::Remove { .. } => unreachable!("a commit logs a `Remove` as a `Delete`"),
+            };
+            let kind = kind.unwrap_or(match before {
+                Before::Nothing => Kind::Insert,
+                _ => Kind::Update,
+            });
+            let entry = catalog
+                .get(&id)
+                .ok_or_else(|| anyhow::anyhow!("no record names the table {id}"))?;
+            let named = |values: Vec<Value<'static>>| -> Vec<(String, Value<'static>)> {
+                entry.fields.iter().cloned().zip(values).collect()
+            };
+            let before = match before {
+                Before::Row(values) => Some(named(values)),
+                _ => None,
+            };
+            let after = after.map(named);
+            let key = match key {
+                Some(key) => entry.key.iter().cloned().zip(key).collect(),
+                None => {
+                    let row = after.as_ref().expect("a put has a row");
+                    let field = |name: &String| row.iter().find(|(field, _)| field == name).cloned();
+                    entry.key.iter().filter_map(field).collect()
+                }
+            };
+            tx.changes.push(Change {
+                lsn: tx.lsn,
+                at: tx.at,
+                tag: tx.tag.clone(),
+                table: entry.name.clone(),
+                kind,
+                key,
+                before,
+                after,
+            });
+        }
+        Ok(tx)
+    }
 }
 
 /// A change to a row as a reader of the log sees it, with the row's fields named.
@@ -295,7 +420,7 @@ pub fn segments(disk: &dyn Disk, directory: &Path) -> Result<Vec<(u64, PathBuf)>
     Ok(found)
 }
 
-/// Whether `path` is a compressed segment; see the glossary.
+/// Whether `path` is a zipped segment; see the glossary.
 fn is_compressed(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "hlog")
 }
@@ -746,73 +871,10 @@ impl Log {
         Ok(None)
     }
 
-    /// Gives `each` the changes to rows of the records from LSN `from` to `to`, both
-    /// included, in order, until it gives false.
-    pub fn changes(&self, from: u64, to: u64, each: &mut dyn FnMut(Change) -> Result<bool>) -> Result<()> {
-        for placed in self.placed() {
-            if placed.last.0 < from.max(placed.first) || placed.first > to {
-                continue;
-            }
-            let bytes = self.disk.read(&placed.path)?;
-            let read = read(&placed.path, &bytes, 0)?;
-            let mut catalog = read.header.catalog;
-            for record in read.records {
-                if record.lsn > to {
-                    return Ok(());
-                }
-                for op in record.ops {
-                    let (id, kind, key, before, after) = match op {
-                        Op::Table { id, table } => {
-                            catalog.insert(id, table);
-                            continue;
-                        }
-                        _ if record.lsn < from => continue,
-                        Op::Put { id, values, before } => {
-                            let kind = match before {
-                                Before::Nothing => Kind::Insert,
-                                _ => Kind::Update,
-                            };
-                            (id, kind, None, before, Some(values))
-                        }
-                        Op::Delete { id, key, before } => (id, Kind::Delete, Some(key), before, None),
-                        Op::Row { .. } | Op::Remove { .. } => unreachable!("a record read holds no `Row` or `Remove`"),
-                    };
-                    let entry = catalog
-                        .get(&id)
-                        .with_context(|| format!("{}: no record names the table {id}", placed.path.display()))?;
-                    let named = |values: Vec<Value<'static>>| -> Vec<(String, Value<'static>)> {
-                        entry.fields.iter().cloned().zip(values).collect()
-                    };
-                    let before = match before {
-                        Before::Row(values) => Some(named(values)),
-                        _ => None,
-                    };
-                    let after = after.map(named);
-                    let key = match key {
-                        Some(key) => entry.key.iter().cloned().zip(key).collect(),
-                        None => {
-                            let row = after.as_ref().expect("a put has a row");
-                            let field = |name: &String| row.iter().find(|(field, _)| field == name).cloned();
-                            entry.key.iter().filter_map(field).collect()
-                        }
-                    };
-                    let change = Change {
-                        lsn: record.lsn,
-                        at: record.at,
-                        tag: record.tag.clone(),
-                        table: entry.name.clone(),
-                        kind,
-                        key,
-                        before,
-                        after,
-                    };
-                    if !each(change)? {
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        Ok(())
+    /// The disk and the segments, for `transactions()`, which a caller can run
+    /// without holding the log.
+    pub fn reading(&self) -> (Arc<dyn Disk>, Vec<Placed>) {
+        (self.disk.clone(), self.placed())
     }
 
     /// The bytes appended since the last checkpoint.
@@ -980,6 +1042,12 @@ fn encoded(record: &Record) -> Vec<u8> {
                 entry_of(&mut payload, table);
             }
             Op::Remove { .. } => unreachable!("a commit logs a `Remove` as a `Delete`"),
+            Op::Reader { name, lsn, own } => {
+                payload.push(4);
+                codec::text(&mut payload, name);
+                codec::varint(&mut payload, *lsn);
+                payload.push(*own as u8);
+            }
         }
     }
     payload
@@ -1027,6 +1095,14 @@ fn decoded(payload: &[u8]) -> Result<Record> {
     let mut ops = Vec::with_capacity(count);
     for _ in 0..count {
         let tag = reader.byte()?;
+        if tag == 4 {
+            ops.push(Op::Reader {
+                name: reader.text()?.to_string(),
+                lsn: reader.varint()?,
+                own: reader.byte()? == 1,
+            });
+            continue;
+        }
         let id = reader.varint()?;
         ops.push(match tag {
             1 => Op::Put {

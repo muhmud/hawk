@@ -42,6 +42,108 @@ pub(super) fn failed(name: &str) -> impl Fn(anyhow::Error) -> mlua::Error + '_ {
     move |error| mlua::Error::runtime(format!("{name}: {error:#}"))
 }
 
+/// Gives `value` once `store` has given its queued commits to its listeners; see
+/// `Store::dispatch()`. Each method that writes ends with it.
+fn dispatched<T>(store: &Store, value: mlua::Result<T>) -> mlua::Result<T> {
+    let value = value?;
+    store.dispatch().map_err(failed("on_commit"))?;
+    Ok(value)
+}
+
+/// `shop:reader(name)`; see `reader` in `store::log`.
+struct LuaReader {
+    store: Rc<Store>,
+    name: String,
+}
+
+impl UserData for LuaReader {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        // `r:follow(function(tx) ... end)`: calls the function with each transaction
+        // after the reader's position, then with each later commit, as `on_commit`
+        // does. A transaction may come again after the program stops, so the function
+        // must be idempotent.
+        methods.add_method("follow", |lua, this, function: Function| {
+            let result =
+                this.store
+                    .follow(&this.name, handler(lua, function))
+                    .map_err(|error| match this.store.keeps_log() {
+                        true => failed("follow")(error),
+                        false => failed("follow")(
+                            error.context("a reader needs a store that keeps its log, e.g. keep = \"7d\""),
+                        ),
+                    });
+            dispatched(&this.store, result)
+        });
+        // `r:lsn()`: the LSN of the last transaction the reader has handled, or nil.
+        methods.add_method("lsn", |_, this, ()| Ok(this.store.reader(&this.name)));
+        // `r:seek(lsn)`: makes `lsn` the reader's position, e.g. that of the base a
+        // reader that fell behind the log starts again from.
+        methods.add_method("seek", |_, this, lsn: u64| {
+            this.store.seek(&this.name, lsn);
+            this.store.save().map_err(failed("seek"))
+        });
+    }
+}
+
+/// The handler that calls `function` with each commit, as `tx_to_lua()` gives it.
+fn handler(lua: &Lua, function: Function) -> store::Handler {
+    let lua = lua.weak();
+    Rc::new(move |tx| {
+        let lua = lua.upgrade();
+        let tx = tx_to_lua(&lua, tx).map_err(|error| anyhow::anyhow!("{error}"))?;
+        function.call::<()>(tx).map_err(|error| anyhow::anyhow!("{error}"))
+    })
+}
+
+/// The Lua table for a commit: `lsn`, `at`, `tag`, and `changes`, a method that gives
+/// an iterator of its changes, of every table or of `{ table = name }`. A change has
+/// `table`, `op`, `key`, `before` and `after`, as `shop:log()` gives them.
+fn tx_to_lua(lua: &Lua, tx: &store::log::Tx) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.set("lsn", tx.lsn)?;
+    table.set("at", super::row::to_lua(lua, timestamp(tx.at))?)?;
+    table.set("tag", tx.tag.clone())?;
+    let changes = lua.create_table()?;
+    for change in &tx.changes {
+        let row = change_row(change.clone());
+        let item = lua.create_table()?;
+        for (name, at) in [("table", 3), ("op", 4), ("key", 5), ("before", 6), ("after", 7)] {
+            item.set(name, super::row::to_lua(lua, row[at].clone())?)?;
+        }
+        changes.push(item)?;
+    }
+    let each = lua.create_function(move |lua, (_, options): (Table, Option<Table>)| {
+        let only = match &options {
+            Some(options) => options.get::<Option<String>>("table")?,
+            None => None,
+        };
+        let changes = changes.clone();
+        let mut at = 0;
+        lua.create_function_mut(move |_, ()| loop {
+            at += 1;
+            let change = changes.get::<Option<Table>>(at)?;
+            let Some(change) = change else {
+                return Ok(None);
+            };
+            if only
+                .as_ref()
+                .is_none_or(|only| change.get::<String>("table").is_ok_and(|table| &table == only))
+            {
+                return Ok(Some(change));
+            }
+        })
+    })?;
+    table.set("changes", each)?;
+    Ok(table)
+}
+
+/// The field for the commit time `at`; see `time` in `store::log`.
+fn timestamp(at: i64) -> Field<'static> {
+    jiff::Timestamp::from_microsecond(at)
+        .map(|at| Field::Scalar(crate::scalar::Scalar::Timestamp(at)))
+        .unwrap_or(Field::Null)
+}
+
 pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Result<()> {
     let session = session.clone();
     env.set(
@@ -142,12 +244,9 @@ fn position(value: Value) -> anyhow::Result<store::Position> {
 fn change_row(change: store::log::Change) -> Vec<Field<'static>> {
     let object = |fields: Vec<(String, Field<'static>)>| Field::Object(fields.into());
     let text = |text: String| Field::Str(text.into());
-    let at = jiff::Timestamp::from_microsecond(change.at)
-        .map(|at| Field::Scalar(crate::scalar::Scalar::Timestamp(at)))
-        .unwrap_or(Field::Null);
     vec![
         Field::Int(change.lsn as i64),
-        at,
+        timestamp(change.at),
         change.tag.map(text).unwrap_or(Field::Null),
         text(change.table),
         text(change.kind.name().to_string()),
@@ -289,11 +388,12 @@ impl UserData for LuaStore {
                     anyhow::anyhow!("the transaction failed")
                 })
             });
-            match (result, raised.into_inner()) {
+            let result = match (result, raised.into_inner()) {
                 (Ok(values), _) => Ok(values),
                 (Err(_), Some(error)) => Err(error),
                 (Err(error), None) => Err(failed("transaction")(error)),
-            }
+            };
+            dispatched(&this.store, result)
         });
         // `shop:log { from = 1042, to = "2026-12-17T10:00Z", tables = { "orders" } }`:
         // the changes the log holds from `from` to `to`, both included, each an LSN or a
@@ -331,6 +431,22 @@ impl UserData for LuaStore {
                 fields.map(str::to_string).to_vec(),
                 rows,
             ))
+        });
+        // `shop:on_commit(function(tx) ... end)`: calls the function with each later
+        // commit that changes a row, once the write that made it returns, except those
+        // the function makes. A commit has stood by then, so a function that fails
+        // does not undo it.
+        methods.add_method("on_commit", |lua, this, function: Function| {
+            this.store.on_commit(handler(lua, function));
+            Ok(())
+        });
+        // `shop:reader(name)`: the reader `name`, whose position the store keeps; see
+        // `LuaReader`.
+        methods.add_method("reader", |_, this, name: String| {
+            Ok(LuaReader {
+                store: this.store.clone(),
+                name,
+            })
         });
         // `shop:lsn()`: the LSN of the last commit.
         methods.add_method("lsn", |_, this, ()| Ok(this.store.lsn()));
@@ -497,6 +613,30 @@ impl Fitting<'_> {
 }
 
 impl LuaTable {
+    /// `t:update(row)` or `t:update(filter, changes)`; see `add_methods()`.
+    fn update(&self, lua: &Lua, row: Value, changes: Option<Value>) -> mlua::Result<Value> {
+        if let Some(changes) = changes {
+            return self
+                .update_where(lua, row, changes)
+                .map(|count| Value::Integer(count as i64));
+        }
+        let key = self.key(row.clone())?;
+        let Some(stored) = self.table.get(&key).map_err(failed(&self.table.name))? else {
+            return Err(mlua::Error::runtime(format!(
+                "{}: no row has this key",
+                self.table.name
+            )));
+        };
+        let row = self.row(row, Some(&stored))?;
+        if self.table.key(&row).map_err(failed(&self.table.name))? != key {
+            return Err(mlua::Error::runtime(format!(
+                "{}: update cannot change a key",
+                self.table.name
+            )));
+        }
+        self.put(lua, row, Put::Update)
+    }
+
     fn fitting(&self) -> Fitting<'_> {
         Fitting {
             name: &self.table.name,
@@ -965,25 +1105,25 @@ impl UserData for LuaTable {
         // `t:insert(stream)` or `t:insert { row, ... }` adds each row, in one
         // transaction, and gives how many.
         methods.add_method("insert", |lua, this, row: Value| {
-            if many(&row) {
-                return this.put_all(row, Put::Insert).map(|count| Value::Integer(count as i64));
-            }
-            let row = this.row(row, None)?;
-            this.put(lua, row, Put::Insert)
+            let result = match many(&row) {
+                true => this.put_all(row, Put::Insert).map(|count| Value::Integer(count as i64)),
+                false => this.row(row, None).and_then(|row| this.put(lua, row, Put::Insert)),
+            };
+            dispatched(&this.store, result)
         });
         // `t:upsert(row)`: adds the row, or replaces the one with its key.
         methods.add_method("upsert", |lua, this, row: Value| {
-            if many(&row) {
-                return this.put_all(row, Put::Upsert).map(|count| Value::Integer(count as i64));
-            }
-            let row = this.row(row, None)?;
-            this.put(lua, row, Put::Upsert)
+            let result = match many(&row) {
+                true => this.put_all(row, Put::Upsert).map(|count| Value::Integer(count as i64)),
+                false => this.row(row, None).and_then(|row| this.put(lua, row, Put::Upsert)),
+            };
+            dispatched(&this.store, result)
         });
         // `t:merge(rows, { key, matched, unmatched })` updates the rows whose keys the
         // new rows have, and adds the rest, in one transaction. Gives how many rows it
         // wrote.
         methods.add_method("merge", |lua, this, (rows, options): (Value, Option<Table>)| {
-            this.merge(lua, rows, options)
+            dispatched(&this.store, this.merge(lua, rows, options))
         });
         // `t:update(row)`: changes the fields that `row` gives of the row with its key,
         // and fails if there is none.
@@ -992,37 +1132,20 @@ impl UserData for LuaTable {
         // fields, whose functions are called with the row, or a function that changes
         // a copy of the row or returns the fields to change.
         methods.add_method("update", |lua, this, (row, changes): (Value, Option<Value>)| {
-            if let Some(changes) = changes {
-                return this
-                    .update_where(lua, row, changes)
-                    .map(|count| Value::Integer(count as i64));
-            }
-            let key = this.key(row.clone())?;
-            let Some(stored) = this.table.get(&key).map_err(failed(&this.table.name))? else {
-                return Err(mlua::Error::runtime(format!(
-                    "{}: no row has this key",
-                    this.table.name
-                )));
-            };
-            let row = this.row(row, Some(&stored))?;
-            if this.table.key(&row).map_err(failed(&this.table.name))? != key {
-                return Err(mlua::Error::runtime(format!(
-                    "{}: update cannot change a key",
-                    this.table.name
-                )));
-            }
-            this.put(lua, row, Put::Update)
+            dispatched(&this.store, this.update(lua, row, changes))
         });
         // `t:delete(key)`: removes the row with `key`, and gives whether there was one.
         // `t:delete(function)` removes the rows the function passes, as `where` takes
         // it, in one transaction, and gives how many.
         methods.add_method("delete", |lua, this, key: Value| {
-            if let Value::Function(_) = key {
-                return this.delete_where(lua, key).map(|count| Value::Integer(count as i64));
-            }
-            let key = this.key(key)?;
-            let deleted = this.store.delete(&this.table, key).map_err(failed(&this.table.name))?;
-            Ok(Value::Boolean(deleted))
+            let result = match key {
+                Value::Function(_) => this.delete_where(lua, key).map(|count| Value::Integer(count as i64)),
+                key => this.key(key).and_then(|key| {
+                    let deleted = this.store.delete(&this.table, key).map_err(failed(&this.table.name))?;
+                    Ok(Value::Boolean(deleted))
+                }),
+            };
+            dispatched(&this.store, result)
         });
         // `t:get(key)`: the row with `key`, or nil.
         methods.add_method("get", |lua, this, key: Value| {

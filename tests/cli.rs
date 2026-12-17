@@ -7304,3 +7304,75 @@ fn the_log_gives_each_commits_changes_with_the_rows_they_replaced() {
         run.stderr
     );
 }
+
+#[test]
+fn a_reader_resumes_where_it_stopped_and_on_commit_skips_its_own_commits() {
+    let directory = dir("readers");
+    let program = |phase: &str| {
+        format!(
+            r#"local shop = store("{}", {{ keep = "1d" }})
+            local orders = shop:table("orders", schema({{ id = types.integer, status = types.text }}, {{ key = "id" }}))
+            local audit = shop:table("audit", schema({{ lsn = types.integer, what = types.text }}, {{ key = "lsn" }}))
+            shop:on_commit(function(tx)
+              for change in tx:changes {{ table = "orders" }} do
+                print("on_commit", change.op, change.key.id)
+                audit:upsert {{ lsn = tx.lsn, what = change.op }}
+              end
+            end)
+            shop:reader("archive"):follow(function(tx)
+              for change in tx:changes() do
+                print("archive", tx.tag or "", change.table, change.op)
+              end
+            end)
+            if "{phase}" == "one" then
+              orders:insert {{ id = 1, status = "open" }}
+              shop:transaction(function() orders:update {{ id = 1, status = "closed" }} end, {{ tag = "close" }})
+            else
+              orders:delete(1)
+            end"#,
+            directory.join("shop").display()
+        )
+    };
+    let run = hawk(&[&program("one")], "");
+    assert!(run.success, "{}", run.stderr);
+    let expected = [
+        "on_commit\tinsert\t1",
+        "archive\t\torders\tinsert",
+        "archive\t\taudit\tinsert",
+        "on_commit\tupdate\t1",
+        "archive\tclose\torders\tupdate",
+        "archive\t\taudit\tinsert",
+    ];
+    assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected);
+    let run = hawk(&[&program("two")], "");
+    assert!(run.success, "{}", run.stderr);
+    let expected = [
+        "on_commit\tdelete\t1",
+        "archive\t\torders\tdelete",
+        "archive\t\taudit\tinsert",
+    ];
+    assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn a_reader_of_a_store_that_does_not_keep_its_log_says_it_needs_one() {
+    let directory = dir("reader_without_keep");
+    let program = |follow: bool, id: i64| {
+        format!(
+            r#"local shop = store("{}")
+            local t = shop:table("t", schema({{ id = types.integer }}, {{ key = "id" }}))
+            if {follow} then shop:reader("r"):follow(function() end) end
+            t:insert {{ id = {id} }}"#,
+            directory.join("shop").display()
+        )
+    };
+    assert!(hawk(&[&program(true, 1)], "").success);
+    assert!(hawk(&[&program(false, 2)], "").success);
+    let run = hawk(&[&program(true, 3)], "");
+    assert!(!run.success);
+    assert!(
+        run.stderr.contains("follow: a reader needs a store that keeps its log"),
+        "{}",
+        run.stderr
+    );
+}

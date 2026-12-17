@@ -4,6 +4,9 @@
 //! Glossary:
 //!   record  a commit's changes, framed as `[length u32][crc32 u32][payload]`, where
 //!           the payload is the LSN and the changes
+//!   id      the number a table is logged by, e.g. `Delete { id: 3, .. }`. A `Table`
+//!           op names it, and a row's values are in the order of the fields its last
+//!           `Table` op gives
 //!   LSN     the number of a record, which rises by one each commit
 //!   torn    a record that a crash cut short, so its length or its CRC is wrong. It
 //!           and anything after it are cut off when the log is opened. A record whose
@@ -31,33 +34,31 @@ use super::codec::{self, Reader};
 use super::disk::{Disk, Handle};
 use crate::value::Value;
 
-/// A change to one row.
+/// A change to a table or to one of its rows.
 #[derive(Clone)]
 pub enum Op {
-    /// The row, as an object, whose key is that of the row it adds or replaces.
+    /// From this record on, the table `id` is named `name`, and its rows are logged
+    /// with `fields`, in their order.
+    Table {
+        id: u64,
+        name: String,
+        fields: Vec<String>,
+    },
+    /// A row's values, which add or replace the row with its key.
     Put {
-        table: String,
-        row: Value<'static>,
+        id: u64,
+        values: Vec<Value<'static>>,
     },
     Delete {
-        table: String,
+        id: u64,
         key: Vec<u8>,
     },
-    /// A row as its table's schema orders its fields, which is logged as the `Put` of
-    /// the row as an object, so that a write need not make the object.
+    /// A row of a declared table, which is logged as a `Put`, so that a write need not
+    /// copy its values.
     Row {
         table: std::rc::Rc<super::Table>,
         row: super::Row,
     },
-}
-
-impl Op {
-    pub fn table(&self) -> &str {
-        match self {
-            Op::Put { table, .. } | Op::Delete { table, .. } => table,
-            Op::Row { table, .. } => &table.name,
-        }
-    }
 }
 
 pub struct Record {
@@ -172,26 +173,22 @@ impl Log {
         codec::varint(&mut payload, record.ops.len() as u64);
         for op in &record.ops {
             match op {
-                Op::Put { table, row } => {
-                    payload.push(1);
-                    codec::text(&mut payload, table);
-                    codec::put(&mut payload, row);
-                }
-                Op::Row { table, row } => {
-                    payload.push(1);
-                    codec::text(&mut payload, &table.name);
-                    payload.push(7);
-                    codec::varint(&mut payload, row.len() as u64);
-                    for ((name, _), value) in table.schema.fields.iter().zip(row.iter()) {
-                        codec::text(&mut payload, name);
-                        codec::put(&mut payload, value);
-                    }
-                }
-                Op::Delete { table, key } => {
+                Op::Put { id, values } => put(&mut payload, *id, values),
+                Op::Row { table, row } => put(&mut payload, table.id, row),
+                Op::Delete { id, key } => {
                     payload.push(2);
-                    codec::text(&mut payload, table);
+                    codec::varint(&mut payload, *id);
                     codec::varint(&mut payload, key.len() as u64);
                     payload.extend_from_slice(key);
+                }
+                Op::Table { id, name, fields } => {
+                    payload.push(3);
+                    codec::varint(&mut payload, *id);
+                    codec::text(&mut payload, name);
+                    codec::varint(&mut payload, fields.len() as u64);
+                    for field in fields {
+                        codec::text(&mut payload, field);
+                    }
                 }
             }
         }
@@ -259,6 +256,16 @@ impl Log {
     }
 }
 
+/// Writes a `Put` of `values` to the table `id`.
+fn put(payload: &mut Vec<u8>, id: u64, values: &[Value<'_>]) {
+    payload.push(1);
+    codec::varint(payload, id);
+    codec::varint(payload, values.len() as u64);
+    for value in values {
+        codec::put(payload, value);
+    }
+}
+
 /// `payload` with its length and CRC before it.
 pub fn frame(payload: &[u8]) -> Vec<u8> {
     let mut framed = Vec::with_capacity(payload.len() + 8);
@@ -284,15 +291,22 @@ fn decoded(payload: &[u8]) -> Result<Record> {
     let mut ops = Vec::with_capacity(count);
     for _ in 0..count {
         let tag = reader.byte()?;
-        let table = reader.text()?.to_string();
+        let id = reader.varint()?;
         ops.push(match tag {
             1 => Op::Put {
-                table,
-                row: reader.value()?,
+                id,
+                values: (0..reader.count()?).map(|_| reader.value()).collect::<Result<_>>()?,
             },
             2 => Op::Delete {
-                table,
+                id,
                 key: reader.bytes()?.to_vec(),
+            },
+            3 => Op::Table {
+                id,
+                name: reader.text()?.to_string(),
+                fields: (0..reader.count()?)
+                    .map(|_| reader.text().map(str::to_string))
+                    .collect::<Result<_>>()?,
             },
             tag => anyhow::bail!("no change has the tag {tag}"),
         });
@@ -328,7 +342,7 @@ mod tests {
         Record {
             lsn,
             ops: vec![Op::Delete {
-                table: "t".to_string(),
+                id: 1,
                 key: vec![lsn as u8],
             }],
         }
@@ -387,7 +401,7 @@ mod tests {
         let mut payload = 2u64.to_le_bytes().to_vec();
         codec::varint(&mut payload, 1);
         payload.push(9);
-        codec::text(&mut payload, "t");
+        codec::varint(&mut payload, 1);
         log.shared.file.write_at(&frame(&payload), log.end).unwrap();
         log.end += frame(&payload).len() as u64;
         log.append(&record(3), true).unwrap();

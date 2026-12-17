@@ -19,6 +19,9 @@
 //!               manifest that names every page, swapped in by a rename, and then
 //!               emptying the log
 //!   pending     changes in the log to a table the program has not declared yet
+//!   catalog     each table's id and the fields its rows are logged with, e.g.
+//!               `orders = { id = 3, fields = [id, total] }`. The manifest holds it,
+//!               and the log's `Table` ops change it
 //!
 //! Opening rolls forward only: the manifest, then the log records after its LSN. Only
 //! committed changes are logged, so nothing is undone. A transaction's changes are
@@ -74,7 +77,7 @@ fn dirty_limit() -> usize {
     DIRTY_BYTES.min(cache::held().1 / 2)
 }
 
-const MAGIC: &[u8; 8] = b"HAWKST01";
+const MAGIC: &[u8; 8] = b"HAWKST02";
 
 /// The entries of a page in one buffer, and the place of each in key order.
 ///
@@ -386,6 +389,8 @@ impl Drop for Files {
 
 pub struct Table {
     pub name: String,
+    /// The number the log names the table by; see `catalog` in the glossary.
+    id: u64,
     pub schema: Rc<Schema>,
     /// The rows, by key.
     tree: Tree,
@@ -1313,6 +1318,21 @@ struct Kept {
     pages: Vec<(Vec<u8>, Place)>,
 }
 
+/// A table in the catalog; see the glossary.
+#[derive(Clone)]
+struct Known {
+    id: u64,
+    fields: Vec<String>,
+}
+
+/// A change in the log to a table the program has not declared yet.
+#[derive(Clone)]
+enum Change {
+    /// The row, as an object, which adds or replaces the row with its key.
+    Put(Value<'static>),
+    Delete(Vec<u8>),
+}
+
 /// When a commit waits for the log to reach the disk.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Durability {
@@ -1347,7 +1367,8 @@ pub struct Store {
     /// The column tables, whose names no table of rows has.
     columns: RefCell<BTreeMap<String, Rc<columns::Appended>>>,
     kept: RefCell<BTreeMap<String, Kept>>,
-    pending: RefCell<HashMap<String, Vec<Op>>>,
+    catalog: RefCell<BTreeMap<String, Known>>,
+    pending: RefCell<HashMap<String, Vec<Change>>>,
     /// The LSN of the last commit.
     lsn: Cell<u64>,
     transaction: RefCell<Option<Transaction>>,
@@ -1367,6 +1388,7 @@ impl Store {
             tables: RefCell::default(),
             columns: RefCell::default(),
             kept: RefCell::default(),
+            catalog: RefCell::default(),
             pending: RefCell::default(),
             lsn: Cell::new(0),
             transaction: RefCell::new(None),
@@ -1395,10 +1417,11 @@ impl Store {
         let mut data = "data.0".to_string();
         if disk.exists(&manifest) {
             let bytes = disk.read(&manifest)?;
-            let (lsn, name, kept) = manifested(&bytes).with_context(|| format!("{} is damaged", manifest.display()))?;
-            store.lsn.set(lsn);
-            data = name;
-            *store.kept.borrow_mut() = kept;
+            let manifested = manifested(&bytes).with_context(|| format!("{} is damaged", manifest.display()))?;
+            store.lsn.set(manifested.lsn);
+            data = manifested.data;
+            *store.kept.borrow_mut() = manifested.kept;
+            *store.catalog.borrow_mut() = manifested.catalog;
         }
         let file = disk.open(&directory.join(&data))?;
         let (log, records) = Log::open(&*disk, &directory.join("log"))?;
@@ -1412,12 +1435,13 @@ impl Store {
         for record in records.into_iter().filter(|record| record.lsn > checkpointed) {
             store.lsn.set(record.lsn);
             for op in record.ops {
-                store
-                    .pending
-                    .borrow_mut()
-                    .entry(op.table().to_string())
-                    .or_default()
-                    .push(op);
+                store.replay(op).with_context(|| {
+                    format!(
+                        "{}: the record of LSN {} cannot be replayed",
+                        directory.display(),
+                        record.lsn
+                    )
+                })?;
             }
         }
         store.files = Some(Rc::new(Files {
@@ -1429,6 +1453,40 @@ impl Store {
             _lock: Some(lock),
         }));
         Ok(store)
+    }
+
+    /// Takes `op`, from a record of the log, into the catalog or into `pending`.
+    fn replay(&self, op: Op) -> Result<()> {
+        let named = |id: u64| {
+            self.catalog
+                .borrow()
+                .iter()
+                .find(|(_, known)| known.id == id)
+                .map(|(name, known)| (name.clone(), known.fields.clone()))
+                .ok_or_else(|| anyhow!("no record names the table {id}"))
+        };
+        let (name, change) = match op {
+            Op::Table { id, name, fields } => {
+                self.catalog.borrow_mut().insert(name, Known { id, fields });
+                return Ok(());
+            }
+            Op::Put { id, values } => {
+                let (name, fields) = named(id)?;
+                if values.len() != fields.len() {
+                    bail!(
+                        "a row of {name} has {} values for {} fields",
+                        values.len(),
+                        fields.len()
+                    );
+                }
+                let row: Vec<_> = fields.into_iter().zip(values).collect();
+                (name, Change::Put(Value::Object(row.into())))
+            }
+            Op::Delete { id, key } => (named(id)?.0, Change::Delete(key)),
+            Op::Row { .. } => unreachable!("a record read from the log holds no `Row`"),
+        };
+        self.pending.borrow_mut().entry(name).or_default().push(change);
+        Ok(())
     }
 
     /// Declares the table `name` with `schema`, whose rows are those stored, changed by
@@ -1445,6 +1503,11 @@ impl Store {
             bail!("{name}: the table is declared already");
         }
         let fields: Vec<String> = schema.fields.iter().map(|(field, _)| field.clone()).collect();
+        let known = self.catalog.borrow().get(name).cloned();
+        let id = match &known {
+            Some(known) => known.id,
+            None => self.catalog.borrow().values().map(|known| known.id).max().unwrap_or(0) + 1,
+        };
         let indexes = schema
             .indexes
             .iter()
@@ -1462,6 +1525,7 @@ impl Store {
             .collect();
         let table = Rc::new(Table {
             name: name.to_string(),
+            id,
             schema: schema.clone(),
             tree: Tree::new(name.to_string(), self.files.clone()),
             indexes,
@@ -1498,19 +1562,15 @@ impl Store {
             }
         }
         let pending = self.pending.borrow().get(name).cloned().unwrap_or_default();
-        for op in pending {
-            match op {
-                Op::Put { row, .. } => {
+        for change in pending {
+            match change {
+                Change::Put(row) => {
                     let row = self.filled(&table, &row)?;
                     let key = table.key(&row)?;
                     table.put(key.clone(), entry(&key, &row), Put::Upsert)?;
                 }
-                Op::Delete { key, .. } => {
+                Change::Delete(key) => {
                     table.remove(&key)?;
-                }
-                Op::Row { row, .. } => {
-                    let key = table.key(&row)?;
-                    table.put(key.clone(), entry(&key, &row), Put::Upsert)?;
                 }
             }
         }
@@ -1521,6 +1581,24 @@ impl Store {
             }
         }
         self.serials(&table)?;
+        // The rows that follow are logged with the schema's fields. The catalog takes
+        // them before the commit, as the commit may checkpoint, which empties the log.
+        if known.as_ref().is_none_or(|known| known.fields != fields) {
+            let op = Op::Table {
+                id,
+                name: name.to_string(),
+                fields: fields.clone(),
+            };
+            self.catalog.borrow_mut().insert(name.to_string(), Known { id, fields });
+            if let Err(error) = self.commit(vec![op]) {
+                let mut catalog = self.catalog.borrow_mut();
+                match known {
+                    Some(known) => catalog.insert(name.to_string(), known),
+                    None => catalog.remove(name),
+                };
+                return Err(error);
+            }
+        }
         let mut kept = self.kept.borrow_mut();
         kept.remove(name);
         for known in stored.keys() {
@@ -1640,7 +1718,7 @@ impl Store {
             return Ok(false);
         };
         let op = Op::Delete {
-            table: table.name.clone(),
+            id: table.id,
             key: key.clone(),
         };
         self.changed(table, key, Some(old), op)?;
@@ -1665,7 +1743,7 @@ impl Store {
         let count = removed.len();
         for (key, old) in removed {
             let op = Op::Delete {
-                table: table.name.clone(),
+                id: table.id,
                 key: key.clone(),
             };
             self.changed(table, key, Some(old), op)?;
@@ -1984,6 +2062,16 @@ impl Store {
         for (name, kept) in kept.iter() {
             write(name, &kept.fields, kept.pages.clone());
         }
+        let catalog = self.catalog.borrow();
+        codec::varint(&mut out, catalog.len() as u64);
+        for (name, known) in catalog.iter() {
+            codec::text(&mut out, name);
+            codec::varint(&mut out, known.id);
+            codec::varint(&mut out, known.fields.len() as u64);
+            for field in &known.fields {
+                codec::text(&mut out, field);
+            }
+        }
         let framed = log::frame(&out);
         let temporary = files.directory.join("manifest.tmp");
         let file = files.disk.open(&temporary)?;
@@ -2088,8 +2176,16 @@ fn read(file: &dyn Handle, place: Place) -> Result<Vec<u8>> {
     }
 }
 
-/// The LSN, the data file's name and the tables of a manifest.
-fn manifested(bytes: &[u8]) -> Result<(u64, String, BTreeMap<String, Kept>)> {
+/// What a manifest holds.
+struct Manifested {
+    lsn: u64,
+    /// The data file's name.
+    data: String,
+    kept: BTreeMap<String, Kept>,
+    catalog: BTreeMap<String, Known>,
+}
+
+fn manifested(bytes: &[u8]) -> Result<Manifested> {
     let (payload, _) = log::framed(bytes).ok_or_else(|| anyhow!("its checksum is wrong"))?;
     let mut reader = Reader::new(payload);
     for byte in MAGIC {
@@ -2114,12 +2210,128 @@ fn manifested(bytes: &[u8]) -> Result<(u64, String, BTreeMap<String, Kept>)> {
         }
         tables.insert(name, Kept { fields, pages });
     }
-    Ok((lsn, data, tables))
+    let mut catalog = BTreeMap::new();
+    for _ in 0..reader.count()? {
+        let name = reader.text()?.to_string();
+        let id = reader.varint()?;
+        let fields = (0..reader.count()?)
+            .map(|_| reader.text().map(str::to_string))
+            .collect::<Result<_>>()?;
+        catalog.insert(name, Known { id, fields });
+    }
+    Ok(Manifested {
+        lsn,
+        data,
+        kept: tables,
+        catalog,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A schema of an integer key `id` and the optional text fields `fields`.
+    fn texts(fields: &[&str]) -> Rc<Schema> {
+        use crate::schema::Type;
+        let mut all = vec![("id".to_string(), Type::new(Kind::Integer))];
+        for field in fields {
+            let text = Type {
+                optional: true,
+                ..Type::new(Kind::Text)
+            };
+            all.push((field.to_string(), text));
+        }
+        Rc::new(Schema {
+            fields: all,
+            strict: false,
+            checks: Vec::new(),
+            key: vec!["id".to_string()],
+            indexes: Vec::new(),
+            description: None,
+        })
+    }
+
+    /// The store at `/store` on `sim`, which syncs each commit.
+    fn on(sim: &Arc<disk::Sim>) -> Store {
+        Store::open_on(Arc::new(sim.clone()), Some(Path::new("/store")), Durability::Commit).unwrap()
+    }
+
+    /// The rows of `table` as text, e.g. `1 a -`, with `-` for null.
+    fn listed(table: &Table) -> Vec<String> {
+        let mut rows = Vec::new();
+        table
+            .scan(|_, row| {
+                let values: Vec<String> = row
+                    .iter()
+                    .map(|value| match value {
+                        Value::Null => "-".to_string(),
+                        Value::Int(number) => number.to_string(),
+                        Value::Str(text) => text.to_string(),
+                        _ => panic!("a test row holds integers and text"),
+                    })
+                    .collect();
+                rows.push(values.join(" "));
+                Ok(true)
+            })
+            .unwrap();
+        rows
+    }
+
+    fn row(values: &[Value<'static>]) -> Row {
+        values.to_vec().into()
+    }
+
+    /// Rows logged before a table's fields changed replay with the fields they were
+    /// logged with, and each table's changes reach that table alone, after crashes that
+    /// keep only what was synced.
+    #[test]
+    fn the_log_replays_rows_by_the_fields_they_were_logged_with() {
+        let text = |text: &str| Value::Str(text.to_string().into());
+        let sim = disk::Sim::new();
+        let store = on(&sim);
+        let a = store.table("a", texts(&["v"])).unwrap();
+        let b = store.table("b", texts(&["v"])).unwrap();
+        assert_ne!(a.id, b.id);
+        store.put(&a, row(&[Value::Int(1), text("a1")]), Put::Upsert).unwrap();
+        store.put(&b, row(&[Value::Int(1), text("b1")]), Put::Upsert).unwrap();
+        store.put(&a, row(&[Value::Int(2), text("a2")]), Put::Upsert).unwrap();
+        store
+            .delete(&a, a.key(&row(&[Value::Int(2), Value::Null])).unwrap())
+            .unwrap();
+        let sim = sim.crashed(&mut |_| 0);
+        drop((a, b, store));
+        let store = on(&sim);
+        let a = store.table("a", texts(&["v", "w"])).unwrap();
+        assert_eq!(listed(&a), ["1 a1 -"]);
+        store
+            .put(&a, row(&[Value::Int(3), text("a3"), text("w3")]), Put::Upsert)
+            .unwrap();
+        let sim = sim.crashed(&mut |_| 0);
+        drop((a, store));
+        let store = on(&sim);
+        let a = store.table("a", texts(&["v", "w"])).unwrap();
+        let b = store.table("b", texts(&["v"])).unwrap();
+        assert_eq!(listed(&a), ["1 a1 -", "3 a3 w3"]);
+        assert_eq!(listed(&b), ["1 b1"]);
+    }
+
+    #[test]
+    fn a_record_of_a_table_no_record_names_stops_the_open() {
+        let sim = disk::Sim::new();
+        sim.create_dir_all(Path::new("/store")).unwrap();
+        let (mut log, _) = Log::open(&sim, Path::new("/store/log")).unwrap();
+        let ops = vec![Op::Delete { id: 7, key: vec![1] }];
+        log.append(&Record { lsn: 1, ops }, true).unwrap();
+        drop(log);
+        let error = Store::open_on(Arc::new(sim.clone()), Some(Path::new("/store")), Durability::Commit)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{error:#}").contains("no record names the table 7"),
+            "{error:#}"
+        );
+    }
 
     #[test]
     fn a_page_whose_entry_has_no_key_is_damaged() {

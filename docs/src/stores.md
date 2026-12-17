@@ -138,6 +138,7 @@ orders:rows():where |qty > 2|:write()
   - `Preference-Applied` lists the preferences that a response honours.
 - Each write is a commit of its own. `shop:transaction(function() ... end)` makes the
   writes of the function one commit, across tables, and undoes them all if it fails.
+  `shop:transaction(fn, { tag = "checkout" })` names the commit in the log.
 - A commit is in the store's log before the write returns, and `{ sync = "commit" }`,
   the default, waits for the disk too. While hawk serves, the commits of requests
   that arrive together share one wait, and no response is sent before the commits
@@ -145,5 +146,27 @@ orders:rows():where |qty > 2|:write()
   when it will, so a crash of the machine can lose the last commits. A program that
   stops part way loses no commit either way: the log is replayed when the store is
   next opened.
+- The log is a directory of segments, `log/` in the store. A checkpoint writes the
+  changed pages, and the log keeps the records it holds for as long as `keep` says:
+
+  ```lua
+  local shop = store("data/shop", { keep = "30d", segment = "64MB" })
+  ```
+
+  - `keep` is how long records are kept once a checkpoint holds them, e.g. `"30d"`,
+    `"12h"` or `"1w 2d"`. Without it, a checkpoint removes every segment. With it,
+    each change also holds the row it replaced.
+  - `segment` closes a segment once it holds that much, e.g. `"64MB"`, the default,
+    or once it is that old, e.g. `"1d"`. Segments are removed whole, so the log keeps
+    `keep` and at most one segment more. With a size, a segment is also closed once
+    its first record is older than `keep`.
+  - A commit logs one change for each row it touched, from the row it found to the
+    row it left. A row it added and removed again is not logged.
+  - Each commit has a time, which is never before the last commit's. A clock set
+    back makes commits take the last commit's time until it catches up, and warns.
+    A store whose last commit is more than an hour ahead of the clock does not open,
+    as a clock set far ahead and then corrected would pin commits to that time.
+    `{ clock = { ahead = "1d" } }` allows more, and `{ clock = { ahead = "any" } }`
+    opens it whatever the clock says.
 - A table can be larger than memory. Its rows are kept in pages, and pages that have
   not changed since they were written share `--memory` with snapshots.

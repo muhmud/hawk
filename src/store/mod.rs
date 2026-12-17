@@ -3,7 +3,9 @@
 //! whole or not at all.
 //!
 //! Glossary:
-//!   store       the directory: `manifest`, the data file it names, `log` and `lock`
+//!   store       the directory: `manifest`, the data file it names, the `log`
+//!               directory of segments and `lock`. It has an id, made with it, which
+//!               the manifest and each segment's header hold
 //!   table       rows of one schema, ordered by the schema's key
 //!   page        rows of a table with neighbouring keys, at most `PAGE_BYTES` written
 //!   entry       a row in a page as the data file holds it: its key's length as a
@@ -17,7 +19,7 @@
 //!               write copies whatever a version still holds
 //!   checkpoint  writing the dirty pages at the end of the data file, then a new
 //!               manifest that names every page, swapped in by a rename, and then
-//!               emptying the log
+//!               removing the log's segments that `log::Settings` no longer keeps
 //!   pending     changes in the log to a table the program has not declared yet
 //!   catalog     each table's id and the fields its rows are logged with, e.g.
 //!               `orders = { id = 3, fields = [id, total] }`. The manifest holds it,
@@ -26,6 +28,11 @@
 //! Opening rolls forward only: the manifest, then the log records after its LSN. Only
 //! committed changes are logged, so nothing is undone. A transaction's changes are
 //! undone in memory if it fails.
+//!
+//! A commit logs the net effect of its changes: one change for each key it touched,
+//! from the row it found to the row it left. Replaying them in any order gives the
+//! rows the commit left. A unique index may refuse a step on the way, e.g. two rows
+//! that swap an indexed value, so replay checks no unique index; see `Put::Replay`.
 //!
 //! NOTE: everything here runs on the program's thread. A `Table` is not shared with
 //! other threads.
@@ -77,7 +84,49 @@ fn dirty_limit() -> usize {
     DIRTY_BYTES.min(cache::held().1 / 2)
 }
 
-const MAGIC: &[u8; 8] = b"HAWKST02";
+const MAGIC: &[u8; 8] = b"HAWKST03";
+
+/// How far behind the last commit's time the clock may be before a commit warns; see
+/// `Store::commit()`.
+const BEHIND: i64 = 60_000_000;
+
+/// How a store is opened.
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    pub sync: Durability,
+    pub log: log::Settings,
+    /// How many microseconds the last commit's time may be ahead of the clock as the
+    /// store opens, or `None` for any. Commits take that time until the clock catches
+    /// up; see `Store::commit()`.
+    pub ahead: Option<i64>,
+}
+
+impl Options {
+    pub fn new(sync: Durability) -> Options {
+        Options {
+            sync,
+            log: log::Settings::default(),
+            ahead: Some(3_600_000_000),
+        }
+    }
+}
+
+/// The time now; see `time` in `log`.
+pub fn now() -> i64 {
+    jiff::Timestamp::now().as_microsecond()
+}
+
+/// An id for a new store, which no other store is likely to have.
+fn new_id() -> u128 {
+    use std::hash::{BuildHasher, Hasher};
+    let half = || {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_i64(now());
+        hasher.write_u32(std::process::id());
+        hasher.finish()
+    };
+    u128::from(half()) | (u128::from(half()) << 64)
+}
 
 /// The entries of a page in one buffer, and the place of each in key order.
 ///
@@ -464,6 +513,9 @@ pub enum Put {
     /// Fails if it is not.
     Update,
     Upsert,
+    /// An upsert that no unique index refuses, as replay and undo put rows that were
+    /// committed, or were before a failure, in an order that may differ from theirs.
+    Replay,
 }
 
 impl Table {
@@ -574,7 +626,9 @@ impl Table {
             return self.tree.put(key, entry, put);
         }
         let new = self.indexed(&entry)?;
-        self.unique(&key, &new)?;
+        if put != Put::Replay {
+            self.unique(&key, &new)?;
+        }
         let old = self.tree.put(key.clone(), entry, put)?;
         let old_keys = match &old {
             Some(old) => self.indexed(old)?,
@@ -1334,7 +1388,7 @@ enum Change {
 }
 
 /// When a commit waits for the log to reach the disk.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Durability {
     /// Before the commit returns.
     Commit,
@@ -1355,7 +1409,9 @@ enum Undo {
 }
 
 struct Transaction {
+    /// The changes to rows, each with the entry it replaced in `undo`.
     ops: Vec<Op>,
+    tag: Option<String>,
     /// The entry each change replaced, to put back if the transaction fails.
     undo: Vec<Undo>,
 }
@@ -1363,6 +1419,13 @@ struct Transaction {
 pub struct Store {
     files: Option<Rc<Files>>,
     sync: Durability,
+    options: Options,
+    /// See `store` in the glossary.
+    id: Cell<u128>,
+    /// The time of the last commit; see `time` in `log`.
+    time: Cell<i64>,
+    /// Whether a commit has warned that the clock is behind the last commit's time.
+    warned: Cell<bool>,
     tables: RefCell<BTreeMap<String, Rc<Table>>>,
     /// The column tables, whose names no table of rows has.
     columns: RefCell<BTreeMap<String, Rc<columns::Appended>>>,
@@ -1377,14 +1440,19 @@ pub struct Store {
 impl Store {
     /// The store in `directory`, made if there is none, or one in memory for `None`.
     pub fn open(directory: Option<&Path>, sync: Durability) -> Result<Store> {
-        Store::open_on(Arc::new(Real), directory, sync)
+        Store::open_on(Arc::new(Real), directory, Options::new(sync))
     }
 
-    /// The store in `directory` of `disk`, as `open()` gives it.
-    pub fn open_on(disk: Arc<dyn Disk>, directory: Option<&Path>, sync: Durability) -> Result<Store> {
+    /// The store in `directory` of `disk`, as `open()` gives it, opened as `options`
+    /// says.
+    pub fn open_on(disk: Arc<dyn Disk>, directory: Option<&Path>, options: Options) -> Result<Store> {
         let mut store = Store {
             files: None,
-            sync,
+            sync: options.sync,
+            options,
+            id: Cell::new(new_id()),
+            time: Cell::new(0),
+            warned: Cell::new(false),
             tables: RefCell::default(),
             columns: RefCell::default(),
             kept: RefCell::default(),
@@ -1415,25 +1483,34 @@ impl Store {
             .map_err(|_| anyhow!("{} is open in another process", directory.display()))?;
         let manifest = directory.join("manifest");
         let mut data = "data.0".to_string();
-        if disk.exists(&manifest) {
+        let made = disk.exists(&manifest);
+        if made {
             let bytes = disk.read(&manifest)?;
             let manifested = manifested(&bytes).with_context(|| format!("{} is damaged", manifest.display()))?;
             store.lsn.set(manifested.lsn);
+            store.id.set(manifested.id);
+            store.time.set(manifested.time);
             data = manifested.data;
             *store.kept.borrow_mut() = manifested.kept;
             *store.catalog.borrow_mut() = manifested.catalog;
         }
         let file = disk.open(&directory.join(&data))?;
-        let (log, records) = Log::open(&*disk, &directory.join("log"))?;
+        let (log, records) = Log::open(
+            disk.clone(),
+            &directory.join("log"),
+            store.id.get(),
+            options.log,
+            store.lsn.get(),
+        )?;
         // NOTE: a file whose name is not synced may be lost in a crash with all that
         // was synced in it, so the names of a new store's directory and files are synced
         // before a commit is acknowledged.
         let parent = directory.parent().filter(|parent| !parent.as_os_str().is_empty());
         disk.sync_dir(parent.unwrap_or(Path::new(".")))?;
         disk.sync_dir(directory)?;
-        let checkpointed = store.lsn.get();
-        for record in records.into_iter().filter(|record| record.lsn > checkpointed) {
+        for record in records {
             store.lsn.set(record.lsn);
+            store.time.set(store.time.get().max(record.at));
             for op in record.ops {
                 store.replay(op).with_context(|| {
                     format!(
@@ -1444,14 +1521,35 @@ impl Store {
                 })?;
             }
         }
-        store.files = Some(Rc::new(Files {
+        if let Some(ahead) = options.ahead {
+            let now = now();
+            if store.time.get() > now + ahead {
+                let time = |at: i64| {
+                    jiff::Timestamp::from_microsecond(at)
+                        .map(|at| at.to_string())
+                        .unwrap_or_default()
+                };
+                bail!(
+                    "{}: the last commit was at {}, ahead of the clock, which gives {}. Commits would take its time until the clock caught up. If the clock is right, open the store with clock = {{ ahead = \"any\" }}",
+                    directory.display(),
+                    time(store.time.get()),
+                    time(now)
+                );
+            }
+        }
+        let files = Rc::new(Files {
             disk,
             directory: directory.to_path_buf(),
             data: RefCell::new((data, file)),
             log: Some(RefCell::new(log)),
             old: RefCell::default(),
             _lock: Some(lock),
-        }));
+        });
+        // A new store's manifest holds its id, which its segments must match.
+        if !made {
+            store.manifest(&files, &BTreeMap::new())?;
+        }
+        store.files = Some(files);
         Ok(store)
     }
 
@@ -1470,7 +1568,7 @@ impl Store {
                 self.catalog.borrow_mut().insert(name, Known { id, fields });
                 return Ok(());
             }
-            Op::Put { id, values } => {
+            Op::Put { id, values, .. } => {
                 let (name, fields) = named(id)?;
                 if values.len() != fields.len() {
                     bail!(
@@ -1482,7 +1580,7 @@ impl Store {
                 let row: Vec<_> = fields.into_iter().zip(values).collect();
                 (name, Change::Put(Value::Object(row.into())))
             }
-            Op::Delete { id, key } => (named(id)?.0, Change::Delete(key)),
+            Op::Delete { id, key, .. } => (named(id)?.0, Change::Delete(key)),
             Op::Row { .. } => unreachable!("a record read from the log holds no `Row`"),
         };
         self.pending.borrow_mut().entry(name).or_default().push(change);
@@ -1567,7 +1665,7 @@ impl Store {
                 Change::Put(row) => {
                     let row = self.filled(&table, &row)?;
                     let key = table.key(&row)?;
-                    table.put(key.clone(), entry(&key, &row), Put::Upsert)?;
+                    table.put(key.clone(), entry(&key, &row), Put::Replay)?;
                 }
                 Change::Delete(key) => {
                     table.remove(&key)?;
@@ -1590,7 +1688,7 @@ impl Store {
                 fields: fields.clone(),
             };
             self.catalog.borrow_mut().insert(name.to_string(), Known { id, fields });
-            if let Err(error) = self.commit(vec![op]) {
+            if let Err(error) = self.commit(vec![op], &[], None) {
                 let mut catalog = self.catalog.borrow_mut();
                 match known {
                     Some(known) => catalog.insert(name.to_string(), known),
@@ -1708,6 +1806,7 @@ impl Store {
         let op = Op::Row {
             table: table.clone(),
             row,
+            before: None,
         };
         self.changed(table, key, old, op)
     }
@@ -1720,6 +1819,7 @@ impl Store {
         let op = Op::Delete {
             id: table.id,
             key: key.clone(),
+            before: None,
         };
         self.changed(table, key, Some(old), op)?;
         Ok(true)
@@ -1745,6 +1845,7 @@ impl Store {
             let op = Op::Delete {
                 id: table.id,
                 key: key.clone(),
+                before: None,
             };
             self.changed(table, key, Some(old), op)?;
         }
@@ -1779,6 +1880,7 @@ impl Store {
             let op = Op::Row {
                 table: table.clone(),
                 row,
+                before: None,
             };
             self.changed(table, key, Some(old), op)?;
         }
@@ -1789,17 +1891,18 @@ impl Store {
     }
 
     fn changed(&self, table: &Rc<Table>, key: Vec<u8>, old: Option<Vec<u8>>, op: Op) -> Result<()> {
+        let undone = Undo::Row(table.clone(), key, old);
         if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
             transaction.ops.push(op);
-            transaction.undo.push(Undo::Row(table.clone(), key, old));
+            transaction.undo.push(undone);
             let spilling = self.files.as_ref().is_some_and(|files| files.log.is_none());
             if spilling && transaction.undo.len().is_multiple_of(1024) && self.dirty() > dirty_limit() {
                 self.write_pages(false)?;
             }
             return Ok(());
         }
-        if let Err(error) = self.commit(vec![op]) {
-            undo(vec![Undo::Row(table.clone(), key, old)]);
+        if let Err(error) = self.commit(vec![op], std::slice::from_ref(&undone), None) {
+            undo(vec![undone]);
             return Err(error);
         }
         Ok(())
@@ -1829,25 +1932,50 @@ impl Store {
         Ok(())
     }
 
-    /// Logs `ops` as one record, and checkpoints once the log or the dirty pages are
-    /// large.
-    fn commit(&self, ops: Vec<Op>) -> Result<()> {
+    /// Logs the net effect of `ops` as one record, tagged `tag`, and checkpoints once
+    /// the log or the dirty pages are large. `undo` holds the entry each change to a
+    /// row replaced, in the order of `ops`.
+    ///
+    /// The record's time is the clock's, or the last commit's if the clock is behind
+    /// it, so that times never go backwards. If the last commit's time is ahead of the
+    /// clock by more than `BEHIND`, as after the clock is set back, the first such
+    /// commit warns.
+    fn commit(&self, ops: Vec<Op>, undo: &[Undo], tag: Option<String>) -> Result<()> {
+        let ops = net(ops, undo, self.options.log.keep.is_some())?;
         if ops.is_empty() {
             return Ok(());
         }
         let Some(files) = &self.files else {
             return Ok(());
         };
+        let (now, last) = (now(), self.time.get());
+        if now < last - BEHIND && !self.warned.replace(true) {
+            eprintln!(
+                "hawk: warning: {}: the clock is {}s behind the last commit's time, which commits take until it catches up",
+                files.directory.display(),
+                (last - now) / 1_000_000
+            );
+        }
         let lsn = self.lsn.get() + 1;
-        self.lsn.set(lsn);
+        let at = now.max(last);
         let logged = match &files.log {
             Some(log) => {
-                let record = Record { lsn, ops };
-                log.borrow_mut().append(&record, self.sync == Durability::Commit)?;
-                log.borrow().len()
+                let record = Record { lsn, at, tag, ops };
+                let catalog = || {
+                    self.catalog
+                        .borrow()
+                        .iter()
+                        .map(|(name, known)| (known.id, (name.clone(), known.fields.clone())))
+                        .collect()
+                };
+                log.borrow_mut()
+                    .append(&record, self.sync == Durability::Commit, &catalog)?;
+                log.borrow().since()
             }
             None => 0,
         };
+        self.lsn.set(lsn);
+        self.time.set(at);
         if logged > LOG_BYTES || (lsn.is_multiple_of(1024) && self.dirty() > dirty_limit()) {
             // NOTE: a logged commit is replayed when the store opens, so it must succeed
             // even when this checkpoint fails, and the next commit tries it again.
@@ -1883,6 +2011,7 @@ impl Store {
         }
         *self.transaction.borrow_mut() = Some(Transaction {
             ops: Vec::new(),
+            tag: None,
             undo: Vec::new(),
         });
         let result = body();
@@ -1891,14 +2020,27 @@ impl Store {
             .borrow_mut()
             .take()
             .expect("the transaction is running");
-        let result = result.and_then(|value| self.commit(transaction.ops).map(|()| value));
+        let result = result.and_then(|value| {
+            self.commit(transaction.ops, &transaction.undo, transaction.tag)
+                .map(|()| value)
+        });
         if result.is_err() {
             undo(transaction.undo);
         }
         result
     }
 
-    /// Writes the dirty pages and a manifest naming every page, then empties the log.
+    /// Names the commit of the transaction running `tag`; see `tag` in `log`.
+    pub fn tag(&self, tag: &str) -> Result<()> {
+        match self.transaction.borrow_mut().as_mut() {
+            Some(transaction) => transaction.tag = Some(tag.to_string()),
+            None => bail!("a tag names the commit of a transaction, and none is running"),
+        }
+        Ok(())
+    }
+
+    /// Writes the dirty pages and a manifest naming every page, then removes the
+    /// segments of the log that `log::Settings` no longer keeps.
     /// Does nothing while a transaction runs, or while the log holds changes to a table
     /// the program has not declared. A store in memory only writes its dirty pages, so
     /// that the run's cache can let them go.
@@ -2024,7 +2166,7 @@ impl Store {
             return Ok(());
         };
         self.manifest(files, &tables)?;
-        log.borrow_mut().reset()
+        log.borrow_mut().checkpointed(self.lsn.get(), now())
     }
 
     /// Writes the manifest of the pages as they are now, by a rename.
@@ -2032,6 +2174,8 @@ impl Store {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&self.lsn.get().to_le_bytes());
+        out.extend_from_slice(&self.id.get().to_le_bytes());
+        out.extend_from_slice(&self.time.get().to_le_bytes());
         codec::text(&mut out, &files.data.borrow().0);
         let kept = self.kept.borrow();
         let trees: usize = tables.values().map(|table| 1 + table.indexes.len()).sum();
@@ -2104,7 +2248,7 @@ impl Drop for Store {
 fn undo(undo: Vec<Undo>) {
     for undone in undo.into_iter().rev() {
         let _ = match undone {
-            Undo::Row(table, key, Some(entry)) => table.put(key, entry, Put::Upsert).map(|_| ()),
+            Undo::Row(table, key, Some(entry)) => table.put(key, entry, Put::Replay).map(|_| ()),
             Undo::Row(table, key, None) => table.remove(&key).map(|_| ()),
             Undo::Columns(table, version) => {
                 table.restore(version);
@@ -2112,6 +2256,61 @@ fn undo(undo: Vec<Undo>) {
             }
         };
     }
+}
+
+/// The net effect of `ops`, the changes to rows of a commit in order, each with the
+/// entry it replaced in `undo`: for each key, one change from the row the commit found
+/// to the row it left, in the order the keys were first changed. A row it added and
+/// removed again is left out. With `before`, each change holds the row it replaced;
+/// see `before` in `log`.
+fn net(ops: Vec<Op>, undo: &[Undo], before: bool) -> Result<Vec<Op>> {
+    let mut replaced = undo.iter().filter_map(|undone| match undone {
+        Undo::Row(table, _, old) => Some((table, old)),
+        Undo::Columns(..) => None,
+    });
+    let mut order: Vec<(Option<(&Rc<Table>, &Vec<u8>)>, Op)> = Vec::with_capacity(ops.len());
+    let mut at: HashMap<(u64, Vec<u8>), usize> = HashMap::new();
+    for op in ops {
+        let (id, key) = match &op {
+            Op::Table { .. } | Op::Put { .. } => {
+                order.push((None, op));
+                continue;
+            }
+            Op::Row { table, row, .. } => (table.id, table.key(row)?),
+            Op::Delete { id, key, .. } => (*id, key.clone()),
+        };
+        let (table, old) = replaced.next().expect("each change to a row has its undo");
+        match at.get(&(id, key.clone())) {
+            Some(&place) => order[place].1 = op,
+            None => {
+                at.insert((id, key), order.len());
+                order.push((old.as_ref().map(|old| (table, old)), op));
+            }
+        }
+    }
+    let mut net = Vec::with_capacity(order.len());
+    for (old, op) in order {
+        let replaced = |old: Option<(&Rc<Table>, &Vec<u8>)>| match (before, old) {
+            (true, Some((table, old))) => table.row(old).map(Some),
+            _ => Ok(None),
+        };
+        net.push(match op {
+            Op::Row { table, row, .. } => Op::Row {
+                table,
+                row,
+                before: replaced(old)?,
+            },
+            // A row the commit added and removed again.
+            Op::Delete { .. } if old.is_none() => continue,
+            Op::Delete { id, key, .. } => Op::Delete {
+                id,
+                key,
+                before: replaced(old)?.map(|row| row.to_vec()),
+            },
+            op => op,
+        });
+    }
+    Ok(net)
 }
 
 /// Writes frames to a data file from `at` on, a megabyte at a time.
@@ -2179,6 +2378,10 @@ fn read(file: &dyn Handle, place: Place) -> Result<Vec<u8>> {
 /// What a manifest holds.
 struct Manifested {
     lsn: u64,
+    /// See `store` in the glossary.
+    id: u128,
+    /// The time of the last commit it holds.
+    time: i64,
     /// The data file's name.
     data: String,
     kept: BTreeMap<String, Kept>,
@@ -2194,6 +2397,8 @@ fn manifested(bytes: &[u8]) -> Result<Manifested> {
         }
     }
     let lsn = reader.u64()?;
+    let id = u128::from(reader.u64()?) | (u128::from(reader.u64()?) << 64);
+    let time = reader.u64()? as i64;
     let data = reader.text()?.to_string();
     let mut tables = BTreeMap::new();
     for _ in 0..reader.count()? {
@@ -2221,6 +2426,8 @@ fn manifested(bytes: &[u8]) -> Result<Manifested> {
     }
     Ok(Manifested {
         lsn,
+        id,
+        time,
         data,
         kept: tables,
         catalog,
@@ -2254,7 +2461,12 @@ mod tests {
 
     /// The store at `/store` on `sim`, which syncs each commit.
     fn on(sim: &Arc<disk::Sim>) -> Store {
-        Store::open_on(Arc::new(sim.clone()), Some(Path::new("/store")), Durability::Commit).unwrap()
+        Store::open_on(
+            Arc::new(sim.clone()),
+            Some(Path::new("/store")),
+            Options::new(Durability::Commit),
+        )
+        .unwrap()
     }
 
     /// The rows of `table` as text, e.g. `1 a -`, with `-` for null.
@@ -2316,17 +2528,181 @@ mod tests {
         assert_eq!(listed(&b), ["1 b1"]);
     }
 
+    /// A commit that swaps two rows' values of a unique index replays after a crash,
+    /// though neither order of its net changes passes the index a step at a time.
+    #[test]
+    fn a_swap_of_unique_values_replays() {
+        use crate::schema::{Index, Type};
+        let schema = Rc::new(Schema {
+            fields: vec![
+                ("id".to_string(), Type::new(Kind::Integer)),
+                ("v".to_string(), Type::new(Kind::Integer)),
+            ],
+            strict: false,
+            checks: Vec::new(),
+            key: vec!["id".to_string()],
+            indexes: vec![Index {
+                fields: vec!["v".to_string()],
+                unique: true,
+                filter: None,
+            }],
+            description: None,
+        });
+        let pair = |id: i64, v: i64| row(&[Value::Int(id), Value::Int(v)]);
+        let sim = disk::Sim::new();
+        let store = on(&sim);
+        let t = store.table("t", schema.clone()).unwrap();
+        store.put(&t, pair(1, 10), Put::Insert).unwrap();
+        store.put(&t, pair(2, 20), Put::Insert).unwrap();
+        store
+            .transaction(|| {
+                store.put(&t, pair(1, 30), Put::Update)?;
+                store.put(&t, pair(2, 10), Put::Update)?;
+                store.put(&t, pair(1, 20), Put::Update)
+            })
+            .unwrap();
+        let sim = sim.crashed(&mut |_| 0);
+        drop(t);
+        drop(store);
+        let store = on(&sim);
+        let t = store.table("t", schema).unwrap();
+        assert_eq!(listed(&t), ["1 20", "2 10"]);
+        t.check_indexes().unwrap();
+        assert!(store.put(&t, pair(3, 10), Put::Insert).is_err());
+    }
+
+    #[test]
+    fn a_row_added_and_removed_in_one_commit_is_not_logged() {
+        let store = Store::open(None, Durability::None).unwrap();
+        let t = store.table("t", texts(&["v"])).unwrap();
+        let lsn = store.lsn.get();
+        let one = row(&[Value::Int(1), Value::Null]);
+        store
+            .transaction(|| {
+                store.put(&t, one.clone(), Put::Insert)?;
+                store.delete(&t, t.key(&one)?).map(|_| ())
+            })
+            .unwrap();
+        assert_eq!(store.lsn.get(), lsn);
+    }
+
+    /// With `keep`, each change holds the row it replaced, and a transaction's changes
+    /// to one key are logged as one, from the row it found to the row it left.
+    #[test]
+    fn a_store_that_keeps_its_log_logs_the_rows_changes_replaced() {
+        let text = |text: &str| Value::Str(text.to_string().into());
+        let sim = disk::Sim::new();
+        let options = Options {
+            log: log::Settings {
+                keep: Some(i64::MAX / 4),
+                ..log::Settings::default()
+            },
+            ..Options::new(Durability::Commit)
+        };
+        let store = Store::open_on(Arc::new(sim.clone()), Some(Path::new("/store")), options).unwrap();
+        let t = store.table("t", texts(&["v"])).unwrap();
+        store.put(&t, row(&[Value::Int(1), text("a")]), Put::Insert).unwrap();
+        store
+            .transaction(|| {
+                store.tag("rename")?;
+                store.put(&t, row(&[Value::Int(1), text("b")]), Put::Update)?;
+                store.put(&t, row(&[Value::Int(1), text("c")]), Put::Update)
+            })
+            .unwrap();
+        store
+            .delete(&t, t.key(&row(&[Value::Int(1), Value::Null])).unwrap())
+            .unwrap();
+        let mut changes = Vec::new();
+        for (_, path) in log::segments(&sim, Path::new("/store/log")).unwrap() {
+            let bytes = sim.read(&path).unwrap();
+            for record in log::read(&path, &bytes, 0).unwrap().records {
+                for op in record.ops {
+                    let shown = |values: &[Value<'static>]| format!("{values:?}");
+                    changes.push(match op {
+                        Op::Put { values, before, .. } => {
+                            format!(
+                                "{:?} put {} from {:?}",
+                                record.tag,
+                                shown(&values),
+                                before.as_deref().map(shown)
+                            )
+                        }
+                        Op::Delete { before, .. } => {
+                            format!("{:?} delete from {:?}", record.tag, before.as_deref().map(shown))
+                        }
+                        Op::Table { name, .. } => format!("table {name}"),
+                        Op::Row { .. } => unreachable!(),
+                    });
+                }
+            }
+        }
+        let expected = [
+            "table t".to_string(),
+            format!("None put {} from None", "[Int(1), Str(\"a\")]"),
+            format!(
+                "Some(\"rename\") put {} from Some({:?})",
+                "[Int(1), Str(\"c\")]", "[Int(1), Str(\"a\")]"
+            ),
+            format!("None delete from Some({:?})", "[Int(1), Str(\"c\")]"),
+        ];
+        assert_eq!(changes, expected);
+    }
+
+    /// A store whose last commit is ahead of the clock by more than `Options::ahead`
+    /// opens only without it, and its commits then keep that time.
+    #[test]
+    fn a_store_ahead_of_the_clock_opens_only_when_told_to() {
+        let sim = disk::Sim::new();
+        let store = on(&sim);
+        let t = store.table("t", texts(&["v"])).unwrap();
+        let ahead = now() + 7_200_000_000;
+        store.time.set(ahead);
+        store.put(&t, row(&[Value::Int(1), Value::Null]), Put::Insert).unwrap();
+        drop(t);
+        drop(store);
+        let open = |ahead: Option<i64>| {
+            let options = Options {
+                ahead,
+                ..Options::new(Durability::Commit)
+            };
+            Store::open_on(Arc::new(sim.clone()), Some(Path::new("/store")), options)
+        };
+        let error = open(Some(3_600_000_000)).err().unwrap();
+        assert!(format!("{error:#}").contains("ahead of the clock"), "{error:#}");
+        let store = open(None).unwrap();
+        let t = store.table("t", texts(&["v"])).unwrap();
+        store.put(&t, row(&[Value::Int(2), Value::Null]), Put::Insert).unwrap();
+        assert_eq!(store.time.get(), ahead);
+    }
+
     #[test]
     fn a_record_of_a_table_no_record_names_stops_the_open() {
         let sim = disk::Sim::new();
-        sim.create_dir_all(Path::new("/store")).unwrap();
-        let (mut log, _) = Log::open(&sim, Path::new("/store/log")).unwrap();
-        let ops = vec![Op::Delete { id: 7, key: vec![1] }];
-        log.append(&Record { lsn: 1, ops }, true).unwrap();
-        drop(log);
-        let error = Store::open_on(Arc::new(sim.clone()), Some(Path::new("/store")), Durability::Commit)
-            .err()
-            .unwrap();
+        let store = on(&sim);
+        let ops = vec![Op::Delete {
+            id: 7,
+            key: vec![1],
+            before: None,
+        }];
+        let record = Record {
+            lsn: 1,
+            at: 0,
+            tag: None,
+            ops,
+        };
+        let files = store.files.clone().unwrap();
+        let log = files.log.as_ref().unwrap();
+        log.borrow_mut().append(&record, true, &log::Catalog::new).unwrap();
+        let sim = sim.crashed(&mut |_| 0);
+        drop(files);
+        drop(store);
+        let error = Store::open_on(
+            Arc::new(sim.clone()),
+            Some(Path::new("/store")),
+            Options::new(Durability::Commit),
+        )
+        .err()
+        .unwrap();
         assert!(
             format!("{error:#}").contains("no record names the table 7"),
             "{error:#}"

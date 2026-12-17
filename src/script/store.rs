@@ -19,8 +19,9 @@ use super::plan::Session;
 use super::row::{from_lua, present, to_lua};
 use super::stream::Stream;
 use crate::schema::Invalid;
+use crate::store::log::Segment;
 use crate::store::plan::Choice;
-use crate::store::{self, Durability, Put, Row, Store};
+use crate::store::{self, Durability, Options, Put, Row, Store};
 use crate::value::Value as Field;
 
 struct LuaStore {
@@ -46,21 +47,14 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
     env.set(
         "store",
         lua.create_function(move |_, (directory, options): (Option<String>, Option<Table>)| {
-            let mut sync = Durability::Commit;
-            if let Some(options) = options {
-                for pair in options.pairs::<String, Value>() {
-                    let (name, value) = pair?;
-                    match (name.as_str(), &value) {
-                        ("sync", Value::String(mode)) if mode.to_str()? == "commit" => sync = Durability::Commit,
-                        ("sync", Value::String(mode)) if mode.to_str()? == "none" => sync = Durability::None,
-                        ("sync", _) => return Err(mlua::Error::runtime("store: \"sync\" is \"commit\" or \"none\"")),
-                        (name, _) => {
-                            return Err(mlua::Error::runtime(format!("store: no option is called \"{name}\"")))
-                        }
-                    }
+            let options = match options {
+                Some(options) => {
+                    store_options(&options).map_err(|error| mlua::Error::runtime(format!("store: {error}")))?
                 }
-            }
-            let store = Store::open(directory.as_deref().map(Path::new), sync).map_err(failed("store"))?;
+                None => Options::new(Durability::Commit),
+            };
+            let disk: std::sync::Arc<dyn store::disk::Disk> = std::sync::Arc::new(store::disk::Real);
+            let store = Store::open_on(disk, directory.as_deref().map(Path::new), options).map_err(failed("store"))?;
             Ok(LuaStore {
                 store: Rc::new(store),
                 session: session.clone(),
@@ -68,6 +62,108 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
         })?,
     )?;
     Ok(())
+}
+
+/// The options of `store(directory, options)`:
+/// - `sync = "commit" | "none"`, whether a commit waits for the log to reach the disk,
+/// - `keep = "30d"`, how long the log keeps records a checkpoint holds,
+/// - `segment = "64MB" | "1d"`, when a segment of the log is closed, by size or by age,
+/// - `clock = { ahead = "1h" | "any" }`, how far the last commit's time may be ahead of
+///   the clock as the store opens.
+fn store_options(table: &Table) -> Result<Options, String> {
+    let mut options = Options::new(Durability::Commit);
+    for pair in table.pairs::<String, Value>() {
+        let (name, value) = pair.map_err(|error| error.to_string())?;
+        let text = match &value {
+            Value::String(text) => Some(text.to_string_lossy()),
+            _ => None,
+        };
+        match (name.as_str(), text.as_deref()) {
+            ("sync", Some("commit")) => options.sync = Durability::Commit,
+            ("sync", Some("none")) => options.sync = Durability::None,
+            ("sync", _) => return Err("\"sync\" is \"commit\" or \"none\"".to_string()),
+            ("keep", Some(text)) => options.log.keep = Some(duration(text)?),
+            ("keep", _) => return Err("\"keep\" is a duration, e.g. \"30d\"".to_string()),
+            ("segment", Some(text)) => {
+                options.log.segment = match bytes(text) {
+                    Some(bytes) => Segment::Bytes(bytes),
+                    None => Segment::Period(duration(text)?),
+                }
+            }
+            ("segment", _) => {
+                return Err("\"segment\" is a size, e.g. \"64MB\", or a duration, e.g. \"1d\"".to_string())
+            }
+            ("clock", _) => {
+                let Value::Table(clock) = &value else {
+                    return Err("\"clock\" is a table, e.g. { ahead = \"1h\" }".to_string());
+                };
+                for pair in clock.pairs::<String, Value>() {
+                    let (name, value) = pair.map_err(|error| error.to_string())?;
+                    let text = match &value {
+                        Value::String(text) => text.to_string_lossy(),
+                        _ => String::new(),
+                    };
+                    match (name.as_str(), text.as_str()) {
+                        ("ahead", "any") => options.ahead = None,
+                        ("ahead", text) if !text.is_empty() => options.ahead = Some(duration(text)?),
+                        _ => return Err("\"clock\" takes ahead = a duration, e.g. \"1h\", or \"any\"".to_string()),
+                    }
+                }
+            }
+            (name, _) => return Err(format!("no option is called \"{name}\"")),
+        }
+    }
+    Ok(options)
+}
+
+/// The microseconds of a duration such as `"30d"`, `"1h 30m"` or `"500ms"`, whose
+/// units are `w`, `d`, `h`, `m`, `s` and `ms`.
+pub(super) fn duration(text: &str) -> Result<i64, String> {
+    let invalid = || format!("{text:?} is not a duration, e.g. \"30d\" or \"1h 30m\"");
+    let mut total: i64 = 0;
+    let mut rest = text.trim();
+    if rest.is_empty() {
+        return Err(invalid());
+    }
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        let number: i64 = rest[..digits].parse().map_err(|_| invalid())?;
+        rest = &rest[digits..];
+        let unit = rest
+            .find(|c: char| c.is_ascii_digit() || c == ' ')
+            .unwrap_or(rest.len());
+        let scale: i64 = match &rest[..unit] {
+            "w" => 604_800_000_000,
+            "d" => 86_400_000_000,
+            "h" => 3_600_000_000,
+            "m" => 60_000_000,
+            "s" => 1_000_000,
+            "ms" => 1_000,
+            _ => return Err(invalid()),
+        };
+        total = number
+            .checked_mul(scale)
+            .and_then(|part| total.checked_add(part))
+            .ok_or_else(invalid)?;
+        rest = rest[unit..].trim_start();
+    }
+    Ok(total)
+}
+
+/// The bytes of a size such as `"64MB"`, `"512KB"` or `"1GB"`, or `None` if `text` is
+/// not one.
+fn bytes(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let digits = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+    let number: u64 = text[..digits].parse().ok()?;
+    let scale: u64 = match text[digits..].trim() {
+        "B" => 1,
+        "KB" => 1 << 10,
+        "MB" => 1 << 20,
+        "GB" => 1 << 30,
+        _ => return None,
+    };
+    number.checked_mul(scale)
 }
 
 impl UserData for LuaStore {
@@ -126,11 +222,27 @@ impl UserData for LuaStore {
                 lua.create_userdata(table).map(Value::UserData)
             },
         );
-        // `shop:transaction(fn)`: calls `fn`, whose writes are one commit if it returns
-        // and are undone if it fails. Gives what `fn` gives.
-        methods.add_method("transaction", |_, this, body: Function| {
+        // `shop:transaction(fn, { tag = "checkout" })`: calls `fn`, whose writes are one
+        // commit if it returns and are undone if it fails. Gives what `fn` gives. The tag
+        // names the commit in the log.
+        methods.add_method("transaction", |_, this, (body, options): (Function, Option<Table>)| {
+            let mut tag = None;
+            for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
+                match pair? {
+                    (name, Value::String(text)) if name == "tag" => tag = Some(text.to_str()?.to_string()),
+                    (name, _) if name == "tag" => return Err(mlua::Error::runtime("transaction: tag is a name")),
+                    (name, _) => {
+                        return Err(mlua::Error::runtime(format!(
+                            "transaction: no option is called \"{name}\""
+                        )))
+                    }
+                }
+            }
             let raised = RefCell::new(None);
             let result = this.store.transaction(|| {
+                if let Some(tag) = &tag {
+                    this.store.tag(tag)?;
+                }
                 body.call::<MultiValue>(()).map_err(|error| {
                     *raised.borrow_mut() = Some(error);
                     anyhow::anyhow!("the transaction failed")

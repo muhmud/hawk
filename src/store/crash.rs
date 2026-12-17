@@ -11,7 +11,8 @@ use std::sync::Arc;
 use anyhow::{bail, Result};
 
 use super::disk::Sim;
-use super::{Durability, Put, Store, Table};
+use super::log::{Segment, Settings};
+use super::{Durability, Options, Put, Store, Table};
 use crate::schema::{Index, Kind, Schema, Type};
 use crate::value::Value;
 
@@ -43,8 +44,12 @@ fn schema() -> Rc<Schema> {
     })
 }
 
-fn open(sim: &Arc<Sim>) -> Result<(Store, Rc<Table>)> {
-    let store = Store::open_on(Arc::new(sim.clone()), Some(Path::new("/store")), Durability::Commit)?;
+fn open(sim: &Arc<Sim>, settings: Settings) -> Result<(Store, Rc<Table>)> {
+    let options = Options {
+        log: settings,
+        ..Options::new(Durability::Commit)
+    };
+    let store = Store::open_on(Arc::new(sim.clone()), Some(Path::new("/store")), options)?;
     let table = store.table("t", schema())?;
     Ok((store, table))
 }
@@ -130,17 +135,23 @@ fn generator(mut seed: u64) -> impl FnMut(u64) -> u64 {
 
 /// Opens the store on a crashed copy of `sim`, failing an operation of the open at
 /// random, which a second open must recover from.
-fn recover(sim: &Arc<Sim>, random: &mut impl FnMut(u64) -> u64) -> (Arc<Sim>, Store, Rc<Table>) {
+fn recover(
+    sim: &Arc<Sim>,
+    settings: Settings,
+    random: &mut impl FnMut(u64) -> u64,
+    seed: u64,
+) -> (Arc<Sim>, Store, Rc<Table>) {
     let crashed = sim.crashed(random);
     if random(3) == 0 {
         crashed.fail_after(1 + random(6));
-        let opened = open(&crashed);
+        let opened = open(&crashed, settings);
         crashed.clear_failure();
         if let Ok((store, table)) = opened {
             return (crashed, store, table);
         }
     }
-    let (store, table) = open(&crashed).expect("a store opens after a crash");
+    let (store, table) =
+        open(&crashed, settings).unwrap_or_else(|error| panic!("seed {seed}: a store opens after a crash: {error:#}"));
     (crashed, store, table)
 }
 
@@ -153,12 +164,29 @@ pub fn seeds(default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+/// The seeds a test runs: `HAWK_SEED` alone, to run again one that failed, or the first
+/// `seeds(default)`.
+fn runs(default: u64) -> std::ops::Range<u64> {
+    match std::env::var("HAWK_SEED")
+        .ok()
+        .and_then(|seed| seed.parse::<u64>().ok())
+    {
+        Some(seed) => seed..seed + 1,
+        None => 0..seeds(default),
+    }
+}
+
 #[test]
 fn a_store_keeps_what_it_acknowledged_through_failures_and_crashes() {
-    for seed in 0..seeds(60) {
+    for seed in runs(60) {
         let mut random = generator(seed);
+        // Segments small enough that commits cross them, kept for a while or not.
+        let settings = Settings {
+            keep: [None, Some(1), Some(i64::MAX / 4)][random(3) as usize],
+            segment: Segment::Bytes(1 << (10 + random(6))),
+        };
         let mut sim = Sim::new();
-        let (mut store, mut table) = open(&sim).unwrap();
+        let (mut store, mut table) = open(&sim, settings).unwrap();
         let mut model = Rows::new();
         for step in 0..120 {
             let changes: Vec<Change> = (0..1 + random(3) * random(3))
@@ -176,11 +204,11 @@ fn a_store_keeps_what_it_acknowledged_through_failures_and_crashes() {
                 1 => {
                     drop(table);
                     drop(store);
-                    (store, table) = open(&sim).unwrap();
+                    (store, table) = open(&sim, settings).unwrap();
                     same(&rows(&table), &model, &format!("reopened, {context}"));
                 }
                 2 | 3 => {
-                    (sim, store, table) = recover(&sim, &mut random);
+                    (sim, store, table) = recover(&sim, settings, &mut random, seed);
                     same(&rows(&table), &model, &format!("crashed, {context}"));
                 }
                 4..=7 => {
@@ -205,7 +233,7 @@ fn a_store_keeps_what_it_acknowledged_through_failures_and_crashes() {
                         );
                     }
                     sim.clear_failure();
-                    (sim, store, table) = recover(&sim, &mut random);
+                    (sim, store, table) = recover(&sim, settings, &mut random, seed);
                     let recovered = rows(&table);
                     let committed = result.is_err() && !failing && recovered == changed;
                     assert!(

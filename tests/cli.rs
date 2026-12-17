@@ -7198,3 +7198,63 @@ fn docs_and_console_serve_pages_for_the_servers_openapi_and_model() {
     let run = hawk(&[r#"serve("http://127.0.0.1:0"):console("/console")"#], "");
     assert!(run.stderr.contains("the server has no model"), "{}", run.stderr);
 }
+
+/// The `.log` segments in `directory`.
+fn segments_in(directory: &Path) -> usize {
+    fs::read_dir(directory)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "log")
+        })
+        .count()
+}
+
+#[test]
+fn a_store_keeps_its_log_for_as_long_as_keep_says() {
+    let directory = dir("keep");
+    let shop = directory.join("shop");
+    let program = |options: &str| {
+        format!(
+            r#"local shop = store("{}"{options})
+            local t = shop:table("t", schema({{ id = types.integer, v = types.text }}, {{ key = "id" }}))
+            for i = 1, 100 do
+              shop:transaction(function() t:upsert({{ id = i, v = string.rep("x", 50) }}) end, {{ tag = "load" }})
+            end
+            shop:checkpoint()
+            local n = 0
+            t:rows():each(function() n = n + 1 end)
+            print(n)"#,
+            shop.display()
+        )
+    };
+    let run = hawk(&[&program(r#", { keep = "1h", segment = "1KB" }"#)], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "100\n");
+    assert!(segments_in(&shop.join("log")) > 2, "{}", segments_in(&shop.join("log")));
+    let run = hawk(&[&program("")], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(segments_in(&shop.join("log")), 0);
+}
+
+#[test]
+fn a_store_refuses_options_it_does_not_have() {
+    for (options, message) in [
+        ("{ keep = 5 }", r#"store: "keep" is a duration, e.g. "30d""#),
+        (r#"{ keep = "a while" }"#, r#"store: "a while" is not a duration"#),
+        (r#"{ segment = "big" }"#, r#"store: "big" is not a duration"#),
+        (
+            r#"{ clock = { ahead = 1 } }"#,
+            r#"store: "clock" takes ahead = a duration"#,
+        ),
+        ("{ size = 1 }", r#"store: no option is called "size""#),
+    ] {
+        let run = hawk(&[&format!("store(nil, {options})")], "");
+        assert!(!run.success);
+        assert!(run.stderr.contains(message), "{options}: {}", run.stderr);
+    }
+}

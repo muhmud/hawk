@@ -40,6 +40,8 @@ pub trait Disk: Send + Sync {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn remove(&self, path: &Path) -> io::Result<()>;
     fn remove_dir_all(&self, path: &Path) -> io::Result<()>;
+    /// The names of the files in the directory `path`.
+    fn list(&self, path: &Path) -> io::Result<Vec<String>>;
     /// Waits until the names in the directory `path` are synced.
     fn sync_dir(&self, path: &Path) -> io::Result<()>;
     /// Locks the file at `path` against other processes until what it gives is dropped,
@@ -123,6 +125,17 @@ impl Disk for Real {
 
     fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
         std::fs::remove_dir_all(path)
+    }
+
+    fn list(&self, path: &Path) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        Ok(names)
     }
 
     fn sync_dir(&self, path: &Path) -> io::Result<()> {
@@ -403,6 +416,20 @@ mod sim {
             state.names.retain(|name, _| !name.starts_with(path));
             state.directories.retain(|name| !name.starts_with(path));
             Ok(())
+        }
+
+        fn list(&self, path: &Path) -> io::Result<Vec<String>> {
+            let state = self.state();
+            if !state.directories.contains(path) {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+            Ok(state
+                .names
+                .keys()
+                .filter(|name| name.parent() == Some(path))
+                .filter_map(|name| name.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect())
         }
 
         fn sync_dir(&self, path: &Path) -> io::Result<()> {

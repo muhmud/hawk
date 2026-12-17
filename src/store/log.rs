@@ -1,34 +1,52 @@
-//! The write-ahead log of a store: one record for each commit, appended before the
-//! commit is acknowledged, and replayed over the last checkpoint when the store opens.
+//! The log of a store: one record for each commit, appended before the commit is
+//! acknowledged, and replayed over the last checkpoint when the store opens. The log is
+//! a directory of segments, which a checkpoint or the retention removes whole.
 //!
 //! Glossary:
-//!   record  a commit's changes, framed as `[length u32][crc32 u32][payload]`, where
-//!           the payload is the LSN and the changes
-//!   id      the number a table is logged by, e.g. `Delete { id: 3, .. }`. A `Table`
-//!           op names it, and a row's values are in the order of the fields its last
-//!           `Table` op gives
-//!   LSN     the number of a record, which rises by one each commit
-//!   torn    a record that a crash cut short, so its length or its CRC is wrong. It
-//!           and anything after it are cut off when the log is opened. A record whose
-//!           CRC is right but that does not decode is not torn, and the log does not open
-//!   reserved the bytes of the file past the records, zeros that `reserve()` allocates
-//!           ahead, so that the sync of an append need not also record a new size. They
-//!           start where a length is 0, as no record is empty
-//!   pending a log whose last records are written but not yet synced, while syncs are
-//!           deferred; see `defer()`
-//!   failed  a log whose write could not be undone, or whose sync failed, so what its
-//!           file holds is unknown. It takes no more records until the store is opened
-//!           again
+//!   record   a commit's changes, framed as `[length u32][crc32 u32][payload]`, where
+//!            the payload is the LSN, the commit's time, its tag and the changes
+//!   LSN      the number of a record, which rises by one each commit
+//!   time     when a commit was made, in microseconds since 1970 UTC. A record's time
+//!            is never before that of the record ahead of it; see `Store::commit()`
+//!   tag      a name a transaction gives its commit, e.g. `"checkout"`, or none
+//!   id       the number a table is logged by, e.g. `Delete { id: 3, .. }`. A `Table`
+//!            op names it, and a row's values are in the order of the fields its last
+//!            `Table` op gives
+//!   before   the row a change replaced, e.g. the row an update changed or a delete
+//!            removed. None for an insert, or when the store does not log it
+//!   segment  a file of the log, `<first LSN>.log`, e.g. `00000000000000000042.log`.
+//!            Its first frame is its header: `MAGIC`, `FORMAT`, the store's id, its
+//!            first LSN and time, and the catalog, each table's id, name and fields,
+//!            so that a segment can be read without the store
+//!   open     the segment records are appended to. The others are closed, and change
+//!            no more
+//!   torn     a record that a crash cut short, so its length or its CRC is wrong. It
+//!            and anything after it are cut off the open segment when the log is
+//!            opened. A record whose CRC is right but that does not decode is not torn,
+//!            and the log does not open; nor does one torn in a closed segment. A last
+//!            segment whose header is torn is removed, as `Log::begin()` syncs the
+//!            header before a record is written
+//!   reserved the bytes of the open segment past the records, zeros that `reserve()`
+//!            allocates ahead, so that the sync of an append need not also record a new
+//!            size. They start where a length is 0, as no record is empty
+//!   keep     how long records are kept once a checkpoint holds them; see `Settings`.
+//!            Without it, a checkpoint removes every segment
+//!   pending  a log whose last records are written but not yet synced, while syncs are
+//!            deferred; see `defer()`
+//!   failed   a log whose write could not be undone, or whose sync failed, so what its
+//!            file holds is unknown. It takes no more records until the store is opened
+//!            again
 //!
 //! Group commit: while hawk serves, a commit's sync is deferred, and `sync_pending()`
 //! syncs every pending log at once. `http::Reply` calls it before it sends the first
 //! byte of a response, so no client hears of a commit before it is on disk.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
 use super::codec::{self, Reader};
 use super::disk::{Disk, Handle};
@@ -39,42 +57,108 @@ use crate::value::Value;
 pub enum Op {
     /// From this record on, the table `id` is named `name`, and its rows are logged
     /// with `fields`, in their order.
-    Table {
-        id: u64,
-        name: String,
-        fields: Vec<String>,
-    },
+    Table { id: u64, name: String, fields: Vec<String> },
     /// A row's values, which add or replace the row with its key.
     Put {
         id: u64,
         values: Vec<Value<'static>>,
+        before: Option<Vec<Value<'static>>>,
     },
     Delete {
         id: u64,
         key: Vec<u8>,
+        before: Option<Vec<Value<'static>>>,
     },
     /// A row of a declared table, which is logged as a `Put`, so that a write need not
     /// copy its values.
     Row {
         table: std::rc::Rc<super::Table>,
         row: super::Row,
+        before: Option<super::Row>,
     },
 }
 
 pub struct Record {
     pub lsn: u64,
+    /// See `time` in the glossary.
+    pub at: i64,
+    pub tag: Option<String>,
     pub ops: Vec<Op>,
 }
 
+/// Each table's name and fields, by id, as a segment's header gives them.
+pub type Catalog = BTreeMap<u64, (String, Vec<String>)>;
+
+/// The header of a segment; see the glossary.
+#[derive(Clone)]
+pub struct Header {
+    pub store: u128,
+    pub first: u64,
+    pub at: i64,
+    pub catalog: Catalog,
+}
+
+/// When the open segment is closed for a new one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Segment {
+    /// Once it holds this many bytes.
+    Bytes(u64),
+    /// Once its first record is this many microseconds older than the record to come.
+    Period(i64),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Settings {
+    /// See `keep` in the glossary, in microseconds.
+    pub keep: Option<i64>,
+    pub segment: Segment,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            keep: None,
+            segment: Segment::Bytes(64 << 20),
+        }
+    }
+}
+
+/// A segment's place in the log.
+#[derive(Clone)]
+pub struct Placed {
+    pub path: PathBuf,
+    pub first: u64,
+    /// The time of its first record.
+    pub at: i64,
+    /// The LSN and time of its last record, or of the record before it when it has
+    /// none.
+    pub last: (u64, i64),
+}
+
 pub struct Log {
-    /// The bytes of whole records in the file.
+    disk: Arc<dyn Disk>,
+    /// The log's directory.
+    directory: PathBuf,
+    store: u128,
+    settings: Settings,
+    closed: Vec<Placed>,
+    open: Option<Open>,
+    /// The bytes appended since the last checkpoint.
+    since: u64,
+}
+
+/// The open segment; see the glossary.
+struct Open {
+    placed: Placed,
+    /// The bytes of the header and the whole records in the file.
     end: u64,
     /// The size of the file, records and reserved bytes.
     size: u64,
     shared: Arc<Shared>,
 }
 
-/// The log's file, and what `PENDING` holds of the log while it waits for a sync.
+/// The open segment's file, and what `PENDING` holds of the log while it waits for a
+/// sync.
 struct Shared {
     file: Arc<dyn Handle>,
     /// Whether the log is in `PENDING`.
@@ -83,7 +167,12 @@ struct Shared {
     failed: AtomicBool,
 }
 
-/// The bytes the log file grows by; see `reserve()`.
+const MAGIC: &[u8; 8] = b"HAWKLOG\0";
+
+/// The version of the format of segments, which a reader checks.
+const FORMAT: u32 = 1;
+
+/// The bytes the open segment grows by; see `reserve()`.
 const RESERVED: u64 = 4 << 20;
 
 /// Whether syncs are deferred; see `defer()`.
@@ -112,158 +201,360 @@ pub fn sync_pending() -> std::io::Result<()> {
     result
 }
 
-impl Log {
-    /// Opens the log at `path`, making it if there is none, and gives its records.
-    /// A torn record is cut off, with a warning.
-    pub fn open(disk: &dyn Disk, path: &Path) -> Result<(Log, Vec<Record>)> {
-        let file = disk
-            .open(path)
-            .with_context(|| format!("cannot open {}", path.display()))?;
-        let mut bytes = vec![0; file.size()? as usize];
-        file.read_at(&mut bytes, 0)?;
-        let mut records = Vec::new();
-        let mut at = 0usize;
-        while bytes.get(at..at + 4).is_some_and(|length| length != [0; 4]) {
-            let Some((payload, size)) = framed(&bytes[at..]) else {
-                break;
-            };
-            let record = decoded(payload).with_context(|| {
-                format!(
-                    "{}: the record at byte {at} is whole but cannot be read, as if a newer hawk wrote it",
-                    path.display()
-                )
-            })?;
+/// The name of the segment whose first LSN is `first`.
+fn segment_name(first: u64) -> String {
+    format!("{first:020}.log")
+}
+
+/// The segments in `directory`, in LSN order, by their names.
+pub fn segments(disk: &dyn Disk, directory: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    let mut found = Vec::new();
+    for name in disk.list(directory)? {
+        let Some(first) = name.strip_suffix(".log").and_then(|first| first.parse::<u64>().ok()) else {
+            continue;
+        };
+        found.push((first, directory.join(name)));
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// What a segment's bytes hold.
+pub struct Read {
+    pub header: Header,
+    /// The whole records after the LSN `read()` is given.
+    pub records: Vec<Record>,
+    /// The LSN and time of its first and last whole records, if it has any.
+    pub first: Option<(u64, i64)>,
+    pub last: Option<(u64, i64)>,
+    /// Where its whole records end.
+    pub end: usize,
+}
+
+/// Reads the segment `bytes` from `path`, keeping the records after `after`. A torn
+/// record ends it.
+pub fn read(path: &Path, bytes: &[u8], after: u64) -> Result<Read> {
+    let (payload, mut at) =
+        framed(bytes).with_context(|| format!("{}: the segment's header is damaged", path.display()))?;
+    let header = header(payload).with_context(|| format!("{}: the segment's header cannot be read", path.display()))?;
+    let mut records = Vec::new();
+    let (mut first, mut last) = (None, None);
+    while bytes.get(at..at + 4).is_some_and(|length| length != [0; 4]) {
+        let Some((payload, size)) = framed(&bytes[at..]) else {
+            break;
+        };
+        let record = decoded(payload).with_context(|| {
+            format!(
+                "{}: the record at byte {at} is whole but cannot be read, as if a newer hawk wrote it",
+                path.display()
+            )
+        })?;
+        first = first.or(Some((record.lsn, record.at)));
+        last = Some((record.lsn, record.at));
+        if record.lsn > after {
             records.push(record);
-            at += size;
         }
-        let reserved = bytes[at..].iter().all(|byte| *byte == 0);
-        if at < bytes.len() && !reserved {
-            eprintln!(
-                "hawk: {}: cut off {} bytes of a record that a crash left unfinished",
-                path.display(),
-                bytes.len() - at
-            );
-            file.set_len(at as u64)?;
-            file.sync(true)?;
+        at += size;
+    }
+    Ok(Read {
+        header,
+        records,
+        first,
+        last,
+        end: at,
+    })
+}
+
+impl Log {
+    /// Opens the log in `directory`, making it if there is none, and gives its records
+    /// after `after`, the LSN a checkpoint holds. A torn record is cut off the open
+    /// segment, with a warning.
+    pub fn open(
+        disk: Arc<dyn Disk>,
+        directory: &Path,
+        store: u128,
+        settings: Settings,
+        after: u64,
+    ) -> Result<(Log, Vec<Record>)> {
+        disk.create_dir_all(directory)
+            .with_context(|| format!("cannot make {}", directory.display()))?;
+        let found = segments(&*disk, directory)?;
+        let mut log = Log {
+            disk: disk.clone(),
+            directory: directory.to_path_buf(),
+            store,
+            settings,
+            closed: Vec::new(),
+            open: None,
+            since: 0,
+        };
+        let mut records = Vec::new();
+        for (at, (first, path)) in found.iter().enumerate() {
+            let last = at + 1 == found.len();
+            let bytes = disk
+                .read(path)
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            if last && framed(&bytes).is_none() {
+                eprintln!(
+                    "hawk: {}: removed a segment whose header a crash left unfinished",
+                    path.display()
+                );
+                disk.remove(path)?;
+                disk.sync_dir(directory)?;
+                break;
+            }
+            let read = read(path, &bytes, after)?;
+            if read.header.store != store {
+                bail!("{}: the segment is of another store", path.display());
+            }
+            if read.header.first != *first {
+                bail!("{}: the segment's header gives it another first LSN", path.display());
+            }
+            let tail = &bytes[read.end..];
+            let reserved = tail.iter().all(|byte| *byte == 0);
+            let previous = log
+                .closed
+                .last()
+                .map(|placed| placed.last)
+                .unwrap_or((first.saturating_sub(1), read.header.at));
+            let ending = read.last.unwrap_or(previous);
+            let placed = Placed {
+                path: path.clone(),
+                first: *first,
+                at: read.first.map(|(_, at)| at).unwrap_or(read.header.at),
+                last: ending,
+            };
+            // NOTE: a crash may bring back a segment that a checkpoint removed, as the
+            // removals are synced together, so a gap may come before `after`. The
+            // records after it must follow it without one.
+            for record in read.records {
+                let expected = records.last().map(|record: &Record| record.lsn).unwrap_or(after) + 1;
+                if record.lsn != expected {
+                    bail!(
+                        "{}: the record of LSN {} follows LSN {}, so the log lacks records",
+                        path.display(),
+                        record.lsn,
+                        expected - 1
+                    );
+                }
+                records.push(record);
+            }
+            if !last {
+                if !reserved {
+                    bail!("{}: a closed segment ends in a torn record", path.display());
+                }
+                log.closed.push(placed);
+                continue;
+            }
+            let file = disk.open(path)?;
+            if !reserved {
+                eprintln!(
+                    "hawk: {}: cut off {} bytes of a record that a crash left unfinished",
+                    path.display(),
+                    tail.len()
+                );
+                file.set_len(read.end as u64)?;
+                file.sync(true)?;
+            }
+            log.open = Some(Open {
+                placed,
+                end: read.end as u64,
+                size: if reserved { bytes.len() as u64 } else { read.end as u64 },
+                shared: Arc::new(Shared {
+                    file,
+                    pending: AtomicBool::new(false),
+                    failed: AtomicBool::new(false),
+                }),
+            });
         }
-        let shared = Arc::new(Shared {
-            file,
-            pending: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-        });
-        Ok((
-            Log {
-                end: at as u64,
-                size: if reserved { bytes.len() as u64 } else { at as u64 },
-                shared,
-            },
-            records,
-        ))
+        Ok((log, records))
     }
 
     /// Appends `record`, and with `sync`, waits until it is on disk, or while syncs are
-    /// deferred, leaves the log pending. A write that fails is cut off the file.
-    pub fn append(&mut self, record: &Record, sync: bool) -> Result<()> {
-        anyhow::ensure!(
-            !self.shared.failed.load(Ordering::SeqCst),
-            "the store's log failed a write or a sync, so it takes no more commits until the store is opened again"
-        );
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&record.lsn.to_le_bytes());
-        codec::varint(&mut payload, record.ops.len() as u64);
-        for op in &record.ops {
-            match op {
-                Op::Put { id, values } => put(&mut payload, *id, values),
-                Op::Row { table, row } => put(&mut payload, table.id, row),
-                Op::Delete { id, key } => {
-                    payload.push(2);
-                    codec::varint(&mut payload, *id);
-                    codec::varint(&mut payload, key.len() as u64);
-                    payload.extend_from_slice(key);
-                }
-                Op::Table { id, name, fields } => {
-                    payload.push(3);
-                    codec::varint(&mut payload, *id);
-                    codec::text(&mut payload, name);
-                    codec::varint(&mut payload, fields.len() as u64);
-                    for field in fields {
-                        codec::text(&mut payload, field);
-                    }
-                }
-            }
+    /// deferred, leaves the log pending. A write that fails is cut off the file. A new
+    /// segment is begun with `catalog()` in its header when the open one is full; see
+    /// `Settings`.
+    pub fn append(&mut self, record: &Record, sync: bool, catalog: &dyn Fn() -> Catalog) -> Result<()> {
+        if let Some(open) = &self.open {
+            anyhow::ensure!(
+                !open.shared.failed.load(Ordering::SeqCst),
+                "the store's log failed a write or a sync, so it takes no more commits until the store is opened again"
+            );
         }
-        let framed = frame(&payload);
-        self.reserve(self.end + framed.len() as u64)?;
-        if let Err(error) = self.shared.file.write_at(&framed, self.end) {
-            self.cut_off();
+        let full = self.open.as_ref().is_some_and(|open| {
+            let empty = open.placed.last.0 < open.placed.first;
+            let aged = |age: i64| !empty && record.at - open.placed.at >= age;
+            match self.settings.segment {
+                Segment::Bytes(bytes) => open.end >= bytes || self.settings.keep.is_some_and(aged),
+                Segment::Period(period) => aged(period),
+            }
+        });
+        if full {
+            self.close()?;
+        }
+        if self.open.is_none() {
+            self.begin(record, catalog())?;
+        }
+        let framed = frame(&encoded(record));
+        let open = self.open.as_mut().expect("a segment is open");
+        reserve(open, open.end + framed.len() as u64)?;
+        if let Err(error) = open.shared.file.write_at(&framed, open.end) {
+            cut_off(open);
             return Err(error).context("cannot write to the store's log");
         }
-        self.end += framed.len() as u64;
+        open.end += framed.len() as u64;
+        if open.placed.last.0 < open.placed.first {
+            open.placed.at = record.at;
+        }
+        open.placed.last = (record.lsn, record.at);
+        self.since += framed.len() as u64;
         match (sync, DEFERRING.load(Ordering::SeqCst)) {
             (false, _) => {}
             (true, false) => {
-                if let Err(error) = self.shared.file.sync(false) {
-                    self.shared.failed.store(true, Ordering::SeqCst);
+                if let Err(error) = open.shared.file.sync(false) {
+                    open.shared.failed.store(true, Ordering::SeqCst);
                     return Err(error).context("cannot sync the store's log");
                 }
             }
             (true, true) => {
-                if !self.shared.pending.swap(true, Ordering::SeqCst) {
+                if !open.shared.pending.swap(true, Ordering::SeqCst) {
                     PENDING
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .push(self.shared.clone());
+                        .push(open.shared.clone());
                 }
             }
         }
         Ok(())
     }
 
-    /// Cuts the file back to its whole records, after a write that may have left part
-    /// of a record, which would hide the records after it from `open()`. The log has
-    /// failed if this fails too.
-    fn cut_off(&mut self) {
-        match self.shared.file.set_len(self.end) {
-            Ok(()) => self.size = self.end,
-            Err(_) => self.shared.failed.store(true, Ordering::SeqCst),
-        }
-    }
-
-    /// Empties the log, once a checkpoint holds every change in it.
-    pub fn reset(&mut self) -> Result<()> {
-        self.shared.file.set_len(0)?;
-        self.shared.file.sync(true)?;
-        self.end = 0;
-        self.size = 0;
+    /// Makes a segment whose first record is `record`, with `catalog` in its header,
+    /// and syncs it and its name.
+    fn begin(&mut self, record: &Record, catalog: Catalog) -> Result<()> {
+        let header = Header {
+            store: self.store,
+            first: record.lsn,
+            at: record.at,
+            catalog,
+        };
+        let path = self.directory.join(segment_name(record.lsn));
+        let file = self
+            .disk
+            .open(&path)
+            .with_context(|| format!("cannot make {}", path.display()))?;
+        let framed = frame(&header_bytes(&header));
+        file.set_len(0)?;
+        file.write_at(&framed, 0)?;
+        file.sync(true)?;
+        self.disk.sync_dir(&self.directory)?;
+        self.open = Some(Open {
+            placed: Placed {
+                path,
+                first: record.lsn,
+                at: record.at,
+                last: (record.lsn - 1, record.at),
+            },
+            end: framed.len() as u64,
+            size: framed.len() as u64,
+            shared: Arc::new(Shared {
+                file,
+                pending: AtomicBool::new(false),
+                failed: AtomicBool::new(false),
+            }),
+        });
         Ok(())
     }
 
-    /// Grows the file by `RESERVED` at a time until it holds `bytes`; see `reserved` in
-    /// the glossary.
-    fn reserve(&mut self, bytes: u64) -> Result<()> {
-        if bytes <= self.size {
+    /// Closes the open segment: cuts off its reserved bytes and syncs it.
+    fn close(&mut self) -> Result<()> {
+        let Some(open) = self.open.take() else {
             return Ok(());
+        };
+        let closing = || -> Result<()> {
+            open.shared.file.set_len(open.end)?;
+            open.shared.file.sync(true)?;
+            Ok(())
+        };
+        if let Err(error) = closing() {
+            open.shared.failed.store(true, Ordering::SeqCst);
+            self.open = Some(open);
+            return Err(error).context("cannot close a segment of the store's log");
         }
-        let size = bytes.div_ceil(RESERVED) * RESERVED;
-        self.shared.file.allocate(size).context("cannot grow the log")?;
-        self.size = size;
+        self.closed.push(open.placed);
         Ok(())
     }
 
-    /// The bytes the log holds.
-    pub fn len(&self) -> u64 {
-        self.end
+    /// Removes the segments a checkpoint at `lsn` makes needless, at `now`: every one
+    /// without `keep`, and those whose last record is older than it with it.
+    pub fn checkpointed(&mut self, lsn: u64, now: i64) -> Result<()> {
+        self.since = 0;
+        let removable =
+            |placed: &Placed| placed.last.0 <= lsn && self.settings.keep.is_none_or(|keep| placed.last.1 < now - keep);
+        if self.open.as_ref().is_some_and(|open| removable(&open.placed)) && self.settings.keep.is_none() {
+            let open = self.open.take().expect("a segment is open");
+            self.closed.push(open.placed);
+        }
+        let mut removed = false;
+        while let Some(placed) = self.closed.first().filter(|placed| removable(placed)) {
+            self.disk
+                .remove(&placed.path)
+                .with_context(|| format!("cannot remove {}", placed.path.display()))?;
+            self.closed.remove(0);
+            removed = true;
+        }
+        if removed {
+            self.disk.sync_dir(&self.directory)?;
+        }
+        Ok(())
+    }
+
+    /// The bytes appended since the last checkpoint.
+    pub fn since(&self) -> u64 {
+        self.since
+    }
+
+    /// The segments, closed then open, in LSN order.
+    pub fn placed(&self) -> Vec<Placed> {
+        let mut placed = self.closed.clone();
+        placed.extend(self.open.as_ref().map(|open| open.placed.clone()));
+        placed
+    }
+
+    /// The bytes of the segments.
+    pub fn bytes(&self) -> u64 {
+        let open = self.open.as_ref().map(|open| open.end).unwrap_or(0);
+        let closed: u64 = self
+            .closed
+            .iter()
+            .map(|placed| {
+                let file = self.disk.open(&placed.path);
+                file.and_then(|file| file.size()).unwrap_or(0)
+            })
+            .sum();
+        open + closed
     }
 }
 
-/// Writes a `Put` of `values` to the table `id`.
-fn put(payload: &mut Vec<u8>, id: u64, values: &[Value<'_>]) {
-    payload.push(1);
-    codec::varint(payload, id);
-    codec::varint(payload, values.len() as u64);
-    for value in values {
-        codec::put(payload, value);
+/// Cuts the file back to its whole records, after a write that may have left part
+/// of a record, which would hide the records after it from `Log::open()`. The log has
+/// failed if this fails too.
+fn cut_off(open: &mut Open) {
+    match open.shared.file.set_len(open.end) {
+        Ok(()) => open.size = open.end,
+        Err(_) => open.shared.failed.store(true, Ordering::SeqCst),
     }
+}
+
+/// Grows the file by `RESERVED` at a time until it holds `bytes`; see `reserved` in the
+/// glossary.
+fn reserve(open: &mut Open, bytes: u64) -> Result<()> {
+    if bytes <= open.size {
+        return Ok(());
+    }
+    let size = bytes.div_ceil(RESERVED) * RESERVED;
+    open.shared.file.allocate(size).context("cannot grow the log")?;
+    open.size = size;
+    Ok(())
 }
 
 /// `payload` with its length and CRC before it.
@@ -284,9 +575,136 @@ pub fn framed(bytes: &[u8]) -> Option<(&[u8], usize)> {
     (crc32fast::hash(payload) == crc).then_some((payload, 8 + length))
 }
 
+fn header_bytes(header: &Header) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&FORMAT.to_le_bytes());
+    out.extend_from_slice(&header.store.to_le_bytes());
+    out.extend_from_slice(&header.first.to_le_bytes());
+    out.extend_from_slice(&header.at.to_le_bytes());
+    codec::varint(&mut out, header.catalog.len() as u64);
+    for (id, (name, fields)) in &header.catalog {
+        codec::varint(&mut out, *id);
+        codec::text(&mut out, name);
+        codec::varint(&mut out, fields.len() as u64);
+        for field in fields {
+            codec::text(&mut out, field);
+        }
+    }
+    out
+}
+
+fn header(payload: &[u8]) -> Result<Header> {
+    let mut reader = Reader::new(payload);
+    for byte in MAGIC {
+        if reader.byte()? != *byte {
+            bail!("it is not a segment of a hawk store's log");
+        }
+    }
+    let format = reader.u32()?;
+    if format != FORMAT {
+        bail!("its format is {format}, and this hawk reads {FORMAT}");
+    }
+    let store = u128::from(reader.u64()?) | (u128::from(reader.u64()?) << 64);
+    let first = reader.u64()?;
+    let at = reader.u64()? as i64;
+    let mut catalog = Catalog::new();
+    for _ in 0..reader.count()? {
+        let id = reader.varint()?;
+        let name = reader.text()?.to_string();
+        catalog.insert(id, (name, read_fields(&mut reader)?));
+    }
+    Ok(Header {
+        store,
+        first,
+        at,
+        catalog,
+    })
+}
+
+fn read_fields(reader: &mut Reader<'_>) -> Result<Vec<String>> {
+    (0..reader.count()?)
+        .map(|_| reader.text().map(str::to_string))
+        .collect()
+}
+
+fn encoded(record: &Record) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&record.lsn.to_le_bytes());
+    payload.extend_from_slice(&record.at.to_le_bytes());
+    codec::text(&mut payload, record.tag.as_deref().unwrap_or(""));
+    codec::varint(&mut payload, record.ops.len() as u64);
+    for op in &record.ops {
+        match op {
+            Op::Put { id, values, before } => {
+                payload.push(1);
+                codec::varint(&mut payload, *id);
+                values_of(&mut payload, values);
+                optional(&mut payload, before.as_deref());
+            }
+            Op::Row { table, row, before } => {
+                payload.push(1);
+                codec::varint(&mut payload, table.id);
+                values_of(&mut payload, row);
+                optional(&mut payload, before.as_deref());
+            }
+            Op::Delete { id, key, before } => {
+                payload.push(2);
+                codec::varint(&mut payload, *id);
+                codec::varint(&mut payload, key.len() as u64);
+                payload.extend_from_slice(key);
+                optional(&mut payload, before.as_deref());
+            }
+            Op::Table { id, name, fields } => {
+                payload.push(3);
+                codec::varint(&mut payload, *id);
+                codec::text(&mut payload, name);
+                codec::varint(&mut payload, fields.len() as u64);
+                for field in fields {
+                    codec::text(&mut payload, field);
+                }
+            }
+        }
+    }
+    payload
+}
+
+/// Writes the count of `values`, then each.
+fn values_of(payload: &mut Vec<u8>, values: &[Value<'_>]) {
+    codec::varint(payload, values.len() as u64);
+    for value in values {
+        codec::put(payload, value);
+    }
+}
+
+/// Writes `values` as `values_of()` does, after a 1, or a 0 for none.
+fn optional(payload: &mut Vec<u8>, values: Option<&[Value<'_>]>) {
+    match values {
+        Some(values) => {
+            payload.push(1);
+            values_of(payload, values);
+        }
+        None => payload.push(0),
+    }
+}
+
+fn read_values(reader: &mut Reader<'_>) -> Result<Vec<Value<'static>>> {
+    (0..reader.count()?).map(|_| reader.value()).collect()
+}
+
+fn read_optional(reader: &mut Reader<'_>) -> Result<Option<Vec<Value<'static>>>> {
+    match reader.byte()? {
+        0 => Ok(None),
+        1 => read_values(reader).map(Some),
+        other => bail!("{other} does not mark values as there or not"),
+    }
+}
+
 fn decoded(payload: &[u8]) -> Result<Record> {
     let mut reader = Reader::new(payload);
     let lsn = reader.u64()?;
+    let at = reader.u64()? as i64;
+    let tag = Some(reader.text()?.to_string()).filter(|tag| !tag.is_empty());
     let count = reader.count()?;
     let mut ops = Vec::with_capacity(count);
     for _ in 0..count {
@@ -295,185 +713,249 @@ fn decoded(payload: &[u8]) -> Result<Record> {
         ops.push(match tag {
             1 => Op::Put {
                 id,
-                values: (0..reader.count()?).map(|_| reader.value()).collect::<Result<_>>()?,
+                values: read_values(&mut reader)?,
+                before: read_optional(&mut reader)?,
             },
             2 => Op::Delete {
                 id,
                 key: reader.bytes()?.to_vec(),
+                before: read_optional(&mut reader)?,
             },
             3 => Op::Table {
                 id,
                 name: reader.text()?.to_string(),
-                fields: (0..reader.count()?)
-                    .map(|_| reader.text().map(str::to_string))
-                    .collect::<Result<_>>()?,
+                fields: read_fields(&mut reader)?,
             },
-            tag => anyhow::bail!("no change has the tag {tag}"),
+            tag => bail!("no change has the tag {tag}"),
         });
     }
-    Ok(Record { lsn, ops })
+    Ok(Record { lsn, at, tag, ops })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-    use std::path::PathBuf;
-
-    use super::super::disk::{Real, Sim};
+    use super::super::disk::Sim;
     use super::*;
 
-    /// A path for a log in a new directory named after `name`.
-    fn new_path(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hawk-log-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("log")
+    const STORE: u128 = 7;
+
+    fn open(sim: &Arc<Sim>, settings: Settings) -> (Log, Vec<Record>) {
+        Log::open(Arc::new(sim.clone()), Path::new("/log"), STORE, settings, 0).unwrap()
     }
 
     /// A log on a simulated disk, at `/log`.
     fn simulated() -> (Arc<Sim>, Log) {
         let sim = Sim::new();
-        sim.create_dir_all(Path::new("/")).unwrap();
-        let (log, _) = Log::open(&sim, Path::new("/log")).unwrap();
+        let (log, _) = open(&sim, Settings::default());
         (sim, log)
     }
 
     fn record(lsn: u64) -> Record {
         Record {
             lsn,
+            at: lsn as i64 * 1_000_000,
+            tag: None,
             ops: vec![Op::Delete {
                 id: 1,
                 key: vec![lsn as u8],
+                before: None,
             }],
         }
     }
 
-    fn lsns(disk: &dyn Disk, path: &Path) -> Vec<u64> {
-        Log::open(disk, path)
-            .unwrap()
-            .1
-            .iter()
-            .map(|record| record.lsn)
-            .collect()
+    fn append(log: &mut Log, lsn: u64) -> Result<()> {
+        log.append(&record(lsn), true, &Catalog::new)
+    }
+
+    fn lsns(sim: &Arc<Sim>, settings: Settings) -> Vec<u64> {
+        open(sim, settings).1.iter().map(|record| record.lsn).collect()
+    }
+
+    /// The open segment's path in `log`.
+    fn open_path(log: &Log) -> PathBuf {
+        log.open.as_ref().unwrap().placed.path.clone()
     }
 
     #[test]
     fn a_torn_record_is_cut_off() {
-        let path = new_path("torn");
-        let (mut log, records) = Log::open(&Real, &path).unwrap();
-        assert!(records.is_empty());
+        let (sim, mut log) = simulated();
         for lsn in 1..=2 {
-            log.append(&record(lsn), true).unwrap();
+            append(&mut log, lsn).unwrap();
         }
-        let whole = log.len();
+        let path = open_path(&log);
+        let whole = log.open.as_ref().unwrap().end;
         drop(log);
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
-        file.write_all(&[9, 0, 0, 0, 1, 2]).unwrap();
-        drop(file);
-        let (log, records) = Log::open(&Real, &path).unwrap();
+        let file = sim.open(&path).unwrap();
+        file.set_len(whole).unwrap();
+        file.write_at(&[9, 0, 0, 0, 1, 2], whole).unwrap();
+        let (log, records) = open(&sim, Settings::default());
         assert_eq!(records.iter().map(|record| record.lsn).collect::<Vec<_>>(), [1, 2]);
-        assert_eq!(log.len(), whole);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), whole);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert_eq!(log.open.as_ref().unwrap().end, whole);
+        assert_eq!(sim.read(&path).unwrap().len() as u64, whole);
     }
 
     #[test]
     fn records_after_reserved_bytes_reopen_where_they_ended() {
-        let path = new_path("reserved");
-        let (mut log, _) = Log::open(&Real, &path).unwrap();
-        log.append(&record(1), true).unwrap();
+        let (sim, mut log) = simulated();
+        append(&mut log, 1).unwrap();
         drop(log);
-        let (mut log, records) = Log::open(&Real, &path).unwrap();
+        let (mut log, records) = open(&sim, Settings::default());
         assert_eq!(records.len(), 1);
-        log.append(&record(2), true).unwrap();
-        let whole = log.len();
+        append(&mut log, 2).unwrap();
         drop(log);
-        let (log, records) = Log::open(&Real, &path).unwrap();
-        assert_eq!(records.iter().map(|record| record.lsn).collect::<Vec<_>>(), [1, 2]);
-        assert_eq!(log.len(), whole);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert_eq!(lsns(&sim, Settings::default()), [1, 2]);
     }
 
     #[test]
     fn a_whole_record_that_does_not_decode_stops_the_open() {
         let (sim, mut log) = simulated();
-        log.append(&record(1), true).unwrap();
-        let mut payload = 2u64.to_le_bytes().to_vec();
+        append(&mut log, 1).unwrap();
+        let mut payload = [2u64.to_le_bytes(), 2u64.to_le_bytes()].concat();
+        codec::text(&mut payload, "");
         codec::varint(&mut payload, 1);
         payload.push(9);
         codec::varint(&mut payload, 1);
-        log.shared.file.write_at(&frame(&payload), log.end).unwrap();
-        log.end += frame(&payload).len() as u64;
-        log.append(&record(3), true).unwrap();
+        let open = log.open.as_mut().unwrap();
+        open.shared.file.write_at(&frame(&payload), open.end).unwrap();
+        open.end += frame(&payload).len() as u64;
+        append(&mut log, 3).unwrap();
+        let path = open_path(&log);
         drop(log);
-        let before = sim.read(Path::new("/log")).unwrap();
-        let error = Log::open(&sim, Path::new("/log")).err().unwrap();
+        let before = sim.read(&path).unwrap();
+        let error = Log::open(Arc::new(sim.clone()), Path::new("/log"), STORE, Settings::default(), 0)
+            .err()
+            .unwrap();
         assert!(format!("{error:#}").contains("cannot be read"), "{error:#}");
-        assert_eq!(sim.read(Path::new("/log")).unwrap(), before);
+        assert_eq!(sim.read(&path).unwrap(), before);
     }
 
-    /// The half of a record that a failed write left is cut off, so the records
-    /// appended after it are replayed.
+    /// The half of a record that a failed write left is cut off, so the record
+    /// appended after it, which takes its LSN, is replayed.
     #[test]
     fn a_failed_write_is_cut_off() {
         let (sim, mut log) = simulated();
-        log.append(&record(1), true).unwrap();
+        append(&mut log, 1).unwrap();
         sim.fail_after(1);
-        assert!(log.append(&record(2), true).is_err());
-        log.append(&record(3), true).unwrap();
+        assert!(append(&mut log, 2).is_err());
+        append(&mut log, 2).unwrap();
         drop(log);
-        assert_eq!(lsns(&sim, Path::new("/log")), [1, 3]);
+        assert_eq!(lsns(&sim, Settings::default()), [1, 2]);
     }
 
     /// A log that cannot cut off a failed write takes no more records.
     #[test]
     fn a_write_that_cannot_be_cut_off_fails_the_log() {
         let (sim, mut log) = simulated();
-        log.append(&record(1), true).unwrap();
+        append(&mut log, 1).unwrap();
         // The write, then the cut.
         sim.fail(1, 2);
-        assert!(log.append(&record(2), true).is_err());
+        assert!(append(&mut log, 2).is_err());
         sim.clear_failure();
-        let error = log.append(&record(3), true).err().unwrap();
+        let error = append(&mut log, 3).err().unwrap();
         assert!(error.to_string().contains("no more commits"), "{error}");
         drop(log);
-        assert_eq!(lsns(&sim, Path::new("/log")), [1]);
+        assert_eq!(lsns(&sim, Settings::default()), [1]);
     }
 
     /// A failed sync fails that log alone, and the other pending logs are still synced
     /// and can be pending again.
     #[test]
     fn a_failed_sync_fails_its_log_alone() {
-        let (good_disk, mut good) = simulated();
+        let (_good_disk, mut good) = simulated();
         let (bad_disk, mut bad) = simulated();
-        good.append(&record(1), false).unwrap();
-        bad.append(&record(1), false).unwrap();
+        good.append(&record(1), false, &Catalog::new).unwrap();
+        bad.append(&record(1), false, &Catalog::new).unwrap();
+        let shared = |log: &Log| log.open.as_ref().unwrap().shared.clone();
         for log in [&good, &bad] {
-            log.shared.pending.store(true, Ordering::SeqCst);
+            shared(log).pending.store(true, Ordering::SeqCst);
         }
         bad_disk.fail_after(1);
-        PENDING
+        PENDING.lock().unwrap().extend([shared(&bad), shared(&good)]);
+        assert!(sync_pending().is_err());
+        assert!(shared(&bad).failed.load(Ordering::SeqCst));
+        assert!(!shared(&good).failed.load(Ordering::SeqCst));
+        assert!(!shared(&good).pending.load(Ordering::SeqCst));
+        assert!(!PENDING
             .lock()
             .unwrap()
-            .extend([bad.shared.clone(), good.shared.clone()]);
-        assert!(sync_pending().is_err());
-        assert!(bad.shared.failed.load(Ordering::SeqCst));
-        assert!(!good.shared.failed.load(Ordering::SeqCst));
-        assert!(!good.shared.pending.load(Ordering::SeqCst));
-        assert!(!PENDING.lock().unwrap().iter().any(|log| Arc::ptr_eq(log, &good.shared)));
-        good.append(&record(2), true).unwrap();
-        assert!(bad.append(&record(2), true).is_err());
-        drop(good_disk);
+            .iter()
+            .any(|log| Arc::ptr_eq(log, &shared(&good))));
+        append(&mut good, 2).unwrap();
+        assert!(append(&mut bad, 2).is_err());
     }
 
     /// A sync that fails as a commit's own fails the log.
     #[test]
     fn a_failed_sync_of_a_commit_fails_the_log() {
         let (sim, mut log) = simulated();
-        log.append(&record(1), true).unwrap();
+        append(&mut log, 1).unwrap();
         // The write, then the sync.
         sim.fail_after(2);
-        assert!(log.append(&record(2), true).is_err());
-        assert!(log.shared.failed.load(Ordering::SeqCst));
+        assert!(append(&mut log, 2).is_err());
+        assert!(log.open.as_ref().unwrap().shared.failed.load(Ordering::SeqCst));
+    }
+
+    /// Records past a segment's size go to new segments, which reopen in order, and a
+    /// checkpoint removes them all without `keep`.
+    #[test]
+    fn segments_close_by_size_and_a_checkpoint_removes_them() {
+        let sim = Sim::new();
+        let settings = Settings {
+            keep: None,
+            segment: Segment::Bytes(200),
+        };
+        let (mut log, _) = open(&sim, settings);
+        for lsn in 1..=20 {
+            append(&mut log, lsn).unwrap();
+        }
+        let placed = log.placed();
+        assert!(placed.len() > 2, "{}", placed.len());
+        assert!(placed.windows(2).all(|pair| pair[0].last.0 + 1 == pair[1].first));
+        drop(log);
+        let (mut log, records) = open(&sim, settings);
+        assert_eq!(
+            records.iter().map(|record| record.lsn).collect::<Vec<_>>(),
+            (1..=20).collect::<Vec<_>>()
+        );
+        log.checkpointed(20, 20_000_000).unwrap();
+        assert!(log.placed().is_empty());
+        assert!(segments(&sim, Path::new("/log")).unwrap().is_empty());
+        append(&mut log, 21).unwrap();
+        drop(log);
+        let (_, records) = Log::open(Arc::new(sim.clone()), Path::new("/log"), STORE, settings, 20).unwrap();
+        assert_eq!(records.iter().map(|record| record.lsn).collect::<Vec<_>>(), [21]);
+    }
+
+    /// With `keep`, a checkpoint removes only the closed segments whose last record is
+    /// older than it, and records a checkpoint holds are not replayed.
+    #[test]
+    fn a_checkpoint_keeps_what_keep_asks() {
+        let sim = Sim::new();
+        let settings = Settings {
+            keep: Some(5_000_000),
+            segment: Segment::Period(3_000_000),
+        };
+        let (mut log, _) = open(&sim, settings);
+        for lsn in 1..=12 {
+            append(&mut log, lsn).unwrap();
+        }
+        log.checkpointed(12, 12_000_000).unwrap();
+        let firsts: Vec<u64> = log.placed().iter().map(|placed| placed.first).collect();
+        assert_eq!(firsts, [7, 10]);
+        drop(log);
+        let (log, records) = Log::open(Arc::new(sim.clone()), Path::new("/log"), STORE, settings, 12).unwrap();
+        assert!(records.is_empty());
+        assert_eq!(log.placed().len(), 2);
+    }
+
+    #[test]
+    fn a_segment_of_another_store_stops_the_open() {
+        let (sim, mut log) = simulated();
+        append(&mut log, 1).unwrap();
+        drop(log);
+        let error = Log::open(Arc::new(sim.clone()), Path::new("/log"), 8, Settings::default(), 0)
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("another store"), "{error:#}");
     }
 }

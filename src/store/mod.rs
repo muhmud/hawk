@@ -21,9 +21,9 @@
 //!               manifest that names every page, swapped in by a rename, and then
 //!               removing the log's segments that `log::Settings` no longer keeps
 //!   pending     changes in the log to a table the program has not declared yet
-//!   catalog     each table's id and the fields its rows are logged with, e.g.
-//!               `orders = { id = 3, fields = [id, total] }`. The manifest holds it,
-//!               and the log's `Table` ops change it
+//!   catalog     each table's id, the fields its rows are logged with and its key
+//!               fields, e.g. `orders = { id = 3, fields = [id, total], key = [id] }`.
+//!               The manifest holds it, and the log's `Table` ops change it
 //!
 //! Opening rolls forward only: the manifest, then the log records after its LSN. Only
 //! committed changes are logged, so nothing is undone. A transaction's changes are
@@ -58,7 +58,7 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use self::codec::Reader;
 use self::disk::{Disk, Handle, Real};
-use self::log::{Log, Op, Record};
+use self::log::{Before, Log, Op, Record};
 use crate::bits::Bits;
 use crate::blocks::cache;
 use crate::record::Layout;
@@ -99,6 +99,9 @@ pub struct Options {
     /// store opens, or `None` for any. Commits take that time until the clock catches
     /// up; see `Store::commit()`.
     pub ahead: Option<i64>,
+    /// Whether a store in memory keeps a log, which it holds in memory; see
+    /// `disk::Memory`. A store on disk always does.
+    pub logged: bool,
 }
 
 impl Options {
@@ -107,8 +110,16 @@ impl Options {
             sync,
             log: log::Settings::default(),
             ahead: Some(3_600_000_000),
+            logged: true,
         }
     }
+}
+
+/// A place in the log: an LSN, or a time; see `time` in `log`.
+#[derive(Clone, Copy, Debug)]
+pub enum Position {
+    Lsn(u64),
+    Time(i64),
 }
 
 /// The time now; see `time` in `log`.
@@ -419,7 +430,9 @@ struct Files {
     directory: PathBuf,
     /// The data file's name and the file.
     data: RefCell<(String, Arc<dyn Handle>)>,
-    /// The log, which a store in memory lacks.
+    /// Whether the store is in memory, whose files are removed with it.
+    memory: bool,
+    /// The log, which a store in memory without one lacks; see `Options::logged`.
     log: Option<RefCell<Log>>,
     /// Data files that a compaction replaced, removed once a manifest no longer names
     /// them.
@@ -430,7 +443,7 @@ struct Files {
 
 impl Drop for Files {
     fn drop(&mut self) {
-        if self.log.is_none() {
+        if self.memory {
             let _ = self.disk.remove_dir_all(&self.directory);
         }
     }
@@ -1377,6 +1390,17 @@ struct Kept {
 struct Known {
     id: u64,
     fields: Vec<String>,
+    key: Vec<String>,
+}
+
+impl Known {
+    fn entry(&self, name: &str) -> log::Entry {
+        log::Entry {
+            name: name.to_string(),
+            fields: self.fields.clone(),
+            key: self.key.clone(),
+        }
+    }
 }
 
 /// A change in the log to a table the program has not declared yet.
@@ -1384,7 +1408,8 @@ struct Known {
 enum Change {
     /// The row, as an object, which adds or replaces the row with its key.
     Put(Value<'static>),
-    Delete(Vec<u8>),
+    /// The removal of the row whose key fields are those of the object.
+    Delete(Value<'static>),
 }
 
 /// When a commit waits for the log to reach the disk.
@@ -1466,16 +1491,32 @@ impl Store {
             disk.create_dir_all(&directory)
                 .with_context(|| format!("cannot make {}", directory.display()))?;
             let file = disk.open(&directory.join("data.0"))?;
+            let log = match options.logged {
+                true => {
+                    let memory: Arc<dyn Disk> = Arc::new(disk::Memory::default());
+                    let settings = options.log;
+                    let (log, _) = Log::open(memory, Path::new("/log"), store.id.get(), settings, 0)?;
+                    Some(RefCell::new(log))
+                }
+                false => None,
+            };
             store.files = Some(Rc::new(Files {
                 disk,
                 directory,
+                memory: true,
                 data: RefCell::new(("data.0".to_string(), file)),
-                log: None,
+                log,
                 old: RefCell::default(),
                 _lock: None,
             }));
             return Ok(store);
         };
+        if !options.logged {
+            bail!(
+                "{}: a store on disk keeps a log, so log = false is for store() in memory",
+                directory.display()
+            );
+        }
         disk.create_dir_all(directory)
             .with_context(|| format!("cannot make {}", directory.display()))?;
         let lock = disk
@@ -1540,6 +1581,7 @@ impl Store {
         let files = Rc::new(Files {
             disk,
             directory: directory.to_path_buf(),
+            memory: false,
             data: RefCell::new((data, file)),
             log: Some(RefCell::new(log)),
             old: RefCell::default(),
@@ -1560,16 +1602,21 @@ impl Store {
                 .borrow()
                 .iter()
                 .find(|(_, known)| known.id == id)
-                .map(|(name, known)| (name.clone(), known.fields.clone()))
+                .map(|(name, known)| (name.clone(), known.clone()))
                 .ok_or_else(|| anyhow!("no record names the table {id}"))
         };
         let (name, change) = match op {
-            Op::Table { id, name, fields } => {
-                self.catalog.borrow_mut().insert(name, Known { id, fields });
+            Op::Table { id, table } => {
+                let known = Known {
+                    id,
+                    fields: table.fields,
+                    key: table.key,
+                };
+                self.catalog.borrow_mut().insert(table.name, known);
                 return Ok(());
             }
             Op::Put { id, values, .. } => {
-                let (name, fields) = named(id)?;
+                let (name, Known { fields, .. }) = named(id)?;
                 if values.len() != fields.len() {
                     bail!(
                         "a row of {name} has {} values for {} fields",
@@ -1580,8 +1627,19 @@ impl Store {
                 let row: Vec<_> = fields.into_iter().zip(values).collect();
                 (name, Change::Put(Value::Object(row.into())))
             }
-            Op::Delete { id, key, .. } => (named(id)?.0, Change::Delete(key)),
-            Op::Row { .. } => unreachable!("a record read from the log holds no `Row`"),
+            Op::Delete { id, key, .. } => {
+                let (name, known) = named(id)?;
+                if key.len() != known.key.len() {
+                    bail!(
+                        "a key of {name} has {} values for {} fields",
+                        key.len(),
+                        known.key.len()
+                    );
+                }
+                let key: Vec<_> = known.key.into_iter().zip(key).collect();
+                (name, Change::Delete(Value::Object(key.into())))
+            }
+            Op::Row { .. } | Op::Remove { .. } => unreachable!("a record read from the log holds no `Row` or `Remove`"),
         };
         self.pending.borrow_mut().entry(name).or_default().push(change);
         Ok(())
@@ -1668,6 +1726,8 @@ impl Store {
                     table.put(key.clone(), entry(&key, &row), Put::Replay)?;
                 }
                 Change::Delete(key) => {
+                    let key =
+                        table.key_of(|at| key.borrowed().field(&table.schema.fields[at].0).unwrap_or(Value::Null))?;
                     table.remove(&key)?;
                 }
             }
@@ -1681,13 +1741,17 @@ impl Store {
         self.serials(&table)?;
         // The rows that follow are logged with the schema's fields. The catalog takes
         // them before the commit, as the commit may checkpoint, which empties the log.
-        if known.as_ref().is_none_or(|known| known.fields != fields) {
+        let key = schema.key.clone();
+        if known
+            .as_ref()
+            .is_none_or(|known| known.fields != fields || known.key != key)
+        {
+            let now = Known { id, fields, key };
             let op = Op::Table {
                 id,
-                name: name.to_string(),
-                fields: fields.clone(),
+                table: now.entry(name),
             };
-            self.catalog.borrow_mut().insert(name.to_string(), Known { id, fields });
+            self.catalog.borrow_mut().insert(name.to_string(), now);
             if let Err(error) = self.commit(vec![op], &[], None) {
                 let mut catalog = self.catalog.borrow_mut();
                 match known {
@@ -1806,7 +1870,7 @@ impl Store {
         let op = Op::Row {
             table: table.clone(),
             row,
-            before: None,
+            before: Before::Unlogged,
         };
         self.changed(table, key, old, op)
     }
@@ -1816,10 +1880,9 @@ impl Store {
         let Some(old) = table.remove(&key)? else {
             return Ok(false);
         };
-        let op = Op::Delete {
-            id: table.id,
+        let op = Op::Remove {
+            table: table.clone(),
             key: key.clone(),
-            before: None,
         };
         self.changed(table, key, Some(old), op)?;
         Ok(true)
@@ -1842,10 +1905,9 @@ impl Store {
         let removed = table.remove_sorted(&keys)?;
         let count = removed.len();
         for (key, old) in removed {
-            let op = Op::Delete {
-                id: table.id,
+            let op = Op::Remove {
+                table: table.clone(),
                 key: key.clone(),
-                before: None,
             };
             self.changed(table, key, Some(old), op)?;
         }
@@ -1880,7 +1942,7 @@ impl Store {
             let op = Op::Row {
                 table: table.clone(),
                 row,
-                before: None,
+                before: Before::Unlogged,
             };
             self.changed(table, key, Some(old), op)?;
         }
@@ -1895,7 +1957,7 @@ impl Store {
         if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
             transaction.ops.push(op);
             transaction.undo.push(undone);
-            let spilling = self.files.as_ref().is_some_and(|files| files.log.is_none());
+            let spilling = self.files.as_ref().is_some_and(|files| files.memory);
             if spilling && transaction.undo.len().is_multiple_of(1024) && self.dirty() > dirty_limit() {
                 self.write_pages(false)?;
             }
@@ -1911,7 +1973,7 @@ impl Store {
     /// The column table `name`, whose rows fit `schema` and are ordered by the field
     /// `order` names, if it does; see `columns`.
     pub fn columns(&self, name: &str, schema: Rc<Schema>, order: Option<&str>) -> Result<Rc<columns::Appended>> {
-        if self.files.as_ref().is_some_and(|files| files.log.is_some()) {
+        if self.files.as_ref().is_some_and(|files| !files.memory) {
             bail!("{name}: a store on disk keeps no column tables yet; store() in memory does");
         }
         if self.tables.borrow().contains_key(name) || self.columns.borrow().contains_key(name) {
@@ -1965,11 +2027,11 @@ impl Store {
                     self.catalog
                         .borrow()
                         .iter()
-                        .map(|(name, known)| (known.id, (name.clone(), known.fields.clone())))
+                        .map(|(name, known)| (known.id, known.entry(name)))
                         .collect()
                 };
-                log.borrow_mut()
-                    .append(&record, self.sync == Durability::Commit, &catalog)?;
+                let sync = self.sync == Durability::Commit && !files.memory;
+                log.borrow_mut().append(&record, sync, &catalog)?;
                 log.borrow().since()
             }
             None => 0,
@@ -1979,8 +2041,8 @@ impl Store {
         if logged > LOG_BYTES || (lsn.is_multiple_of(1024) && self.dirty() > dirty_limit()) {
             // NOTE: a logged commit is replayed when the store opens, so it must succeed
             // even when this checkpoint fails, and the next commit tries it again.
-            match (self.checkpoint(), &files.log) {
-                (Err(error), Some(_)) => eprintln!(
+            match (self.checkpoint(), files.memory) {
+                (Err(error), false) => eprintln!(
                     "hawk: warning: {}: cannot checkpoint, so the log keeps growing: {error:#}",
                     files.directory.display()
                 ),
@@ -2030,6 +2092,57 @@ impl Store {
         result
     }
 
+    /// The LSN of the last commit.
+    pub fn lsn(&self) -> u64 {
+        self.lsn.get()
+    }
+
+    /// Gives `each` the changes to rows that the log holds from `from` to `to`, both
+    /// included, until it gives false; see `log::Change`. Without `from`, they start
+    /// with the first the log holds, and without `to`, they end with the last commit.
+    /// `from` before the first record fails, as the log no longer holds what came
+    /// before it; see `log::Settings::keep`.
+    pub fn changes(
+        &self,
+        from: Option<Position>,
+        to: Option<Position>,
+        each: &mut dyn FnMut(log::Change) -> Result<bool>,
+    ) -> Result<()> {
+        let log = self
+            .files
+            .as_ref()
+            .and_then(|files| files.log.as_ref())
+            .ok_or_else(|| anyhow!("the store keeps no log, as log = false asks"))?;
+        let log = log.borrow();
+        let next = self.lsn.get() + 1;
+        let start = log.start();
+        let first = start.map(|(lsn, _)| lsn).unwrap_or(next);
+        let time = |at: i64| {
+            jiff::Timestamp::from_microsecond(at)
+                .map(|at| at.to_string())
+                .unwrap_or_default()
+        };
+        let too_early = || match start {
+            Some((lsn, at)) => anyhow!("the log starts at LSN {lsn}, at {}", time(at)),
+            None => anyhow!("the log holds no records; the next is LSN {next}"),
+        };
+        let from = match from {
+            None => first,
+            Some(Position::Lsn(lsn)) if lsn < first && first > 1 => return Err(too_early()),
+            Some(Position::Lsn(lsn)) => lsn,
+            Some(Position::Time(at)) if first > 1 && start.is_none_or(|(_, start)| at < start) => {
+                return Err(too_early())
+            }
+            Some(Position::Time(at)) => log.at(at)?.unwrap_or(next),
+        };
+        let to = match to {
+            None => self.lsn.get(),
+            Some(Position::Lsn(lsn)) => lsn,
+            Some(Position::Time(at)) => log.at(at.saturating_add(1))?.unwrap_or(next) - 1,
+        };
+        log.changes(from, to, each)
+    }
+
     /// Names the commit of the transaction running `tag`; see `tag` in `log`.
     pub fn tag(&self, tag: &str) -> Result<()> {
         match self.transaction.borrow_mut().as_mut() {
@@ -2048,7 +2161,7 @@ impl Store {
         let Some(files) = &self.files else {
             return Ok(());
         };
-        let durable = files.log.is_some();
+        let durable = !files.memory;
         if durable && (self.pending.borrow().values().any(|ops| !ops.is_empty()) || self.transaction.borrow().is_some())
         {
             return Ok(());
@@ -2159,14 +2272,17 @@ impl Store {
             *files.data.borrow_mut() = (name, file);
             files.old.borrow_mut().push(old_path);
         }
-        let Some(log) = &files.log else {
+        if files.memory {
             for old in files.old.borrow_mut().drain(..) {
                 let _ = files.disk.remove(&old);
             }
-            return Ok(());
-        };
-        self.manifest(files, &tables)?;
-        log.borrow_mut().checkpointed(self.lsn.get(), now())
+        } else {
+            self.manifest(files, &tables)?;
+        }
+        match &files.log {
+            Some(log) => log.borrow_mut().checkpointed(self.lsn.get(), now()),
+            None => Ok(()),
+        }
     }
 
     /// Writes the manifest of the pages as they are now, by a rename.
@@ -2211,9 +2327,11 @@ impl Store {
         for (name, known) in catalog.iter() {
             codec::text(&mut out, name);
             codec::varint(&mut out, known.id);
-            codec::varint(&mut out, known.fields.len() as u64);
-            for field in &known.fields {
-                codec::text(&mut out, field);
+            for names in [&known.fields, &known.key] {
+                codec::varint(&mut out, names.len() as u64);
+                for name in names {
+                    codec::text(&mut out, name);
+                }
             }
         }
         let framed = log::frame(&out);
@@ -2235,7 +2353,7 @@ impl Drop for Store {
     /// Checkpoints, so that the next open has no log to replay. A failure leaves the
     /// log, which that open replays.
     fn drop(&mut self) {
-        if self.files.as_ref().is_none_or(|files| files.log.is_none()) {
+        if self.files.as_ref().is_none_or(|files| files.memory) {
             return;
         }
         if let Err(error) = self.checkpoint() {
@@ -2261,8 +2379,9 @@ fn undo(undo: Vec<Undo>) {
 /// The net effect of `ops`, the changes to rows of a commit in order, each with the
 /// entry it replaced in `undo`: for each key, one change from the row the commit found
 /// to the row it left, in the order the keys were first changed. A row it added and
-/// removed again is left out. With `before`, each change holds the row it replaced;
-/// see `before` in `log`.
+/// removed again is left out. With `before`, each change holds the row it replaced,
+/// and otherwise whether it replaced one; see `log::Before`. Each `Remove` becomes a
+/// `Delete` of its key's values.
 fn net(ops: Vec<Op>, undo: &[Undo], before: bool) -> Result<Vec<Op>> {
     let mut replaced = undo.iter().filter_map(|undone| match undone {
         Undo::Row(table, _, old) => Some((table, old)),
@@ -2272,12 +2391,12 @@ fn net(ops: Vec<Op>, undo: &[Undo], before: bool) -> Result<Vec<Op>> {
     let mut at: HashMap<(u64, Vec<u8>), usize> = HashMap::new();
     for op in ops {
         let (id, key) = match &op {
-            Op::Table { .. } | Op::Put { .. } => {
+            Op::Table { .. } | Op::Put { .. } | Op::Delete { .. } => {
                 order.push((None, op));
                 continue;
             }
             Op::Row { table, row, .. } => (table.id, table.key(row)?),
-            Op::Delete { id, key, .. } => (*id, key.clone()),
+            Op::Remove { table, key } => (table.id, key.clone()),
         };
         let (table, old) = replaced.next().expect("each change to a row has its undo");
         match at.get(&(id, key.clone())) {
@@ -2290,23 +2409,37 @@ fn net(ops: Vec<Op>, undo: &[Undo], before: bool) -> Result<Vec<Op>> {
     }
     let mut net = Vec::with_capacity(order.len());
     for (old, op) in order {
-        let replaced = |old: Option<(&Rc<Table>, &Vec<u8>)>| match (before, old) {
-            (true, Some((table, old))) => table.row(old).map(Some),
-            _ => Ok(None),
+        let replaced = match (before, old) {
+            (_, None) => Before::Nothing,
+            (false, Some(_)) => Before::Unlogged,
+            (true, Some((table, old))) => Before::Row(table.row(old)?.to_vec()),
         };
         net.push(match op {
             Op::Row { table, row, .. } => Op::Row {
                 table,
                 row,
-                before: replaced(old)?,
+                before: replaced,
             },
             // A row the commit added and removed again.
-            Op::Delete { .. } if old.is_none() => continue,
-            Op::Delete { id, key, .. } => Op::Delete {
-                id,
-                key,
-                before: replaced(old)?.map(|row| row.to_vec()),
-            },
+            Op::Remove { .. } if old.is_none() => continue,
+            Op::Remove { table, .. } => {
+                let (_, old) = old.expect("a removed row was there");
+                let row = table.row(old)?;
+                let key = table
+                    .schema
+                    .key
+                    .iter()
+                    .map(|name| {
+                        let at = table.schema.fields.iter().position(|(field, _)| field == name);
+                        row[at.expect("a schema's key names its fields")].clone()
+                    })
+                    .collect();
+                Op::Delete {
+                    id: table.id,
+                    key,
+                    before: replaced,
+                }
+            }
             op => op,
         });
     }
@@ -2419,10 +2552,13 @@ fn manifested(bytes: &[u8]) -> Result<Manifested> {
     for _ in 0..reader.count()? {
         let name = reader.text()?.to_string();
         let id = reader.varint()?;
-        let fields = (0..reader.count()?)
-            .map(|_| reader.text().map(str::to_string))
-            .collect::<Result<_>>()?;
-        catalog.insert(name, Known { id, fields });
+        let mut names = || -> Result<Vec<String>> {
+            (0..reader.count()?)
+                .map(|_| reader.text().map(str::to_string))
+                .collect()
+        };
+        let (fields, key) = (names()?, names()?);
+        catalog.insert(name, Known { id, fields, key });
     }
     Ok(Manifested {
         lsn,
@@ -2617,33 +2753,24 @@ mod tests {
             let bytes = sim.read(&path).unwrap();
             for record in log::read(&path, &bytes, 0).unwrap().records {
                 for op in record.ops {
-                    let shown = |values: &[Value<'static>]| format!("{values:?}");
                     changes.push(match op {
                         Op::Put { values, before, .. } => {
-                            format!(
-                                "{:?} put {} from {:?}",
-                                record.tag,
-                                shown(&values),
-                                before.as_deref().map(shown)
-                            )
+                            format!("{:?} put {values:?} from {before:?}", record.tag)
                         }
-                        Op::Delete { before, .. } => {
-                            format!("{:?} delete from {:?}", record.tag, before.as_deref().map(shown))
+                        Op::Delete { key, before, .. } => {
+                            format!("{:?} delete {key:?} from {before:?}", record.tag)
                         }
-                        Op::Table { name, .. } => format!("table {name}"),
-                        Op::Row { .. } => unreachable!(),
+                        Op::Table { table, .. } => format!("table {}", table.name),
+                        Op::Row { .. } | Op::Remove { .. } => unreachable!(),
                     });
                 }
             }
         }
         let expected = [
-            "table t".to_string(),
-            format!("None put {} from None", "[Int(1), Str(\"a\")]"),
-            format!(
-                "Some(\"rename\") put {} from Some({:?})",
-                "[Int(1), Str(\"c\")]", "[Int(1), Str(\"a\")]"
-            ),
-            format!("None delete from Some({:?})", "[Int(1), Str(\"c\")]"),
+            "table t",
+            r#"None put [Int(1), Str("a")] from Nothing"#,
+            r#"Some("rename") put [Int(1), Str("c")] from Row([Int(1), Str("a")])"#,
+            r#"None delete [Int(1)] from Row([Int(1), Str("c")])"#,
         ];
         assert_eq!(changes, expected);
     }
@@ -2681,8 +2808,8 @@ mod tests {
         let store = on(&sim);
         let ops = vec![Op::Delete {
             id: 7,
-            key: vec![1],
-            before: None,
+            key: vec![Value::Int(1)],
+            before: Before::Unlogged,
         }];
         let record = Record {
             lsn: 1,

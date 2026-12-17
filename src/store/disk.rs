@@ -149,6 +149,126 @@ impl Disk for Real {
     }
 }
 
+/// Files held in memory, which last as long as it does, for the log of a store in
+/// memory. A sync does nothing, and `allocate()` does not grow a file.
+#[derive(Default)]
+pub struct Memory {
+    files: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, Arc<MemoryFile>>>,
+}
+
+#[derive(Default)]
+struct MemoryFile {
+    bytes: std::sync::Mutex<Vec<u8>>,
+}
+
+impl Memory {
+    fn files(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<std::path::PathBuf, Arc<MemoryFile>>> {
+        self.files.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl MemoryFile {
+    fn bytes(&self) -> std::sync::MutexGuard<'_, Vec<u8>> {
+        self.bytes.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Handle for MemoryFile {
+    fn read_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<()> {
+        let held = self.bytes();
+        let part = held
+            .get(offset as usize..offset as usize + bytes.len())
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        bytes.copy_from_slice(part);
+        Ok(())
+    }
+
+    fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<()> {
+        let mut held = self.bytes();
+        let end = offset as usize + bytes.len();
+        if held.len() < end {
+            held.resize(end, 0);
+        }
+        held[offset as usize..end].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.bytes().len() as u64)
+    }
+
+    fn set_len(&self, length: u64) -> io::Result<()> {
+        self.bytes().resize(length as usize, 0);
+        Ok(())
+    }
+
+    fn allocate(&self, _length: u64) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn sync(&self, _size: bool) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Disk for Memory {
+    fn create_dir_all(&self, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn open(&self, path: &Path) -> io::Result<Arc<dyn Handle>> {
+        let file = self.files().entry(path.to_path_buf()).or_default().clone();
+        Ok(file)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.files().contains_key(path)
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        let file = self.files().get(path).cloned().ok_or(io::ErrorKind::NotFound)?;
+        let bytes = file.bytes().clone();
+        Ok(bytes)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let mut files = self.files();
+        let file = files.remove(from).ok_or(io::ErrorKind::NotFound)?;
+        files.insert(to.to_path_buf(), file);
+        Ok(())
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.files()
+            .remove(path)
+            .map(|_| ())
+            .ok_or(io::ErrorKind::NotFound.into())
+    }
+
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.files().retain(|name, _| !name.starts_with(path));
+        Ok(())
+    }
+
+    fn list(&self, path: &Path) -> io::Result<Vec<String>> {
+        Ok(self
+            .files()
+            .keys()
+            .filter(|name| name.parent() == Some(path))
+            .filter_map(|name| name.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect())
+    }
+
+    fn sync_dir(&self, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn lock(&self, _path: &Path) -> io::Result<Box<dyn Any>> {
+        Ok(Box::new(()))
+    }
+}
+
 #[cfg(test)]
 pub use sim::Sim;
 

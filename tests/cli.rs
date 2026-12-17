@@ -7258,3 +7258,49 @@ fn a_store_refuses_options_it_does_not_have() {
         assert!(run.stderr.contains(message), "{options}: {}", run.stderr);
     }
 }
+
+#[test]
+fn the_log_gives_each_commits_changes_with_the_rows_they_replaced() {
+    let directory = dir("log_read");
+    let program = format!(
+        r#"local shop = store("{}", {{ keep = "1d" }})
+        local orders = shop:table("orders", schema({{ id = types.integer, status = types.text }}, {{ key = "id" }}))
+        local notes = shop:table("notes", schema({{ id = types.integer }}, {{ key = "id" }}))
+        orders:insert {{ id = 1, status = "open" }}
+        notes:insert {{ id = 9 }}
+        shop:transaction(function()
+          orders:update {{ id = 1, status = "paid" }}
+          orders:update {{ id = 1, status = "closed" }}
+          orders:insert {{ id = 2, status = "open" }}
+          orders:delete(2)
+        end, {{ tag = "close" }})
+        orders:delete(1)
+        shop:log {{ tables = {{ "orders" }} }}:select {{ "lsn", "tag", "op", "key", "before", "after" }}:write()
+        shop:log {{ from = "2000-01-01T00:00:00Z", to = 3 }}:select {{ "lsn", "table" }}:write()"#,
+        directory.join("shop").display()
+    );
+    let run = hawk(&[&program], "");
+    assert!(run.success, "{}", run.stderr);
+    let expected = [
+        r#"{"lsn":3,"tag":null,"op":"insert","key":{"id":1},"before":null,"after":{"id":1,"status":"open"}}"#,
+        r#"{"lsn":5,"tag":"close","op":"update","key":{"id":1},"before":{"id":1,"status":"open"},"after":{"id":1,"status":"closed"}}"#,
+        r#"{"lsn":6,"tag":null,"op":"delete","key":{"id":1},"before":{"id":1,"status":"closed"},"after":null}"#,
+        r#"{"lsn":3,"table":"orders"}"#,
+    ];
+    assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected, "{}", run.stdout);
+    let program = format!(
+        r#"local shop = store("{}", {{ keep = "1ms", segment = "1B" }})
+        local notes = shop:table("notes", schema({{ id = types.integer }}, {{ key = "id" }}))
+        notes:insert {{ id = 10 }}
+        shop:checkpoint()
+        shop:log {{ from = 1 }}:write()"#,
+        directory.join("shop").display()
+    );
+    let run = hawk(&[&program], "");
+    assert!(!run.success);
+    assert!(
+        run.stderr.contains("log: the log starts at LSN") || run.stderr.contains("log: the log holds no records"),
+        "{}",
+        run.stderr
+    );
+}

@@ -13,11 +13,11 @@
 //!            op names it, and a row's values are in the order of the fields its last
 //!            `Table` op gives
 //!   before   the row a change replaced, e.g. the row an update changed or a delete
-//!            removed. None for an insert, or when the store does not log it
+//!            removed, which the store logs when it keeps its log; see `Before`
 //!   segment  a file of the log, `<first LSN>.log`, e.g. `00000000000000000042.log`.
 //!            Its first frame is its header: `MAGIC`, `FORMAT`, the store's id, its
-//!            first LSN and time, and the catalog, each table's id, name and fields,
-//!            so that a segment can be read without the store
+//!            first LSN and time, and the catalog, each table's id, name, fields and
+//!            key fields, so that a segment can be read without the store
 //!   open     the segment records are appended to. The others are closed, and change
 //!            no more
 //!   torn     a record that a crash cut short, so its length or its CRC is wrong. It
@@ -56,26 +56,53 @@ use crate::value::Value;
 #[derive(Clone)]
 pub enum Op {
     /// From this record on, the table `id` is named `name`, and its rows are logged
-    /// with `fields`, in their order.
-    Table { id: u64, name: String, fields: Vec<String> },
+    /// with `fields`, in their order. `key` names its key fields.
+    Table { id: u64, table: Entry },
     /// A row's values, which add or replace the row with its key.
     Put {
         id: u64,
         values: Vec<Value<'static>>,
-        before: Option<Vec<Value<'static>>>,
+        before: Before,
     },
+    /// The removal of the row whose key fields have the values `key`, in the order of
+    /// the table's `key`.
     Delete {
         id: u64,
-        key: Vec<u8>,
-        before: Option<Vec<Value<'static>>>,
+        key: Vec<Value<'static>>,
+        before: Before,
     },
     /// A row of a declared table, which is logged as a `Put`, so that a write need not
     /// copy its values.
     Row {
         table: std::rc::Rc<super::Table>,
         row: super::Row,
-        before: Option<super::Row>,
+        before: Before,
     },
+    /// The removal of the row of a declared table whose key is `key`, which a commit
+    /// logs as a `Delete`; see `Store::commit()`.
+    Remove {
+        table: std::rc::Rc<super::Table>,
+        key: Vec<u8>,
+    },
+}
+
+/// What a change replaced; see `before` in the glossary.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Before {
+    /// No row, as an insert replaces.
+    Nothing,
+    /// A row the store did not log.
+    Unlogged,
+    Row(Vec<Value<'static>>),
+}
+
+/// A table as the log names it: its name, its fields in the order its rows are logged
+/// with, and its key fields.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    pub fields: Vec<String>,
+    pub key: Vec<String>,
 }
 
 pub struct Record {
@@ -86,8 +113,42 @@ pub struct Record {
     pub ops: Vec<Op>,
 }
 
-/// Each table's name and fields, by id, as a segment's header gives them.
-pub type Catalog = BTreeMap<u64, (String, Vec<String>)>;
+/// A change to a row as a reader of the log sees it, with the row's fields named.
+#[derive(Clone, Debug)]
+pub struct Change {
+    pub lsn: u64,
+    /// See `time` in the glossary.
+    pub at: i64,
+    pub tag: Option<String>,
+    pub table: String,
+    pub kind: Kind,
+    /// The row's key fields.
+    pub key: Vec<(String, Value<'static>)>,
+    /// The row the change replaced, when the store logged it; see `before`.
+    pub before: Option<Vec<(String, Value<'static>)>>,
+    /// The row the change left, or none for a delete.
+    pub after: Option<Vec<(String, Value<'static>)>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Insert,
+    Update,
+    Delete,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Insert => "insert",
+            Kind::Update => "update",
+            Kind::Delete => "delete",
+        }
+    }
+}
+
+/// Each table, by id, as a segment's header gives them.
+pub type Catalog = BTreeMap<u64, Entry>;
 
 /// The header of a segment; see the glossary.
 #[derive(Clone)]
@@ -508,6 +569,100 @@ impl Log {
         Ok(())
     }
 
+    /// The LSN and time of the first record the log holds, if it holds one.
+    pub fn start(&self) -> Option<(u64, i64)> {
+        self.placed()
+            .into_iter()
+            .find(|placed| placed.last.0 >= placed.first)
+            .map(|placed| (placed.first, placed.at))
+    }
+
+    /// The LSN of the first record whose time is `time` or later, if the log holds one.
+    pub fn at(&self, time: i64) -> Result<Option<u64>> {
+        for placed in self.placed() {
+            if placed.last.0 < placed.first || placed.last.1 < time {
+                continue;
+            }
+            let bytes = self.disk.read(&placed.path)?;
+            let read = read(&placed.path, &bytes, 0)?;
+            return Ok(read
+                .records
+                .iter()
+                .find(|record| record.at >= time)
+                .map(|record| record.lsn));
+        }
+        Ok(None)
+    }
+
+    /// Gives `each` the changes to rows of the records from LSN `from` to `to`, both
+    /// included, in order, until it gives false.
+    pub fn changes(&self, from: u64, to: u64, each: &mut dyn FnMut(Change) -> Result<bool>) -> Result<()> {
+        for placed in self.placed() {
+            if placed.last.0 < from.max(placed.first) || placed.first > to {
+                continue;
+            }
+            let bytes = self.disk.read(&placed.path)?;
+            let read = read(&placed.path, &bytes, 0)?;
+            let mut catalog = read.header.catalog;
+            for record in read.records {
+                if record.lsn > to {
+                    return Ok(());
+                }
+                for op in record.ops {
+                    let (id, kind, key, before, after) = match op {
+                        Op::Table { id, table } => {
+                            catalog.insert(id, table);
+                            continue;
+                        }
+                        _ if record.lsn < from => continue,
+                        Op::Put { id, values, before } => {
+                            let kind = match before {
+                                Before::Nothing => Kind::Insert,
+                                _ => Kind::Update,
+                            };
+                            (id, kind, None, before, Some(values))
+                        }
+                        Op::Delete { id, key, before } => (id, Kind::Delete, Some(key), before, None),
+                        Op::Row { .. } | Op::Remove { .. } => unreachable!("a record read holds no `Row` or `Remove`"),
+                    };
+                    let entry = catalog
+                        .get(&id)
+                        .with_context(|| format!("{}: no record names the table {id}", placed.path.display()))?;
+                    let named = |values: Vec<Value<'static>>| -> Vec<(String, Value<'static>)> {
+                        entry.fields.iter().cloned().zip(values).collect()
+                    };
+                    let before = match before {
+                        Before::Row(values) => Some(named(values)),
+                        _ => None,
+                    };
+                    let after = after.map(named);
+                    let key = match key {
+                        Some(key) => entry.key.iter().cloned().zip(key).collect(),
+                        None => {
+                            let row = after.as_ref().expect("a put has a row");
+                            let field = |name: &String| row.iter().find(|(field, _)| field == name).cloned();
+                            entry.key.iter().filter_map(field).collect()
+                        }
+                    };
+                    let change = Change {
+                        lsn: record.lsn,
+                        at: record.at,
+                        tag: record.tag.clone(),
+                        table: entry.name.clone(),
+                        kind,
+                        key,
+                        before,
+                        after,
+                    };
+                    if !each(change)? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The bytes appended since the last checkpoint.
     pub fn since(&self) -> u64 {
         self.since
@@ -583,13 +738,9 @@ fn header_bytes(header: &Header) -> Vec<u8> {
     out.extend_from_slice(&header.first.to_le_bytes());
     out.extend_from_slice(&header.at.to_le_bytes());
     codec::varint(&mut out, header.catalog.len() as u64);
-    for (id, (name, fields)) in &header.catalog {
+    for (id, entry) in &header.catalog {
         codec::varint(&mut out, *id);
-        codec::text(&mut out, name);
-        codec::varint(&mut out, fields.len() as u64);
-        for field in fields {
-            codec::text(&mut out, field);
-        }
+        entry_of(&mut out, entry);
     }
     out
 }
@@ -611,8 +762,7 @@ fn header(payload: &[u8]) -> Result<Header> {
     let mut catalog = Catalog::new();
     for _ in 0..reader.count()? {
         let id = reader.varint()?;
-        let name = reader.text()?.to_string();
-        catalog.insert(id, (name, read_fields(&mut reader)?));
+        catalog.insert(id, read_entry(&mut reader)?);
     }
     Ok(Header {
         store,
@@ -628,6 +778,24 @@ fn read_fields(reader: &mut Reader<'_>) -> Result<Vec<String>> {
         .collect()
 }
 
+fn entry_of(out: &mut Vec<u8>, entry: &Entry) {
+    codec::text(out, &entry.name);
+    for names in [&entry.fields, &entry.key] {
+        codec::varint(out, names.len() as u64);
+        for name in names {
+            codec::text(out, name);
+        }
+    }
+}
+
+fn read_entry(reader: &mut Reader<'_>) -> Result<Entry> {
+    Ok(Entry {
+        name: reader.text()?.to_string(),
+        fields: read_fields(reader)?,
+        key: read_fields(reader)?,
+    })
+}
+
 fn encoded(record: &Record) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.extend_from_slice(&record.lsn.to_le_bytes());
@@ -640,30 +808,26 @@ fn encoded(record: &Record) -> Vec<u8> {
                 payload.push(1);
                 codec::varint(&mut payload, *id);
                 values_of(&mut payload, values);
-                optional(&mut payload, before.as_deref());
+                before_of(&mut payload, before);
             }
             Op::Row { table, row, before } => {
                 payload.push(1);
                 codec::varint(&mut payload, table.id);
                 values_of(&mut payload, row);
-                optional(&mut payload, before.as_deref());
+                before_of(&mut payload, before);
             }
             Op::Delete { id, key, before } => {
                 payload.push(2);
                 codec::varint(&mut payload, *id);
-                codec::varint(&mut payload, key.len() as u64);
-                payload.extend_from_slice(key);
-                optional(&mut payload, before.as_deref());
+                values_of(&mut payload, key);
+                before_of(&mut payload, before);
             }
-            Op::Table { id, name, fields } => {
+            Op::Table { id, table } => {
                 payload.push(3);
                 codec::varint(&mut payload, *id);
-                codec::text(&mut payload, name);
-                codec::varint(&mut payload, fields.len() as u64);
-                for field in fields {
-                    codec::text(&mut payload, field);
-                }
+                entry_of(&mut payload, table);
             }
+            Op::Remove { .. } => unreachable!("a commit logs a `Remove` as a `Delete`"),
         }
     }
     payload
@@ -677,14 +841,15 @@ fn values_of(payload: &mut Vec<u8>, values: &[Value<'_>]) {
     }
 }
 
-/// Writes `values` as `values_of()` does, after a 1, or a 0 for none.
-fn optional(payload: &mut Vec<u8>, values: Option<&[Value<'_>]>) {
-    match values {
-        Some(values) => {
+/// Writes `before` as 0 for nothing, 2 for a row not logged, or 1 and the row's values.
+fn before_of(payload: &mut Vec<u8>, before: &Before) {
+    match before {
+        Before::Nothing => payload.push(0),
+        Before::Row(values) => {
             payload.push(1);
             values_of(payload, values);
         }
-        None => payload.push(0),
+        Before::Unlogged => payload.push(2),
     }
 }
 
@@ -692,11 +857,12 @@ fn read_values(reader: &mut Reader<'_>) -> Result<Vec<Value<'static>>> {
     (0..reader.count()?).map(|_| reader.value()).collect()
 }
 
-fn read_optional(reader: &mut Reader<'_>) -> Result<Option<Vec<Value<'static>>>> {
+fn read_before(reader: &mut Reader<'_>) -> Result<Before> {
     match reader.byte()? {
-        0 => Ok(None),
-        1 => read_values(reader).map(Some),
-        other => bail!("{other} does not mark values as there or not"),
+        0 => Ok(Before::Nothing),
+        1 => read_values(reader).map(Before::Row),
+        2 => Ok(Before::Unlogged),
+        other => bail!("{other} does not say what a change replaced"),
     }
 }
 
@@ -714,17 +880,16 @@ fn decoded(payload: &[u8]) -> Result<Record> {
             1 => Op::Put {
                 id,
                 values: read_values(&mut reader)?,
-                before: read_optional(&mut reader)?,
+                before: read_before(&mut reader)?,
             },
             2 => Op::Delete {
                 id,
-                key: reader.bytes()?.to_vec(),
-                before: read_optional(&mut reader)?,
+                key: read_values(&mut reader)?,
+                before: read_before(&mut reader)?,
             },
             3 => Op::Table {
                 id,
-                name: reader.text()?.to_string(),
-                fields: read_fields(&mut reader)?,
+                table: read_entry(&mut reader)?,
             },
             tag => bail!("no change has the tag {tag}"),
         });
@@ -757,8 +922,8 @@ mod tests {
             tag: None,
             ops: vec![Op::Delete {
                 id: 1,
-                key: vec![lsn as u8],
-                before: None,
+                key: vec![Value::Int(lsn as i64)],
+                before: Before::Unlogged,
             }],
         }
     }

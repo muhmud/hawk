@@ -18,8 +18,9 @@ orders:rows():where |qty > 2|:write()
 
 - `store(dir)` opens the store in `dir`, making it if there is none. One process at
   a time opens a store. `store()` is a store whose tables last as long as the
-  program: it has no log, and pages that do not fit `--memory` go to a file under
-  `--temp-dir`, which is removed at the end.
+  program: its log is kept in memory, and pages that do not fit `--memory` go to a
+  file under `--temp-dir`, which is removed at the end. `store(nil, { log = false })`
+  keeps no log, for tables that are only changed in place.
 - `shop:table(name, schema)` declares a table. Its rows fit the schema, which fills
   them in and checks them as [Schemas](schemas.md) says. A field added to the schema
   is filled in on the stored rows, by its default. A stored field the schema lacks
@@ -168,5 +169,25 @@ orders:rows():where |qty > 2|:write()
     as a clock set far ahead and then corrected would pin commits to that time.
     `{ clock = { ahead = "1d" } }` allows more, and `{ clock = { ahead = "any" } }`
     opens it whatever the clock says.
+- `shop:log()` reads the log as a stream of changes, one row for each row a commit
+  changed:
+
+  ```lua
+  shop:log { from = "2026-12-01T00:00:00Z", tables = { "orders" } }
+    :where |op == "update" and after.status == "closed"|
+    :write()
+  -- {"lsn":5,"at":"2026-12-17T10:04:11.203Z","tag":"close","table":"orders","op":"update",
+  --  "key":{"id":1},"before":{"id":1,"status":"open"},"after":{"id":1,"status":"closed"}}
+  ```
+
+  - `op` is `insert`, `update` or `delete`. `before` is the row a change replaced,
+    which the log holds when the store has `keep`, and `after` the row it left.
+  - `from` and `to` are each an LSN or a time, and both are included. Without them,
+    the stream starts with the first record the log holds and ends with the last
+    commit as the stream runs. A `from` before the first record fails, e.g. `log: the
+    log starts at LSN 7, at ...`, as the log no longer holds what came before.
+  - `tables` keeps the changes to those tables.
+  - `shop:lsn()` is the LSN of the last commit, which a reader can note and give as
+    `from` next time.
 - A table can be larger than memory. Its rows are kept in pages, and pages that have
   not changed since they were written share `--memory` with snapshots.

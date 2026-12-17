@@ -69,7 +69,8 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
 /// - `keep = "30d"`, how long the log keeps records a checkpoint holds,
 /// - `segment = "64MB" | "1d"`, when a segment of the log is closed, by size or by age,
 /// - `clock = { ahead = "1h" | "any" }`, how far the last commit's time may be ahead of
-///   the clock as the store opens.
+///   the clock as the store opens,
+/// - `log = false`, which leaves a store in memory without a log.
 fn store_options(table: &Table) -> Result<Options, String> {
     let mut options = Options::new(Durability::Commit);
     for pair in table.pairs::<String, Value>() {
@@ -82,6 +83,12 @@ fn store_options(table: &Table) -> Result<Options, String> {
             ("sync", Some("commit")) => options.sync = Durability::Commit,
             ("sync", Some("none")) => options.sync = Durability::None,
             ("sync", _) => return Err("\"sync\" is \"commit\" or \"none\"".to_string()),
+            ("log", _) => {
+                let Value::Boolean(logged) = value else {
+                    return Err("\"log\" is true or false".to_string());
+                };
+                options.logged = logged;
+            }
             ("keep", Some(text)) => options.log.keep = Some(duration(text)?),
             ("keep", _) => return Err("\"keep\" is a duration, e.g. \"30d\"".to_string()),
             ("segment", Some(text)) => {
@@ -114,6 +121,40 @@ fn store_options(table: &Table) -> Result<Options, String> {
         }
     }
     Ok(options)
+}
+
+/// The place in the log that `value` names: an LSN, or a time such as
+/// `"2026-12-17T10:00:00Z"` or a timestamp.
+fn position(value: Value) -> anyhow::Result<store::Position> {
+    match value {
+        Value::Integer(lsn) if lsn >= 0 => return Ok(store::Position::Lsn(lsn as u64)),
+        Value::Number(lsn) if lsn >= 0.0 && lsn.fract() == 0.0 => return Ok(store::Position::Lsn(lsn as u64)),
+        _ => {}
+    }
+    let field = super::row::from_lua(value, 0)?;
+    match crate::temporal::convert(crate::scalar::Kind::Timestamp, &field)? {
+        Some(crate::scalar::Scalar::Timestamp(at)) => Ok(store::Position::Time(at.as_microsecond())),
+        _ => anyhow::bail!("a place in the log is an LSN or a time, e.g. \"2026-12-17T10:00:00Z\""),
+    }
+}
+
+/// The row that `shop:log()` gives for `change`.
+fn change_row(change: store::log::Change) -> Vec<Field<'static>> {
+    let object = |fields: Vec<(String, Field<'static>)>| Field::Object(fields.into());
+    let text = |text: String| Field::Str(text.into());
+    let at = jiff::Timestamp::from_microsecond(change.at)
+        .map(|at| Field::Scalar(crate::scalar::Scalar::Timestamp(at)))
+        .unwrap_or(Field::Null);
+    vec![
+        Field::Int(change.lsn as i64),
+        at,
+        change.tag.map(text).unwrap_or(Field::Null),
+        text(change.table),
+        text(change.kind.name().to_string()),
+        object(change.key),
+        change.before.map(object).unwrap_or(Field::Null),
+        change.after.map(object).unwrap_or(Field::Null),
+    ]
 }
 
 /// The microseconds of a duration such as `"30d"`, `"1h 30m"` or `"500ms"`, whose
@@ -254,6 +295,45 @@ impl UserData for LuaStore {
                 (Err(error), None) => Err(failed("transaction")(error)),
             }
         });
+        // `shop:log { from = 1042, to = "2026-12-17T10:00Z", tables = { "orders" } }`:
+        // the changes the log holds from `from` to `to`, both included, each an LSN or a
+        // time, as a stream of rows: `lsn`, `at`, `tag`, `table`, `op`, `key`, `before`
+        // and `after`; see `store::log::Change`. The log is read when the stream runs.
+        methods.add_method("log", |_, this, options: Option<Table>| {
+            let (mut from, mut to, mut tables) = (None, None, None);
+            for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
+                let (name, value) = pair?;
+                match name.as_str() {
+                    "from" => from = Some(position(value).map_err(failed("log"))?),
+                    "to" => to = Some(position(value).map_err(failed("log"))?),
+                    "tables" => {
+                        let Value::Table(names) = value else {
+                            return Err(mlua::Error::runtime("log: tables is a list of names"));
+                        };
+                        tables = Some(names.sequence_values::<String>().collect::<mlua::Result<Vec<_>>>()?);
+                    }
+                    name => return Err(mlua::Error::runtime(format!("log: no option is called \"{name}\""))),
+                }
+            }
+            let store = this.store.clone();
+            let fields = ["lsn", "at", "tag", "table", "op", "key", "before", "after"];
+            let rows: super::plan::Generator = Rc::new(move |give| {
+                let mut each = |change: store::log::Change| {
+                    if tables.as_ref().is_some_and(|tables| !tables.contains(&change.table)) {
+                        return Ok(true);
+                    }
+                    give(change_row(change))
+                };
+                store.changes(from, to, &mut each).map_err(|error| error.context("log"))
+            });
+            Ok(Stream::generated(
+                &this.session,
+                fields.map(str::to_string).to_vec(),
+                rows,
+            ))
+        });
+        // `shop:lsn()`: the LSN of the last commit.
+        methods.add_method("lsn", |_, this, ()| Ok(this.store.lsn()));
         methods.add_method("checkpoint", |_, this, ()| {
             this.store.checkpoint().map_err(failed("checkpoint"))
         });

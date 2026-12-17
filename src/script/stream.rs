@@ -62,6 +62,25 @@ impl Stream {
         }
     }
 
+    /// The rows that `rows` makes when the stream runs, with the fields `fields`; see
+    /// `Node::Generated`.
+    pub fn generated(session: &Rc<Session>, fields: Vec<String>, rows: super::plan::Generator) -> Self {
+        let parent = Source {
+            format: Some(Format::Json),
+            ..Default::default()
+        };
+        Stream {
+            node: Rc::new(Node::Generated {
+                parent: Rc::new(Node::Source(parent)),
+                fields,
+                rows,
+            }),
+            session: session.clone(),
+            matching: None,
+            state: None,
+        }
+    }
+
     /// The rows of the column table `table`, as it is when the stream runs.
     pub fn appended(session: &Rc<Session>, table: Rc<crate::store::columns::Appended>) -> Self {
         let parent = Source {

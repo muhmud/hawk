@@ -24,6 +24,9 @@ use crate::summarize::{Statistic, Summarize};
 use crate::value::Value;
 use crate::window::{Exclude, Function as WindowFunction, Over, Unit, Window, WindowColumn, WindowExpr};
 
+/// What makes the rows of `Node::Generated`.
+pub type Generator = Rc<dyn Fn(&mut dyn FnMut(Vec<Value<'static>>) -> anyhow::Result<bool>) -> anyhow::Result<()>>;
+
 /// One step of a stream, as a program describes it. A stream is the chain of nodes from
 /// a `Source` down to the node the program holds.
 pub enum Node {
@@ -41,6 +44,14 @@ pub enum Node {
     Appended {
         parent: Rc<Node>,
         table: Rc<crate::store::columns::Appended>,
+    },
+    /// Rows that `rows` makes when the stream runs, with the fields `fields`, e.g. the
+    /// changes in a store's log. `rows` gives each row to the function it is given,
+    /// and stops once that gives false. `parent` is as `Stored` has it.
+    Generated {
+        parent: Rc<Node>,
+        fields: Vec<String>,
+        rows: Generator,
     },
     /// Joins the rows of `parent`, the left side, to those of `other`; see `pair::Join`.
     Join {
@@ -241,7 +252,7 @@ impl Node {
     /// The node whose rows this one receives, which every node but a source has.
     pub(super) fn parent(&self) -> Option<&Rc<Node>> {
         match self {
-            Node::Source(_) | Node::Stored { .. } | Node::Appended { .. } => None,
+            Node::Source(_) | Node::Stored { .. } | Node::Appended { .. } | Node::Generated { .. } => None,
             Node::Snapshot { parent, held } => held.borrow().is_none().then_some(parent),
             Node::Where { parent, .. }
             | Node::Between { parent, .. }
@@ -779,6 +790,16 @@ impl Session {
                     table.read(&table.version(), &mut *stage)?;
                     stage.finish()?;
                 }
+                Node::Generated { fields, rows, .. } => {
+                    stage.start(&Layout::named(fields.iter().cloned()))?;
+                    let cursor = &self.cursor;
+                    rows(&mut |row| {
+                        cursor.advance();
+                        stage.push(&row)?;
+                        Ok(!stage.done())
+                    })?;
+                    stage.finish()?;
+                }
                 _ => unreachable!("only a source, a table or a filled snapshot has no parent"),
             }
         }
@@ -869,6 +890,7 @@ pub fn columns(node: &Rc<Node>) -> Option<Vec<String>> {
         Node::Source(source) => source.peek_columns(),
         Node::Stored { table, .. } => Some(table.fields()),
         Node::Appended { table, .. } => Some(table.fields()),
+        Node::Generated { fields, .. } => Some(fields.clone()),
         _ => node.parent().and_then(columns),
     }
 }
@@ -877,9 +899,13 @@ pub fn columns(node: &Rc<Node>) -> Option<Vec<String>> {
 fn source(node: &Rc<Node>) -> &Source {
     match (&**node, node.parent()) {
         (Node::Source(source), _) => source,
-        (Node::Snapshot { parent, .. } | Node::Stored { parent, .. } | Node::Appended { parent, .. }, _) => {
-            self::source(parent)
-        }
+        (
+            Node::Snapshot { parent, .. }
+            | Node::Stored { parent, .. }
+            | Node::Appended { parent, .. }
+            | Node::Generated { parent, .. },
+            _,
+        ) => self::source(parent),
         (_, Some(parent)) => self::source(parent),
         (_, None) => unreachable!("only a source has no parent"),
     }
@@ -1002,6 +1028,7 @@ fn stage_after(
                     Node::Source(_)
                     | Node::Stored { .. }
                     | Node::Appended { .. }
+                    | Node::Generated { .. }
                     | Node::Join { .. }
                     | Node::Combine { .. }
                     | Node::Merge { .. } => {

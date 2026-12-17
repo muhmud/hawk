@@ -50,6 +50,17 @@ orders:rows():where |qty > 2|:write()
     before the migration.
   - A table's fields keep the order they were stored in, and fields added come after
     them, so that no stored row is rewritten for a change in order.
+- The script can hold a table's data too:
+  - `shop:table("currencies", schema, { rows = { { code = "GBP", name = "Pound" }, ... } })`
+    makes the table hold those rows and no others on every run. It inserts, updates
+    and deletes to match, in one commit, and writes nothing when the table matches.
+    Adding, editing or removing a value is editing the script. The rows give their
+    keys. Nothing checks rows of other tables that refer to a row it deletes.
+  - `{ seed = { ... } }` inserts the rows when the store makes the table, and never
+    again, so the program may change them after.
+  - `shop:once(name, fn)` calls `fn` as one transaction unless the store ran `name`
+    before, and gives whether it ran, e.g. for a one-off fix to data. The store
+    records the name in the same commit, so a `fn` that fails runs again next time.
 - A version changes what a table's rows mean without converting the stored ones, e.g.
   a name split in two. Version 1 is the table as `shop:table(name, schema)` declares
   it. A later one names how a row converts from the version before it and back:

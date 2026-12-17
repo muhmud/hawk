@@ -3072,6 +3072,69 @@ impl Store {
         self.readers.borrow().get(name).copied()
     }
 
+    /// Runs `body` as one transaction, with the record that it ran, unless a run named
+    /// `name` was committed before, and gives whether it ran. The record is the
+    /// position of the reader `:once:<name>`, which the store keeps.
+    pub fn once(&self, name: &str, body: impl FnOnce() -> Result<()>) -> Result<bool> {
+        let reader = format!(":once:{name}");
+        if self.reader(&reader).is_some() {
+            return Ok(false);
+        }
+        let ran = self.transaction(|| {
+            body()?;
+            self.seek(&reader, self.lsn.get() + 1);
+            Ok(())
+        });
+        if let Err(error) = ran {
+            self.readers.borrow_mut().remove(&reader);
+            self.unsaved.borrow_mut().remove(&reader);
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// Whether the store holds the table `name`, declared or not.
+    pub fn holds(&self, name: &str) -> bool {
+        self.catalog.borrow().contains_key(name)
+    }
+
+    /// Makes `table` hold `rows` and no others, in one transaction: inserts those it
+    /// lacks, puts those whose fields differ, and deletes the rest. Gives how many rows
+    /// it changed, so a table that holds `rows` already is not written.
+    pub fn reference(&self, table: &Rc<Table>, rows: Vec<Row>) -> Result<usize> {
+        let mut wanted = BTreeMap::new();
+        for row in rows {
+            if wanted.insert(table.key(&row)?, row).is_some() {
+                bail!("{}: two of its rows have the same key", table.name);
+            }
+        }
+        let mut stale = Vec::new();
+        table.scan(|key, values| {
+            let same = wanted
+                .get(key)
+                .is_some_and(|row| row.iter().zip(values).all(|(a, b)| a.borrowed() == b.borrowed()));
+            match (wanted.contains_key(key), same) {
+                (true, true) => {
+                    wanted.remove(key);
+                }
+                (true, false) => {}
+                (false, _) => stale.push(key.to_vec()),
+            }
+            Ok(true)
+        })?;
+        let changed = stale.len() + wanted.len();
+        if changed == 0 {
+            return Ok(0);
+        }
+        self.transaction(|| {
+            self.delete_sorted(table, stale)?;
+            for row in wanted.into_values() {
+                self.put(table, row, Put::Upsert)?;
+            }
+            Ok(changed)
+        })
+    }
+
     /// Moves the reader `name` to `lsn`, which the next commit logs.
     pub fn seek(&self, name: &str, lsn: u64) {
         self.readers.borrow_mut().insert(name.to_string(), lsn);

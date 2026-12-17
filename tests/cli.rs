@@ -7879,3 +7879,55 @@ fn a_table_version_reads_the_others_through_up_and_down_and_keeps_keys_unique() 
         run.stderr
     );
 }
+
+#[test]
+fn reference_rows_match_the_script_seeds_start_a_table_and_once_runs_once() {
+    let directory = dir("reference_data");
+    let program = |currencies: &str, phase: &str| {
+        format!(
+            r#"local shop = store("{}")
+            local before = shop:lsn()
+            local currencies = shop:table("currencies", schema({{ code = types.text, name = types.text }}, {{ key = "code" }}), {{ rows = {{ {currencies} }} }})
+            local users = shop:table("users", schema({{ id = types.integer, name = types.text }}, {{ key = "id" }}), {{ seed = {{ {{ id = 1, name = "admin" }} }} }})
+            if "{phase}" == "two" then users:update {{ id = 1, name = "root" }} end
+            print(shop:once("rename", function() users:insert {{ id = 2, name = "{phase}" }} end))
+            print(pcall(function() shop:once("broken", function() users:insert {{ id = 3, name = "x" }}; error("stop") end) end) == false, users:get(3))
+            print(shop:lsn() - before)
+            currencies:rows():select {{ "code" }}:write()
+            users:rows():write()"#,
+            directory.join("shop").display()
+        )
+    };
+    let lines = |run: Run| -> Vec<String> {
+        assert!(run.success, "{}", run.stderr);
+        run.stdout.lines().map(str::to_string).collect()
+    };
+    let two = r#"{ code = "GBP", name = "Pound" }, { code = "USD", name = "Dollar" }"#;
+    assert_eq!(
+        lines(hawk(&[&program(two, "one")], "")),
+        [
+            "true",
+            "true\tnil",
+            "5",
+            r#"{"code":"GBP"}"#,
+            r#"{"code":"USD"}"#,
+            r#"{"id":1,"name":"admin"}"#,
+            r#"{"id":2,"name":"one"}"#
+        ]
+    );
+    let edited = r#"{ code = "GBP", name = "Pound sterling" }, { code = "EUR", name = "Euro" }"#;
+    assert_eq!(
+        lines(hawk(&[&program(edited, "two")], "")),
+        [
+            "false",
+            "true\tnil",
+            "2",
+            r#"{"code":"EUR"}"#,
+            r#"{"code":"GBP"}"#,
+            r#"{"id":1,"name":"root"}"#,
+            r#"{"id":2,"name":"one"}"#
+        ]
+    );
+    let unchanged = lines(hawk(&[&program(edited, "three")], ""));
+    assert_eq!(unchanged[..3], ["false", "true\tnil", "0"]);
+}

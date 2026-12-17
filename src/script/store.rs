@@ -633,6 +633,7 @@ impl UserData for LuaStore {
                     .ok_or_else(|| mlua::Error::runtime("table: expected a schema, as schema() makes"))?;
                 let (mut columns, mut order, mut migrate) = (false, None, false);
                 let (mut version, mut up, mut down, mut dropped) = (1, None, None, Vec::new());
+                let (mut reference, mut seed): (Option<Table>, Option<Table>) = (None, None);
                 for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
                     match pair? {
                         (name, Value::String(engine)) if name == "engine" => match &*engine.to_str()? {
@@ -660,6 +661,11 @@ impl UserData for LuaStore {
                         (name, Value::Table(names)) if name == "drop" => {
                             dropped = names.sequence_values::<String>().collect::<mlua::Result<_>>()?
                         }
+                        (name, Value::Table(rows)) if name == "rows" => reference = Some(rows),
+                        (name, Value::Table(rows)) if name == "seed" => seed = Some(rows),
+                        (name, _) if name == "rows" || name == "seed" => {
+                            return Err(mlua::Error::runtime(format!("table: {name} is a list of rows")))
+                        }
                         (name, _) if name == "migrate" => {
                             return Err(mlua::Error::runtime("table: migrate is true or false"))
                         }
@@ -669,6 +675,19 @@ impl UserData for LuaStore {
                         (name, _) => return Err(mlua::Error::runtime(format!("table: no option is called \"{name}\""))),
                     }
                 }
+                if reference.is_some() && seed.is_some() {
+                    return Err(mlua::Error::runtime(
+                        "table: rows are the table's rows on every run, and seed its rows when it is made, so a table has one or the other",
+                    ));
+                }
+                if columns && (reference.is_some() || seed.is_some()) {
+                    return Err(mlua::Error::runtime("table: rows and seed are for a table of rows"));
+                }
+                let stored = match version {
+                    1 => name.clone(),
+                    version => format!("{name}@{version}"),
+                };
+                let made = !this.store.holds(&stored);
                 if columns {
                     let table = this
                         .store
@@ -698,9 +717,41 @@ impl UserData for LuaStore {
                     session: this.session.clone(),
                     names: Default::default(),
                 };
+                let given = |rows: Table| -> mlua::Result<Vec<Row>> {
+                    rows.sequence_values::<Value>().map(|row| table.row(row?, None)).collect()
+                };
+                if let Some(rows) = reference {
+                    let rows = given(rows)?;
+                    let changed = this.store.reference(&table.table, rows).map_err(failed("table"));
+                    dispatched(&this.store, changed)?;
+                }
+                if let (Some(rows), true) = (seed, made) {
+                    let rows = given(rows)?;
+                    let seeded = this
+                        .store
+                        .transaction(|| {
+                            for row in rows {
+                                this.store.put(&table.table, row, Put::Insert)?;
+                            }
+                            Ok(())
+                        })
+                        .map_err(failed("table"));
+                    dispatched(&this.store, seeded)?;
+                }
                 lua.create_userdata(table).map(Value::UserData)
             },
         );
+        // `shop:once(name, fn)`: calls `fn` as one transaction unless the store has run
+        // `name` before, and gives whether it ran; see `Store::once()`.
+        methods.add_method("once", |_, this, (name, body): (String, Function)| {
+            let ran = this
+                .store
+                .once(&name, || {
+                    body.call::<()>(()).map_err(|error| anyhow::anyhow!("{error}"))
+                })
+                .map_err(failed("once"));
+            dispatched(&this.store, ran)
+        });
         // `shop:transaction(fn, { tag = "checkout" })`: calls `fn`, whose writes are one
         // commit if it returns and are undone if it fails. Gives what `fn` gives. The tag
         // names the commit in the log.

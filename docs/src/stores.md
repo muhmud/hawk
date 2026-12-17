@@ -92,7 +92,10 @@ orders:rows():where |qty > 2|:write()
     left out. Such a read holds the rows in memory and uses no index.
   - A version takes the indexes of the version before it whose fields it has, with
     the same types, besides those its schema gives. `drop = { "email" }` leaves one
-    out. A unique index holds within each version.
+    out. A unique index that versions share, the same fields with the same types,
+    holds each value once across them, e.g. `people@2: a row has this email` when
+    version 1 has that email. A unique index a version adds holds within it. Declaring a
+    shared unique index fails if two versions hold the same value.
   - `people:upsert(people:rows())` moves every row into the version `people` is, e.g.
     before the older ones are no longer declared.
 - A schema's `index` lists fields that the table finds rows by, besides its key, and

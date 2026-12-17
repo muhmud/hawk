@@ -7881,6 +7881,64 @@ fn a_table_version_reads_the_others_through_up_and_down_and_keeps_keys_unique() 
 }
 
 #[test]
+fn a_unique_index_versions_share_holds_each_value_once_across_them() {
+    let directory = dir("versions_unique");
+    let shop = directory.join("shop");
+    let program = |unique: &str, body: &str| {
+        format!(
+            r#"local shop = store("{}")
+            local v1 = shop:table("people", schema({{ id = types.integer, email = types.text }}, {{ key = "id"{unique} }}))
+            local v2 = shop:table("people", schema({{ id = types.integer, email = types.text, age = types.optional(types.integer) }}, {{ key = "id" }}), {{
+              version = 2,
+              up = function(r) return {{ id = r.id, email = r.email }} end,
+              down = function(r) return {{ id = r.id, email = r.email }} end,
+            }})
+            local function try(f) local _, e = pcall(f); print((tostring(e):gsub("\n.*", ""))) end
+            {body}"#,
+            shop.display()
+        )
+    };
+    let unique = r#", unique = { "email" }"#;
+    let body = r#"v1:insert { id = 1, email = "ann@x" }
+        v2:insert { id = 2, email = "bob@x" }
+        try(function() v2:insert { id = 3, email = "ann@x" } end)
+        try(function() v1:insert { id = 4, email = "bob@x" } end)
+        try(function() v1:update { id = 1, email = "bob@x" } end)
+        v2:upsert { id = 1, email = "ann@x", age = 30 }
+        v1:insert { id = 5, email = "cy@x" }
+        v1:rows():write()"#;
+    let run = hawk(&[&program(unique, body)], "");
+    assert!(run.success, "{}", run.stderr);
+    let expected = [
+        "runtime error: people@2: a row has this email",
+        "runtime error: people: a row has this email",
+        "runtime error: people: a row has this email",
+        r#"{"id":1,"email":"ann@x"}"#,
+        r#"{"id":2,"email":"bob@x"}"#,
+        r#"{"id":5,"email":"cy@x"}"#,
+    ];
+    assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected, "{}", run.stdout);
+    let other = directory.join("other");
+    let loose = program(
+        "",
+        r#"v1:insert { id = 1, email = "ann@x" }
+        v2:insert { id = 2, email = "ann@x" }"#,
+    )
+    .replace(&shop.display().to_string(), &other.display().to_string());
+    let run = hawk(&[&loose], "");
+    assert!(run.success, "{}", run.stderr);
+    let declared = program(unique, "").replace(&shop.display().to_string(), &other.display().to_string());
+    let run = hawk(&[&declared], "");
+    assert!(
+        run.stderr.contains(
+            "people@2: the unique index on email is shared with people, which has a row with the same values"
+        ),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
 fn reference_rows_match_the_script_seeds_start_a_table_and_once_runs_once() {
     let directory = dir("reference_data");
     let program = |currencies: &str, phase: &str| {

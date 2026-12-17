@@ -29,7 +29,9 @@
 //!               A read of one gives the others' rows too, converted by the `up` and
 //!               `down` of each version between, and a key is in one version at most.
 //!               Versions whose key fields are the same, with the same kinds, hold a
-//!               row by the same key bytes, so a delete by key reaches each of them
+//!               row by the same key bytes, so a delete by key reaches each of them.
+//!               A unique index that versions share, the same index on fields of the
+//!               same kinds, holds its values once across them
 //!
 //! Opening rolls forward only: the manifest, then the log records after its LSN. Only
 //! committed changes are logged, so nothing is undone. A transaction's changes are
@@ -492,6 +494,9 @@ struct Indexed {
     /// Whether the tree holds an entry for every row it should. It does once the table
     /// is declared; see `Store::table()`.
     built: Cell<bool>,
+    /// Whether the entries were made from the rows as the table was declared. Then
+    /// `Store::version()` checks the other versions for its values.
+    fresh: Cell<bool>,
 }
 
 impl Indexed {
@@ -823,6 +828,71 @@ impl Table {
             }
         }
         Ok(())
+    }
+
+    /// Fails with `Taken` if `other`, another version of the table, holds a row with
+    /// the values that `row` gives a unique index the two share; see `family` in the
+    /// glossary.
+    ///
+    /// NOTE: a row of `other` by `row`'s key counts too, so `Store::put()` moves that
+    /// row out of `other` first.
+    fn taken_in(&self, other: &Table, row: &[Value<'_>]) -> Result<()> {
+        let pairs = shared_unique(self, other);
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let values = row.to_vec();
+        for (own, theirs) in pairs {
+            let Some(new) = self.index_key(&self.indexes[own], &values)? else {
+                continue;
+            };
+            if other.holds(theirs, &new)? {
+                return Err(Taken {
+                    fields: self.indexes[own].index.fields.clone(),
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Fails if a row of the table and one of `other`, another version of it, give the
+    /// same values to a unique index the two share.
+    fn taken_across(&self, other: &Table) -> Result<()> {
+        let pairs = shared_unique(self, other);
+        let mut taken = None;
+        self.scan(|_, values| {
+            let values = values.to_vec();
+            for (own, theirs) in &pairs {
+                let Some(new) = self.index_key(&self.indexes[*own], &values)? else {
+                    continue;
+                };
+                if other.holds(*theirs, &new)? {
+                    taken = Some(self.indexes[*own].index.name());
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        match taken {
+            Some(index) => bail!(
+                "the unique index on {index} is shared with {}, which has a row with the same values",
+                other.name
+            ),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the index at `at` holds an entry for a row with the values `new`.
+    fn holds(&self, at: usize, new: &[u8]) -> Result<bool> {
+        let tree = &self.indexes[at].tree;
+        let pages = tree.pages.borrow().clone();
+        let mut held = false;
+        tree.keys_from(&pages, new, |found| {
+            held = found.starts_with(new);
+            Ok(false)
+        })?;
+        Ok(held)
     }
 
     /// Fails if an index holds entries other than those its rows give.
@@ -1865,6 +1935,22 @@ impl Store {
             None => schema,
         };
         let declared = self.declared_as(&table, schema, migrate)?;
+        let shared: Vec<_> = self
+            .versions
+            .borrow()
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|(other, _)| **other != version)
+            .map(|(_, other)| other.table.clone())
+            .collect();
+        for other in &shared {
+            let fresh =
+                |pair: &(usize, usize)| declared.indexes[pair.0].fresh.get() || other.indexes[pair.1].fresh.get();
+            if shared_unique(&declared, other).iter().any(fresh) {
+                declared.taken_across(other).with_context(|| table.clone())?;
+            }
+        }
         let mut versions = self.versions.borrow_mut();
         versions.entry(name.to_string()).or_default().insert(
             version,
@@ -1936,6 +2022,7 @@ impl Store {
                 tree: Tree::new(format!("{name}: the index on {}", index.name()), self.files.clone()),
                 index: index.clone(),
                 built: Cell::new(false),
+                fresh: Cell::new(false),
             })
             .collect();
         let table = Rc::new(Table {
@@ -1991,7 +2078,10 @@ impl Store {
                 if !fields.starts_with(&rows.fields) || !difference.filled.is_empty() {
                     // Every row is put again, which fills in each index.
                     self.rewrite(&table, &rows.fields)?;
-                    table.indexes.iter().for_each(|indexed| indexed.built.set(true));
+                    table.indexes.iter().for_each(|indexed| {
+                        indexed.built.set(true);
+                        indexed.fresh.set(true);
+                    });
                 }
             }
             for indexed in table.indexes.iter().filter(|indexed| !indexed.built.get()) {
@@ -2019,6 +2109,7 @@ impl Store {
             if !indexed.built.get() {
                 table.build(at).with_context(|| name.to_string())?;
                 indexed.built.set(true);
+                indexed.fresh.set(true);
             }
         }
         if !difference.tightened.is_empty() {
@@ -2243,6 +2334,11 @@ impl Store {
                     bail!("a row has this key");
                 }
                 moved |= self.delete_in(other, key)?;
+            }
+            if put != Put::Replay {
+                for (_, other) in &others {
+                    table.taken_in(other, &row)?;
+                }
             }
             if moved && put == Put::Update && table.get(&table.key(&row)?)?.is_none() {
                 put = Put::Upsert;
@@ -2474,7 +2570,7 @@ impl Store {
     /// them, are put a page at a time. Outside a transaction each is its own commit.
     pub fn update_sorted(&self, table: &Rc<Table>, keys: Vec<Vec<u8>>, rows: Vec<Row>) -> Result<()> {
         self.writable()?;
-        if self.transaction.borrow().is_none() || !keys.is_sorted() {
+        if self.transaction.borrow().is_none() || !keys.is_sorted() || self.versioned(table) {
             for row in rows {
                 self.put(table, row, Put::Update)?;
             }
@@ -3477,6 +3573,23 @@ fn carried(previous: &Schema, schema: Rc<Schema>, dropped: &[String]) -> Result<
         indexes: schema.indexes.iter().cloned().chain(taken).collect(),
         description: schema.description.clone(),
     }))
+}
+
+/// The unique indexes that `table` and `other`, versions of one table, share: each
+/// position in `table`'s indexes and in `other`'s of the same index, whose fields are
+/// of the same kinds in both, so that its values are the same bytes.
+fn shared_unique(table: &Table, other: &Table) -> Vec<(usize, usize)> {
+    let same = |field: &String| shape::kind(&table.schema, field) == shape::kind(&other.schema, field);
+    table
+        .indexes
+        .iter()
+        .enumerate()
+        .filter(|(_, indexed)| indexed.index.unique && indexed.index.fields.iter().all(same))
+        .filter_map(|(own, indexed)| {
+            let theirs = other.indexes.iter().position(|found| found.index == indexed.index)?;
+            Some((own, theirs))
+        })
+        .collect()
 }
 
 /// Whether `table` and `other` have the same key fields, of the same kinds, so that a

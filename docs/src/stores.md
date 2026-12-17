@@ -191,6 +191,11 @@ orders:rows():where |qty > 2|:write()
     is about a tenth of its size. `hawk` reads both forms.
   - `shop:lsn()` is the LSN of the last commit, which a reader can note and give as
     `from` next time.
+- `t:at(lsn)` and `t:at("2026-12-01T09:00:00Z")` give the rows of `t` as they were
+  after every commit up to that LSN, or up to that time, as a stream. They apply the
+  log backwards from the table as it is, so they reach as far back as the log does,
+  and need the store to keep the rows changes replaced, with `keep`. The further back,
+  the more of the log they read.
 - `shop:on_commit(fn)` calls `fn` with each later commit that changes a row, once the
   write that made it returns. The commit has stood by then, so `fn` cannot undo it,
   and a commit `fn` makes does not reach `fn` again:

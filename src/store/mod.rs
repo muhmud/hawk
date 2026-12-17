@@ -2249,6 +2249,84 @@ impl Store {
         log::transactions(&*disk, &placed, from, to, each)
     }
 
+    /// Gives `each` the rows of `table` in key order, as they were after every commit up
+    /// to `position`, until it gives false. The log is applied backwards from the
+    /// table as it is: each change after `position` puts back the row it replaced. So
+    /// it fails before the start of the log, or when the log holds no rows that
+    /// changes replaced, as a store without `keep` logs none.
+    pub fn at(
+        &self,
+        table: &Rc<Table>,
+        position: Position,
+        each: &mut dyn FnMut(Vec<Value<'static>>) -> Result<bool>,
+    ) -> Result<()> {
+        let target = match position {
+            Position::Lsn(lsn) => lsn,
+            Position::Time(_) => self.bounds(None, Some(position))?.2,
+        };
+        let now = self.lsn.get();
+        // The row each key had at `target`, from the first change to it after `target`,
+        // or none for a key that change inserted.
+        let mut then: BTreeMap<Vec<u8>, Option<Vec<Value<'static>>>> = BTreeMap::new();
+        if target < now {
+            let fields = &table.schema.fields;
+            let mut undo = |tx: log::Tx| {
+                for change in tx.changes.into_iter().filter(|change| change.id == table.id) {
+                    let field = |pairs: &[(String, Value<'static>)], at: usize| {
+                        pairs
+                            .iter()
+                            .find(|(name, _)| *name == fields[at].0)
+                            .map(|(_, value)| value.clone())
+                            .unwrap_or(Value::Null)
+                    };
+                    let key = table.key_of(|at| field(&change.key, at))?;
+                    if then.contains_key(&key) {
+                        continue;
+                    }
+                    let before = match (change.kind, change.before) {
+                        (log::Kind::Insert, _) => None,
+                        (_, Some(before)) => Some((0..fields.len()).map(|at| field(&before, at)).collect()),
+                        (_, None) => bail!(
+                            "{}: the log holds no rows that changes replaced, which at() needs, as the store has no keep",
+                            table.name
+                        ),
+                    };
+                    then.insert(key, before);
+                }
+                Ok(true)
+            };
+            self.transactions(Some(Position::Lsn(target + 1)), Some(Position::Lsn(now)), &mut undo)?;
+        }
+        let mut then = then.into_iter().peekable();
+        let mut going = true;
+        table.scan(|key, values| {
+            // The rows deleted since `target` whose keys come before this one.
+            while let Some((_, row)) = then.next_if(|(other, _)| other.as_slice() < key) {
+                if let Some(row) = row {
+                    going = each(row)?;
+                    if !going {
+                        return Ok(false);
+                    }
+                }
+            }
+            going = match then.next_if(|(other, _)| other.as_slice() == key) {
+                Some((_, Some(row))) => each(row)?,
+                Some((_, None)) => true,
+                None => each(values.iter().map(Value::owned).collect())?,
+            };
+            Ok(going)
+        })?;
+        for (_, row) in then {
+            if !going {
+                break;
+            }
+            if let Some(row) = row {
+                going = each(row)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Adds `handle` as a listener, which `dispatch()` gives each later commit that a
     /// row changed, except those its own handler makes; see `log::Tx`.
     pub fn on_commit(&self, handle: Handler) {

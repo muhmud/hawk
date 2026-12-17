@@ -1147,6 +1147,17 @@ impl UserData for LuaTable {
             };
             dispatched(&this.store, result)
         });
+        // `t:at(lsn)` or `t:at("2026-12-01T09:00:00Z")`: the rows as they were after
+        // every commit up to that LSN, or up to that time, as a stream; see
+        // `Store::at()`. The rows are read when the stream runs.
+        methods.add_method("at", |_, this, place: Value| {
+            let position = position(place).map_err(failed("at"))?;
+            let (store, table) = (this.store.clone(), this.table.clone());
+            let fields = table.schema.fields.iter().map(|(name, _)| name.clone()).collect();
+            let rows: super::plan::Generator =
+                Rc::new(move |give| store.at(&table, position, give).map_err(|error| error.context("at")));
+            Ok(Stream::generated(&this.session, fields, rows))
+        });
         // `t:get(key)`: the row with `key`, or nil.
         methods.add_method("get", |lua, this, key: Value| {
             let key = this.key(key)?;

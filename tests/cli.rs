@@ -7376,3 +7376,54 @@ fn a_reader_of_a_store_that_does_not_keep_its_log_says_it_needs_one() {
         run.stderr
     );
 }
+
+#[test]
+fn at_gives_a_table_as_it_was_at_an_lsn_or_a_time() {
+    let directory = dir("at");
+    let program = format!(
+        r#"local shop = store("{}", {{ keep = "1d", segment = "1KB" }})
+        local t = shop:table("t", schema({{ id = types.integer, v = types.text }}, {{ key = "id" }}))
+        for id = 1, 40 do t:insert {{ id = id, v = "a" }} end
+        local before = shop:lsn()
+        t:update {{ id = 2, v = "b" }}
+        t:delete(3)
+        t:insert {{ id = 41, v = "new" }}
+        shop:transaction(function()
+          t:delete(1)
+          t:insert {{ id = 0, v = "first" }}
+        end)
+        t:delete(40)
+        local function show(rows)
+          local seen = {{}}
+          rows:each(function(row) seen[#seen + 1] = row.id .. "=" .. row.v end)
+          print(#seen, seen[1], seen[2], seen[3], seen[#seen])
+        end
+        show(t:at(before))
+        show(t:at(before + 2))
+        show(t:at(shop:lsn()))
+        show(t:at("2000-01-01T00:00:00Z"))
+        show(t:rows())"#,
+        directory.join("shop").display()
+    );
+    let run = hawk(&[&program], "");
+    assert!(run.success, "{}", run.stderr);
+    let expected = [
+        "40\t1=a\t2=a\t3=a\t40=a",
+        "39\t1=a\t2=b\t4=a\t40=a",
+        "39\t0=first\t2=b\t4=a\t41=new",
+        "0\tnil\tnil\tnil\tnil",
+        "39\t0=first\t2=b\t4=a\t41=new",
+    ];
+    assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected);
+    let program = format!(
+        r#"local shop = store("{}")
+        local t = shop:table("t", schema({{ id = types.integer, v = types.text }}, {{ key = "id" }}))
+        t:insert {{ id = 2, v = "b" }}
+        t:update {{ id = 2, v = "c" }}
+        t:at(shop:lsn() - 1):write()"#,
+        directory.join("unkept").display()
+    );
+    let run = hawk(&[&program], "");
+    assert!(!run.success);
+    assert!(run.stderr.contains("at: t: the log holds no rows"), "{}", run.stderr);
+}

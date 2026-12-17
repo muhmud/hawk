@@ -233,6 +233,7 @@ impl Tx {
                 lsn: tx.lsn,
                 at: tx.at,
                 tag: tx.tag.clone(),
+                id,
                 table: entry.name.clone(),
                 kind,
                 key,
@@ -251,6 +252,8 @@ pub struct Change {
     /// See `time` in the glossary.
     pub at: i64,
     pub tag: Option<String>,
+    /// The table's id and name; see `id` in the glossary.
+    pub id: u64,
     pub table: String,
     pub kind: Kind,
     /// The row's key fields.

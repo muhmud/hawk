@@ -2443,8 +2443,55 @@ fn an_mcp_endpoint_lists_its_streams_and_answers_queries_as_tools() {
             .unwrap()
             .contains("no tool"));
         assert_eq!(request(address, "GET /mcp HTTP/1.1", "").0, 405);
+        let from = |origin: &str| {
+            let head = format!("POST /mcp HTTP/1.1\r\ncontent-type: application/json\r\norigin: {origin}");
+            request(address, &head, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).0
+        };
+        assert_eq!(from("http://localhost:3000"), 200);
+        assert_eq!(from("http://127.0.0.1"), 200);
+        assert_eq!(from("http://[::1]:8080"), 200);
+        assert_eq!(from("https://evil.example"), 403);
+        assert_eq!(from("http://localhost.evil.example"), 403);
     });
     assert!(run.success, "{}", run.stderr);
+}
+
+#[test]
+fn mcp_answers_messages_on_standard_input_and_keeps_standard_output_for_replies() {
+    let dir = dir("mcp_stdio");
+    let program = file(
+        &dir,
+        "stdio.lua",
+        r#"
+        local orders = from { { id = 1, qty = 2 }, { id = 2, qty = 5 } }
+        mcp({ orders = orders })
+        orders:write()
+        print("from the program")
+        "#,
+    );
+    let messages = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        "",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"query","arguments":{"query":"orders:where |qty > 3|"}}}"#,
+    ];
+    let run = hawk(&["-f", &program], &(messages.join("\n") + "\n"));
+    assert!(run.success, "{}", run.stderr);
+    let replies: Vec<serde_json::Value> = run
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 2, "{}", run.stdout);
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
+    assert_eq!(replies[1]["id"], 2);
+    assert_eq!(replies[1]["result"]["content"][0]["text"], r#"[{"id":2,"qty":5}]"#);
+    assert!(
+        run.stderr.contains("hawk: serving MCP on standard input"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("from the program"), "{}", run.stderr);
 }
 
 #[test]

@@ -92,6 +92,22 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
   claude mcp add --transport http hawk http://localhost:8080/mcp
   ```
 
+  - A request from a web page, which has an `Origin` header, gets 403 unless the page
+    is on this machine (`localhost`, `127.0.0.1` or `[::1]`) or the server's `cors`
+    allows its origin. This keeps a page on another site from reaching a local server.
+    Clients that are not browsers send no `Origin`, and are answered.
+  - `mcp({ orders = orders })` serves the same tools over standard input and output,
+    MCP's stdio transport, so an assistant can start hawk itself, with no port:
+
+    ```sh
+    claude mcp add shop -- hawk -f shop.lua
+    ```
+
+    Each line in is a message and each line out a reply. From `mcp()` on, what the
+    program writes to standard output goes to standard error, and so do the log lines.
+    NOTE: a program writes nothing to standard output before it calls `mcp()`. hawk
+    ends when standard input does.
+
 - A body that does not fit the schema given to `req:rows { schema = ... }` gets 422,
   before the handler goes on, with each problem in `details`, e.g.
   `{"field":"qty","message":"is below 1","row":2}`.

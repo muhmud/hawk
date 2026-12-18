@@ -206,6 +206,39 @@ pub(super) fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
         })?,
     )?;
     env.set(
+        "mcp",
+        lua.create_function(|lua, (streams, options): (Table, Option<Table>)| {
+            let failed = |message: String| mlua::Error::runtime(format!("mcp: {message}"));
+            let model = Rc::new(Model::new(streams, options)?);
+            let serving = serving(lua);
+            let mut serving = serving.borrow_mut();
+            if serving.refused {
+                return Err(failed(
+                    "only the full-screen REPL serves; run the program with -f".to_string(),
+                ));
+            }
+            if serving.addresses.iter().any(|known| known.as_deref() == Some(STDIO)) {
+                return Err(failed("standard input serves one MCP model".to_string()));
+            }
+            let number = serving.servers.len();
+            http::stdio(number, "/").map_err(|error| failed(format!("{error:#}")))?;
+            serving.servers.push(vec![Route {
+                method: "POST",
+                pattern: Vec::new(),
+                handler: Handler::Mcp(model),
+                about: About::Mcp,
+            }]);
+            serving.cors.push(None);
+            serving.addresses.push(Some(STDIO.to_string()));
+            drop(serving);
+            note(
+                &self::serving(lua),
+                Note::Serving("hawk: serving MCP on standard input".to_string()),
+            );
+            Ok(())
+        })?,
+    )?;
+    env.set(
         "every",
         lua.create_function(|lua, (interval, function): (Value, Function)| {
             let interval = match &interval {
@@ -954,8 +987,34 @@ pub(super) fn between(lua: &Lua, session: &Rc<Session>, event: Event) {
     }
 }
 
+/// The address of the server that `mcp()` makes, which no `serve()` address can be.
+const STDIO: &str = "stdio";
+
 /// The most replies held for one sync; see `run()`.
 const MOST_HELD: usize = 64;
+
+/// Whether an MCP endpoint takes a request from `origin`: none, as a client that is not
+/// a browser sends, a page on this machine, or one that `cors` allows. This keeps a web
+/// page from reaching a local server through DNS rebinding.
+fn local(origin: Option<&str>, cors: &Option<Cors>) -> bool {
+    let Some(origin) = origin else {
+        return true;
+    };
+    let host = origin
+        .split_once("://")
+        .map_or(origin, |(_, rest)| rest)
+        .trim_end_matches('/');
+    let host = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+        || match cors {
+            Some(Cors::Any) => true,
+            Some(Cors::Origins(origins)) => origins.iter().any(|known| known == origin),
+            None => false,
+        }
+}
 
 /// The response headers that a page from an allowed origin may read.
 const EXPOSED: &str = "content-range, location, etag, preference-applied";
@@ -1161,6 +1220,18 @@ fn answer(lua: &Lua, session: &Rc<Session>, serving: &Shared, request: &http::Re
     let outcome = match found {
         Ok((Handler::Function(handler), params)) => handle(lua, session, request, handler, params),
         Ok((Handler::Query(model), _)) => queried(lua, session, request, &model),
+        Ok((Handler::Mcp(_), _)) if !local(request.header("origin"), &serving.borrow().cors[request.server]) => {
+            let hint =
+                "an MCP endpoint takes requests from pages on this machine, or from origins its server's cors lists";
+            failed(
+                &request.reply,
+                403,
+                Vec::new(),
+                "the request's Origin is not allowed",
+                Some(hint),
+            );
+            Ok(())
+        }
         Ok((Handler::Mcp(model), _)) => {
             match super::mcp::answer(lua, session, &model, &request.body) {
                 Some(reply) => {

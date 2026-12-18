@@ -248,6 +248,7 @@ impl Reply {
 pub fn error_body(status: u16, message: &str, details: Option<&str>, hint: Option<&str>) -> String {
     let code = match status {
         400 => "bad_request",
+        403 => "forbidden",
         404 => "not_found",
         405 => "method_not_allowed",
         406 => "not_acceptable",
@@ -445,6 +446,64 @@ pub fn listen(number: usize, address: &str) -> Result<SocketAddr> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push((number, accepting.abort_handle()));
     Ok(local)
+}
+
+/// Answers MCP messages on standard input, a line each, as requests to `path` of server
+/// `number`, and writes each reply as a line to what was standard output. Standard
+/// output then goes to standard error, so that what the program writes cannot break a
+/// reply. The end of standard input stops hawk.
+pub fn stdio(number: usize, path: &str) -> Result<()> {
+    use std::io::BufRead;
+    use std::os::fd::FromRawFd;
+    server::events();
+    // SAFETY: `dup()` and `dup2()` only make descriptors. The one `dup()` gives is new,
+    // so the `File` is its only owner.
+    let mut replies = unsafe {
+        let replies = libc::dup(1);
+        if replies < 0 || libc::dup2(2, 1) < 0 {
+            bail!("cannot take standard output for MCP: {}", io::Error::last_os_error());
+        }
+        std::fs::File::from_raw_fd(replies)
+    };
+    let path = path.to_string();
+    std::thread::Builder::new()
+        .name("hawk-stdio".to_string())
+        .spawn(move || {
+            let events = server::events();
+            for line in io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let (head, _) = oneshot::channel();
+                let (body, mut bodied) = mpsc::channel(4);
+                let request = Request {
+                    server: number,
+                    method: "POST".to_string(),
+                    path: path.clone(),
+                    query: String::new(),
+                    headers: Vec::new(),
+                    body: Bytes::from(line),
+                    reply: Reply::new(head, body),
+                    received: Instant::now(),
+                    held: Held::default(),
+                };
+                if events.send(Event::Request(request)).is_err() {
+                    return;
+                }
+                let mut reply = Vec::new();
+                while let Some(Ok(bytes)) = bodied.blocking_recv() {
+                    reply.extend_from_slice(&bytes);
+                }
+                let reply = String::from_utf8_lossy(&reply);
+                let reply = reply.trim_end();
+                if !reply.is_empty() && writeln!(replies, "{reply}").and_then(|()| replies.flush()).is_err() {
+                    break;
+                }
+            }
+            let _ = events.send(Event::Stop);
+        })?;
+    Ok(())
 }
 
 /// The tasks that take the connections of each server, by its number.

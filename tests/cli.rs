@@ -2665,6 +2665,65 @@ fn hawk_mcp_writes_with_write_and_serves_a_programs_model_beside_its_files() {
 }
 
 #[test]
+fn hawk_mcp_describes_rows_too_large_to_show_by_their_structure() {
+    let dir = dir("mcp_structure");
+    let packages: String = (0..2000)
+        .map(|n| format!("[[package]]\nname = \"package-{n}\"\nsize = {n}\n"))
+        .collect();
+    file(&dir, "large.toml", &format!("version = 4\n{packages}"));
+    file(&dir, "small.toml", "version = 4\n[owner]\nname = \"ann\"\n");
+    file(&dir, "app.log", "1 INFO ok\n2 ERROR disk full\n");
+    let wide = format!("\u{20ac}{}", "\u{20ac}".repeat(100));
+    file(&dir, "wide.log", &wide);
+    let (replies, run) = mcp_calls(
+        &["--root", dir.to_str().unwrap()],
+        &[
+            ("describe", r#"{"file":"large.toml"}"#),
+            ("describe", r#"{"file":"small.toml"}"#),
+            ("describe", r#"{"file":"app.log"}"#),
+            (
+                "run",
+                r#"{"program":"source(\"large.toml\", { rows = \"package\" }):select { n = count() }"}"#,
+            ),
+            (
+                "run",
+                r#"{"program":"where \"r[2] == 'ERROR'\" { 0 }","files":["app.log"],"output":"text"}"#,
+            ),
+            ("run", r#"{"program":"{ \"r[0]\" }","files":["app.log"]}"#),
+            (
+                "run",
+                r#"{"program":"head(1)","files":["wide.log"],"output":"text","bytes":10}"#,
+            ),
+        ],
+    );
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        told(&replies[1]).0,
+        "format: toml\ncolumns: version, package\n\
+         structure of the first rows, which are too large to show:\n\
+         { version: number, package: list of { name: text, size: number } }\n"
+    );
+    assert_eq!(
+        told(&replies[2]).0,
+        "format: toml\ncolumns: version, owner\nfirst rows:\n{\"version\":4,\"owner\":{\"name\":\"ann\"}}\n"
+    );
+    assert_eq!(
+        told(&replies[3]).0,
+        "format: text\ncolumns: none, so fields are read by position\n\
+         first rows:\n[1,\"INFO\",\"ok\"]\n[2,\"ERROR\",\"disk\",\"full\"]\n"
+    );
+    assert_eq!(told(&replies[4]), ("n\n2000\n".to_string(), false));
+    assert_eq!(told(&replies[5]), ("2 ERROR disk full\n".to_string(), false));
+    let (text, error) = told(&replies[6]);
+    assert!(error && text.contains("0 and not \"r[0]\""), "{text}");
+    let (text, error) = told(&replies[7]);
+    assert!(
+        !error && text.starts_with("\u{20ac}\u{20ac}\u{20ac}\n(cut at 10 bytes"),
+        "{text}"
+    );
+}
+
+#[test]
 fn hawk_mcp_hides_dotted_paths_without_hidden_and_refuses_a_broad_default_root() {
     let dir = dir("mcp_hidden");
     let root = dir.join("root");

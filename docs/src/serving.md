@@ -116,7 +116,8 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
   It offers two tools. `run` runs a program over files as `hawk PROGRAM FILES...`
   does, e.g. `{ "program": "where |qty > 5| { \"customer\" }", "files":
   ["orders.csv"] }`, and gives what it writes: CSV unless `output` asks for `tsv`,
-  `json` or `text`. `describe` gives a file's format, its columns and its first rows.
+  `json` or `text`. `describe` gives a file's format, its columns and its first rows,
+  or the names and types nested in them if they are over 32 KB.
   - Files are read only in the root and the folders below it, and paths are relative
     to it. The root is `--root`, or else the folder the assistant starts hawk in,
     which for Claude Code is the session's project. With no `--root`, `/` and the

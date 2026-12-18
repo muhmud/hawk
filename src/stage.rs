@@ -698,6 +698,12 @@ fn resolve(name: String, layout: &Layout) -> Result<(Source, Option<String>)> {
     if let Some(position) = layout.position(&name) {
         return Ok((Source::Position(position), Some(name)));
     }
+    let position = name.strip_prefix("r[").and_then(|rest| rest.strip_suffix(']'));
+    if let Some(position) = position.filter(|position| position.parse::<u32>().is_ok()) {
+        if !layout.names_in_records() && layout.position("r").is_none() {
+            bail!("select: a field is chosen by its position as a number, {position} and not \"{name}\"");
+        }
+    }
     let mut steps = path::parse(&name).with_context(|| format!("select: bad column \"{name}\""))?;
     let last_key = steps.iter().rev().find_map(|step| match step {
         Step::Key(key) => Some(key.clone()),

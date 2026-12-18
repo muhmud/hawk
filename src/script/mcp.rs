@@ -54,8 +54,12 @@ Call describe first to see a file's columns. Examples: where |qty > 5| { \"custo
 select { \"customer\", total = sum(\"qty\") }:sort { desc \"total\" }. \
 A line of plain text, such as a .log file, is a row of fields divided by spaces, read by position in a string \
 condition: where \"r[2] == 'ERROR'\" { 1, 3 }, where r[0] is the whole line, so where \"matches(r[0], 'disk|net')\" \
-searches by regular expression. \
-source(\"other.csv\") reads another file, for a join. Answers are CSV unless JSON or text is asked for.";
+searches by regular expression. In braces a field is its position alone, and 0 is the whole line: \
+where \"r[2] == 'ERROR'\" { 0 }, or select { level = 2, n = count() }. \
+source(\"other.csv\") reads another file, for a join. \
+A JSON, YAML, TOML or XML file that is one object is one row. Read a list inside it as rows by its path: \
+source(\"Cargo.lock\", { format = \"toml\", rows = \"package\" }):select { \"name\", \"version\" }, with no files given. \
+Paths cross lists and objects, as in rows = \"data[].items[]\" or rows = \"users.*\". Answers are CSV unless JSON or text is asked for.";
 
 /// A model that a program serves, with what its queries need.
 pub(super) struct Served<'a> {
@@ -183,7 +187,7 @@ fn tools(model: bool) -> Json {
         }));
         tools.push(json!({
             "name": "describe",
-            "description": "Gives a file's format, its columns and its first five rows.",
+            "description": "Gives a file's format, its columns and its first five rows, or the structure of the rows if they are large.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "file": { "type": "string" }, "input": format },

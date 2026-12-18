@@ -4,9 +4,9 @@ use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::de::IgnoredAny;
 
 use crate::blocks::Blocks;
@@ -92,6 +92,73 @@ impl fmt::Display for Input {
     }
 }
 
+/// The folder that files are confined to, and whether they may be written; see
+/// `confine()`.
+static CONFINED: OnceLock<(PathBuf, bool)> = OnceLock::new();
+
+/// Confines the files that hawk reads and writes to `root` and the folders below it for
+/// the rest of the process, and refuses every write unless `write`. Standard input and
+/// sockets are refused too. `hawk mcp` calls this, so that an AI assistant reaches only
+/// the files it was given.
+///
+/// NOTE: inputs are checked by `admit()`, which `script::stream::Stream::read()` calls,
+/// and outputs by `Output::create()`. A new way to open a file has to call one of them.
+pub fn confine(root: &Path, write: bool) -> Result<()> {
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("cannot find {}", root.display()))?;
+    CONFINED
+        .set((root, write))
+        .map_err(|_| anyhow!("files are already confined"))
+}
+
+/// The folder that files are confined to, if `confine()` was called.
+pub fn confined() -> Option<&'static Path> {
+    CONFINED.get().map(|(root, _)| root.as_path())
+}
+
+/// Fails if `input` may not be read, as `confine()` decides.
+pub fn admit(input: &Input) -> Result<()> {
+    match input {
+        _ if CONFINED.get().is_none() => Ok(()),
+        Input::File(path) => within(path, false),
+        Input::Bytes(..) => Ok(()),
+        other => bail!("only files are read here, not {other}"),
+    }
+}
+
+/// Fails if `path` may not be read, or written if `writing`, as `confine()` decides. A
+/// path is resolved through its links first, so a link cannot lead out of the root.
+fn within(path: &Path, writing: bool) -> Result<()> {
+    let Some((root, write)) = CONFINED.get() else {
+        return Ok(());
+    };
+    if writing && !write {
+        bail!(
+            "{} cannot be written, as hawk mcp was started without --write",
+            path.display()
+        );
+    }
+    let resolved = match (path.canonicalize(), writing) {
+        (Ok(resolved), _) => resolved,
+        (Err(_), true) => {
+            let folder = path.parent().filter(|folder| !folder.as_os_str().is_empty());
+            let folder = folder.unwrap_or(Path::new(".")).canonicalize();
+            let folder = folder.with_context(|| format!("cannot find the folder of {}", path.display()))?;
+            folder.join(path.file_name().unwrap_or_default())
+        }
+        (Err(error), false) => bail!("cannot open {}: {error}", path.display()),
+    };
+    if !resolved.starts_with(root) {
+        bail!(
+            "{} is outside {}, the folder hawk may use",
+            path.display(),
+            root.display()
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub enum Output {
     Stdout,
@@ -169,6 +236,9 @@ impl Output {
     }
 
     pub fn create(&self) -> Result<Box<dyn Write>> {
+        if let Some(path) = self.path() {
+            within(path, true)?;
+        }
         Ok(match self {
             Output::Stdout if showing() => Box::new(ShownWriter),
             Output::Stdout => Box::new(io::stdout().lock()),

@@ -1233,7 +1233,12 @@ fn answer(lua: &Lua, session: &Rc<Session>, serving: &Shared, request: &http::Re
             Ok(())
         }
         Ok((Handler::Mcp(model), _)) => {
-            match super::mcp::answer(lua, session, &model, &request.body) {
+            let served = super::mcp::Served {
+                lua,
+                program: session,
+                model: &model,
+            };
+            match super::mcp::answer(Some(&served), &request.body) {
                 Some(reply) => {
                     let headers = vec![("content-type".to_string(), "application/json".to_string())];
                     request.reply.set_head(200, headers);

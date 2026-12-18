@@ -105,8 +105,28 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
 
     Each line in is a message and each line out a reply. From `mcp()` on, what the
     program writes to standard output goes to standard error, and so do the log lines.
-    NOTE: a program writes nothing to standard output before it calls `mcp()`. hawk
-    ends when standard input does.
+    NOTE: a program writes nothing to standard output before it calls `mcp()`, unless
+    it is run by `hawk mcp -f`. hawk ends when standard input does.
+- `hawk mcp` lets an AI assistant use hawk over files, with no program and no port:
+
+  ```sh
+  claude mcp add hawk -- hawk mcp --root ~/data
+  ```
+
+  It offers two tools. `run` runs a program over files as `hawk PROGRAM FILES...`
+  does, e.g. `{ "program": "where |qty > 5| { \"customer\" }", "files":
+  ["orders.csv"] }`, and gives what it writes: CSV unless `output` asks for `tsv`,
+  `json` or `text`. `describe` gives a file's format, its columns and its first rows.
+  - Files are read only in the root (`--root`, or else the current folder) and the
+    folders below it, and paths are relative to it. A link that leads out of it, a
+    socket and standard input are refused. Files are written only with `--write`.
+  - A call runs in a Lua state of its own, without `store`, `serve`, `env`, `exit`,
+    or Lua's `io`, `load` and `require`, and with a model's time and memory limits.
+  - An answer is cut at 32 KB, or at the `bytes` the call gives, and says so, so
+    that one call cannot flood the assistant's context.
+  - `hawk mcp -f shop.lua` runs `shop.lua` first, whose `mcp()` adds a model's
+    `streams` and `query` to the tools. Its standard output goes to standard error
+    from the start, and it reads files in the root alone too.
 
 - A body that does not fit the schema given to `req:rows { schema = ... }` gets 422,
   before the handler goes on, with each problem in `details`, e.g.

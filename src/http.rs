@@ -448,23 +448,51 @@ pub fn listen(number: usize, address: &str) -> Result<SocketAddr> {
     Ok(local)
 }
 
-/// Answers MCP messages on standard input, a line each, as requests to `path` of server
-/// `number`, and writes each reply as a line to what was standard output. Standard
-/// output then goes to standard error, so that what the program writes cannot break a
-/// reply. The end of standard input stops hawk.
-pub fn stdio(number: usize, path: &str) -> Result<()> {
-    use std::io::BufRead;
+/// Standard output, kept for MCP replies, with standard output itself sent to standard
+/// error from the first call on. What a program writes then cannot break a reply.
+pub fn replies() -> Result<&'static Mutex<std::fs::File>> {
     use std::os::fd::FromRawFd;
-    server::events();
+    static REPLIES: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+    if let Some(replies) = REPLIES.get() {
+        return Ok(replies);
+    }
+    io::stdout().flush()?;
     // SAFETY: `dup()` and `dup2()` only make descriptors. The one `dup()` gives is new,
     // so the `File` is its only owner.
-    let mut replies = unsafe {
+    let replies = unsafe {
         let replies = libc::dup(1);
         if replies < 0 || libc::dup2(2, 1) < 0 {
             bail!("cannot take standard output for MCP: {}", io::Error::last_os_error());
         }
         std::fs::File::from_raw_fd(replies)
     };
+    Ok(REPLIES.get_or_init(|| Mutex::new(replies)))
+}
+
+/// Writes `reply`, an MCP message, as a line to `replies()`.
+pub fn reply(reply: &str) -> io::Result<()> {
+    let replies = replies().map_err(io::Error::other)?;
+    let mut replies = replies.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    writeln!(replies, "{reply}")?;
+    replies.flush()
+}
+
+/// Whether `stdio()` serves standard input.
+static STDIO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a program serves MCP on standard input; see `stdio()`.
+pub fn serving_stdio() -> bool {
+    STDIO.load(Ordering::SeqCst)
+}
+
+/// Answers MCP messages on standard input, a line each, as requests to `path` of server
+/// `number`, and writes each reply with `reply()`. The end of standard input stops
+/// hawk.
+pub fn stdio(number: usize, path: &str) -> Result<()> {
+    use std::io::BufRead;
+    server::events();
+    replies()?;
+    STDIO.store(true, Ordering::SeqCst);
     let path = path.to_string();
     std::thread::Builder::new()
         .name("hawk-stdio".to_string())
@@ -491,13 +519,13 @@ pub fn stdio(number: usize, path: &str) -> Result<()> {
                 if events.send(Event::Request(request)).is_err() {
                     return;
                 }
-                let mut reply = Vec::new();
+                let mut answer = Vec::new();
                 while let Some(Ok(bytes)) = bodied.blocking_recv() {
-                    reply.extend_from_slice(&bytes);
+                    answer.extend_from_slice(&bytes);
                 }
-                let reply = String::from_utf8_lossy(&reply);
-                let reply = reply.trim_end();
-                if !reply.is_empty() && writeln!(replies, "{reply}").and_then(|()| replies.flush()).is_err() {
+                let answer = String::from_utf8_lossy(&answer);
+                let answer = answer.trim_end();
+                if !answer.is_empty() && reply(answer).is_err() {
                     break;
                 }
             }

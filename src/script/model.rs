@@ -25,8 +25,8 @@ use super::plan::Session;
 use super::stream::Stream;
 
 /// The limits of a query when the model does not set them.
-const TIMEOUT: Duration = Duration::from_secs(30);
-const MEMORY: usize = 256 << 20;
+pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const MEMORY: usize = 256 << 20;
 
 /// The streams that `server:model()` serves, with the limits of its queries.
 /// A page of a model's stream, and what `Content-Range` needs to describe it.
@@ -283,7 +283,7 @@ static WATCHED: Mutex<(u64, bool)> = Mutex::new((0, false));
 
 /// Cancels the query that starts now once `timeout` passes, unless `unwatch()` is
 /// called first. Gives the number of the query.
-fn watch(timeout: Duration) -> u64 {
+pub(super) fn watch(timeout: Duration) -> u64 {
     let generation = {
         let mut watched = WATCHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         *watched = (watched.0 + 1, false);
@@ -302,20 +302,20 @@ fn watch(timeout: Duration) -> u64 {
 }
 
 /// Ends the watch of the query being answered, so that its timer does nothing.
-fn unwatch() {
+pub(super) fn unwatch() {
     let mut watched = WATCHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     watched.0 += 1;
     crate::io::cancel(false);
 }
 
 /// Whether the query numbered `generation` ran out of time.
-fn expired(generation: u64) -> bool {
+pub(super) fn expired(generation: u64) -> bool {
     let watched = WATCHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     watched.1 && watched.0 == generation
 }
 
 /// `duration` as a limit is written, e.g. `30s` or `1.5s`.
-fn seconds(duration: Duration) -> String {
+pub(super) fn seconds(duration: Duration) -> String {
     format!("{}s", duration.as_secs_f64())
 }
 

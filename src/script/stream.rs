@@ -131,6 +131,7 @@ impl Stream {
         options: Option<Table>,
         read_as: Option<Format>,
     ) -> mlua::Result<Self> {
+        crate::io::admit(&input).map_err(|error| Error::runtime(format!("source: {error:#}")))?;
         let mut source = Source {
             inputs: vec![input],
             header: session.header,

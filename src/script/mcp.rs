@@ -1,22 +1,28 @@
-//! MCP: `server:mcp("/mcp", { orders = orders })` lets an AI assistant query a model's
-//! streams over the Model Context Protocol's Streamable HTTP transport.
+//! MCP, the Model Context Protocol, by which AI assistants call hawk's tools. A
+//! program's `server:mcp("/mcp", { orders = orders })` serves a model's streams over
+//! Streamable HTTP, and its `mcp { orders = orders }` over standard input and output.
+//! `hawk mcp` serves the file tools of `files` over standard input and output, with
+//! the model of its program, if it is given one.
 //!
 //! Glossary:
-//!   message       a JSON-RPC 2.0 request or notification that a client posts, e.g.
+//!   message       a JSON-RPC 2.0 request or notification, e.g.
 //!                 `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
-//!   notification  a message without an `id`, which gets 202 and no body
-//!   tool          what a client may call: `streams`, which lists the model's streams
-//!                 and their columns, and `query`, which runs a query of the model
+//!   notification  a message without an `id`, which gets no reply
+//!   model tools   `streams`, which lists a model's streams and their columns, and
+//!                 `query`, which runs a query of the model
+//!   file tools    `run` and `describe`; see `files`
 //!
-//! A reply is always `application/json`. The server sends no events, so `GET` gets 405,
-//! as the transport allows.
+//! An HTTP reply is always `application/json`. The server sends no events, so `GET`
+//! gets 405, as the transport allows.
 
+use std::io::BufRead;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use mlua::{Lua, Value};
 use serde_json::{json, Value as Json};
 
+use super::files;
 use super::model::Model;
 use super::plan::Session;
 use super::row;
@@ -31,8 +37,8 @@ const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 /// The most rows a query's answer has when its model sets no `limit`.
 const ROWS: u64 = 100;
 
-/// What a client is told about hawk's queries when it starts.
-const INSTRUCTIONS: &str = "This server answers queries written in hawk, a Lua dialect for data. \
+/// What a client is told about a model's queries when it starts.
+const QUERIES: &str = "The query tool runs queries written in hawk, a Lua dialect for data. \
 Call streams first to see the stream names and columns. A query is an expression over those names, e.g. \
 orders:where |qty > 5|:sort { desc \"qty\" }:head(10), or \
 orders:select { \"customer\", total = sum(\"qty\") }, or \
@@ -40,20 +46,46 @@ orders:where \"customer == 'ann'\":select { \"id\", \"qty\" }. \
 |x| ... is a lambda over a row's fields. Aggregates (sum, count, avg, min, max) go in a select; \
 a select with aggregates and plain columns groups by the plain ones.";
 
-/// The reply to `body`, a message posted to the route of `model`, or `None` for a
-/// notification. `program` is the session of the program that made the model.
-pub(super) fn answer(lua: &Lua, program: &Rc<Session>, model: &Model, body: &[u8]) -> Option<Json> {
+/// What a client is told about the file tools when it starts.
+const FILES: &str = "The run tool runs a hawk program over files, as the hawk command line does: an awk for \
+CSV, TSV, JSON, YAML, TOML, XML, logfmt, Parquet, SQLite, XLSX and plain text, with Lua as its language. \
+The files are read as one stream of rows, and the program's names, such as where, select and sort, work on it. \
+Call describe first to see a file's columns. Examples: where |qty > 5| { \"customer\", \"qty\" }, or \
+select { \"customer\", total = sum(\"qty\") }:sort { desc \"total\" }. \
+A line of plain text, such as a .log file, is a row of fields divided by spaces, read by position in a string \
+condition: where \"r[2] == 'ERROR'\" { 1, 3 }, where r[0] is the whole line, so where \"matches(r[0], 'disk|net')\" \
+searches by regular expression. \
+source(\"other.csv\") reads another file, for a join. Answers are CSV unless JSON or text is asked for.";
+
+/// A model that a program serves, with what its queries need.
+pub(super) struct Served<'a> {
+    pub lua: &'a Lua,
+    /// The session of the program that made the model.
+    pub program: &'a Rc<Session>,
+    pub model: &'a Model,
+}
+
+/// The reply to `body`, a message, or `None` for a notification. `served` is the model
+/// whose tools are offered, if any. The file tools are offered when files are confined
+/// by `crate::io::confine()`, as only `hawk mcp` confines them.
+pub(super) fn answer(served: Option<&Served>, body: &[u8]) -> Option<Json> {
     let message: Json = match serde_json::from_slice(body) {
         Ok(message) => message,
-        Err(error) => return Some(failure(Json::Null, -32700, &format!("the body is not JSON: {error}"))),
+        Err(error) => {
+            return Some(failure(
+                Json::Null,
+                -32700,
+                &format!("the message is not JSON: {error}"),
+            ))
+        }
     };
     let id = message.get("id").cloned()?;
     let params = message.get("params").cloned().unwrap_or(Json::Null);
     let result = match message.get("method").and_then(Json::as_str) {
-        Some("initialize") => initialized(&params),
+        Some("initialize") => initialized(served.is_some(), &params),
         Some("ping") => json!({}),
-        Some("tools/list") => tools(),
-        Some("tools/call") => match called(lua, program, model, &params) {
+        Some("tools/list") => tools(served.is_some()),
+        Some("tools/call") => match called(served, &params) {
             Ok(result) => result,
             Err(message) => return Some(failure(id, -32602, &message)),
         },
@@ -63,34 +95,58 @@ pub(super) fn answer(lua: &Lua, program: &Rc<Session>, model: &Model, body: &[u8
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
+/// Answers the messages on standard input with the file tools, until it ends; see
+/// `hawk mcp`.
+pub fn serve_files() -> anyhow::Result<()> {
+    crate::http::replies()?;
+    for line in std::io::stdin().lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(reply) = answer(None, line.as_bytes()) {
+            crate::http::reply(&reply.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 fn failure(id: Json, code: i64, message: &str) -> Json {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-fn initialized(params: &Json) -> Json {
+fn initialized(model: bool, params: &Json) -> Json {
     let asked = params.get("protocolVersion").and_then(Json::as_str);
     let version = VERSIONS
         .iter()
         .find(|known| Some(**known) == asked)
         .unwrap_or(&VERSIONS[0]);
+    let mut instructions = Vec::new();
+    if model {
+        instructions.push(QUERIES);
+    }
+    if crate::io::confined().is_some() {
+        instructions.push(FILES);
+    }
     json!({
         "protocolVersion": version,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "hawk", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": INSTRUCTIONS,
+        "instructions": instructions.join("\n\n"),
     })
 }
 
-fn tools() -> Json {
-    json!({ "tools": [
-        {
+fn tools(model: bool) -> Json {
+    let mut tools = Vec::new();
+    if model {
+        tools.push(json!({
             "name": "streams",
             "description": "Lists the streams that queries can read, with their columns where they are known \
                             without reading the stream.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true },
-        },
-        {
+        }));
+        tools.push(json!({
             "name": "query",
             "description": format!("Runs a hawk query of the streams and gives its answer as JSON. An answer \
                                     has at most the server's limit of rows, {ROWS} unless it sets one."),
@@ -100,33 +156,113 @@ fn tools() -> Json {
                 "required": ["query"],
             },
             "annotations": { "readOnlyHint": true },
-        },
-    ] })
+        }));
+    }
+    if let Some(root) = crate::io::confined() {
+        let format = json!({
+            "type": "string",
+            "enum": ["csv", "tsv", "json", "yaml", "toml", "xml", "logfmt", "env", "properties", "text", "sqlite", "xlsx", "parquet"],
+            "description": "The format of the files, when their extensions do not say",
+        });
+        tools.push(json!({
+            "name": "run",
+            "description": format!("Runs a hawk program over files, as `hawk PROGRAM FILES...` does, and gives what \
+                                    it writes. Paths are relative to {}, and files outside it cannot be read. An \
+                                    answer is cut at `bytes`, {} unless given.", root.display(), crate::page::bytes(files::BYTES)),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "program": { "type": "string", "description": "hawk Lua, e.g. where |qty > 5| { \"customer\" }" },
+                    "files": { "type": "array", "items": { "type": "string" }, "description": "The files read as the program's input" },
+                    "output": { "type": "string", "enum": ["csv", "tsv", "json", "text"], "description": "The format of the answer; csv unless given" },
+                    "input": format,
+                    "bytes": { "type": "integer", "minimum": 1, "description": "The most bytes of answer" },
+                },
+                "required": ["program"],
+            },
+        }));
+        tools.push(json!({
+            "name": "describe",
+            "description": "Gives a file's format, its columns and its first five rows.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "file": { "type": "string" }, "input": format },
+                "required": ["file"],
+            },
+            "annotations": { "readOnlyHint": true },
+        }));
+    }
+    json!({ "tools": tools })
 }
 
-/// The result of `tools/call` with `params`. A query that fails is a result with
-/// `isError`, so that the client can read why. `Err` is a call of no known tool.
-fn called(lua: &Lua, program: &Rc<Session>, model: &Model, params: &Json) -> Result<Json, String> {
+/// The result of `tools/call` with `params`. A call that fails is a result with
+/// `isError`, so that the client can read why. `Err` is a call of no known tool, or
+/// one without the arguments it needs.
+fn called(served: Option<&Served>, params: &Json) -> Result<Json, String> {
     let text = |text: String, error: bool| json!({ "content": [{ "type": "text", "text": text }], "isError": error });
-    match params.get("name").and_then(Json::as_str) {
-        Some("streams") => {
-            let streams: Vec<Json> = model
+    let answered = |outcome: Result<String, String>| match outcome {
+        Ok(answer) => text(answer, false),
+        Err(message) => text(message, true),
+    };
+    let argument = |name: &str| params.pointer(&format!("/arguments/{name}"));
+    let files = crate::io::confined().is_some();
+    let input = || match argument("input").and_then(Json::as_str) {
+        Some(name) => Format::named(name)
+            .map(Some)
+            .ok_or(format!("no input format \"{name}\"")),
+        None => Ok(None),
+    };
+    match (params.get("name").and_then(Json::as_str), served) {
+        (Some("streams"), Some(served)) => {
+            let streams: Vec<Json> = served
+                .model
                 .streams()
                 .map(|(name, stream)| json!({ "name": name, "columns": stream.columns_known() }))
                 .collect();
             Ok(text(Json::from(streams).to_string(), false))
         }
-        Some("query") => {
-            let Some(query) = params.pointer("/arguments/query").and_then(Json::as_str) else {
+        (Some("query"), Some(served)) => {
+            let Some(query) = argument("query").and_then(Json::as_str) else {
                 return Err("query takes { \"query\": \"...\" }".to_string());
             };
-            Ok(match queried(lua, program, model, query) {
-                Ok(answer) => text(answer, false),
-                Err(message) => text(message, true),
-            })
+            Ok(answered(queried(served.lua, served.program, served.model, query)))
         }
-        Some(name) => Err(format!("no tool \"{name}\"")),
-        None => Err("a call names its tool".to_string()),
+        (Some("run"), _) if files => {
+            let Some(program) = argument("program").and_then(Json::as_str) else {
+                return Err("run takes { \"program\": \"...\" }".to_string());
+            };
+            let files: Vec<String> = match argument("files") {
+                None => Vec::new(),
+                Some(files) => {
+                    serde_json::from_value(files.clone()).map_err(|_| "files is a list of paths".to_string())?
+                }
+            };
+            let output = match argument("output").and_then(Json::as_str).unwrap_or("csv") {
+                name @ ("csv" | "tsv" | "json" | "text") => Format::named(name).expect("the format is known"),
+                name => return Err(format!("output is csv, tsv, json or text, not \"{name}\"")),
+            };
+            let bytes = match argument("bytes") {
+                None => files::BYTES,
+                Some(bytes) => bytes
+                    .as_u64()
+                    .filter(|bytes| *bytes > 0)
+                    .ok_or("bytes is a whole number above 0")? as usize,
+            };
+            let options = files::Options {
+                output,
+                input: input()?,
+                bytes,
+            };
+            Ok(answered(files::run(program, &files, &options)))
+        }
+        (Some("describe"), _) if files => {
+            let Some(file) = argument("file").and_then(Json::as_str) else {
+                return Err("describe takes { \"file\": \"...\" }".to_string());
+            };
+            Ok(answered(files::describe(file, input()?)))
+        }
+        (Some(name), _) => Err(format!("no tool \"{name}\"")),
+        (None, _) => Err("a call names its tool".to_string()),
     }
 }
 

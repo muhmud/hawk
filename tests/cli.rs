@@ -2494,6 +2494,165 @@ fn mcp_answers_messages_on_standard_input_and_keeps_standard_output_for_replies(
     assert!(run.stderr.contains("from the program"), "{}", run.stderr);
 }
 
+/// The replies `hawk mcp` with `args` gives to `calls`, each a tool's name and its
+/// arguments, by their ids.
+fn mcp_calls(args: &[&str], calls: &[(&str, &str)]) -> (Vec<serde_json::Value>, Run) {
+    let mut messages = vec![r#"{"jsonrpc":"2.0","id":0,"method":"tools/list"}"#.to_string()];
+    for (id, (tool, arguments)) in calls.iter().enumerate() {
+        messages.push(format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#,
+            id + 1
+        ));
+    }
+    let mut all = vec!["mcp"];
+    all.extend_from_slice(args);
+    let run = hawk(&all, &(messages.join("\n") + "\n"));
+    let replies = run
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    (replies, run)
+}
+
+/// The text of a tool's reply, and whether it is an error.
+fn told(reply: &serde_json::Value) -> (String, bool) {
+    let result = &reply["result"];
+    (
+        result["content"][0]["text"].as_str().unwrap_or_default().to_string(),
+        result["isError"] == true,
+    )
+}
+
+#[test]
+fn hawk_mcp_runs_programs_over_the_files_of_its_root_alone() {
+    let dir = dir("mcp_files");
+    let root = dir.join("root");
+    fs::create_dir_all(root.join("logs")).unwrap();
+    file(&root, "orders.csv", "id,customer,qty\n1,ann,3\n2,bob,7\n3,ann,9\n");
+    file(
+        &root,
+        "logs/app.log",
+        "1 INFO ok\n2 ERROR disk full\n3 ERROR net down\n",
+    );
+    file(&dir, "secret.csv", "a\n1\n");
+    std::os::unix::fs::symlink(dir.join("secret.csv"), root.join("link.csv")).unwrap();
+    let root = root.to_str().unwrap();
+    let (replies, run) = mcp_calls(
+        &["--root", root],
+        &[
+            ("describe", r#"{"file":"orders.csv"}"#),
+            (
+                "run",
+                r#"{"program":"where |qty > 5| { \"customer\" }","files":["orders.csv"]}"#,
+            ),
+            (
+                "run",
+                r#"{"program":"select { \"customer\", n = sum(\"qty\") }","files":["orders.csv"],"output":"json"}"#,
+            ),
+            (
+                "run",
+                r#"{"program":"where \"matches(r[0], 'disk|net')\" { 1 }","files":["logs/app.log"]}"#,
+            ),
+            ("run", r#"{"program":"head(1)","files":["../secret.csv"]}"#),
+            ("run", r#"{"program":"head(1)","files":["link.csv"]}"#),
+            ("run", r#"{"program":"source \"/etc/hostname\""}"#),
+            ("run", r#"{"program":"source \"-\""}"#),
+            ("run", r#"{"program":"write \"out.csv\"","files":["orders.csv"]}"#),
+            ("run", r#"{"program":"for i = 1, 1e9 do print(i) end","bytes":20}"#),
+            (
+                "run",
+                r#"{"program":"local names = {} for name in pairs(_ENV) do names[#names + 1] = name end table.sort(names) return table.concat(names, ' ')"}"#,
+            ),
+            ("run", r#"{"program":"return io, os.execute, load, require, env"}"#),
+        ],
+    );
+    assert!(run.success, "{}", run.stderr);
+    let names: Vec<&str> = replies[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["run", "describe"]);
+    let (described, _) = told(&replies[1]);
+    assert!(
+        described.starts_with("format: csv\ncolumns: id, customer, qty\n"),
+        "{described}"
+    );
+    assert_eq!(told(&replies[2]), ("customer\nbob\nann\n".to_string(), false));
+    assert_eq!(
+        told(&replies[3]).0,
+        "{\"customer\":\"ann\",\"n\":12}\n{\"customer\":\"bob\",\"n\":7}\n"
+    );
+    assert_eq!(told(&replies[4]), ("2\n3\n".to_string(), false));
+    for (reply, message) in [
+        (&replies[5], "is outside"),
+        (&replies[6], "is outside"),
+        (&replies[7], "is outside"),
+        (&replies[8], "only files are read here"),
+        (&replies[9], "started without --write"),
+    ] {
+        let (text, error) = told(reply);
+        assert!(error && text.contains(message), "{message}: {text}");
+    }
+    assert_eq!(
+        told(&replies[10]),
+        (
+            "1\n2\n3\n4\n5\n6\n7\n8\n9\n(cut at 20 bytes; filter, aggregate or head() the rows, or ask for more bytes)\n"
+                .to_string(),
+            false
+        )
+    );
+    let (names, _) = told(&replies[11]);
+    for denied in [
+        "archive", "env", "every", "exit", "logs", "mcp", "response", "serve", "store",
+    ] {
+        assert!(!names.split(' ').any(|name| name == denied), "{denied}: {names}");
+    }
+    assert!(names.split(' ').any(|name| name == "source"), "{names}");
+    assert_eq!(told(&replies[12]), ("nil\tnil\tnil\tnil\tnil\n".to_string(), false));
+    assert!(!dir.join("root/out.csv").exists());
+}
+
+#[test]
+fn hawk_mcp_writes_with_write_and_serves_a_programs_model_beside_its_files() {
+    let dir = dir("mcp_program");
+    file(&dir, "orders.csv", "id,qty\n1,3\n2,7\n");
+    let program = file(
+        &dir,
+        "serve.lua",
+        r#"
+        print("before mcp()")
+        mcp { orders = source "orders.csv" }
+        "#,
+    );
+    let root = dir.to_str().unwrap();
+    let (replies, run) = mcp_calls(
+        &["--root", root, "--write", "-f", &program],
+        &[
+            ("query", r#"{"query":"orders:where |qty > 5|"}"#),
+            ("run", r#"{"program":"write \"big.csv\"","files":["orders.csv"]}"#),
+        ],
+    );
+    assert!(run.success, "{}", run.stderr);
+    assert!(run.stderr.contains("before mcp()"), "{}", run.stderr);
+    let names: Vec<&str> = replies[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["streams", "query", "run", "describe"]);
+    assert_eq!(told(&replies[1]), (r#"[{"id":2,"qty":7}]"#.to_string(), false));
+    assert_eq!(told(&replies[2]), (String::new(), false));
+    assert_eq!(fs::read_to_string(dir.join("big.csv")).unwrap(), "id,qty\n1,3\n2,7\n");
+    let quiet = file(&dir, "quiet.lua", "local x = 1");
+    let run = hawk(&["mcp", "--root", root, "-f", &quiet], "");
+    assert!(!run.success);
+    assert!(run.stderr.contains("did not call mcp()"), "{}", run.stderr);
+}
+
 #[test]
 fn a_request_body_that_does_not_fit_its_schema_gets_422() {
     let program = r#"

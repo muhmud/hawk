@@ -217,8 +217,61 @@ fn half_the_memory() -> Option<usize> {
     Some(kilobytes * 1024 / 2)
 }
 
+/// Serves hawk's tools to an AI assistant over MCP, on standard input and output. It
+/// offers `run` and `describe`, which use the files of the root alone. A program given
+/// with -f runs first, and its `mcp()` adds the tools of a model.
+///
+///   claude mcp add hawk -- hawk mcp --root ~/data
+#[derive(Parser, Debug)]
+#[command(name = "hawk mcp", verbatim_doc_comment)]
+struct Mcp {
+    /// The folder whose files the tools may read, and paths are relative to (default:
+    /// the current folder)
+    #[arg(long, value_name = "DIR")]
+    root: Option<PathBuf>,
+
+    /// Let programs write files in the root
+    #[arg(long)]
+    write: bool,
+
+    /// A program that calls mcp() to serve a model's streams too
+    #[arg(short = 'f', long = "file", value_name = "SCRIPT")]
+    file: Option<PathBuf>,
+}
+
+/// Runs `hawk mcp`; see `Mcp`.
+fn mcp(args: Mcp) -> Result<()> {
+    let root = args.root.unwrap_or_else(|| PathBuf::from("."));
+    io::confine(&root, args.write)?;
+    std::env::set_current_dir(&root).with_context(|| format!("cannot use {}", root.display()))?;
+    hawk::http::replies()?;
+    let Some(path) = args.file else {
+        return script::mcp::serve_files();
+    };
+    let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    let program = Program {
+        name: format!("@{}", path.display()),
+        text: without_shebang(text),
+    };
+    script::run(&program, Source::default(), None, None, &[], None)?;
+    if !hawk::http::serving_stdio() {
+        bail!("{} did not call mcp(), so it serves nothing", path.display());
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     keep_freed_memory();
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        let args = Mcp::parse_from(std::env::args().skip(1));
+        return match mcp(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("hawk mcp: {}", script::message(&error));
+                ExitCode::FAILURE
+            }
+        };
+    }
     let args = Args::parse();
     let exit_status = args.exit_status;
     let result = run(args);

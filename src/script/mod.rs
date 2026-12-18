@@ -18,7 +18,8 @@
 
 pub mod code;
 mod crud;
-mod mcp;
+mod files;
+pub mod mcp;
 mod merge;
 mod model;
 pub mod plan;
@@ -104,7 +105,7 @@ pub fn run(
 /// printed as `print()` prints them, tab-separated, and count as a row for
 /// `--exit-status`: a lone `false` gives status 1. A server is not shown, so that
 /// `serve(address):model(...)` can be a whole program.
-fn show(lua: &Lua, input: &Stream, values: MultiValue) -> Result<()> {
+pub(super) fn show(lua: &Lua, input: &Stream, values: MultiValue) -> Result<()> {
     let stream = |value: &Value| {
         matches!(value, Value::Table(_)) || matches!(value, Value::UserData(data) if data.is::<Stream>())
     };
@@ -197,7 +198,7 @@ fn functions(lua: &Lua, env: &Table) -> mlua::Result<Table> {
 ///
 /// NOTE: this applies to the whole Lua state, so a misspelt name in a comparison is
 /// false and is not reported.
-fn forgive_nil(lua: &Lua) -> mlua::Result<()> {
+pub(super) fn forgive_nil(lua: &Lua) -> mlua::Result<()> {
     let meta = lua.create_table()?;
     meta.set("__index", lua.create_function(|_, _: MultiValue| Ok(Value::Nil))?)?;
     let never = lua.create_function(|_, _: MultiValue| Ok(false))?;
@@ -387,6 +388,12 @@ pub(super) fn sandbox(lua: &Lua, session: &Rc<Session>) -> mlua::Result<()> {
     )?;
     env.set("at", At(session.cursor.clone()))?;
     pure(lua, env)?;
+    library(lua, env)
+}
+
+/// Sets in `env` Lua's functions that have no effect but their result, each library a
+/// copy, as `sandbox()` describes.
+pub(super) fn library(lua: &Lua, env: &Table) -> mlua::Result<()> {
     let globals = lua.globals();
     for name in [
         "assert", "error", "ipairs", "next", "pairs", "rawequal", "rawlen", "select", "tonumber", "tostring", "type",
@@ -420,7 +427,11 @@ pub(super) fn sandbox(lua: &Lua, session: &Rc<Session>) -> mlua::Result<()> {
 
 /// Fills the program's environment. NOTE: `select` is defined here and not as a
 /// global, as replacing Lua's own `select()` would break libraries the program loads.
-fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua::Result<()> {
+///
+/// NOTE: `hawk mcp` runs programs with these names less `files::DENIED`, so a name
+/// added here that reaches stores, servers, the process or its environment has to be
+/// added there.
+pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> mlua::Result<()> {
     let opened = session.clone();
     env.set(
         "source",
@@ -617,7 +628,7 @@ impl UserData for At {
 
 /// Compiles the program as an expression if it is one, e.g. `{ "customer" }`, and
 /// otherwise as a sequence of statements.
-fn compile(lua: &Lua, program: &Program, env: &Table) -> mlua::Result<Function> {
+pub(super) fn compile(lua: &Lua, program: &Program, env: &Table) -> mlua::Result<Function> {
     let load = |text: &str| {
         lua.load(text)
             .set_name(program.name.as_str())

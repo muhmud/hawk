@@ -24,7 +24,7 @@ use anyhow::{bail, Result};
 use super::{codec, Indexed, Table};
 use crate::native::{Expr, Op};
 use crate::record::Record;
-use crate::scalar::Kind as ScalarKind;
+use crate::scalar::{Kind as ScalarKind, Scalar};
 use crate::schema::Kind;
 use crate::value::Value;
 
@@ -212,22 +212,16 @@ impl Table {
     }
 
     /// The range of keys that `conditions` give, if one is on the key's first field and
-    /// it is of a kind `ranged()` takes; see `range` in the glossary.
+    /// `comparable()` takes it; see `range` in the glossary.
     fn range(&self, conditions: &[Condition]) -> Option<Range> {
         let mut prefix = Vec::new();
         let mut used = Vec::new();
         for field in &self.schema.key {
             let (_, kind) = self.schema.fields.iter().find(|(name, _)| name == field)?;
-            if !ranged(&kind.kind) {
-                break;
-            }
             let ours = || conditions.iter().filter(|condition| condition.field == *field);
-            let equal = ours().find_map(|condition| match keyed(&kind.kind, condition)? {
-                (Op::Eq, value) => Some((value, condition)),
-                _ => None,
-            });
-            if let Some((value, condition)) = equal {
-                codec::key(&mut prefix, &value).ok()?;
+            let ours = || ours().filter(|condition| comparable(&kind.kind, &condition.value));
+            if let Some(condition) = ours().find(|condition| condition.op == Op::Eq) {
+                codec::key(&mut prefix, &condition.value).ok()?;
                 shown(&mut used, &condition.shown);
                 continue;
             }
@@ -235,12 +229,9 @@ impl Table {
             let mut upper = after(&prefix);
             let mut ranged = false;
             for condition in ours() {
-                let Some((op, value)) = keyed(&kind.kind, condition) else {
-                    continue;
-                };
                 let mut bound = prefix.clone();
-                codec::key(&mut bound, &value).ok()?;
-                match op {
+                codec::key(&mut bound, &condition.value).ok()?;
+                match condition.op {
                     Op::Gt => lower = lower.max(after(&bound)?),
                     Op::Ge => lower = lower.max(bound),
                     Op::Lt => upper = lowest(upper, Some(bound)),
@@ -322,7 +313,7 @@ impl Table {
     }
 
     /// The conditions that `test` is, for a field whose values an index orders as the
-    /// tests compare them: a number, text or a boolean. A float compared with a decimal
+    /// tests compare them; see `comparable()`. A float compared with a decimal
     /// or a 128-bit integer field is widened, as `widened()` describes.
     fn conditions(&self, test: &Expr) -> Vec<Condition> {
         self.condition(test)
@@ -358,6 +349,7 @@ impl Table {
             Expr::Text(text) => Value::Str(text.clone().into()),
             Expr::Bool(bool) => Value::Bool(*bool),
             Expr::Nil => Value::Null,
+            Expr::Scalar(scalar) => Value::Scalar(scalar.clone()),
             Expr::Negate(inner) => match &**inner {
                 Expr::Int(int) => Value::Int(int.checked_neg()?),
                 Expr::Float(float) => Value::Float(-float),
@@ -368,9 +360,7 @@ impl Table {
         let (_, kind) = self.schema.fields.iter().find(|(name, _)| name == field)?;
         let fits = match (&kind.kind, &value) {
             (_, Value::Null) => op == Op::Eq,
-            (kind, Value::Int(_) | Value::Float(_)) => numeric(kind),
-            (Kind::Text, Value::Str(_)) | (Kind::Boolean, Value::Bool(_)) => true,
-            _ => false,
+            (kind, value) => comparable(kind, value),
         };
         let condition = Condition {
             field: field.clone(),
@@ -382,27 +372,22 @@ impl Table {
     }
 }
 
-/// Whether the conditions on a field of `kind` compare it with numbers.
-fn numeric(kind: &Kind) -> bool {
-    matches!(
+/// Whether `codec::key()` orders `value` among the values of a field of `kind` as a test
+/// that compares them does, so that a range of values is a range of keys. Nil is not, as
+/// no key holds it.
+fn comparable(kind: &Kind, value: &Value<'_>) -> bool {
+    let exact = matches!(
         kind,
-        Kind::Integer | Kind::Number | Kind::Scalar(ScalarKind::Decimal | ScalarKind::Int128)
-    )
-}
-
-/// Whether a key field of `kind` is compared by conditions, whose values `codec::key()`
-/// orders as the tests compare them, so that a range of values is a range of keys.
-fn ranged(kind: &Kind) -> bool {
-    numeric(kind) || matches!(kind, Kind::Text | Kind::Boolean)
-}
-
-/// The comparison of `condition` as one of a key field of `kind`. `None` for one with
-/// nil, which no key holds.
-fn keyed(kind: &Kind, condition: &Condition) -> Option<(Op, Value<'static>)> {
-    match (kind, &condition.value) {
-        (kind, Value::Int(_) | Value::Float(_)) if numeric(kind) => Some((condition.op, condition.value.clone())),
-        (Kind::Text, Value::Str(_)) | (Kind::Boolean, Value::Bool(_)) => Some((condition.op, condition.value.clone())),
-        _ => None,
+        Kind::Integer | Kind::Scalar(ScalarKind::Decimal | ScalarKind::Int128)
+    );
+    match (kind, value) {
+        (kind, Value::Int(_) | Value::Float(_)) => exact || matches!(kind, Kind::Number),
+        // A float is compared with one of these as the float nearest it, so the order
+        // differs from that of the keys for a field that holds floats.
+        (_, Value::Scalar(Scalar::Decimal(_) | Scalar::Int128(_))) => exact,
+        (Kind::Text, Value::Str(_)) | (Kind::Boolean, Value::Bool(_)) => true,
+        (Kind::Scalar(kind), Value::Scalar(scalar)) => kind.self_ordered() && scalar.kind() == *kind,
+        _ => false,
     }
 }
 
@@ -939,5 +924,113 @@ mod tests {
             }
         }
         assert!(ranged > 40, "ranges were read {ranged} times");
+    }
+
+    /// The range of keys that a comparison with a scalar gives holds every row that
+    /// passes it, as `scalar::compare()` orders them, for each kind of key that a scalar
+    /// is compared with.
+    #[test]
+    fn a_read_by_a_range_of_scalar_keys_takes_every_row_that_passes() {
+        use scalar::Kind as Of;
+        let made = |kind: Of, text: String| match kind {
+            Of::Bytes => Value::Scalar(Scalar::Bytes(text.into_bytes())),
+            kind => scalar::convert(kind, &Value::Str(text.into())).unwrap(),
+        };
+        type Text = fn(i64) -> String;
+        let cases: [(Kind, Of, Text); 12] = [
+            (Kind::Scalar(Of::Date), Of::Date, |at| {
+                format!("{:04}-{:02}-{:02}", 1960 + at / 48, 1 + at / 4 % 12, 1 + at % 4 * 9)
+            }),
+            (Kind::Scalar(Of::DateTime), Of::DateTime, |at| {
+                format!("1969-12-{:02}T{:02}:30:00.5", 1 + at / 24, at % 24)
+            }),
+            (Kind::Scalar(Of::Timestamp), Of::Timestamp, |at| {
+                format!("1969-12-{:02}T{:02}:30:00.000000001Z", 1 + at / 24, at % 24)
+            }),
+            (Kind::Scalar(Of::Time), Of::Time, |at| {
+                format!("{:02}:{:02}:00", at / 60, at % 60)
+            }),
+            (Kind::Scalar(Of::Duration), Of::Duration, |at| format!("{}s", at - 300)),
+            (Kind::Scalar(Of::Uuid), Of::Uuid, |at| {
+                format!("{:032x}", (at as u128) << 115 | 7)
+            }),
+            (Kind::Scalar(Of::Ip), Of::Ip, |at| match at % 3 {
+                0 => format!("10.{}.{}.0/24", at / 256, at % 256),
+                1 => format!("10.{}.{}.0", at / 256, at % 256),
+                _ => format!("::{at:x}"),
+            }),
+            (Kind::Scalar(Of::Bytes), Of::Bytes, |at| {
+                format!("{}\0{}", "a".repeat(at as usize % 7), at / 7)
+            }),
+            (Kind::Scalar(Of::Decimal), Of::Decimal, |at| {
+                format!("{}.{:020}", at - 300, at)
+            }),
+            (Kind::Scalar(Of::Int128), Of::Int128, |at| {
+                format!("{}", i128::from(at - 300) * (1 << 80))
+            }),
+            (Kind::Scalar(Of::Int128), Of::Decimal, |at| {
+                format!("{}.5", i128::from(at - 300) * (1 << 80))
+            }),
+            (Kind::Integer, Of::Decimal, |at| format!("{}.5", at - 300)),
+        ];
+        let store = Store::open(None, Durability::None).unwrap();
+        for (case, (field, constants, text)) in cases.into_iter().enumerate() {
+            let schema = Rc::new(Schema {
+                fields: vec![
+                    ("k".to_string(), Type::new(field.clone())),
+                    ("pad".to_string(), Type::new(Kind::Text)),
+                ],
+                key: vec!["k".to_string()],
+                ..Schema::default()
+            });
+            let table = store.table(&format!("case{case}"), schema).unwrap();
+            let rows: Vec<Value<'static>> = (0..600)
+                .map(|at| match &field {
+                    Kind::Integer => Value::Int(at - 300),
+                    Kind::Scalar(kind) if *kind != constants => {
+                        Value::Scalar(Scalar::Int128(i128::from(at - 300) * (1 << 80)))
+                    }
+                    _ => made(constants, text(at)),
+                })
+                .collect();
+            store
+                .transaction(|| {
+                    for row in &rows {
+                        let pad = Value::Str("x".repeat(500).into());
+                        store.put(&table, vec![row.clone(), pad].into(), Put::Insert)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let mut ranged = 0;
+            for constant in (0..600).step_by(37).map(|at| made(constants, text(at))) {
+                let Value::Scalar(scalar) = &constant else {
+                    unreachable!("only scalars are made");
+                };
+                for op in [Op::Eq, Op::Lt, Op::Le, Op::Gt, Op::Ge] {
+                    let column = Box::new(Expr::Column("k".to_string()));
+                    let tests = vec![Expr::Binary(op, column, Box::new(Expr::Scalar(scalar.clone())))];
+                    let Plan::Range(range) = table.plan(&tests, &Choice::Auto).unwrap() else {
+                        continue;
+                    };
+                    ranged += 1;
+                    let (lower, upper) = range.bounds();
+                    for row in &rows {
+                        let key = table.key(&[row.clone(), Value::Null]).unwrap();
+                        let within = key.as_slice() >= lower && upper.is_none_or(|upper| key.as_slice() < upper);
+                        let order = scalar::compare(row, &constant).unwrap().unwrap();
+                        let passes = match op {
+                            Op::Eq => order.is_eq(),
+                            Op::Lt => order.is_lt(),
+                            Op::Le => order.is_le(),
+                            Op::Gt => order.is_gt(),
+                            _ => order.is_ge(),
+                        };
+                        assert_eq!(passes, within, "{field:?} {op:?} {constant:?} for {row:?}");
+                    }
+                }
+            }
+            assert!(ranged > 50, "{field:?}: ranges were read {ranged} times");
+        }
     }
 }

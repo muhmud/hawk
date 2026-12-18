@@ -11,7 +11,7 @@ use super::typed::Typed;
 use crate::decimal::Decimal;
 use crate::native;
 use crate::record::Row;
-use crate::scalar::Scalar;
+use crate::scalar::{Kind, Scalar};
 use crate::stage::Acted;
 use crate::value::Value;
 
@@ -662,7 +662,13 @@ fn constant(local: &Upvalue) -> Result<native::Expr, String> {
             Err(_) => return Err("holds text that is not UTF-8".to_string()),
         },
         mlua::Value::Table(_) => return Err("holds a table; copy the field it needs to a local".to_string()),
-        other => return Err(format!("holds a {}", other.type_name())),
+        other => match from_lua(other.clone(), 0) {
+            Ok(Value::Scalar(scalar)) => match scalar.kind() {
+                kind @ (Kind::Money | Kind::Enum) => return Err(format!("holds a value of the kind {}", kind.name())),
+                _ => native::Expr::Scalar(scalar),
+            },
+            _ => return Err(format!("holds a {}", other.type_name())),
+        },
     })
 }
 

@@ -96,14 +96,15 @@ fn pick(choices: &[&'static str]) -> impl Strategy<Value = String> {
 
 /// The locals; see the glossary. None has the name of a column.
 const LOCALS: &str = "local zero, none, half, neg, big, small = 0, -0.0, 0.5, -3, 9223372036854775807, 1e-3; \
-                      local ann, digits = \"ann\", \"7\"; ";
+                      local ann, digits = \"ann\", \"7\"; \
+                      local price, loss, wide = decimal(\"2.50\"), decimal(\"-0.10\"), int128(7); ";
 
 /// A number: a column, a local or a literal.
 fn number() -> impl Strategy<Value = String> {
     prop_oneof![
         4 => pick(&["a", "b", "c"]),
         3 => pick(&["0", "1", "2", "-1", "2.5", "0.1", "1e2", "3", "10", "0.00", "1.0"]),
-        2 => pick(&["zero", "none", "half", "neg", "big", "small"]),
+        2 => pick(&["zero", "none", "half", "neg", "big", "small", "price", "loss", "wide"]),
     ]
 }
 
@@ -130,6 +131,67 @@ fn expression() -> impl Strategy<Value = String> {
                 .prop_map(|(a, from, to)| format!("string.sub({a}, {from}, {to})")),
         ]
     })
+}
+
+/// Native code compares dates and the other scalars as Lua does, with a local and with
+/// another column, through nulls, for a column that `cast` makes and one of a Parquet
+/// file.
+#[test]
+fn native_code_compares_scalars_as_lua_does() {
+    let directory = std::env::temp_dir().join(format!("hawk-scalars-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let csv = directory.join("t.csv");
+    std::fs::write(
+        &csv,
+        "n,day,due,seen,took,id,addr,cost\n\
+         1,2024-03-01,2024-03-02,2024-03-01T10:00:00Z,90s,0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b,10.0.0.1,2.50\n\
+         2,2024-03-02,2024-03-02,2024-03-01T12:00:00Z,2m,0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c,10.0.0.0/8,2.49\n\
+         3,,2024-03-02,,,,,\n\
+         4,1969-12-31,,1969-12-31T23:59:59.5Z,1h,ffffffff-c3d4-7e5f-8a9b-0c1d2e3f4a5b,::1,10.00\n",
+    )
+    .unwrap();
+    let cast = "select { \"n\", \"cost\", day = cast(\"day\", date), due = cast(\"due\", date), seen = cast(\"seen\", timestamp), \
+                took = cast(\"took\", duration), id = cast(\"id\", uuid), addr = cast(\"addr\", ip) }";
+    let parquet = directory.join("t.parquet");
+    assert!(hawk(&format!("{cast}:write(\"{}\")", parquet.display()), &csv).is_some());
+    let locals = "local d, t, s = date(\"2024-03-02\"), timestamp(\"2024-03-01T12:00:00Z\"), duration(\"2m\"); \
+                  local u, a = uuid(\"0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c\"), ip(\"10.0.0.1\"); \
+                  local price, none = decimal(\"2.50\"); local id_ = function(v) return v end; ";
+    let pairs = [
+        ("day", "d"),
+        ("day", "due"),
+        ("seen", "t"),
+        ("took", "s"),
+        ("id", "u"),
+        ("addr", "a"),
+        ("cost", "price"),
+        ("day", "none"),
+        ("day", "t"),
+        ("day", "true"),
+    ];
+    let mut compared = 0;
+    for (input, start) in [(&csv, cast), (&parquet, "input")] {
+        for (a, b) in pairs {
+            for op in ["==", "~=", "<", "<=", ">", ">="] {
+                for test in [
+                    format!("{a} {op} {b}"),
+                    format!("{b} {op} {a}"),
+                    format!("n > 1 and not ({a} {op} {b})"),
+                ] {
+                    let native = hawk(&format!("{locals}return {start}:where(|{test}|)"), input);
+                    let lua = hawk(&format!("{locals}return {start}:where(|id_({test})|)"), input);
+                    assert!(
+                        native == lua,
+                        "{test} on {}: {}",
+                        input.display(),
+                        first_difference(&native, &lua)
+                    );
+                    compared += usize::from(native.is_some());
+                }
+            }
+        }
+    }
+    assert!(compared > 300, "{compared} tests ran without an error");
 }
 
 proptest! {

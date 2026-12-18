@@ -278,8 +278,9 @@ select { id = "id", size = |{ w = width, h = height }| }
     `math.sqrt`, `math.max`, `math.min`, `string.lower`, `string.upper`,
     `string.len` or `string.sub`, as in `name:lower()`, unless the program has
     replaced the function or a column is called `math` or `string`. A lambda may read
-    locals of the program that hold a number, text, a boolean or nil, as in
-    `local min = 5; where |qty > min|`, unless another function assigns the local, as
+    locals of the program that hold a number, text, a boolean, nil, or any kind in
+    [types](types.md) but money and enums, as in `local min = 5; where |qty > min|`,
+    unless another function assigns the local, as
     its value may then change from row to row. Anything else, such as a call of another
     function, a field of a table or a `<const>` local, is worked out row by row as for
     any other format. A row with a null in a column that is read, or a

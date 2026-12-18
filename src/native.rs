@@ -45,6 +45,8 @@ pub enum Expr {
     Text(String),
     Bool(bool),
     Nil,
+    /// The value of a local, e.g. a date. No text that `parse()` reads gives one.
+    Scalar(Scalar),
     Not(Box<Expr>),
     Negate(Box<Expr>),
     Binary(Op, Box<Expr>, Box<Expr>),
@@ -545,9 +547,23 @@ impl Op {
     }
 }
 
+impl Expr {
+    /// The first scalar that the expression holds.
+    pub fn scalar(&self) -> Option<&Scalar> {
+        match self {
+            Expr::Scalar(scalar) => Some(scalar),
+            Expr::Not(inner) | Expr::Negate(inner) => inner.scalar(),
+            Expr::Binary(_, left, right) => left.scalar().or_else(|| right.scalar()),
+            Expr::Call(_, arguments) => arguments.iter().find_map(Expr::scalar),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Display for Expr {
     /// The expression as a lambda's body writes it, with brackets only where Lua needs
-    /// them, so that `parse()` reads it back as the same expression.
+    /// them, so that `parse()` reads it back as the same expression unless it holds a
+    /// scalar, which is written as a call, e.g. `date("2024-03-01")`.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         fn write(expr: &Expr, least: u8, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             match expr {
@@ -559,6 +575,7 @@ impl std::fmt::Display for Expr {
                 Expr::Text(text) => write!(out, "{text:?}"),
                 Expr::Bool(bool) => write!(out, "{bool}"),
                 Expr::Nil => out.write_str("nil"),
+                Expr::Scalar(scalar) => write!(out, "{}(\"{scalar}\")", scalar.kind().name()),
                 Expr::Not(inner) | Expr::Negate(inner) => {
                     let open = least > UNARY;
                     out.write_str(if open { "(" } else { "" })?;
@@ -709,6 +726,8 @@ pub enum Vector<'a> {
     /// Text as a code for each row and the text of each code; see `Coded`.
     Coded(Cow<'a, [u32]>, Arc<[&'a str]>),
     Bool(Bits),
+    /// Scalars of kinds that are `scalar::Kind::self_ordered()`.
+    Scalar(Cow<'a, [Scalar]>),
 }
 
 impl<'a> Vector<'a> {
@@ -724,6 +743,7 @@ impl<'a> Vector<'a> {
                 None => Value::Null,
             })),
             Vector::Bool(values) => Slice::Other(Box::new(|row| Value::Bool(values.get(row)))),
+            Vector::Scalar(values) => Slice::Other(Box::new(|row| Value::Scalar(values[row].clone()))),
         }
     }
 
@@ -741,6 +761,7 @@ impl<'a> Vector<'a> {
                 None => Value::Null,
             },
             Vector::Bool(values) => Value::Bool(values.get(row)),
+            Vector::Scalar(values) => Value::Scalar(values[row].clone()),
         }
     }
 
@@ -751,6 +772,7 @@ impl<'a> Vector<'a> {
             Vector::Text(values) => values.len(),
             Vector::Coded(codes, _) => codes.len(),
             Vector::Bool(values) => values.len(),
+            Vector::Scalar(values) => values.len(),
         }
     }
 
@@ -763,6 +785,7 @@ impl<'a> Vector<'a> {
             Vector::Text(values) => Vector::Text(values[range].to_vec()),
             Vector::Coded(codes, words) => Vector::Coded(Cow::Borrowed(&codes[range]), words.clone()),
             Vector::Bool(values) => Vector::Bool(values.part(range)),
+            Vector::Scalar(values) => Vector::Scalar(Cow::Borrowed(&values[range])),
         }
     }
 
@@ -776,6 +799,7 @@ impl<'a> Vector<'a> {
             }
             coded @ Vector::Coded(..) => coded.decoded().into_owned(),
             Vector::Bool(values) => Vector::Bool(values),
+            Vector::Scalar(values) => Vector::Scalar(Cow::Owned(values.into_owned())),
         }
     }
 
@@ -803,6 +827,7 @@ impl<'a> Vector<'a> {
         Some(match (this, more) {
             (Vector::Int(a), Vector::Int(b)) => Vector::Int(joined(a, &b)),
             (Vector::Float(a), Vector::Float(b)) => Vector::Float(joined(a, &b)),
+            (Vector::Scalar(a), Vector::Scalar(b)) => Vector::Scalar(joined(a, &b)),
             (Vector::Decimal(a, scale), Vector::Decimal(b, other)) if scale == other => {
                 Vector::Decimal(joined(a, &b), scale)
             }
@@ -1011,6 +1036,16 @@ fn column<'a>(name: &str, batch: &'a dyn Batch, layout: &Layout) -> Result<Optio
                         nulls.get_or_insert_with(|| Bits::zeros(rows)).set(row);
                         texts.push(Cow::Borrowed(""));
                     }
+                    Value::Scalar(first) if texts.len() == nulls.as_ref().map_or(0, Bits::count) => {
+                        let Some((values, nulls)) = scalars(&*value, &first, rows) else {
+                            return Ok(None);
+                        };
+                        return Ok(Some(Evaluated {
+                            vector: Vector::Scalar(Cow::Owned(values)),
+                            nulls,
+                            unsure,
+                        }));
+                    }
                     _ => return Ok(None),
                 }
             }
@@ -1079,7 +1114,26 @@ fn decoded<'s>(vector: &'s Vector<'_>) -> Vector<'s> {
         Vector::Float(values) => Vector::Float(Cow::Borrowed(values)),
         Vector::Decimal(values, scale) => Vector::Decimal(Cow::Borrowed(values), *scale),
         Vector::Bool(values) => Vector::Bool(values.clone()),
+        Vector::Scalar(values) => Vector::Scalar(Cow::Borrowed(values)),
     }
+}
+
+/// The values of a column of scalars and which are null, where `value` gives that of a
+/// row and `first` is the first that is not null. A null holds `first`. `None` if one is
+/// not a scalar of a kind that `Vector::Scalar` holds.
+fn scalars<'a>(value: &dyn Fn(usize) -> Value<'a>, first: &Scalar, rows: usize) -> Option<(Vec<Scalar>, Option<Bits>)> {
+    let mut nulls = None;
+    let values = (0..rows)
+        .map(|row| match value(row) {
+            Value::Scalar(scalar) if scalar.kind().self_ordered() => Some(scalar),
+            Value::Null => {
+                nulls.get_or_insert_with(|| Bits::zeros(rows)).set(row);
+                Some(first.clone())
+            }
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((values, nulls))
 }
 
 fn compare(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'static>> {
@@ -1143,8 +1197,17 @@ fn compare(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'stat
             zipped(&|row| flipped(decimal_float(b[row], *scale, a[row])), a.len())
         }
         (Vector::Text(a), Vector::Text(b)) => zipped(&|row| Some(a[row].as_bytes().cmp(b[row].as_bytes())), a.len()),
+        (Vector::Scalar(a), Vector::Scalar(b)) => {
+            let orders = a
+                .iter()
+                .zip(b.iter())
+                .map(|(a, b)| scalar::order(a, b))
+                .collect::<Option<Vec<_>>>()?;
+            zipped(&|row| Some(orders[row]), orders.len())
+        }
         (Vector::Bool(a), Vector::Bool(b)) if op == Op::Eq => Vector::Bool(a.xor(b).not()),
         (Vector::Bool(a), Vector::Bool(b)) if op == Op::Ne => Vector::Bool(a.xor(b)),
+        (Vector::Bool(_), Vector::Scalar(_)) | (Vector::Scalar(_), Vector::Bool(_)) => return None,
         // A boolean is equal only to a boolean.
         (Vector::Bool(_), other) | (other, Vector::Bool(_)) if matches!(op, Op::Eq | Op::Ne) => {
             Vector::Bool(match op {
@@ -1299,6 +1362,7 @@ fn picked(take: &Bits, a: Evaluated<'_>, b: Evaluated<'_>, rows: usize) -> Optio
             match (a.vector.decoded(), b.vector.decoded()) {
                 (Vector::Int(a), Vector::Int(b)) => Vector::Int(chosen(take, &a, &b).into()),
                 (Vector::Float(a), Vector::Float(b)) => Vector::Float(chosen(take, &a, &b).into()),
+                (Vector::Scalar(a), Vector::Scalar(b)) => Vector::Scalar(chosen(take, &a, &b).into()),
                 (Vector::Decimal(a, scale), Vector::Decimal(b, other)) if scale == other => {
                     Vector::Decimal(chosen(take, &a, &b).into(), scale)
                 }
@@ -1503,7 +1567,7 @@ fn gather<'e, 'a>(expr: &'e Expr, batch: &'a dyn Batch, layout: &Layout, leaves:
             }
             true
         }
-        Expr::Int(_) | Expr::Float(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Nil => true,
+        Expr::Int(_) | Expr::Float(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Nil | Expr::Scalar(_) => true,
         Expr::Not(inner) | Expr::Negate(inner) => gather(inner, batch, layout, leaves)?,
         Expr::Binary(_, left, right) => gather(left, batch, layout, leaves)? && gather(right, batch, layout, leaves)?,
         // A column with the name of the library hides it from a lambda without
@@ -1555,6 +1619,14 @@ fn chunk<'s>(expr: &Expr, leaves: &'s Leaves<'_, '_>, range: Span<usize>) -> Opt
             nulls: Some(Bits::ones(rows)),
             unsure: None,
         },
+        Expr::Scalar(Scalar::Decimal(Decimal::Small(small))) => {
+            let (mantissa, scale) = small.parts();
+            Evaluated::sure(Vector::Decimal(vec![mantissa; rows].into(), scale))
+        }
+        Expr::Scalar(scalar) if scalar.kind().self_ordered() => {
+            Evaluated::sure(Vector::Scalar(vec![scalar.clone(); rows].into()))
+        }
+        Expr::Scalar(_) => return None,
         Expr::Not(inner) => {
             let inner = chunk(inner, leaves, range)?;
             Evaluated {
@@ -1823,6 +1895,7 @@ pub fn value(expr: &Expr, row: Row<'_>) -> Option<Value<'static>> {
         One::Decimal(mantissa, scale) => Value::Scalar(Scalar::Decimal(Decimal::fit(mantissa.into(), scale.into()))),
         One::Text(text) => Value::Str(Cow::Owned(text.into_owned())),
         One::Bool(value) => Value::Bool(value),
+        One::Scalar(scalar) => Value::Scalar(scalar),
     })
 }
 
@@ -1837,6 +1910,18 @@ enum One<'a> {
     Decimal(i64, u8),
     Text(Cow<'a, str>),
     Bool(bool),
+    Scalar(Scalar),
+}
+
+/// `scalar` if it is of a kind this module works with.
+fn one(scalar: Scalar) -> Option<One<'static>> {
+    match scalar {
+        Scalar::Decimal(Decimal::Small(small)) => {
+            let (mantissa, scale) = small.parts();
+            Some(One::Decimal(mantissa, scale))
+        }
+        scalar => scalar.kind().self_ordered().then_some(One::Scalar(scalar)),
+    }
 }
 
 /// `value()` before it is made a `Value`.
@@ -1853,10 +1938,7 @@ fn single<'r>(expr: &Expr, row: Row<'r>) -> Option<One<'r>> {
                 Value::Null => One::Nil,
                 Value::Int(value) => One::Int(value),
                 Value::Float(value) => One::Float(value),
-                Value::Scalar(Scalar::Decimal(Decimal::Small(small))) => {
-                    let (mantissa, scale) = small.parts();
-                    One::Decimal(mantissa, scale)
-                }
+                Value::Scalar(scalar) => one(scalar)?,
                 Value::Str(text) => One::Text(text),
                 _ => return None,
             }
@@ -1866,6 +1948,7 @@ fn single<'r>(expr: &Expr, row: Row<'r>) -> Option<One<'r>> {
         Expr::Text(text) => One::Text(Cow::Owned(text.clone())),
         Expr::Bool(value) => One::Bool(*value),
         Expr::Nil => One::Nil,
+        Expr::Scalar(scalar) => one(scalar.clone())?,
         Expr::Not(inner) => One::Bool(!single(inner, row)?.truthy()),
         Expr::Call(function, arguments) => {
             if let Some((library, _)) = function.library() {
@@ -2049,6 +2132,7 @@ fn single_compare(op: Op, a: &One<'_>, b: &One<'_>) -> Option<bool> {
             One::Decimal(mantissa, scale) => One::Decimal(*mantissa, *scale),
             One::Text(text) => One::Text(Cow::Borrowed(text)),
             One::Bool(value) => One::Bool(*value),
+            One::Scalar(scalar) => One::Scalar(scalar.clone()),
         }
     }
     let order = match (as_int(a), as_int(b)) {
@@ -2062,7 +2146,9 @@ fn single_compare(op: Op, a: &One<'_>, b: &One<'_>) -> Option<bool> {
         (One::Decimal(a, scale), One::Float(b)) => decimal_float(a, scale, b),
         (One::Float(a), One::Decimal(b, scale)) => decimal_float(b, scale, a).map(Ordering::reverse),
         (One::Text(a), One::Text(b)) => Some(a.as_bytes().cmp(b.as_bytes())),
+        (One::Scalar(a), One::Scalar(b)) => Some(scalar::order(&a, &b)?),
         (One::Bool(a), One::Bool(b)) if matches!(op, Op::Eq | Op::Ne) => return Some((a == b) == (op == Op::Eq)),
+        (One::Bool(_), One::Scalar(_)) | (One::Scalar(_), One::Bool(_)) => return None,
         (One::Bool(_), _) | (_, One::Bool(_)) if matches!(op, Op::Eq | Op::Ne) => return Some(op == Op::Ne),
         (One::Text(_), One::Int(_) | One::Float(_) | One::Decimal(..))
         | (One::Int(_) | One::Float(_) | One::Decimal(..), One::Text(_))
@@ -2249,7 +2335,11 @@ fn range(expr: &Expr, summary: &dyn Summary, layout: &Layout) -> Option<Range> {
             .map(|range| widen(range, value.unsigned_abs() as f64)),
         Expr::Float(value) => number(*value, *value, false, false, false),
         Expr::Text(text) => Some(Range::Text(text.as_bytes().to_vec(), text.as_bytes().to_vec())),
-        Expr::Bool(_) | Expr::Nil | Expr::Call(..) => None,
+        Expr::Scalar(Scalar::Decimal(Decimal::Small(small))) => {
+            let (mantissa, scale) = small.parts();
+            bounded(Bounds::Decimal(mantissa.into(), mantissa.into(), scale.into()))
+        }
+        Expr::Scalar(_) | Expr::Bool(_) | Expr::Nil | Expr::Call(..) => None,
         Expr::Negate(inner) => match range(inner, summary, layout)? {
             Range::Number {
                 low,

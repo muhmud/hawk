@@ -7738,6 +7738,66 @@ fn ordering_a_scalar_with_nil_is_false_on_either_side() {
     assert_eq!(run.stdout, "false\tfalse\tfalse\tfalse\n".repeat(6));
 }
 
+#[test]
+fn a_read_of_a_table_is_planned_with_dates_held_by_locals() {
+    let dir = dir("planned_dates");
+    let program = format!(
+        r#"
+        local shop = store("{}/shop")
+        local t = shop:table("events", schema({{
+          at = types.timestamp, day = types.date, n = types.integer,
+        }}, {{ key = "at", index = "day" }}))
+        local start = timestamp("2024-01-01T00:00:00Z")
+        local rows = {{}}
+        for i = 0, 19999 do
+          local at = start + hours(i)
+          rows[i + 1] = {{ at = at, day = date(at), n = i }}
+        end
+        t:insert(rows)
+        local from, to = start + hours(100), start + hours(103)
+        local found = t:rows():where |at >= from and at < to|
+        print(found:explain())
+        found:each(function(r) print(r.n) end)
+        local day = date("2024-02-01")
+        print(t:rows():where(|day == day|):explain())
+        print(t:rows():where(|r => r.day == day|):explain())
+        t:rows():where(|r => r.day == day|):select({{ n = count() }}):each(function(r) print(r.n) end)
+        print(t:delete(|at < from|))
+        print(pcall(function()
+          shop:table("late", schema({{ id = types.integer, day = types.date }}, {{
+            key = "id", index = {{ {{ "id", where = |r => r.day > day| }} }},
+          }}))
+        end))
+        "#,
+        dir.display()
+    );
+    let run = hawk(&["--explain", &program], "");
+    assert!(run.success, "{}", run.stderr);
+    assert!(!run.stderr.contains("runs in Lua"), "{}", run.stderr);
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    assert!(
+        lines[0].contains(
+            r#"by its key: at >= timestamp("2024-01-05T04:00:00Z") and at < timestamp("2024-01-05T07:00:00Z")"#
+        ),
+        "{}",
+        lines[0]
+    );
+    assert_eq!(lines[1..4], ["100", "101", "102"]);
+    // A local hides the column of its name.
+    assert!(lines[4].contains("every row"), "{}", lines[4]);
+    assert!(
+        lines[5].contains(r#"the index on day: day == date("2024-02-01")"#),
+        "{}",
+        lines[5]
+    );
+    assert_eq!(lines[6..8], ["24", "100"]);
+    assert!(
+        lines[8].contains("where reads a local of the kind date"),
+        "{}",
+        lines[8]
+    );
+}
+
 /// `--explain` names each lambda that Lua runs, once, and why, in the order the
 /// stages are planned, from the last.
 #[test]

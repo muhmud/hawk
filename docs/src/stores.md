@@ -144,12 +144,13 @@ orders:rows():where |qty > 2|:write()
     compare its first fields with values, e.g. `orders:rows():where |customer == "ann"|`
     by an index on `customer`, or `|customer == "ann" and day >= 20|` by one on
     `{ "customer", "day" }`. A field of an index is compared with `==`, and the last
-    one it uses may be compared with `<`, `<=`, `>` or `>=`. The fields must be
-    integers, numbers, decimals, 128-bit integers, text or booleans. An index with a
+    one it uses may be compared with `<`, `<=`, `>` or `>=`. The fields may be of any
+    kind but money, enums, lists and objects. An index with a
     `where` is used when the read's `where`s imply it. Rows still come in key order,
     and each still passes the `where`s. A value may be a local that holds it, as in
     `local who = "ann"; orders:rows():where |customer == who|`, unless another function
-    assigns that local.
+    assigns that local. A date, or a value of another kind that has no literal, must
+    come from a local: `local day = date("2024-03-01"); orders:rows():where |due >= day|`.
   - Of the indexes a read can use, hawk takes the one whose rows fill the fewest of
     its pages, and reads every row instead where that index would read more than a
     fifth of its pages. `stream:explain()` gives what it chose, e.g.

@@ -73,6 +73,25 @@ impl Kind {
             Kind::Enum => "enum",
         }
     }
+
+    /// Whether `order()` orders any two scalars of the kind. Two enums or two amounts of
+    /// money may have no order, and numbers are also ordered against other kinds.
+    ///
+    /// NOTE: `store::plan` reads a range of such a field by its keys, so `codec::key()`
+    /// must keep the order that `order()` gives.
+    pub fn self_ordered(self) -> bool {
+        matches!(
+            self,
+            Kind::Uuid
+                | Kind::Ip
+                | Kind::Bytes
+                | Kind::Timestamp
+                | Kind::DateTime
+                | Kind::Date
+                | Kind::Time
+                | Kind::Duration
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -920,6 +939,17 @@ pub fn arithmetic(op: Op, a: &Value<'_>, b: &Value<'_>) -> Result<Value<'static>
     Ok(Value::Scalar(scalar))
 }
 
+/// Orders two scalars of one kind that is `Kind::self_ordered()`. `None` for any other
+/// pair.
+pub fn order(a: &Scalar, b: &Scalar) -> Option<Ordering> {
+    match (a, b) {
+        (Scalar::Uuid(a), Scalar::Uuid(b)) => Some(a.cmp(b)),
+        (Scalar::Ip(a), Scalar::Ip(b)) => Some(a.cmp(b)),
+        (Scalar::Bytes(a), Scalar::Bytes(b)) => Some(a.cmp(b)),
+        (a, b) => temporal::compare(a, b),
+    }
+}
+
 /// Orders two inferred values of which at least one is a scalar, or gives `None` if
 /// they have no order. Numbers are ordered by value whatever their kinds, where a float
 /// is compared as a float.
@@ -934,9 +964,6 @@ pub fn compare(a: &Value<'_>, b: &Value<'_>) -> Result<Option<Ordering>> {
             }
             Some(a.cmp(b))
         }
-        (Value::Scalar(Scalar::Uuid(a)), Value::Scalar(Scalar::Uuid(b))) => Some(a.cmp(b)),
-        (Value::Scalar(Scalar::Ip(a)), Value::Scalar(Scalar::Ip(b))) => Some(a.cmp(b)),
-        (Value::Scalar(Scalar::Bytes(a)), Value::Scalar(Scalar::Bytes(b))) => Some(a.cmp(b)),
         (Value::Scalar(Scalar::Enum(labels, a)), Value::Scalar(Scalar::Enum(others, b))) => {
             if labels != others {
                 bail!(
@@ -955,7 +982,7 @@ pub fn compare(a: &Value<'_>, b: &Value<'_>) -> Result<Option<Ordering>> {
                 false => compare(a, &other)?,
             }
         }
-        (Value::Scalar(a), Value::Scalar(b)) if temporal::compare(a, b).is_some() => temporal::compare(a, b),
+        (Value::Scalar(a), Value::Scalar(b)) if order(a, b).is_some() => order(a, b),
         (Value::Float(float), other) | (other, Value::Float(float)) => {
             let Some(number) = Number::of(other)? else {
                 return Ok(None);

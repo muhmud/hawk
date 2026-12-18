@@ -160,9 +160,18 @@ fn indexes(lua: &Lua, value: Value, unique: bool) -> Result<Vec<Index>, String> 
                 }
                 (Value::String(key), Value::Function(function)) if key.as_bytes() == b"where" => {
                     let test = super::row::RowFunction::new(lua, function).map_err(failed)?;
-                    index.filter = Some(test.native().ok_or_else(|| {
+                    let filter = test.native().ok_or_else(|| {
                         "where is a lambda that hawk works out itself, e.g. |email ~= nil|".to_string()
-                    })?);
+                    })?;
+                    // NOTE: the catalog keeps the text of `filter`, which `native::parse()`
+                    // must read back.
+                    if let Some(scalar) = filter.scalar() {
+                        return Err(format!(
+                            "where reads a local of the kind {}, and takes only numbers, text, booleans and nil",
+                            scalar.kind().name()
+                        ));
+                    }
+                    index.filter = Some(filter);
                 }
                 (Value::String(key), _) if key.as_bytes() == b"where" => {
                     return Err("where is a lambda, e.g. |email ~= nil|".to_string())

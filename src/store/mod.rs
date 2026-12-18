@@ -31,7 +31,10 @@
 //!               Versions whose key fields are the same, with the same kinds, hold a
 //!               row by the same key bytes, so a delete by key reaches each of them.
 //!               A unique index that versions share, the same index on fields of the
-//!               same kinds, holds its values once across them
+//!               same kinds, holds its values once across them. The catalog's names
+//!               record which versions the store holds, e.g. `orders@2` and `orders@3`
+//!               once `Store::retire()` has moved version 1's rows into version 2.
+//!               A table is used only once the program declares every version held
 //!
 //! Opening rolls forward only: the manifest, then the log records after its LSN. Only
 //! committed changes are logged, so nothing is undone. A transaction's changes are
@@ -61,7 +64,7 @@ pub mod shape;
 use std::any::Any;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -481,6 +484,9 @@ pub struct Table {
     layout: Layout,
     /// The scans running, whose versions may hold pages that only the data file has.
     reading: Cell<usize>,
+    /// Whether `Store::retire()` has moved the rows into the next version and dropped
+    /// the table, which then takes no reads or writes.
+    retired: Cell<bool>,
 }
 
 /// An index of a table, whose entries hold no fields. An entry's key is the indexed
@@ -1580,6 +1586,9 @@ pub struct Store {
     versions: RefCell<HashMap<String, BTreeMap<u32, Version>>>,
     /// The family and version of each table declared, by the table's name.
     families: RefCell<HashMap<String, (String, u32)>>,
+    /// The families whose stored versions the program has each declared; see
+    /// `whole()`.
+    whole: RefCell<HashSet<String>>,
 }
 
 /// A function that converts a row, as an object, to the next version or back; see
@@ -1677,6 +1686,7 @@ impl Store {
             unarchived: Cell::new(0),
             versions: RefCell::default(),
             families: RefCell::default(),
+            whole: RefCell::default(),
         };
         let Some(directory) = directory else {
             let directory = cache::directory().join(format!("hawk-store-{}-{}", std::process::id(), cache::number()));
@@ -1843,6 +1853,11 @@ impl Store {
                 self.catalog.borrow_mut().insert(table.name, known);
                 return Ok(());
             }
+            Op::Drop { id } => {
+                let (name, _) = named(id)?;
+                self.forget(&name);
+                return Ok(());
+            }
             Op::Put { id, values, .. } => {
                 let (name, Known { fields, .. }) = named(id)?;
                 if values.len() != fields.len() {
@@ -1913,6 +1928,10 @@ impl Store {
         dropped: &[String],
         migrate: bool,
     ) -> Result<Rc<Table>> {
+        let lowest = self.stored_versions(name).first().copied();
+        if let Some(lowest) = lowest.filter(|lowest| version < *lowest) {
+            bail!("{name}: version {version} is retired into version {lowest}");
+        }
         let (table, previous) = match version {
             0 => bail!("{name}: versions count from 1"),
             1 if up.is_some() || down.is_some() => bail!("{name}: version 1 has no up or down"),
@@ -1924,10 +1943,12 @@ impl Store {
                     .get(name)
                     .and_then(|versions| versions.get(&(version - 1)))
                     .map(|previous| previous.table.clone());
-                let Some(previous) = previous else {
-                    bail!("{name}: version {version} needs version {} declared first", version - 1);
-                };
-                (format!("{name}@{version}"), Some(previous))
+                match previous {
+                    Some(previous) => (format!("{name}@{version}"), Some(previous)),
+                    // The lowest version the store holds, once those below are retired.
+                    None if lowest == Some(version) => (format!("{name}@{version}"), None),
+                    None => bail!("{name}: version {version} needs version {} declared first", version - 1),
+                }
             }
         };
         let schema = match previous {
@@ -2033,6 +2054,7 @@ impl Store {
             indexes,
             layout: Layout::named(fields.iter().cloned()),
             reading: Cell::new(0),
+            retired: Cell::new(false),
         });
         // What the store holds for the table is taken from it only once the table is
         // declared, so that a declaration that fails loses none of it.
@@ -2316,6 +2338,7 @@ impl Store {
     /// has it; see `family` in the glossary.
     pub fn put(&self, table: &Rc<Table>, row: Row, put: Put) -> Result<()> {
         self.writable()?;
+        self.whole(table)?;
         let others = self.others(table);
         if others.is_empty() {
             return self.put_in(table, row, put);
@@ -2368,6 +2391,7 @@ impl Store {
     /// glossary.
     pub fn delete(&self, table: &Rc<Table>, key: Vec<u8>) -> Result<bool> {
         self.writable()?;
+        self.whole(table)?;
         let others = self.same_keys(table);
         if others.is_empty() {
             return self.delete_in(table, key);
@@ -2398,6 +2422,7 @@ impl Store {
     /// Outside a transaction each is its own commit.
     pub fn delete_sorted(&self, table: &Rc<Table>, mut keys: Vec<Vec<u8>>) -> Result<usize> {
         self.writable()?;
+        self.whole(table)?;
         if !keys.is_sorted() {
             keys.sort();
         }
@@ -2426,6 +2451,7 @@ impl Store {
     /// The row of `table` whose key is `key`, or else that of a version whose key is
     /// the same, converted to `table`'s; see `family` in the glossary.
     pub fn get(&self, table: &Rc<Table>, key: &[u8]) -> Result<Option<Row>> {
+        self.whole(table)?;
         if let Some(row) = table.get(key)? {
             return Ok(Some(row));
         }
@@ -2447,9 +2473,126 @@ impl Store {
         Ok(None)
     }
 
-    /// Whether `table` is a version of a table that has others declared.
-    pub fn versioned(&self, table: &Table) -> bool {
-        !self.others(table).is_empty()
+    /// Whether `table` is a version of a table that has others declared. Fails as
+    /// `whole()` does, before a read.
+    pub fn versioned(&self, table: &Table) -> Result<bool> {
+        self.whole(table)?;
+        Ok(!self.others(table).is_empty())
+    }
+
+    /// The versions of `family` that the catalog holds, e.g. 2 and 3 for `people@2`
+    /// and `people@3` once version 1 is retired.
+    fn stored_versions(&self, family: &str) -> BTreeSet<u32> {
+        let prefix = format!("{family}@");
+        self.catalog
+            .borrow()
+            .keys()
+            .filter_map(|name| match name == family {
+                true => Some(1),
+                false => name.strip_prefix(&prefix)?.parse().ok(),
+            })
+            .collect()
+    }
+
+    /// Fails if `table` is retired, or if the store holds a version of its family that
+    /// the program has not declared, whose rows a read would miss and whose keys a
+    /// write could repeat.
+    ///
+    /// NOTE: a family that passes is not checked again, as a version stored later is
+    /// one the program declared.
+    fn whole(&self, table: &Table) -> Result<()> {
+        if table.retired.get() {
+            bail!("the version is retired, and its rows are in the next");
+        }
+        let families = self.families.borrow();
+        let Some((family, _)) = families.get(&table.name) else {
+            return Ok(());
+        };
+        if self.whole.borrow().contains(family) {
+            return Ok(());
+        }
+        let declared: BTreeSet<u32> = self
+            .versions
+            .borrow()
+            .get(family)
+            .map(|versions| versions.keys().copied().collect())
+            .unwrap_or_default();
+        if let Some(missing) = self.stored_versions(family).difference(&declared).next() {
+            bail!("the store holds version {missing} of {family}, which the program does not declare");
+        }
+        self.whole.borrow_mut().insert(family.clone());
+        Ok(())
+    }
+
+    /// Moves the rows of the lowest version of `family` into the next, each through
+    /// the next's `up()`, and drops the lowest version's table, in one commit. Gives
+    /// how many rows moved. From then on the program declares the next version as the
+    /// lowest, without the one retired; see `family` in the glossary.
+    pub fn retire(&self, family: &str) -> Result<usize> {
+        self.writable()?;
+        if self.transaction.borrow().is_some() {
+            bail!("{family}: retire is a commit of its own, which no transaction holds");
+        }
+        let (lowest, next) = {
+            let versions = self.versions.borrow();
+            let Some(declared) = versions.get(family) else {
+                bail!("{family}: no table of this name is declared");
+            };
+            let mut declared = declared.iter();
+            let (Some((&at, lowest)), Some((&after, next))) = (declared.next(), declared.next()) else {
+                bail!("{family}: one version is declared, and retiring needs the one after it");
+            };
+            let Some(up) = next.up.clone() else {
+                bail!("{family}: version {after} has no up(), which converts the rows retired");
+            };
+            ((at, lowest.table.clone()), (next.table.clone(), up))
+        };
+        let ((at, lowest), (next, up)) = (lowest, next);
+        self.whole(&lowest)?;
+        let mut rows = Vec::new();
+        lowest.scan(|key, values| {
+            rows.push((key.to_vec(), object(&lowest, values)));
+            Ok(true)
+        })?;
+        let count = rows.len();
+        self.transaction(|| {
+            for (key, row) in rows {
+                let failed = || {
+                    format!(
+                        "{}: a row cannot be retired into {}, {}",
+                        lowest.name,
+                        next.name,
+                        crate::json::text(&row)
+                    )
+                };
+                let converted = up(row.clone()).with_context(failed)?;
+                let filled = self.filled(&next, &converted).with_context(failed)?;
+                self.delete_in(&lowest, key)?;
+                self.put(&next, filled, Put::Insert).with_context(failed)?;
+            }
+            if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
+                transaction.ops.push(Op::Drop { id: lowest.id });
+            }
+            Ok(())
+        })?;
+        lowest.retired.set(true);
+        if let Some(versions) = self.versions.borrow_mut().get_mut(family) {
+            versions.remove(&at);
+        }
+        self.families.borrow_mut().remove(&lowest.name);
+        Ok(count)
+    }
+
+    /// Takes the table `name` out of the catalog, with its kept pages and pending
+    /// changes, as a `Drop` op does.
+    fn forget(&self, name: &str) {
+        self.catalog.borrow_mut().remove(name);
+        let prefix = format!("{name}\0");
+        self.kept
+            .borrow_mut()
+            .retain(|kept, _| *kept != name && !kept.starts_with(&prefix));
+        self.pending.borrow_mut().remove(name);
+        self.tables.borrow_mut().remove(name);
     }
 
     /// Gives `each` the rows of `table`, and those of its other versions that convert
@@ -2458,6 +2601,7 @@ impl Store {
     ///
     /// NOTE: the rows are held in memory, as a conversion may give a row any key.
     pub fn versions_rows(&self, table: &Rc<Table>, each: &mut dyn FnMut(Row) -> Result<bool>) -> Result<()> {
+        self.whole(table)?;
         let mut rows: BTreeMap<Vec<u8>, Row> = BTreeMap::new();
         table.scan(|key, values| {
             rows.insert(key.to_vec(), values.iter().map(Value::owned).collect());
@@ -2570,7 +2714,7 @@ impl Store {
     /// them, are put a page at a time. Outside a transaction each is its own commit.
     pub fn update_sorted(&self, table: &Rc<Table>, keys: Vec<Vec<u8>>, rows: Vec<Row>) -> Result<()> {
         self.writable()?;
-        if self.transaction.borrow().is_none() || !keys.is_sorted() || self.versioned(table) {
+        if self.transaction.borrow().is_none() || !keys.is_sorted() || self.versioned(table)? {
             for row in rows {
                 self.put(table, row, Put::Update)?;
             }
@@ -2673,6 +2817,25 @@ impl Store {
     /// for `dispatch()`.
     fn commit(&self, ops: Vec<Op>, undo: &[Undo], tag: Option<String>) -> Result<()> {
         let mut ops = net(ops, undo, self.options.log.keep.is_some())?;
+        // The tables dropped leave the catalog once the record is logged and given to
+        // the listeners, which name their deletes by it, and before a checkpoint.
+        let dropped: Vec<u64> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Drop { id } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let drop_tables = || {
+            let names: Vec<String> = self
+                .catalog
+                .borrow()
+                .iter()
+                .filter(|(_, known)| dropped.contains(&known.id))
+                .map(|(name, _)| name.clone())
+                .collect();
+            names.iter().for_each(|name| self.forget(name));
+        };
         let changed = ops
             .iter()
             .any(|op| matches!(op, Op::Row { .. } | Op::Put { .. } | Op::Delete { .. }));
@@ -2703,6 +2866,7 @@ impl Store {
             return Ok(());
         }
         let Some(files) = &self.files else {
+            drop_tables();
             return Ok(());
         };
         // A read-only store keeps a declaration and the readers' positions in memory.
@@ -2753,6 +2917,7 @@ impl Store {
             let origin = running.map(|(id, _)| id);
             self.queue.borrow_mut().push_back((Rc::new(tx), origin));
         }
+        drop_tables();
         if logged > LOG_BYTES || (lsn.is_multiple_of(1024) && self.dirty() > dirty_limit()) {
             // NOTE: a logged commit is replayed when the store opens, so it must succeed
             // even when this checkpoint fails, and the next commit tries it again.
@@ -3648,7 +3813,7 @@ fn net(ops: Vec<Op>, undo: &[Undo], before: bool) -> Result<Vec<Op>> {
     let mut at: HashMap<(u64, Vec<u8>), usize> = HashMap::new();
     for op in ops {
         let (id, key) = match &op {
-            Op::Table { .. } | Op::Put { .. } | Op::Delete { .. } | Op::Reader { .. } => {
+            Op::Table { .. } | Op::Drop { .. } | Op::Put { .. } | Op::Delete { .. } | Op::Reader { .. } => {
                 order.push((None, op));
                 continue;
             }
@@ -3992,6 +4157,47 @@ mod tests {
         store.at(&t, Position::Lsn(migrated), &mut |_| Ok(true)).unwrap();
     }
 
+    /// Retiring a version is one commit of its rows' deletes, their inserts into the
+    /// next version and the drop of its table, so that after a crash before a
+    /// checkpoint the log replays it over the rows the manifest holds.
+    #[test]
+    fn a_retired_version_replays_after_a_crash_as_dropped() {
+        let text = |text: &str| Value::Str(text.to_string().into());
+        let same: Convert = Rc::new(Ok);
+        let sim = disk::Sim::new();
+        let store = on(&sim);
+        let v1 = store.table("t", texts(&["v"])).unwrap();
+        let v2 = store
+            .version(
+                "t",
+                texts(&["v"]),
+                2,
+                Some(same.clone()),
+                Some(same.clone()),
+                &[],
+                false,
+            )
+            .unwrap();
+        store.put(&v1, row(&[Value::Int(1), text("10")]), Put::Insert).unwrap();
+        store.put(&v1, row(&[Value::Int(2), text("20")]), Put::Insert).unwrap();
+        store.put(&v2, row(&[Value::Int(3), text("30")]), Put::Insert).unwrap();
+        store.checkpoint().unwrap();
+        assert_eq!(store.retire("t").unwrap(), 2);
+        let sim = sim.crashed(&mut |_| 0);
+        drop((v1, v2, store));
+        let store = on(&sim);
+        let refused = store.table("t", texts(&["v"])).err().expect("version 1 is retired");
+        assert!(
+            format!("{refused:#}").contains("version 1 is retired into version 2"),
+            "{refused:#}"
+        );
+        let v2 = store
+            .version("t", texts(&["v"]), 2, Some(same.clone()), Some(same), &[], false)
+            .unwrap();
+        assert_eq!(listed(&v2), ["1 10", "2 20", "3 30"]);
+        store.put(&v2, row(&[Value::Int(4), text("40")]), Put::Insert).unwrap();
+    }
+
     /// A commit that swaps two rows' values of a unique index replays after a crash,
     /// though neither order of its net changes passes the index a step at a time.
     #[test]
@@ -4089,7 +4295,7 @@ mod tests {
                             format!("{:?} delete {key:?} from {before:?}", record.tag)
                         }
                         Op::Table { table, .. } => format!("table {}", table.name),
-                        Op::Row { .. } | Op::Remove { .. } | Op::Reader { .. } => unreachable!(),
+                        Op::Row { .. } | Op::Remove { .. } | Op::Reader { .. } | Op::Drop { .. } => unreachable!(),
                     });
                 }
             }

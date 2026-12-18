@@ -323,7 +323,7 @@ pub(super) fn routes(lua: &Lua, table: &AnyUserData, base: &str) -> mlua::Result
         false,
         lua.create_function(move |lua, req: Table| {
             let this = this.borrow::<LuaTable>()?;
-            let whole = this.stream(crate::store::plan::Choice::Auto);
+            let whole = this.stream(crate::store::plan::Choice::Auto)?;
             let schema = this.table.schema.clone();
             let filter = move |whole: Stream, name: &str, value: Value| -> Result<Stream, String> {
                 let (test, expr) = equal(&schema, name, value)?;

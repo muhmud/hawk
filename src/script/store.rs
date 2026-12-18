@@ -808,6 +808,12 @@ impl UserData for LuaStore {
                 .map_err(failed("once"));
             dispatched(&this.store, ran)
         });
+        // `shop:retire("people")`: moves the rows of the lowest version of `people` into
+        // the next and drops it, and gives how many rows moved; see `Store::retire()`.
+        methods.add_method("retire", |_, this, name: String| {
+            let moved = this.store.retire(&name).map_err(failed("retire"));
+            dispatched(&this.store, moved)
+        });
         // `shop:transaction(fn, { tag = "checkout" })`: calls `fn`, whose writes are one
         // commit if it returns and are undone if it fails. Gives what `fn` gives. The tag
         // names the commit in the log.
@@ -1467,7 +1473,7 @@ impl LuaTable {
         // NOTE: the filter runs here, so it is not a stream that the program built and
         // left unused; see `Session::derived`.
         let derived = self.session.derived.get();
-        let passed = self.stream(Choice::Auto).filter(lua, filter)?;
+        let passed = self.stream(Choice::Auto)?.filter(lua, filter)?;
         self.session.derived.set(derived);
         let read = Rc::new(RefCell::new(Vec::new()));
         let kept = read.clone();
@@ -1516,7 +1522,7 @@ impl LuaTable {
             }
             let updated = changed.len();
             // A row read from another version is moved to this one; see `Store::put()`.
-            if self.store.versioned(&self.table) {
+            if self.store.versioned(&self.table).map_err(failed(&self.table.name))? {
                 for row in changed {
                     self.store
                         .put(&self.table, row, Put::Upsert)
@@ -1533,15 +1539,15 @@ impl LuaTable {
 
     /// The stream of the table's rows, as `t:rows()` gives it, which for a table with
     /// other versions declared has theirs converted; see `Store::versions_rows()`.
-    pub(super) fn stream(&self, choice: Choice) -> Stream {
-        if !self.store.versioned(&self.table) {
-            return Stream::stored(&self.session, self.table.clone(), choice);
+    pub(super) fn stream(&self, choice: Choice) -> mlua::Result<Stream> {
+        if !self.store.versioned(&self.table).map_err(failed(&self.table.name))? {
+            return Ok(Stream::stored(&self.session, self.table.clone(), choice));
         }
         let (store, table) = (self.store.clone(), self.table.clone());
         let fields = table.schema.fields.iter().map(|(name, _)| name.clone()).collect();
         let rows: super::plan::Generator =
             Rc::new(move |give| store.versions_rows(&table, &mut |row| give(row.to_vec())));
-        Stream::generated(&self.session, fields, rows)
+        Ok(Stream::generated(&self.session, fields, rows))
     }
 
     fn put(&self, lua: &Lua, row: Row, put: Put) -> mlua::Result<Value> {
@@ -1681,12 +1687,12 @@ impl UserData for LuaTable {
                     (name, _) => return Err(mlua::Error::runtime(format!("rows: no option is called \"{name}\""))),
                 }
             }
-            if !matches!(choice, Choice::Auto) && this.store.versioned(&this.table) {
+            if !matches!(choice, Choice::Auto) && this.store.versioned(&this.table).map_err(failed(&this.table.name))? {
                 return Err(mlua::Error::runtime(
                     "rows: a table with other versions declared reads every version's rows, by no index",
                 ));
             }
-            Ok(this.stream(choice))
+            this.stream(choice)
         });
         methods.add_meta_method(mlua::MetaMethod::ToString, |_, this, ()| {
             Ok(format!("table {}", this.table.name))

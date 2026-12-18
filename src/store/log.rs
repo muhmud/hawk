@@ -69,6 +69,9 @@ pub enum Op {
     /// From this record on, the table `id` is named `name`, and its rows are logged
     /// with `fields`, in their order. `key` names its key fields.
     Table { id: u64, table: Entry },
+    /// From this record on, no table has the id `id`. Its rows are removed before it
+    /// in the same record; see `Store::retire()`.
+    Drop { id: u64 },
     /// A row's values, which add or replace the row with its key.
     Put {
         id: u64,
@@ -199,6 +202,12 @@ impl Tx {
                     catalog.insert(id, table);
                     continue;
                 }
+                Op::Drop { id } => {
+                    if let Some(entry) = catalog.remove(&id) {
+                        tx.changes.push(Change::dropped(&tx, id, &entry));
+                    }
+                    continue;
+                }
                 Op::Reader { name, own, .. } => {
                     if own {
                         tx.own.push(name);
@@ -260,13 +269,6 @@ impl Change {
         let was = catalog
             .iter()
             .find(|(was, entry)| entry.name == table.name && (**was != id || *entry != table));
-        let shape = |text: &str| match serde_json::from_str::<serde_json::Value>(text) {
-            Ok(serde_json::Value::Object(fields)) => fields
-                .iter()
-                .map(|(name, field)| (name.clone(), super::shape::value(field)))
-                .collect(),
-            _ => Vec::new(),
-        };
         Change {
             lsn: tx.lsn,
             at: tx.at,
@@ -284,9 +286,36 @@ impl Change {
         }
     }
 
+    /// The change that drops `entry`, the table `id`, whose `before` is its shape.
+    fn dropped(tx: &Tx, id: u64, entry: &Entry) -> Change {
+        Change {
+            lsn: tx.lsn,
+            at: tx.at,
+            tag: tx.tag.clone(),
+            id,
+            table: entry.name.clone(),
+            kind: Kind::Drop,
+            key: Vec::new(),
+            before: Some(shape(&entry.shape)),
+            after: None,
+            declared: None,
+        }
+    }
+
     /// Whether the change is to a row, not to the table.
     pub fn of_row(&self) -> bool {
         matches!(self.kind, Kind::Insert | Kind::Update | Kind::Delete)
+    }
+}
+
+/// The fields of `text`, a table's shape as JSON, each as a value; see `store::shape`.
+fn shape(text: &str) -> Vec<(String, Value<'static>)> {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Object(fields)) => fields
+            .iter()
+            .map(|(name, field)| (name.clone(), super::shape::value(field)))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -322,6 +351,8 @@ pub enum Kind {
     /// A table rewritten under a new id, whose rows follow as inserts. The changes
     /// before it are to the table that it replaced.
     Migrate,
+    /// A table removed, once the deletes before it emptied it.
+    Drop,
 }
 
 impl Kind {
@@ -332,6 +363,7 @@ impl Kind {
             Kind::Delete => "delete",
             Kind::Schema => "schema",
             Kind::Migrate => "migrate",
+            Kind::Drop => "drop",
         }
     }
 }
@@ -1280,6 +1312,10 @@ fn encoded(record: &Record) -> Vec<u8> {
                 entry_of(&mut payload, table);
             }
             Op::Remove { .. } => unreachable!("a commit logs a `Remove` as a `Delete`"),
+            Op::Drop { id } => {
+                payload.push(5);
+                codec::varint(&mut payload, *id);
+            }
             Op::Reader { name, lsn, own } => {
                 payload.push(4);
                 codec::text(&mut payload, name);
@@ -1357,6 +1393,7 @@ fn decoded(payload: &[u8]) -> Result<Record> {
                 id,
                 table: read_entry(&mut reader)?,
             },
+            5 => Op::Drop { id },
             tag => bail!("no change has the tag {tag}"),
         });
     }

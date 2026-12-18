@@ -80,7 +80,10 @@ orders:rows():where |qty > 2|:write()
   ```
 
   - Each version holds its own rows, as the table `people@2` for version 2, and starts
-    empty. A program declares each version it uses, each after the one before it.
+    empty. A program declares each version the store holds, each after the one before
+    it. A table whose family has a stored version the program leaves out takes no
+    reads or writes, e.g. `people: the store holds version 2 of people, which the
+    program does not declare`, as its reads would miss that version's rows.
   - A write lands in the version it is made through. An insert fails if any version
     declared has the key, e.g. `people@2: a row has this key`. An upsert or update
     moves the row: it is written to this version and removed from the one that had
@@ -96,8 +99,12 @@ orders:rows():where |qty > 2|:write()
     holds each value once across them, e.g. `people@2: a row has this email` when
     version 1 has that email. A unique index a version adds holds within it. Declaring a
     shared unique index fails if two versions hold the same value.
-  - `people:upsert(people:rows())` moves every row into the version `people` is, e.g.
-    before the older ones are no longer declared.
+  - `shop:retire("people")` moves the rows of the lowest version into the next,
+    through the next's `up()`, and drops the lowest version, in one commit. It gives
+    how many rows moved. Both versions are declared. From then on the program declares
+    the next version as the lowest, keeping its declaration as it is, and leaves the
+    retired one out. Declaring it again fails, e.g. `people: version 1 is retired into
+    version 2`. `retire` runs outside a transaction.
 - A schema's `index` lists fields that the table finds rows by, besides its key, and
   `unique` lists fields that no two rows may share:
 
@@ -274,7 +281,9 @@ orders:rows():where |qty > 2|:write()
     `before` and `after` are the schemas, as `{ fields = { { name = "qty", kind =
     "integer", min = 1 }, ... }, key = { "id" } }`. `before` is null for a table's
     first. A migration gives `op = "migrate"`, then each row it converted as an
-    `insert`.
+    `insert`. `shop:retire()` gives a `delete` from the version retired and an
+    `insert` into the next for each row, then `op = "drop"` for the version retired,
+    whose `before` is its schema.
   - `from` and `to` are each an LSN or a time, and both are included. Without them,
     the stream starts with the first record the log holds and ends with the last
     commit as the stream runs. A `from` before the first record fails, e.g. `log: the

@@ -7939,6 +7939,89 @@ fn a_unique_index_versions_share_holds_each_value_once_across_them() {
 }
 
 #[test]
+fn retiring_a_version_moves_its_rows_into_the_next_and_every_stored_version_is_declared() {
+    let directory = dir("versions_retire");
+    let shop = directory.join("shop");
+    let v1 = r#"local v1 = shop:table("people", schema({ id = types.integer, name = types.text }, { key = "id" }))"#;
+    let v2 = r#"local people = shop:table("people", schema({ id = types.integer, first = types.text, last = types.text }, { key = "id" }), {
+          version = 2,
+          up = function(r)
+            local first, last = r.name:match("(%S+) (%S+)")
+            return { id = r.id, first = first, last = last }
+          end,
+          down = function(r) return { id = r.id, name = r.first .. " " .. r.last } end,
+        })"#;
+    let program = |body: &str| format!("local shop = store(\"{}\")\n{body}", shop.display());
+    let first = program(&format!(
+        r#"{v1}
+        {v2}
+        v1:insert {{ id = 1, name = "Ann Lee" }}
+        v1:insert {{ id = 2, name = "Bob Ray" }}
+        people:insert {{ id = 3, first = "Cy", last = "Dee" }}"#
+    ));
+    let run = hawk(&[&first], "");
+    assert!(run.success, "{}", run.stderr);
+    // A program that leaves a stored version out reads and writes none of its family.
+    let partial = program(&format!(
+        r#"{v1}
+        local _, missing = pcall(function() return v1:get(1) end)
+        print((tostring(missing):gsub("\n.*", "")))"#
+    ));
+    let run = hawk(&[&partial], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.stdout.trim(),
+        "runtime error: people: the store holds version 2 of people, which the program does not declare"
+    );
+    let retire = program(&format!(
+        r#"{v1}
+        {v2}
+        local before = shop:lsn()
+        print(shop:retire("people"))
+        local _, retired = pcall(function() return v1:get(1) end)
+        print((tostring(retired):gsub("\n.*", "")))
+        local _, alone = pcall(function() return shop:retire("people") end)
+        print((tostring(alone):gsub("\n.*", "")))
+        shop:log {{ from = before + 1 }}:select {{ "table", "op", "key" }}:write()"#
+    ));
+    let run = hawk(&[&retire], "");
+    assert!(run.success, "{}", run.stderr);
+    let expected = [
+        "2",
+        "runtime error: people: the version is retired, and its rows are in the next",
+        "runtime error: retire: people: one version is declared, and retiring needs the one after it",
+        r#"{"table":"people","op":"delete","key":{"id":1}}"#,
+        r#"{"table":"people@2","op":"insert","key":{"id":1}}"#,
+        r#"{"table":"people","op":"delete","key":{"id":2}}"#,
+        r#"{"table":"people@2","op":"insert","key":{"id":2}}"#,
+        r#"{"table":"people","op":"drop","key":{}}"#,
+    ];
+    assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected, "{}", run.stdout);
+    // The next run declares version 2 alone, from the log and then from a checkpoint.
+    let after = program(&format!(
+        r#"{v2}
+        people:rows():write()
+        shop:checkpoint()"#
+    ));
+    let rows = [
+        r#"{"id":1,"first":"Ann","last":"Lee"}"#,
+        r#"{"id":2,"first":"Bob","last":"Ray"}"#,
+        r#"{"id":3,"first":"Cy","last":"Dee"}"#,
+    ];
+    for _ in 0..2 {
+        let run = hawk(&[&after], "");
+        assert!(run.success, "{}", run.stderr);
+        assert_eq!(run.stdout.lines().collect::<Vec<_>>(), rows, "{}", run.stdout);
+    }
+    let run = hawk(&[&program(&format!("{v1}\n{v2}"))], "");
+    assert!(
+        run.stderr.contains("people: version 1 is retired into version 2"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
 fn reference_rows_match_the_script_seeds_start_a_table_and_once_runs_once() {
     let directory = dir("reference_data");
     let program = |currencies: &str, phase: &str| {

@@ -70,7 +70,7 @@ pub enum Op {
     /// with `fields`, in their order. `key` names its key fields.
     Table { id: u64, table: Entry },
     /// From this record on, no table has the id `id`. Its rows are removed before it
-    /// in the same record; see `Store::retire()`.
+    /// in the same record; see `Store::upgrade()`.
     Drop { id: u64 },
     /// A row's values, which add or replace the row with its key.
     Put {

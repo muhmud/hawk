@@ -808,10 +808,10 @@ impl UserData for LuaStore {
                 .map_err(failed("once"));
             dispatched(&this.store, ran)
         });
-        // `shop:retire("people")`: moves the rows of the lowest version of `people` into
-        // the next and drops it, and gives how many rows moved; see `Store::retire()`.
-        methods.add_method("retire", |_, this, name: String| {
-            let moved = this.store.retire(&name).map_err(failed("retire"));
+        // `shop:upgrade("people")`: upgrades the lowest version of `people` declared into
+        // the next, as `v1:upgrade()` does; see `Store::upgrade()`.
+        methods.add_method("upgrade", |_, this, name: String| {
+            let moved = this.store.upgrade_family(&name).map_err(failed(&name));
             dispatched(&this.store, moved)
         });
         // `shop:transaction(fn, { tag = "checkout" })`: calls `fn`, whose writes are one
@@ -1659,6 +1659,12 @@ impl UserData for LuaTable {
             let rows: super::plan::Generator =
                 Rc::new(move |give| store.at(&table, position, give).map_err(|error| error.context("at")));
             Ok(Stream::generated(&this.session, fields, rows))
+        });
+        // `v1:upgrade()`: moves the rows of this version, the lowest declared, into the
+        // next and drops it, and gives how many rows moved; see `Store::upgrade()`.
+        methods.add_method("upgrade", |_, this, ()| {
+            let moved = this.store.upgrade(&this.table).map_err(failed(&this.table.name));
+            dispatched(&this.store, moved)
         });
         // `t:get(key)`: the row with `key`, or nil.
         methods.add_method("get", |lua, this, key: Value| {

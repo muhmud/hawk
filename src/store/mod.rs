@@ -33,7 +33,7 @@
 //!               A unique index that versions share, the same index on fields of the
 //!               same kinds, holds its values once across them. The catalog's names
 //!               record which versions the store holds, e.g. `orders@2` and `orders@3`
-//!               once `Store::retire()` has moved version 1's rows into version 2.
+//!               once `Store::upgrade()` has moved version 1's rows into version 2.
 //!               A table is used only once the program declares every version held
 //!
 //! Opening rolls forward only: the manifest, then the log records after its LSN. Only
@@ -484,9 +484,9 @@ pub struct Table {
     layout: Layout,
     /// The scans running, whose versions may hold pages that only the data file has.
     reading: Cell<usize>,
-    /// Whether `Store::retire()` has moved the rows into the next version and dropped
+    /// Whether `Store::upgrade()` has moved the rows into the next version and dropped
     /// the table, which then takes no reads or writes.
-    retired: Cell<bool>,
+    upgraded: Cell<bool>,
 }
 
 /// An index of a table, whose entries hold no fields. An entry's key is the indexed
@@ -1930,7 +1930,7 @@ impl Store {
     ) -> Result<Rc<Table>> {
         let lowest = self.stored_versions(name).first().copied();
         if let Some(lowest) = lowest.filter(|lowest| version < *lowest) {
-            bail!("{name}: version {version} is retired into version {lowest}");
+            bail!("{name}: version {version} is upgraded into version {lowest}");
         }
         let (table, previous) = match version {
             0 => bail!("{name}: versions count from 1"),
@@ -1945,7 +1945,7 @@ impl Store {
                     .map(|previous| previous.table.clone());
                 match previous {
                     Some(previous) => (format!("{name}@{version}"), Some(previous)),
-                    // The lowest version the store holds, once those below are retired.
+                    // The lowest version the store holds, once those below are upgraded.
                     None if lowest == Some(version) => (format!("{name}@{version}"), None),
                     None => bail!("{name}: version {version} needs version {} declared first", version - 1),
                 }
@@ -2054,7 +2054,7 @@ impl Store {
             indexes,
             layout: Layout::named(fields.iter().cloned()),
             reading: Cell::new(0),
-            retired: Cell::new(false),
+            upgraded: Cell::new(false),
         });
         // What the store holds for the table is taken from it only once the table is
         // declared, so that a declaration that fails loses none of it.
@@ -2481,7 +2481,7 @@ impl Store {
     }
 
     /// The versions of `family` that the catalog holds, e.g. 2 and 3 for `people@2`
-    /// and `people@3` once version 1 is retired.
+    /// and `people@3` once version 1 is upgraded.
     fn stored_versions(&self, family: &str) -> BTreeSet<u32> {
         let prefix = format!("{family}@");
         self.catalog
@@ -2494,15 +2494,15 @@ impl Store {
             .collect()
     }
 
-    /// Fails if `table` is retired, or if the store holds a version of its family that
+    /// Fails if `table` is upgraded, or if the store holds a version of its family that
     /// the program has not declared, whose rows a read would miss and whose keys a
     /// write could repeat.
     ///
     /// NOTE: a family that passes is not checked again, as a version stored later is
     /// one the program declared.
     fn whole(&self, table: &Table) -> Result<()> {
-        if table.retired.get() {
-            bail!("the version is retired, and its rows are in the next");
+        if table.upgraded.get() {
+            bail!("the version is upgraded into the next, which holds its rows");
         }
         let families = self.families.borrow();
         let Some((family, _)) = families.get(&table.name) else {
@@ -2524,34 +2524,53 @@ impl Store {
         Ok(())
     }
 
-    /// Moves the rows of the lowest version of `family` into the next, each through
-    /// the next's `up()`, and drops the lowest version's table, in one commit. Gives
-    /// how many rows moved. From then on the program declares the next version as the
-    /// lowest, without the one retired; see `family` in the glossary.
-    pub fn retire(&self, family: &str) -> Result<usize> {
-        self.writable()?;
-        if self.transaction.borrow().is_some() {
-            bail!("{family}: retire is a commit of its own, which no transaction holds");
+    /// Upgrades the lowest version of `family` declared; see `upgrade()`.
+    pub fn upgrade_family(&self, family: &str) -> Result<usize> {
+        let lowest = self
+            .versions
+            .borrow()
+            .get(family)
+            .and_then(|versions| versions.values().next())
+            .map(|version| version.table.clone());
+        match lowest {
+            Some(lowest) => self.upgrade(&lowest),
+            None => bail!("no table of this name is declared"),
         }
-        let (lowest, next) = {
+    }
+
+    /// Moves the rows of `table`, the lowest version of its family, into the next
+    /// version, each through the next's `up()`, and drops `table`, in one commit.
+    /// Gives how many rows moved. From then on the program declares the next version
+    /// as the lowest, without `table`; see `family` in the glossary.
+    pub fn upgrade(&self, table: &Rc<Table>) -> Result<usize> {
+        self.writable()?;
+        self.whole(table)?;
+        if self.transaction.borrow().is_some() {
+            bail!("upgrade is a commit of its own, which no transaction holds");
+        }
+        let (family, at, next, up) = {
+            let families = self.families.borrow();
+            let (family, at) = families
+                .get(&table.name)
+                .cloned()
+                .expect("a declared table is in a family");
             let versions = self.versions.borrow();
-            let Some(declared) = versions.get(family) else {
-                bail!("{family}: no table of this name is declared");
-            };
-            let mut declared = declared.iter();
-            let (Some((&at, lowest)), Some((&after, next))) = (declared.next(), declared.next()) else {
-                bail!("{family}: one version is declared, and retiring needs the one after it");
+            let declared = versions.get(&family).expect("a family has its versions");
+            let lowest = *declared.keys().next().expect("a family has a version");
+            if at != lowest {
+                bail!("version {at} is not the lowest declared, {lowest}, which upgrades first");
+            }
+            let Some((&after, next)) = declared.range(at + 1..).next() else {
+                bail!("no version after {at} is declared to upgrade into");
             };
             let Some(up) = next.up.clone() else {
-                bail!("{family}: version {after} has no up(), which converts the rows retired");
+                bail!("version {after} has no up(), which converts the rows upgraded");
             };
-            ((at, lowest.table.clone()), (next.table.clone(), up))
+            (family, at, next.table.clone(), up)
         };
-        let ((at, lowest), (next, up)) = (lowest, next);
-        self.whole(&lowest)?;
         let mut rows = Vec::new();
-        lowest.scan(|key, values| {
-            rows.push((key.to_vec(), object(&lowest, values)));
+        table.scan(|key, values| {
+            rows.push((key.to_vec(), object(table, values)));
             Ok(true)
         })?;
         let count = rows.len();
@@ -2559,27 +2578,26 @@ impl Store {
             for (key, row) in rows {
                 let failed = || {
                     format!(
-                        "{}: a row cannot be retired into {}, {}",
-                        lowest.name,
+                        "a row cannot be upgraded into {}, {}",
                         next.name,
                         crate::json::text(&row)
                     )
                 };
                 let converted = up(row.clone()).with_context(failed)?;
                 let filled = self.filled(&next, &converted).with_context(failed)?;
-                self.delete_in(&lowest, key)?;
+                self.delete_in(table, key)?;
                 self.put(&next, filled, Put::Insert).with_context(failed)?;
             }
             if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
-                transaction.ops.push(Op::Drop { id: lowest.id });
+                transaction.ops.push(Op::Drop { id: table.id });
             }
             Ok(())
         })?;
-        lowest.retired.set(true);
-        if let Some(versions) = self.versions.borrow_mut().get_mut(family) {
+        table.upgraded.set(true);
+        if let Some(versions) = self.versions.borrow_mut().get_mut(&family) {
             versions.remove(&at);
         }
-        self.families.borrow_mut().remove(&lowest.name);
+        self.families.borrow_mut().remove(&table.name);
         Ok(count)
     }
 
@@ -4157,11 +4175,11 @@ mod tests {
         store.at(&t, Position::Lsn(migrated), &mut |_| Ok(true)).unwrap();
     }
 
-    /// Retiring a version is one commit of its rows' deletes, their inserts into the
+    /// Upgrading a version is one commit of its rows' deletes, their inserts into the
     /// next version and the drop of its table, so that after a crash before a
     /// checkpoint the log replays it over the rows the manifest holds.
     #[test]
-    fn a_retired_version_replays_after_a_crash_as_dropped() {
+    fn an_upgraded_version_replays_after_a_crash_as_dropped() {
         let text = |text: &str| Value::Str(text.to_string().into());
         let same: Convert = Rc::new(Ok);
         let sim = disk::Sim::new();
@@ -4182,13 +4200,13 @@ mod tests {
         store.put(&v1, row(&[Value::Int(2), text("20")]), Put::Insert).unwrap();
         store.put(&v2, row(&[Value::Int(3), text("30")]), Put::Insert).unwrap();
         store.checkpoint().unwrap();
-        assert_eq!(store.retire("t").unwrap(), 2);
+        assert_eq!(store.upgrade(&v1).unwrap(), 2);
         let sim = sim.crashed(&mut |_| 0);
         drop((v1, v2, store));
         let store = on(&sim);
-        let refused = store.table("t", texts(&["v"])).err().expect("version 1 is retired");
+        let refused = store.table("t", texts(&["v"])).err().expect("version 1 is upgraded");
         assert!(
-            format!("{refused:#}").contains("version 1 is retired into version 2"),
+            format!("{refused:#}").contains("version 1 is upgraded into version 2"),
             "{refused:#}"
         );
         let v2 = store

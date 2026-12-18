@@ -7939,8 +7939,8 @@ fn a_unique_index_versions_share_holds_each_value_once_across_them() {
 }
 
 #[test]
-fn retiring_a_version_moves_its_rows_into_the_next_and_every_stored_version_is_declared() {
-    let directory = dir("versions_retire");
+fn upgrading_a_version_moves_its_rows_into_the_next_and_every_stored_version_is_declared() {
+    let directory = dir("versions_upgrade");
     let shop = directory.join("shop");
     let v1 = r#"local v1 = shop:table("people", schema({ id = types.integer, name = types.text }, { key = "id" }))"#;
     let v2 = r#"local people = shop:table("people", schema({ id = types.integer, first = types.text, last = types.text }, { key = "id" }), {
@@ -7973,23 +7973,26 @@ fn retiring_a_version_moves_its_rows_into_the_next_and_every_stored_version_is_d
         run.stdout.trim(),
         "runtime error: people: the store holds version 2 of people, which the program does not declare"
     );
-    let retire = program(&format!(
+    let upgrade = program(&format!(
         r#"{v1}
         {v2}
         local before = shop:lsn()
-        print(shop:retire("people"))
-        local _, retired = pcall(function() return v1:get(1) end)
-        print((tostring(retired):gsub("\n.*", "")))
-        local _, alone = pcall(function() return shop:retire("people") end)
+        local _, higher = pcall(function() return people:upgrade() end)
+        print((tostring(higher):gsub("\n.*", "")))
+        print(v1:upgrade())
+        local _, upgraded = pcall(function() return v1:get(1) end)
+        print((tostring(upgraded):gsub("\n.*", "")))
+        local _, alone = pcall(function() return shop:upgrade("people") end)
         print((tostring(alone):gsub("\n.*", "")))
         shop:log {{ from = before + 1 }}:select {{ "table", "op", "key" }}:write()"#
     ));
-    let run = hawk(&[&retire], "");
+    let run = hawk(&[&upgrade], "");
     assert!(run.success, "{}", run.stderr);
     let expected = [
+        "runtime error: people@2: version 2 is not the lowest declared, 1, which upgrades first",
         "2",
-        "runtime error: people: the version is retired, and its rows are in the next",
-        "runtime error: retire: people: one version is declared, and retiring needs the one after it",
+        "runtime error: people: the version is upgraded into the next, which holds its rows",
+        "runtime error: people: no version after 2 is declared to upgrade into",
         r#"{"table":"people","op":"delete","key":{"id":1}}"#,
         r#"{"table":"people@2","op":"insert","key":{"id":1}}"#,
         r#"{"table":"people","op":"delete","key":{"id":2}}"#,
@@ -8015,7 +8018,7 @@ fn retiring_a_version_moves_its_rows_into_the_next_and_every_stored_version_is_d
     }
     let run = hawk(&[&program(&format!("{v1}\n{v2}"))], "");
     assert!(
-        run.stderr.contains("people: version 1 is retired into version 2"),
+        run.stderr.contains("people: version 1 is upgraded into version 2"),
         "{}",
         run.stderr
     );

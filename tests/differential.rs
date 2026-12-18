@@ -166,6 +166,10 @@ fn native_code_compares_scalars_as_lua_does() {
         ("addr", "a"),
         ("cost", "price"),
         ("day", "none"),
+        ("day", "date(\"2024-03-02\")"),
+        ("seen", "timestamp \"2024-03-01 12:00:00\""),
+        ("cost", "decimal(2.5)"),
+        ("n", "int128(2)"),
         ("day", "t"),
         ("day", "true"),
     ];

@@ -7,7 +7,7 @@ use std::str::FromStr;
 use anyhow::{bail, Result};
 use mlua::{AnyUserData, FromLua, Function, IntoLua, Lua, MetaMethod, Table, UserData, UserDataMethods};
 
-use super::typed::Typed;
+use super::typed::{Type, Typed};
 use crate::decimal::Decimal;
 use crate::native;
 use crate::record::Row;
@@ -345,8 +345,13 @@ impl RowFunction {
     pub fn native(&self) -> Option<native::Expr> {
         if let Some(text) = &self.text {
             let shown = format!("'{text}'");
-            let Some(expr) = native::parse(text, None, &["r", "at"]) else {
-                explain(&shown, &unread(text, None, &["r", "at"], &[]));
+            let names = native::Names {
+                reserved: &["r", "at"],
+                types: &types(self.globals.as_ref(), text),
+                ..Default::default()
+            };
+            let Some(expr) = native::parse_with(text, None, names) else {
+                explain(&shown, &unread(text, None, names));
                 return None;
             };
             return match self.replaced(&expr, self.globals.clone()) {
@@ -387,14 +392,19 @@ impl RowFunction {
                 }
             }
         }
-        let Some(expr) = native::parse_with(&body, parameter, &[], &locals) else {
-            explain(&shown, &unread(&body, parameter, &[], &locals));
-            return None;
-        };
         let env = match (parameter, env) {
             (None, _) => self.lua.named_registry_value::<Table>(GLOBALS).ok(),
             (Some(_), mlua::Value::Table(env)) => Some(env),
             (Some(_), _) => None,
+        };
+        let names = native::Names {
+            locals: &locals,
+            types: &types(env.as_ref(), &body),
+            ..Default::default()
+        };
+        let Some(expr) = native::parse_with(&body, parameter, names) else {
+            explain(&shown, &unread(&body, parameter, names));
+            return None;
         };
         match self.replaced(&expr, env) {
             Some(replaced) => {
@@ -606,6 +616,19 @@ fn written(lua: &Lua, function: &Function) -> mlua::Result<(Option<String>, Opti
     }
 }
 
+/// The kinds that `body` may name whose types in `env` are hawk's own.
+fn types(env: Option<&Table>, body: &str) -> Vec<Kind> {
+    let own = |kind: &Kind| {
+        env.and_then(|env| env.get::<AnyUserData>(kind.name()).ok())
+            .and_then(|data| data.borrow::<Type>().ok().map(|own| own.0 == *kind))
+            .unwrap_or(false)
+    };
+    Kind::ALL
+        .into_iter()
+        .filter(|kind| body.contains(kind.name()) && own(kind))
+        .collect()
+}
+
 /// A name that a function reads from around it: a local of the program, or `_ENV`.
 struct Upvalue {
     name: String,
@@ -703,8 +726,8 @@ fn scope(lua: &Lua, slot: &Rc<RowSlot>) -> mlua::Result<Table> {
 }
 
 /// Why `body` is not native, from where `native::parse_with()` stops reading it.
-fn unread(body: &str, row: Option<&str>, reserved: &[&str], locals: &[(String, native::Expr)]) -> String {
-    match native::unread(body, row, reserved, locals) {
+fn unread(body: &str, row: Option<&str>, names: native::Names<'_>) -> String {
+    match native::unread(body, row, names) {
         Some(part) => format!("hawk does not work out `{part}`"),
         None => "hawk does not work it out".to_string(),
     }

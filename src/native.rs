@@ -9,7 +9,9 @@
 //!   function   one of Lua's own, e.g. `math.abs(qty)` or `name:lower()`, which is
 //!              native only while the program has not replaced it; see `Function`
 //!   local      a local of the program that a lambda reads, e.g. `lo` of `|id >= lo|`,
-//!              which stands for the value it holds; see `parse_with()`
+//!              which stands for the value it holds; see `Names`
+//!   type       the global of a kind, e.g. `date`, which makes a constant of the text or
+//!              number it is called with, e.g. `date("2024-03-01")`
 //!   vector     the values of one column, or of part of an expression, for every row
 //!              of a batch
 //!   give up    to return `None`, which leaves the rows to Lua. Every case whose
@@ -45,8 +47,12 @@ pub enum Expr {
     Text(String),
     Bool(bool),
     Nil,
-    /// The value of a local, e.g. a date. No text that `parse()` reads gives one.
+    /// A constant that is not a Lua value of its own, e.g. a date.
     Scalar(Scalar),
+    /// A `Scalar` that a type makes in a lambda without a parameter, where a column with
+    /// the name of the type hides it, e.g. `date("2024-03-01")` and a column `date`. Such
+    /// rows are left to Lua.
+    Made(Scalar),
     Not(Box<Expr>),
     Negate(Box<Expr>),
     Binary(Op, Box<Expr>, Box<Expr>),
@@ -304,6 +310,17 @@ fn located(body: &str) -> Result<(Vec<Token>, Vec<usize>), usize> {
     Ok((tokens, starts))
 }
 
+/// What the names in a body are that are not columns.
+#[derive(Clone, Copy, Default)]
+pub struct Names<'a> {
+    /// Names that are not columns whatever the row holds.
+    pub reserved: &'a [&'a str],
+    /// The locals of the program, each with the constant it stands for.
+    pub locals: &'a [(String, Expr)],
+    /// The kinds whose types the program has not replaced.
+    pub types: &'a [scalar::Kind],
+}
+
 struct Parser<'a> {
     tokens: Vec<Token>,
     at: usize,
@@ -312,10 +329,7 @@ struct Parser<'a> {
     /// The name of the lambda's parameter, of which a column is a field, e.g. `r` of
     /// `|r => r.qty * 2|`. Without one a name is a column.
     row: Option<&'a str>,
-    /// Names that are not columns whatever the row holds.
-    reserved: &'a [&'a str],
-    /// The locals of the program, each with the constant it stands for.
-    locals: &'a [(String, Expr)],
+    names: Names<'a>,
     /// How many times a local has been read.
     read: usize,
 }
@@ -329,10 +343,52 @@ impl Parser<'_> {
     }
 
     fn local(&self, name: &str) -> Option<&Expr> {
-        self.locals
+        self.names
+            .locals
             .iter()
             .find(|(local, _)| local == name)
             .map(|(_, value)| value)
+    }
+
+    /// The kind whose type `name` is, where it is called.
+    fn kind(&self, name: &str) -> Option<scalar::Kind> {
+        let called = matches!(self.tokens.get(self.at), Some(Token::Open | Token::Text(_)));
+        let hidden = self.row == Some(name) || self.local(name).is_some();
+        let mut types = self.names.types.iter().copied();
+        types.find(|kind| called && !hidden && kind.name() == name)
+    }
+
+    /// The constant that the type of `kind` makes, from what it is called with. Two
+    /// amounts of money may have no order, so they are left to Lua.
+    fn made(&mut self, kind: scalar::Kind) -> Option<Expr> {
+        let furthest = self.furthest;
+        let argument = match self.tokens.get(self.at).cloned() {
+            Some(Token::Text(text)) => {
+                self.at += 1;
+                Some(Expr::Text(text))
+            }
+            _ => self
+                .arguments()
+                .filter(|arguments| arguments.len() == 1)
+                .and_then(|mut arguments| arguments.pop()),
+        };
+        let value = match argument {
+            Some(Expr::Text(text)) => Some(Value::Str(text.into())),
+            Some(Expr::Int(int)) => Some(Value::Int(int)),
+            Some(Expr::Float(float)) => Some(Value::Float(float)),
+            _ => None,
+        };
+        match value.and_then(|value| scalar::convert(kind, &value).ok()) {
+            Some(Value::Scalar(scalar)) if kind != scalar::Kind::Money => Some(match self.row {
+                Some(_) => Expr::Scalar(scalar),
+                None => Expr::Made(scalar),
+            }),
+            // The call as a whole is what is not native.
+            _ => {
+                self.furthest = furthest;
+                None
+            }
+        }
     }
 
     fn expect(&mut self, token: Token) -> Option<()> {
@@ -378,9 +434,10 @@ impl Parser<'_> {
             Token::False => Expr::Bool(false),
             Token::Nil => Expr::Nil,
             Token::Hash => Expr::Call(Function::Size, vec![self.expr(UNARY)?]),
+            Token::Name(name) if let Some(kind) = self.kind(&name) => self.made(kind)?,
             Token::Name(name)
                 if self.row != Some(name.as_str())
-                    && !self.reserved.contains(&name.as_str())
+                    && !self.names.reserved.contains(&name.as_str())
                     && self.local(&name).is_none()
                     && self.tokens.get(self.at) == Some(&Token::Dot) =>
             {
@@ -398,7 +455,7 @@ impl Parser<'_> {
                 self.local(&name)?.clone()
             }
             Token::Name(name) => match self.row {
-                None if self.reserved.contains(&name.as_str()) => return None,
+                None if self.names.reserved.contains(&name.as_str()) => return None,
                 None => Expr::Column(name),
                 Some(row) if row != name => return None,
                 Some(_) => match self.next()? {
@@ -547,23 +604,13 @@ impl Op {
     }
 }
 
-impl Expr {
-    /// The first scalar that the expression holds.
-    pub fn scalar(&self) -> Option<&Scalar> {
-        match self {
-            Expr::Scalar(scalar) => Some(scalar),
-            Expr::Not(inner) | Expr::Negate(inner) => inner.scalar(),
-            Expr::Binary(_, left, right) => left.scalar().or_else(|| right.scalar()),
-            Expr::Call(_, arguments) => arguments.iter().find_map(Expr::scalar),
-            _ => None,
-        }
-    }
-}
-
 impl std::fmt::Display for Expr {
     /// The expression as a lambda's body writes it, with brackets only where Lua needs
-    /// them, so that `parse()` reads it back as the same expression unless it holds a
-    /// scalar, which is written as a call, e.g. `date("2024-03-01")`.
+    /// them. `parse()` reads it back as the same expression unless it holds a scalar,
+    /// which is written as a call of its type, e.g. `date("2024-03-01")`.
+    ///
+    /// NOTE: `store::Indexed::stored_name()` tells one index's test from another by this
+    /// text.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         fn write(expr: &Expr, least: u8, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             match expr {
@@ -575,7 +622,7 @@ impl std::fmt::Display for Expr {
                 Expr::Text(text) => write!(out, "{text:?}"),
                 Expr::Bool(bool) => write!(out, "{bool}"),
                 Expr::Nil => out.write_str("nil"),
-                Expr::Scalar(scalar) => write!(out, "{}(\"{scalar}\")", scalar.kind().name()),
+                Expr::Scalar(scalar) | Expr::Made(scalar) => write!(out, "{}(\"{scalar}\")", scalar.kind().name()),
                 Expr::Not(inner) | Expr::Negate(inner) => {
                     let open = least > UNARY;
                     out.write_str(if open { "(" } else { "" })?;
@@ -669,18 +716,21 @@ pub fn functions(expr: &Expr) -> Vec<Function> {
 /// lambda's parameter where a column is written as a field of it, and `reserved` are
 /// names that are never columns.
 pub fn parse(body: &str, row: Option<&str>, reserved: &[&str]) -> Option<Expr> {
-    parse_with(body, row, reserved, &[])
+    let names = Names {
+        reserved,
+        ..Names::default()
+    };
+    parse_with(body, row, names)
 }
 
-/// As `parse()`, where each name of `locals` is the constant beside it and not a column.
-pub fn parse_with(body: &str, row: Option<&str>, reserved: &[&str], locals: &[(String, Expr)]) -> Option<Expr> {
+/// As `parse()`, with every name that is not a column.
+pub fn parse_with(body: &str, row: Option<&str>, names: Names<'_>) -> Option<Expr> {
     let mut parser = Parser {
         tokens: tokens(body)?,
         at: 0,
         furthest: 0,
         row,
-        reserved,
-        locals,
+        names,
         read: 0,
     };
     let expr = parser.expr(0)?;
@@ -692,7 +742,7 @@ pub static EXPLAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 
 /// The part of `body` from where `parse_with()` stops reading it as native, e.g. `f(a)`
 /// of `a > 1 and f(a)`, or `None` if it is native.
-pub fn unread<'b>(body: &'b str, row: Option<&str>, reserved: &[&str], locals: &[(String, Expr)]) -> Option<&'b str> {
+pub fn unread<'b>(body: &'b str, row: Option<&str>, names: Names<'_>) -> Option<&'b str> {
     let (tokens, starts) = match located(body) {
         Ok(located) => located,
         Err(at) => return Some(&body[at..]),
@@ -702,8 +752,7 @@ pub fn unread<'b>(body: &'b str, row: Option<&str>, reserved: &[&str], locals: &
         at: 0,
         furthest: 0,
         row,
-        reserved,
-        locals,
+        names,
         read: 0,
     };
     let stop = match parser.expr(0) {
@@ -1568,6 +1617,7 @@ fn gather<'e, 'a>(expr: &'e Expr, batch: &'a dyn Batch, layout: &Layout, leaves:
             true
         }
         Expr::Int(_) | Expr::Float(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Nil | Expr::Scalar(_) => true,
+        Expr::Made(scalar) => layout.position(scalar.kind().name()).is_none(),
         Expr::Not(inner) | Expr::Negate(inner) => gather(inner, batch, layout, leaves)?,
         Expr::Binary(_, left, right) => gather(left, batch, layout, leaves)? && gather(right, batch, layout, leaves)?,
         // A column with the name of the library hides it from a lambda without
@@ -1619,14 +1669,14 @@ fn chunk<'s>(expr: &Expr, leaves: &'s Leaves<'_, '_>, range: Span<usize>) -> Opt
             nulls: Some(Bits::ones(rows)),
             unsure: None,
         },
-        Expr::Scalar(Scalar::Decimal(Decimal::Small(small))) => {
+        Expr::Scalar(Scalar::Decimal(Decimal::Small(small))) | Expr::Made(Scalar::Decimal(Decimal::Small(small))) => {
             let (mantissa, scale) = small.parts();
             Evaluated::sure(Vector::Decimal(vec![mantissa; rows].into(), scale))
         }
-        Expr::Scalar(scalar) if scalar.kind().self_ordered() => {
+        Expr::Scalar(scalar) | Expr::Made(scalar) if scalar.kind().self_ordered() => {
             Evaluated::sure(Vector::Scalar(vec![scalar.clone(); rows].into()))
         }
-        Expr::Scalar(_) => return None,
+        Expr::Scalar(_) | Expr::Made(_) => return None,
         Expr::Not(inner) => {
             let inner = chunk(inner, leaves, range)?;
             Evaluated {
@@ -1924,6 +1974,15 @@ fn one(scalar: Scalar) -> Option<One<'static>> {
     }
 }
 
+/// Whether `row` has a column called `name`, which hides a global of that name from a
+/// lambda without a parameter.
+fn hidden(name: &str, row: Row<'_>) -> bool {
+    match row.layout.names_in_records() {
+        true => row.record.field(name).is_some(),
+        false => row.layout.position(name).is_some(),
+    }
+}
+
 /// `value()` before it is made a `Value`.
 fn single<'r>(expr: &Expr, row: Row<'r>) -> Option<One<'r>> {
     Some(match expr {
@@ -1949,14 +2008,14 @@ fn single<'r>(expr: &Expr, row: Row<'r>) -> Option<One<'r>> {
         Expr::Bool(value) => One::Bool(*value),
         Expr::Nil => One::Nil,
         Expr::Scalar(scalar) => one(scalar.clone())?,
+        Expr::Made(scalar) => match hidden(scalar.kind().name(), row) {
+            true => return None,
+            false => one(scalar.clone())?,
+        },
         Expr::Not(inner) => One::Bool(!single(inner, row)?.truthy()),
         Expr::Call(function, arguments) => {
             if let Some((library, _)) = function.library() {
-                let hidden = match row.layout.names_in_records() {
-                    true => row.record.field(library).is_some(),
-                    false => row.layout.position(library).is_some(),
-                };
-                if hidden {
+                if hidden(library, row) {
                     return None;
                 }
             }
@@ -2134,6 +2193,9 @@ fn single_compare(op: Op, a: &One<'_>, b: &One<'_>) -> Option<bool> {
             One::Bool(value) => One::Bool(*value),
             One::Scalar(scalar) => One::Scalar(scalar.clone()),
         }
+    }
+    if matches!((a, b), (One::Nil, One::Scalar(_)) | (One::Scalar(_), One::Nil)) {
+        return Some(false);
     }
     let order = match (as_int(a), as_int(b)) {
         (One::Int(a), One::Int(b)) => Some(a.cmp(&b)),
@@ -2339,7 +2401,7 @@ fn range(expr: &Expr, summary: &dyn Summary, layout: &Layout) -> Option<Range> {
             let (mantissa, scale) = small.parts();
             bounded(Bounds::Decimal(mantissa.into(), mantissa.into(), scale.into()))
         }
-        Expr::Scalar(_) | Expr::Bool(_) | Expr::Nil | Expr::Call(..) => None,
+        Expr::Scalar(_) | Expr::Made(_) | Expr::Bool(_) | Expr::Nil | Expr::Call(..) => None,
         Expr::Negate(inner) => match range(inner, summary, layout)? {
             Range::Number {
                 low,
@@ -2757,8 +2819,14 @@ mod tests {
             ("zero".to_string(), Expr::Int(0)),
             ("word".to_string(), Expr::Text("ann".to_string())),
             ("math".to_string(), Expr::Int(1)),
+            ("uuid".to_string(), Expr::Int(1)),
         ];
-        let read = |body: &str, row| parse_with(body, row, &[], &locals).map(|expr| expr.to_string());
+        let names = Names {
+            locals: &locals,
+            types: &scalar::Kind::ALL,
+            ..Names::default()
+        };
+        let read = |body: &str, row| parse_with(body, row, names).map(|expr| expr.to_string());
         for (body, row, written) in [
             ("id >= lo", None, "id >= -5"),
             ("id >= lo * 2 + 1", None, "id >= -9"),
@@ -2768,12 +2836,36 @@ mod tests {
             // Only a 0 that the program writes is subtracted as Lua compiles it.
             ("id - zero", None, "id - 0"),
             ("id - 0", None, "id + 0"),
+            (
+                "r.date >= date('2024-03-01')",
+                Some("r"),
+                "date >= date(\"2024-03-01\")",
+            ),
+            (
+                "a < decimal '1.50' or b == int128(-lo)",
+                None,
+                "a < decimal(\"1.50\") or b == int128(\"5\")",
+            ),
         ] {
             assert_eq!(read(body, row).as_deref(), Some(written), "{body}");
         }
-        for left in ["math.abs(id)", "lo.x", "lo(id)", "word 'x'"] {
+        for left in [
+            "math.abs(id)",
+            "lo.x",
+            "lo(id)",
+            "word 'x'",
+            "date(id)",
+            "date('x')",
+            "date('')",
+            "date('2024-03-01', '%Y')",
+            "date('2024-03-01').year",
+            "money('1 EUR')",
+            "uuid('0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b')",
+        ] {
             assert_eq!(read(left, None), None, "{left}");
         }
+        assert_eq!(unread("id > 1 and date(id) == id", None, names), Some("date(id) == id"));
+        assert_eq!(parse("date('2024-03-01')", None, &[]), None);
     }
 
     #[test]

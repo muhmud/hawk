@@ -7763,11 +7763,12 @@ fn a_read_of_a_table_is_planned_with_dates_held_by_locals() {
         print(t:rows():where(|r => r.day == day|):explain())
         t:rows():where(|r => r.day == day|):select({{ n = count() }}):each(function(r) print(r.n) end)
         print(t:delete(|at < from|))
-        print(pcall(function()
-          shop:table("late", schema({{ id = types.integer, day = types.date }}, {{
-            key = "id", index = {{ {{ "id", where = |r => r.day > day| }} }},
-          }}))
-        end))
+        local late = shop:table("late", schema({{ id = types.integer, day = types.optional(types.date) }}, {{
+          key = "id", index = {{ {{ "id", where = |r => r.day > day| }} }},
+        }}))
+        late:insert {{ {{ id = 1, day = day }}, {{ id = 2, day = day + days(1) }}, {{ id = 3 }} }}
+        print(late:rows({{ index = "id" }}):where(|r => r.day > day and r.id >= 1|):explain())
+        late:rows({{ index = "id" }}):where(|r => r.day > day and r.id >= 1|):each(function(r) print(r.id) end)
         "#,
         dir.display()
     );
@@ -7791,11 +7792,51 @@ fn a_read_of_a_table_is_planned_with_dates_held_by_locals() {
         lines[5]
     );
     assert_eq!(lines[6..8], ["24", "100"]);
-    assert!(
-        lines[8].contains("where reads a local of the kind date"),
-        "{}",
-        lines[8]
+    assert!(lines[8].contains("the index on id: id >= 1"), "{}", lines[8]);
+    assert_eq!(lines[9..], ["2"]);
+}
+
+#[test]
+fn a_date_written_in_a_lambda_is_a_constant_unless_something_hides_its_type() {
+    let dir = dir("written_dates");
+    let store = format!(
+        r#"
+        local shop = store("{}/shop")
+        local t = shop:table("days", schema({{ date = types.date, n = types.integer }}, {{ key = "date" }}))
+        local u = shop:table("times", schema({{ day = types.date, n = types.integer }}, {{ key = "day" }}))
+        "#,
+        dir.display()
     );
+    let fill = r#"
+        local rows, others = {}, {}
+        for i = 0, 9999 do
+          local day = date("2000-01-01") + days(i)
+          rows[i + 1], others[i + 1] = { date = day, n = i }, { day = day, n = i }
+        end
+        t:insert(rows); u:insert(others)"#;
+    let run = hawk(&[&format!("{store}{fill}")], "");
+    assert!(run.success, "{}", run.stderr);
+    for (read, planned) in [
+        (r#"u:rows():where |day < date("2000-01-03")|"#, true),
+        (r#"u:rows():where |day < date "2000-01-03"|"#, true),
+        (r#"u:rows():where 'day < date("2000-01-03")'"#, true),
+        (r#"t:rows():where |r => r.date < date("2000-01-03")|"#, true),
+        (r#"t:rows():where |date < date("2000-01-03")|"#, false),
+    ] {
+        let run = hawk(&[&format!("{store} print({read}:explain())")], "");
+        assert!(run.success, "{read}: {}", run.stderr);
+        let by_key = run.stdout.contains(r#"< date("2000-01-03")"#);
+        assert_eq!(by_key, planned, "{read}: {}", run.stdout);
+        let run = hawk(&[&format!("{store} {read}:each(function(r) print(r.n) end)")], "");
+        match planned {
+            true => assert_eq!(run.stdout, "0\n1\n", "{read}: {}", run.stderr),
+            false => assert!(run.stderr.contains("attempt to call"), "{read}: {}", run.stderr),
+        }
+    }
+    // A program's own `date` is called.
+    let own = r#"date = function() return 5 end; return where |id >= date("2024-03-01")|"#;
+    let run = hawk(&["-i", "csv", "-o", "csv", own], "id\n1\n5\n");
+    assert_eq!(run.stdout, "id\n5\n", "{}", run.stderr);
 }
 
 /// `--explain` names each lambda that Lua runs, once, and why, in the order the

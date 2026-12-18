@@ -281,7 +281,10 @@ select { id = "id", size = |{ w = width, h = height }| }
     locals of the program that hold a number, text, a boolean, nil, or any kind in
     [types](types.md) but money and enums, as in `local min = 5; where |qty > min|`,
     unless another function assigns the local, as
-    its value may then change from row to row. Anything else, such as a call of another
+    its value may then change from row to row. It may also make a value of those kinds
+    from text or a number, as in `|day >= date("2024-03-01")|`. A column called `date`
+    hides the type from a lambda that names no row, so write
+    `|r => r.date >= date("2024-03-01")|` there. Anything else, such as a call of another
     function, a field of a table or a `<const>` local, is worked out row by row as for
     any other format. A row with a null in a column that is read, or a
     decimal too long for a number, is left to Lua on its own, as is a decimal that

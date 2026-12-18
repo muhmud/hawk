@@ -149,8 +149,7 @@ orders:rows():where |qty > 2|:write()
     `where` is used when the read's `where`s imply it. Rows still come in key order,
     and each still passes the `where`s. A value may be a local that holds it, as in
     `local who = "ann"; orders:rows():where |customer == who|`, unless another function
-    assigns that local. A date, or a value of another kind that has no literal, must
-    come from a local: `local day = date("2024-03-01"); orders:rows():where |due >= day|`.
+    assigns that local, or one that a type makes, as in `|due >= date("2024-03-01")|`.
   - Of the indexes a read can use, hawk takes the one whose rows fill the fewest of
     its pages, and reads every row instead where that index would read more than a
     fifth of its pages. `stream:explain()` gives what it chose, e.g.

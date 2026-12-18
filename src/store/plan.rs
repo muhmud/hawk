@@ -350,6 +350,7 @@ impl Table {
             Expr::Bool(bool) => Value::Bool(*bool),
             Expr::Nil => Value::Null,
             Expr::Scalar(scalar) => Value::Scalar(scalar.clone()),
+            Expr::Made(scalar) if self.layout.position(scalar.kind().name()).is_none() => Value::Scalar(scalar.clone()),
             Expr::Negate(inner) => match &**inner {
                 Expr::Int(int) => Value::Int(int.checked_neg()?),
                 Expr::Float(float) => Value::Float(-float),

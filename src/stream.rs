@@ -132,7 +132,11 @@ pub fn desc(column: &str) -> Key {
 
 /// The native expression `text`; see `native.rs`.
 fn native(text: &str) -> Result<crate::native::Expr> {
-    crate::native::parse(text, None, &[]).ok_or_else(|| anyhow!("hawk cannot work out {text:?} without Lua"))
+    let names = crate::native::Names {
+        types: &crate::scalar::Kind::ALL,
+        ..Default::default()
+    };
+    crate::native::parse_with(text, None, names).ok_or_else(|| anyhow!("hawk cannot work out {text:?} without Lua"))
 }
 
 impl Stream {

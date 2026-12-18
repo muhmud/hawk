@@ -161,15 +161,47 @@ impl RowFunction {
     }
 
     pub fn call<R: mlua::FromLuaMulti>(&self, row: Row<'_>) -> mlua::Result<R> {
-        self.slot.with(row, || match self.takes_row {
-            true => {
-                let (state, emit) = self.extras();
-                match &self.scope {
-                    Some(scope) => self.function.call((scope, state, emit)),
-                    None => self.function.call((&self.handle, state, emit)),
+        self.slot.with(row, || {
+            let result = match self.takes_row {
+                true => {
+                    let (state, emit) = self.extras();
+                    match &self.scope {
+                        Some(scope) => self.function.call((scope, state, emit)),
+                        None => self.function.call((&self.handle, state, emit)),
+                    }
                 }
-            }
-            false => self.function.call(()),
+                false => self.function.call(()),
+            };
+            result.map_err(|error| self.hiding(&error).unwrap_or(error))
+        })
+    }
+
+    /// What to say in place of `error` where it comes from calling a column that hides a
+    /// function of the program, e.g. `date("2024-03-01")` for a row with a column `date`.
+    /// It must be called while the slot holds the row.
+    fn hiding(&self, error: &mlua::Error) -> Option<mlua::Error> {
+        let globals = match &self.scope {
+            Some(_) => self.lua.named_registry_value::<Table>(GLOBALS).ok()?,
+            None => self.globals.clone()?,
+        };
+        let error = error.to_string();
+        let error = error.split("\nstack traceback:").next()?;
+        // Lua's message, e.g. `program:1: attempt to call a string value (global 'date')`.
+        let (place, called) = error.rsplit_once("attempt to call a ")?;
+        // `Error::runtime()` writes this before its message.
+        let place = place.strip_prefix("runtime error: ").unwrap_or(place);
+        let name = called.split_once(" value (global '")?.1.strip_suffix("')")?;
+        let key = mlua::Value::String(self.lua.create_string(name).ok()?);
+        let column = !matches!(self.slot.field(&self.lua, &key).ok()?, Passed::Value(mlua::Value::Nil));
+        let callable = matches!(
+            globals.get::<mlua::Value>(name).ok()?,
+            mlua::Value::Function(_) | mlua::Value::UserData(_)
+        );
+        (column && callable).then(|| {
+            mlua::Error::runtime(format!(
+                "{place}{name} is a column here, which hides the function {name}(); name the row to call it, e.g. \
+                 |r => {name}(r.{name})|"
+            ))
         })
     }
 
@@ -251,9 +283,10 @@ impl RowFunction {
         copy.set_metatable(Some(self.copy_meta(matches!(fields, Value::Array(_)))?))?;
         let (state, emit) = self.extras();
         UPDATING.set(Some((copy.to_pointer() as usize, nulls)));
-        let result = self
-            .slot
-            .with(row, || self.function.call::<mlua::Value>((&copy, state, emit)));
+        let result = self.slot.with(row, || {
+            let result = self.function.call::<mlua::Value>((&copy, state, emit));
+            result.map_err(|error| self.hiding(&error).unwrap_or(error))
+        });
         let (_, nulls) = UPDATING.take().expect("set before the call");
         let result = result?;
         self.take_emitted(emitted);

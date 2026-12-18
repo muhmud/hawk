@@ -7797,6 +7797,39 @@ fn a_read_of_a_table_is_planned_with_dates_held_by_locals() {
 }
 
 #[test]
+fn calling_a_function_that_a_column_hides_says_so() {
+    let rows = "date,n\n2024-03-01,1\n";
+    let hint = "date is a column here, which hides the function date(); \
+                name the row to call it, e.g. |r => date(r.date)|\n";
+    for (program, place) in [
+        ("where |date(date) > date('2024-01-01')|", "program:1: "),
+        ("where \"date(n) == 1\"", "date(n) == 1:1: "),
+        ("select { x = |date('2024-01-01')| }", "program:1: "),
+        ("update |n = date('2024-01-01')|", "program:1: "),
+    ] {
+        let run = hawk(&["-i", "csv", program], rows);
+        let said = &run.stderr;
+        assert!(
+            said.ends_with(&format!("runtime error: {place}{hint}")),
+            "{program}: {said}"
+        );
+        assert_eq!(said.matches("runtime error").count(), 1, "{program}: {said}");
+    }
+    // These call a value that hides no function.
+    for (program, message) in [
+        ("where |n(1)|", "attempt to call a number value (global 'n')"),
+        (
+            "where |r => r.date(1)|",
+            "attempt to call a string value (field 'date')",
+        ),
+        ("where |nope(1)|", "attempt to call a nil value (global 'nope')"),
+    ] {
+        let run = hawk(&["-i", "csv", program], rows);
+        assert!(run.stderr.contains(message), "{program}: {}", run.stderr);
+    }
+}
+
+#[test]
 fn a_date_written_in_a_lambda_is_a_constant_unless_something_hides_its_type() {
     let dir = dir("written_dates");
     let store = format!(
@@ -7830,7 +7863,7 @@ fn a_date_written_in_a_lambda_is_a_constant_unless_something_hides_its_type() {
         let run = hawk(&[&format!("{store} {read}:each(function(r) print(r.n) end)")], "");
         match planned {
             true => assert_eq!(run.stdout, "0\n1\n", "{read}: {}", run.stderr),
-            false => assert!(run.stderr.contains("attempt to call"), "{read}: {}", run.stderr),
+            false => assert!(run.stderr.contains("date is a column here"), "{read}: {}", run.stderr),
         }
     }
     // A program's own `date` is called.

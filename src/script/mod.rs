@@ -18,6 +18,7 @@
 
 pub mod code;
 mod crud;
+mod mcp;
 mod merge;
 mod model;
 pub mod plan;

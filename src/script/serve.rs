@@ -9,6 +9,8 @@
 //!   timer    a function that `every()` runs at an interval; see `server::every()`
 //!   model    streams that clients query with hawk, added by `server:model()`; see
 //!            `model`
+//!   mcp      a model that AI assistants query over MCP, added by `server:mcp()`;
+//!            see `mcp`
 //!
 //! NOTE: handlers and timers run on the thread that runs the program, one at a time,
 //! with the program's session. Outputs they register with `write()` run when they end.
@@ -106,6 +108,8 @@ enum About {
     OpenApi,
     /// A page for a person, which the OpenAPI document leaves out.
     Html,
+    /// An MCP endpoint, which the OpenAPI document leaves out.
+    Mcp,
 }
 
 /// The origins a server lets browsers read its responses from: any, as
@@ -123,6 +127,8 @@ enum Handler {
     Function(Function),
     Query(Rc<Model>),
     Page(Rc<Model>),
+    /// A model that `server:mcp()` serves over MCP.
+    Mcp(Rc<Model>),
     /// A page for a person, as `server:docs()` and `server:console()` serve.
     Html(Rc<String>),
     /// The OpenAPI document of the server whose number it is.
@@ -506,6 +512,30 @@ impl UserData for Server {
             serving.addresses[number] = None;
             Ok(())
         });
+        methods.add_function(
+            "mcp",
+            |lua, (this, path, streams, options): (AnyUserData, String, Table, Option<Table>)| {
+                let number = this.borrow::<Server>()?.0;
+                let failed = |error: String| mlua::Error::runtime(format!("mcp: {error}"));
+                let pattern = pattern(&path).map_err(failed)?;
+                if pattern.iter().any(|part| matches!(part, Part::Param(_))) {
+                    return Err(failed(format!("an MCP path has no {{name}}, unlike \"{path}\"")));
+                }
+                let model = Rc::new(Model::new(streams, options)?);
+                let serving = serving(lua);
+                let routes = &mut serving.borrow_mut().servers[number];
+                add(
+                    routes,
+                    Route {
+                        method: "POST",
+                        pattern,
+                        handler: Handler::Mcp(model),
+                        about: About::Mcp,
+                    },
+                );
+                Ok(this)
+            },
+        );
         methods.add_function(
             "model",
             |lua, (this, path, streams, options): (AnyUserData, String, Table, Option<Table>)| {
@@ -996,7 +1026,7 @@ fn openapi(routes: &[Route], title: &str, version: &str, host: Option<&str>) -> 
         }),
     );
     for route in routes {
-        if matches!(route.about, About::Html) {
+        if matches!(route.about, About::Html | About::Mcp) {
             continue;
         }
         let path = shown(&route.pattern);
@@ -1076,7 +1106,7 @@ fn openapi(routes: &[Route], title: &str, version: &str, host: Option<&str>) -> 
             About::OpenApi => {
                 json!({ "summary": "this document", "responses": { "200": { "description": "the OpenAPI document" } } })
             }
-            About::Html => unreachable!("pages are left out above"),
+            About::Html | About::Mcp => unreachable!("pages and MCP are left out above"),
         };
         let mut operation = operation;
         if !parameters.is_empty() {
@@ -1131,6 +1161,17 @@ fn answer(lua: &Lua, session: &Rc<Session>, serving: &Shared, request: &http::Re
     let outcome = match found {
         Ok((Handler::Function(handler), params)) => handle(lua, session, request, handler, params),
         Ok((Handler::Query(model), _)) => queried(lua, session, request, &model),
+        Ok((Handler::Mcp(model), _)) => {
+            match super::mcp::answer(lua, session, &model, &request.body) {
+                Some(reply) => {
+                    let headers = vec![("content-type".to_string(), "application/json".to_string())];
+                    request.reply.set_head(200, headers);
+                    written(&request.reply, reply.to_string().as_bytes());
+                }
+                None => request.reply.set_head(202, Vec::new()),
+            }
+            Ok(())
+        }
         Ok((Handler::Html(page), _)) => {
             let headers = vec![("content-type".to_string(), "text/html; charset=utf-8".to_string())];
             reply(

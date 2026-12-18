@@ -81,6 +81,17 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
   - `GET /data/orders?limit=10&offset=20` pages a stream of the model. It takes no
     other parameter. `Prefer: count=exact` adds the rows of the stream, counted, as
     in `Content-Range: 20-29/1000`.
+- `api:mcp("/mcp", { orders = orders })` lets an AI assistant query streams over the
+  Model Context Protocol (MCP), with the Streamable HTTP transport. It offers two
+  tools: `streams`, which lists the streams and their columns, and `query`, which runs
+  a query as `api:model()` does and answers with its rows as JSON. A query is
+  sandboxed and bounded by the same options as a model's. An answer has at most
+  `limit` rows, or 100 if the options set none. To use it from Claude Code:
+
+  ```sh
+  claude mcp add --transport http hawk http://localhost:8080/mcp
+  ```
+
 - A body that does not fit the schema given to `req:rows { schema = ... }` gets 422,
   before the handler goes on, with each problem in `details`, e.g.
   `{"field":"qty","message":"is below 1","row":2}`.

@@ -122,6 +122,16 @@ impl Model {
         self.streams.iter().map(|(name, _)| name.clone()).collect()
     }
 
+    /// The model's streams with their names, sorted by name.
+    pub fn streams(&self) -> impl Iterator<Item = (&str, &Stream)> {
+        self.streams.iter().map(|(name, stream)| (name.as_str(), stream))
+    }
+
+    /// The most rows an answer has, if the model sets it.
+    pub fn limit(&self) -> Option<u64> {
+        self.limit
+    }
+
     /// The rows of the stream called `name`, paged by `query`, the names and values of
     /// a query string. `None` if the model has no such stream, and `Err` says why the
     /// query string is refused.

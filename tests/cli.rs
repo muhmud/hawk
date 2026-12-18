@@ -2382,6 +2382,72 @@ fn a_model_answers_queries_and_pages_its_streams() {
 }
 
 #[test]
+fn an_mcp_endpoint_lists_its_streams_and_answers_queries_as_tools() {
+    let program = r#"
+        local orders = from {
+          { id = 1, customer = "ann", qty = 2 }, { id = 2, customer = "bob", qty = 1 },
+          { id = 3, customer = "cy", qty = 4 }, { id = 4, customer = "ann", qty = 7 },
+        }
+        serve("http://127.0.0.1:0"):mcp("/mcp", { orders = orders }, { timeout = "1s" })
+    "#;
+    let run = serving("serve_mcp", program, |address| {
+        let post = |message: &str| request(address, "POST /mcp HTTP/1.1\r\ncontent-type: application/json", message);
+        let call = |tool: &str, arguments: &str| {
+            let message = format!(
+                r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#
+            );
+            let (status, _, body) = post(&message);
+            assert_eq!(status, 200, "{body}");
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        };
+        let (status, headers, body) = post(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(headers.contains("content-type: application/json"), "{headers}");
+        assert!(body.contains(r#""protocolVersion":"2025-06-18""#), "{body}");
+        assert!(body.contains(r#""tools":{}"#), "{body}");
+        assert_eq!(post(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).0, 202);
+        let (_, _, tools) = post(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
+        assert!(
+            tools.contains(r#""name":"streams""#) && tools.contains(r#""name":"query""#),
+            "{tools}"
+        );
+        let streams = call("streams", "{}");
+        assert_eq!(
+            streams["result"]["content"][0]["text"],
+            r#"[{"columns":["id","customer","qty"],"name":"orders"}]"#
+        );
+        let answer = call(
+            "query",
+            r#"{"query":"orders:select { \"customer\", total = sum(\"qty\") }"}"#,
+        );
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+        assert_eq!(
+            answer["result"]["content"][0]["text"],
+            r#"[{"customer":"ann","total":9},{"customer":"bob","total":1},{"customer":"cy","total":4}]"#
+        );
+        let refused = call("query", r#"{"query":"io.open \"serve.lua\""}"#);
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert!(refused["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("field 'open'"));
+        let slow = call("query", r#"{"query":"while true do end"}"#);
+        assert_eq!(
+            slow["result"]["content"][0]["text"],
+            "the query ran past its limit of 1s"
+        );
+        assert!(call("nothing", "{}")["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no tool"));
+        assert_eq!(request(address, "GET /mcp HTTP/1.1", "").0, 405);
+    });
+    assert!(run.success, "{}", run.stderr);
+}
+
+#[test]
 fn a_request_body_that_does_not_fit_its_schema_gets_422() {
     let program = r#"
         local order = schema { id = types.integer, qty = types.integer { min = 1 } }

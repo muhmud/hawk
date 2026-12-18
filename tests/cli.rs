@@ -6122,6 +6122,83 @@ fn a_store_on_disk_keeps_no_column_tables_yet() {
 }
 
 #[test]
+fn a_read_of_a_table_takes_the_pages_of_a_range_of_its_keys_and_explains_how() {
+    let program = r#"
+        local shop = store()
+        local t = shop:table("orders", schema({ id = types.integer, qty = types.integer }, { key = "id" }))
+        local rows = {}
+        for i = 1, 20000 do rows[#rows + 1] = { id = i, qty = i % 7 } end
+        t:insert(rows)
+        local r = shop:table("regional", schema({ region = types.text, id = types.integer }, { key = { "region", "id" } }))
+        local regional = {}
+        for i = 1, 6000 do regional[#regional + 1] = { region = ({ "eu", "us", "eu2" })[i % 3 + 1], id = i } end
+        r:insert(regional)
+        for _, read in ipairs {
+          t:rows():where |id >= 100 and id < 200|,
+          t:rows():where |id > 99.5 and id <= 120.5 and qty == 3|,
+          t:rows():where |qty == 3|,
+          t:rows { index = false }:where |id < 10|,
+          r:rows():where |region == "eu" and id > 5000|,
+          r:rows():where |region == "eu"|,
+          r:rows():where |id < 10|,
+        } do print(read:explain()) end
+        -- The same rows come by a range as by every row, in key order.
+        local function keys(read)
+          local found = {}
+          read:each(function(row) found[#found + 1] = (row.region or "") .. row.id end)
+          return found
+        end
+        for _, case in ipairs {
+          { t, |id >= 100 and id < 200| }, { t, |id > 99.5 and id <= 120.5 and qty == 3| }, { t, |id == 7| },
+          { t, |id == 7.5| }, { t, |id > 19990| }, { r, |region == "eu" and id > 5000| }, { r, |region == "eu"| },
+          { r, |region >= "eu" and region < "us"| },
+        } do
+          local by_range, by_rows = keys(case[1]:rows():where(case[2])), keys(case[1]:rows { index = false }:where(case[2]))
+          print(#by_range, table.concat(by_range, ",") == table.concat(by_rows, ","))
+        end
+        print(t:delete |id > 19990|, t:update(|id >= 10 and id < 20|, { qty = 100 }))
+        print(#keys(t:rows():where |id > 19990|), #keys(t:rows():where |qty == 100|))
+    "#;
+    let run = hawk(&[program], "");
+    assert!(run.success, "{}", run.stderr);
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    let starts = |line: &str, start: &str| assert!(line.starts_with(start), "{line}");
+    starts(lines[0], "orders by its key: id >= 100 and id < 200, about 1 of its ");
+    starts(
+        lines[1],
+        "orders by its key: id > 99.5 and id <= 120.5, about 1 of its ",
+    );
+    assert_eq!(
+        lines[2],
+        "orders, every row, as no test it starts with narrows the key, and the table has no index"
+    );
+    assert_eq!(lines[3], "orders, every row, as the read asks for every row");
+    starts(
+        lines[4],
+        r#"regional by its key: region == "eu" and id > 5000, about 1 of its "#,
+    );
+    starts(lines[5], r#"regional by its key: region == "eu", about "#);
+    assert_eq!(
+        lines[6],
+        "regional, every row, as no test it starts with narrows the key, and the table has no index"
+    );
+    assert_eq!(
+        &lines[7..15],
+        [
+            "100\ttrue",
+            "3\ttrue",
+            "1\ttrue",
+            "0\ttrue",
+            "10\ttrue",
+            "334\ttrue",
+            "2000\ttrue",
+            "4000\ttrue"
+        ]
+    );
+    assert_eq!(&lines[15..], ["10\t10", "0\t10"]);
+}
+
+#[test]
 fn a_read_of_a_table_finds_its_rows_by_an_index_and_explains_how() {
     let program = r#"
         local s = schema({
@@ -6181,7 +6258,7 @@ fn a_read_of_a_table_finds_its_rows_by_an_index_and_explains_how() {
     );
     assert_eq!(
         lines[2],
-        "orders, every row, as no index is of use to the tests the read starts with"
+        "orders, every row, as no test it starts with narrows the key or is of use to an index"
     );
     assert!(
         lines[3].starts_with("orders, every row, as the index on customer would read about"),

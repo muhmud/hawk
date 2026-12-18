@@ -1,18 +1,23 @@
-//! How a read of a table finds its rows: every page in key order, or the entries of an
-//! index between two bounds, chosen from the tests that the read's stream starts with.
+//! How a read of a table finds its rows: every page in key order, the pages of a range
+//! of keys, or the entries of an index between two bounds, chosen from the tests that
+//! the read's stream starts with.
 //!
 //! Glossary:
 //!   test       a native test that every row the read gives must pass, as
 //!              `Stage::tests()` gives them, e.g. `customer == "ann" and qty > 5`
 //!   condition  a comparison of a field with a constant within the tests, joined to the
 //!              rest by `and`, e.g. `qty > 5`
-//!   bounds     the least and the greatest key of the entries of an index that a read
-//!              takes
-//!   share      the pages of an index within its bounds, over all of its pages, which
-//!              stands for the share of the rows the read takes
+//!   bounds     the least and the greatest key of the entries of an index, or of the
+//!              rows, that a read takes
+//!   range      the rows whose keys are within bounds, which conditions on the table's
+//!              key fields give: equal values for its first fields, then a range for
+//!              the next, e.g. `region == "eu" and id >= 100` for the key `region, id`.
+//!              It is read a page at a time, from the page that holds the lower bound
+//!   share      the pages within bounds, over all the pages of the index or the rows,
+//!              which stands for the share of the rows the read takes
 //!
-//! NOTE: an index only finds the rows to read. The tests still run on each, so bounds
-//! may take in rows that fail them, but must not leave out a row that passes.
+//! NOTE: an index or a range only finds the rows to read. The tests still run on each,
+//! so bounds may take in rows that fail them, but must not leave out a row that passes.
 
 use anyhow::{bail, Result};
 
@@ -44,6 +49,27 @@ pub enum Plan {
     /// Every row, in key order, and why.
     Scan(String),
     Index(Lookup),
+    Range(Range),
+}
+
+/// The pages of the rows whose keys are from `lower` on, and before `upper` if there is
+/// one; see `range` in the glossary.
+#[derive(Debug)]
+pub struct Range {
+    lower: Vec<u8>,
+    upper: Option<Vec<u8>>,
+    /// The conditions the bounds come from, as a lambda writes them.
+    conditions: Vec<String>,
+    /// The pages of the rows within the bounds, and all of them.
+    pages: usize,
+    total: usize,
+}
+
+impl Range {
+    /// The least key the read takes, and the key before which it stops, if any.
+    pub fn bounds(&self) -> (&[u8], Option<&[u8]>) {
+        (&self.lower, self.upper.as_deref())
+    }
 }
 
 /// The entries of an index that a read takes: those from `lower` on, and before
@@ -97,6 +123,7 @@ impl Table {
                 total,
             })
         };
+        let range = self.range(&conditions);
         match choice {
             Choice::Scan => Ok(Plan::Scan("the read asks for every row".to_string())),
             Choice::Index(name) => {
@@ -129,22 +156,33 @@ impl Table {
                 let fewest = (0..self.indexes.len())
                     .filter_map(usable)
                     .min_by_key(|lookup| (lookup.pages, std::cmp::Reverse(lookup.conditions.len())));
-                let Some(best) = fewest else {
-                    return Ok(Plan::Scan(match self.indexes.is_empty() {
-                        true => "the table has no index".to_string(),
-                        false => "no index is of use to the tests the read starts with".to_string(),
-                    }));
-                };
-                let exact = best.whole && self.indexes[best.index].index.unique;
-                if exact || best.pages as f64 <= SHARE * best.total as f64 {
-                    return Ok(Plan::Index(best));
+                // A range is taken over an index unless the index's share is smaller, as a
+                // range reads its pages in order and an index reads a page of rows for
+                // each entry.
+                let range = range.filter(|range| range.pages < range.total);
+                let share = |pages: usize, total: usize| pages as f64 / total as f64;
+                match (range, fewest) {
+                    (Some(range), Some(best)) if share(range.pages, range.total) <= share(best.pages, best.total) => {
+                        Ok(Plan::Range(range))
+                    }
+                    (_, Some(best))
+                        if (best.whole && self.indexes[best.index].index.unique)
+                            || best.pages as f64 <= SHARE * best.total as f64 =>
+                    {
+                        Ok(Plan::Index(best))
+                    }
+                    (Some(range), _) => Ok(Plan::Range(range)),
+                    (None, Some(best)) => Ok(Plan::Scan(format!(
+                        "the index on {} would read about {} of its {} pages",
+                        self.indexes[best.index].index.name(),
+                        best.pages,
+                        best.total
+                    ))),
+                    (None, None) => Ok(Plan::Scan(match self.indexes.is_empty() {
+                        true => "no test it starts with narrows the key, and the table has no index".to_string(),
+                        false => "no test it starts with narrows the key or is of use to an index".to_string(),
+                    })),
                 }
-                Ok(Plan::Scan(format!(
-                    "the index on {} would read about {} of its {} pages",
-                    self.indexes[best.index].index.name(),
-                    best.pages,
-                    best.total
-                )))
             }
         }
     }
@@ -162,6 +200,75 @@ impl Table {
                 lookup.pages,
                 lookup.total
             ),
+            Plan::Range(range) => format!(
+                "{} by its key: {}, about {} of its {} pages",
+                self.name,
+                range.conditions.join(" and "),
+                range.pages,
+                range.total
+            ),
+        }
+    }
+
+    /// The range of keys that `conditions` give, if one is on the key's first field and
+    /// it is of a kind `ranged()` takes; see `range` in the glossary.
+    fn range(&self, conditions: &[Condition]) -> Option<Range> {
+        let mut prefix = Vec::new();
+        let mut used = Vec::new();
+        for field in &self.schema.key {
+            let (_, kind) = self.schema.fields.iter().find(|(name, _)| name == field)?;
+            if !ranged(&kind.kind) {
+                break;
+            }
+            let ours = || conditions.iter().filter(|condition| condition.field == *field);
+            let equal = ours().find_map(|condition| match keyed(&kind.kind, condition)? {
+                (Op::Eq, value) => Some((value, condition)),
+                _ => None,
+            });
+            if let Some((value, condition)) = equal {
+                codec::key(&mut prefix, &value).ok()?;
+                used.push(condition.shown.clone());
+                continue;
+            }
+            let mut lower = prefix.clone();
+            let mut upper = after(&prefix);
+            let mut ranged = false;
+            for condition in ours() {
+                let Some((op, value)) = keyed(&kind.kind, condition) else {
+                    continue;
+                };
+                let mut bound = prefix.clone();
+                codec::key(&mut bound, &value).ok()?;
+                match op {
+                    Op::Gt => lower = lower.max(after(&bound)?),
+                    Op::Ge => lower = lower.max(bound),
+                    Op::Lt => upper = lowest(upper, Some(bound)),
+                    _ => upper = lowest(upper, after(&bound)),
+                }
+                used.push(condition.shown.clone());
+                ranged = true;
+            }
+            if ranged {
+                return Some(self.within(lower, upper, used));
+            }
+            break;
+        }
+        if used.is_empty() {
+            return None;
+        }
+        let upper = after(&prefix);
+        Some(self.within(prefix, upper, used))
+    }
+
+    /// The range from `lower` to `upper`, with how many pages it takes.
+    fn within(&self, lower: Vec<u8>, upper: Option<Vec<u8>>, conditions: Vec<String>) -> Range {
+        let (pages, total) = self.tree.within(&lower, upper.as_deref());
+        Range {
+            lower,
+            upper,
+            conditions,
+            pages,
+            total,
         }
     }
 
@@ -260,6 +367,31 @@ impl Table {
             value,
             shown: test.to_string(),
         })
+    }
+}
+
+/// Whether `codec::key()` orders the keys of a field of `kind` as the tests compare its
+/// values, so that a range of values is a range of keys.
+fn ranged(kind: &Kind) -> bool {
+    matches!(kind, Kind::Integer | Kind::Text | Kind::Boolean)
+}
+
+/// The comparison of `condition` as one of a key field of `kind`, with its value as the
+/// field holds it. A float compared with an integer field is widened to the integers
+/// around it, e.g. `id > 1.5` to `id >= 1`, which takes in more rows but none fewer.
+/// `None` for a comparison no key can pass, such as `id == 1.5`, and one with nil.
+fn keyed(kind: &Kind, condition: &Condition) -> Option<(Op, Value<'static>)> {
+    match (kind, &condition.value) {
+        (Kind::Integer, Value::Int(_)) | (Kind::Text, Value::Str(_)) | (Kind::Boolean, Value::Bool(_)) => {
+            Some((condition.op, condition.value.clone()))
+        }
+        (Kind::Integer, Value::Float(float)) if float.is_finite() && float.abs() < 9.0e18 => match condition.op {
+            Op::Eq if float.fract() == 0.0 => Some((Op::Eq, Value::Int(*float as i64))),
+            Op::Eq => None,
+            Op::Gt | Op::Ge => Some((Op::Ge, Value::Int(float.floor() as i64))),
+            _ => Some((Op::Le, Value::Int(float.ceil() as i64))),
+        },
+        _ => None,
     }
 }
 
@@ -563,5 +695,121 @@ mod tests {
             }
         }
         assert!(used > 600, "indexes were used {used} times");
+    }
+
+    /// A read by a range of keys that random conditions give takes in every row that
+    /// passes them, once each and in key order, for an integer key and for a key of
+    /// text then an integer, through floats compared with integers.
+    #[test]
+    fn a_read_by_a_range_of_keys_takes_every_row_that_passes() {
+        let schema = |key: &[&str]| {
+            Rc::new(Schema {
+                fields: vec![
+                    ("t".to_string(), Type::new(Kind::Text)),
+                    ("id".to_string(), Type::new(Kind::Integer)),
+                ],
+                key: key.iter().map(|field| field.to_string()).collect(),
+                ..Schema::default()
+            })
+        };
+        let store = Store::open(None, Durability::None).unwrap();
+        let tables = [
+            store.table("single", schema(&["id"])).unwrap(),
+            store.table("composite", schema(&["t", "id"])).unwrap(),
+        ];
+        let texts = ["", "a", "ab", "a\0", "b", "ba", "c"];
+        let mut rows = Vec::new();
+        store
+            .transaction(|| {
+                for id in -600..600i64 {
+                    let text = texts[id.rem_euclid(7) as usize];
+                    let row: Vec<Value<'static>> = vec![Value::Str(text.into()), Value::Int(id)];
+                    for table in &tables {
+                        store.put(table, row.clone().into(), Put::Insert)?;
+                    }
+                    rows.push(row);
+                }
+                Ok(())
+            })
+            .unwrap();
+        let mut seed = 11u64;
+        let mut random = |below: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % below
+        };
+        let ops = [Op::Eq, Op::Lt, Op::Le, Op::Gt, Op::Ge];
+        let mut ranged = 0;
+        for case in 0..800 {
+            let conditions: Vec<(usize, Op, Value<'static>)> = (0..1 + random(3))
+                .map(|_| {
+                    let field = random(2) as usize;
+                    let op = ops[random(5) as usize];
+                    let value = match (field, random(3)) {
+                        (0, _) => Value::Str(texts[random(7) as usize].into()),
+                        (_, 0) => Value::Float(random(1400) as f64 - 700.0 + 0.5),
+                        (_, 1) => Value::Float(random(1400) as f64 - 700.0),
+                        _ => Value::Int(random(1400) as i64 - 700),
+                    };
+                    (field, op, value)
+                })
+                .collect();
+            let tests: Vec<Expr> = conditions
+                .iter()
+                .map(|(field, op, value)| {
+                    let constant = match value {
+                        Value::Int(int) if *int < 0 => Expr::Negate(Box::new(Expr::Int(-int))),
+                        Value::Int(int) => Expr::Int(*int),
+                        Value::Float(float) if *float < 0.0 => Expr::Negate(Box::new(Expr::Float(-float))),
+                        Value::Float(float) => Expr::Float(*float),
+                        Value::Str(text) => Expr::Text(text.to_string()),
+                        _ => unreachable!("only those are made"),
+                    };
+                    let column = Box::new(Expr::Column(["t", "id"][*field].to_string()));
+                    Expr::Binary(*op, column, Box::new(constant))
+                })
+                .collect();
+            let wanted: Vec<&Vec<Value<'static>>> = rows
+                .iter()
+                .filter(|row| {
+                    conditions
+                        .iter()
+                        .all(|(field, op, value)| passes(&row[*field], *op, value))
+                })
+                .collect();
+            for table in &tables {
+                let Plan::Range(range) = table.plan(&tests, &Choice::Auto).unwrap() else {
+                    continue;
+                };
+                ranged += 1;
+                let (lower, upper) = range.bounds();
+                let mut found: Vec<(Vec<u8>, Vec<Value<'static>>)> = Vec::new();
+                table
+                    .pages_within(lower, upper, |columns| {
+                        for row in 0..columns.rows() {
+                            let record = columns.row(row);
+                            let values: Vec<Value<'static>> = (0..2).map(|at| record.get(at).owned()).collect();
+                            found.push((table.key(&values).unwrap(), values));
+                        }
+                        Ok(true)
+                    })
+                    .unwrap();
+                assert!(
+                    found.windows(2).all(|pair| pair[0].0 < pair[1].0),
+                    "case {case}: {} gives rows out of key order",
+                    table.name
+                );
+                let missing: Vec<&&Vec<Value<'static>>> = wanted
+                    .iter()
+                    .filter(|row| !found.iter().any(|(_, values)| values == **row))
+                    .collect();
+                assert!(
+                    missing.is_empty(),
+                    "case {case}: {} by {} misses {missing:?}",
+                    table.name,
+                    tests.iter().map(ToString::to_string).collect::<Vec<_>>().join(" and ")
+                );
+            }
+        }
+        assert!(ranged > 250, "ranges were read {ranged} times");
     }
 }

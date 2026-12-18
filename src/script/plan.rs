@@ -755,16 +755,21 @@ impl Session {
                 Node::Stored { table, choice, .. } => {
                     stage.start(&Layout::named(table.fields()))?;
                     let cursor = &self.cursor;
-                    if let crate::store::plan::Plan::Index(lookup) = table.plan(&stage.tests(), choice)? {
-                        table.lookup(&lookup, |record| {
-                            cursor.advance();
-                            stage.push(record)?;
-                            Ok(!stage.done())
-                        })?;
-                        stage.finish()?;
-                        continue;
-                    }
-                    table.pages(|columns| {
+                    let plan = table.plan(&stage.tests(), choice)?;
+                    let (lower, upper) = match &plan {
+                        crate::store::plan::Plan::Index(lookup) => {
+                            table.lookup(lookup, |record| {
+                                cursor.advance();
+                                stage.push(record)?;
+                                Ok(!stage.done())
+                            })?;
+                            stage.finish()?;
+                            continue;
+                        }
+                        crate::store::plan::Plan::Range(range) => range.bounds(),
+                        crate::store::plan::Plan::Scan(_) => (&[][..], None),
+                    };
+                    table.pages_within(lower, upper, |columns| {
                         let batch = Page {
                             columns,
                             cursor,

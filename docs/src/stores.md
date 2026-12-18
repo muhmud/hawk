@@ -151,6 +151,14 @@ orders:rows():where |qty > 2|:write()
     `orders by the index on customer: customer == "ann", about 1 of its 40 pages`.
     `t:rows { index = "customer, day" }` names the index to use, and fails if the
     `where`s do not let it, and `t:rows { index = false }` reads every row.
+  - A read takes only the pages of a range of keys when the `where`s that follow
+    `t:rows()` compare the key's first fields with values, in the same way, e.g.
+    `|id >= 100 and id < 200|` for the key `id`, or `|region == "eu" and id > 5000|`
+    for the key `{ "region", "id" }`. The fields must be integers, text or booleans.
+    A range is read in key order a page at a time, so hawk takes it over an index
+    whose rows fill a larger share of its pages, e.g.
+    `orders by its key: id >= 100 and id < 200, about 1 of its 3265 pages`.
+    `t:update(test, changes)` and `t:delete(test)` find their rows the same way.
 - `t:insert(row)` adds a row, and fails if its key is there. `t:upsert(row)` adds it
   or replaces the row with its key. `t:update(row)` changes the fields `row` gives of
   the row with its key, and fails if there is none. Each gives the row as stored. A

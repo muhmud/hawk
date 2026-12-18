@@ -596,7 +596,19 @@ impl Table {
 
     /// Calls `each` with the rows of every page in key order, as columns, as the table
     /// is when the call begins.
-    pub fn pages(&self, mut each: impl FnMut(&Columns<'_>) -> Result<bool>) -> Result<()> {
+    pub fn pages(&self, each: impl FnMut(&Columns<'_>) -> Result<bool>) -> Result<()> {
+        self.pages_within(&[], None, each)
+    }
+
+    /// Calls `each` with the rows of the pages that hold keys from `lower` on, and
+    /// before `upper` if there is one, as `pages()` does. The first and last pages may
+    /// hold rows outside the bounds.
+    pub fn pages_within(
+        &self,
+        lower: &[u8],
+        upper: Option<&[u8]>,
+        mut each: impl FnMut(&Columns<'_>) -> Result<bool>,
+    ) -> Result<()> {
         struct Reading<'a>(&'a Cell<usize>);
         impl Drop for Reading<'_> {
             fn drop(&mut self) {
@@ -606,7 +618,14 @@ impl Table {
         self.reading.set(self.reading.get() + 1);
         let _reading = Reading(&self.reading);
         let pages = self.tree.pages.borrow().clone();
-        for slot in pages.values() {
+        let start = pages
+            .range::<[u8], _>((Bound::Unbounded, Bound::Included(lower)))
+            .next_back()
+            .map_or(Bound::Unbounded, |(first, _)| Bound::Included(first.as_slice()));
+        for (first, slot) in pages.range::<[u8], _>((start, Bound::Unbounded)) {
+            if upper.is_some_and(|upper| first.as_slice() >= upper) {
+                break;
+            }
             let page = self.tree.page(slot)?;
             let columns = Columns::new(self, &page)?;
             let more = each(&columns);

@@ -207,9 +207,13 @@ fn numbers(lua: &Lua) -> mlua::Result<mlua::Table> {
     Ok(meta)
 }
 
-/// Whether `holds` is true of the order of two values of which one is a scalar.
+/// Whether `holds` is true of the order of two values of which one is a scalar. It is
+/// false with nil, as for any other value in hawk's Lua.
 fn ordered(a: Passed, b: Passed, holds: fn(std::cmp::Ordering) -> bool) -> mlua::Result<bool> {
     let (a, b) = (taken(a)?, taken(b)?);
+    if a == Value::Null || b == Value::Null {
+        return Ok(false);
+    }
     match scalar::compare(&a, &b).map_err(failed)? {
         Some(order) => Ok(holds(order)),
         None => Err(Error::runtime(format!(

@@ -7726,6 +7726,18 @@ fn a_read_of_a_table_is_planned_with_the_values_of_locals() {
     assert_eq!(lines[6], "2");
 }
 
+#[test]
+fn ordering_a_scalar_with_nil_is_false_on_either_side() {
+    let program = r#"
+        for _, value in ipairs { date("2024-03-01"), decimal("1.5"), money("1 EUR") } do
+          print(value < nil, value <= nil, value > nil, value >= nil)
+          print(nil < value, nil <= value, nil > value, nil >= value)
+        end"#;
+    let run = hawk(&[program], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "false\tfalse\tfalse\tfalse\n".repeat(6));
+}
+
 /// `--explain` names each lambda that Lua runs, once, and why, in the order the
 /// stages are planned, from the last.
 #[test]

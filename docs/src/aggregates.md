@@ -23,6 +23,23 @@
   ```lua
   select { "customer", orders = count(), large = count():where "amount > 100" }
   ```
+- An aggregate followed by `:over(columns...)` gives each row the aggregate of all the
+  rows that have the same values in those columns, or of every row if none are given:
+
+  ```lua
+  update { total = sum("pay"):over("dept") }:select { "name", share = |pay / total| }
+  ```
+
+  A `where` takes a table of such columns after its condition. Only the condition sees
+  them, and the rows that pass keep the columns they had:
+
+  ```lua
+  where(|pay > mean|, { mean = avg("pay"):over("dept") })     -- above the department's average
+  where(|n > 1|, { n = count():over("email") })               -- every row that shares an email
+  ```
+
+  The input is held in memory until it ends. The table takes what `update` does, and a
+  name in it that the rows already have is an error.
 - An aggregate followed by `:window()` is worked out for each row, from the rows
   around it, and the `select` then gives one row for each input row:
 

@@ -489,10 +489,18 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stre
     // The stream functions as globals, which work on `input`, e.g. `where |qty > 1|`
     // for `input:where(|qty > 1|)`. NOTE: each is a method of `Stream` too, which the
     // test `every_global_stream_function_is_a_method` checks.
-    forward!(env, lua, input, stream, "where", move |lua, condition: Value| stream
-        .filter(lua, condition));
-    forward!(env, lua, input, stream, "filter", move |lua, condition: Value| stream
-        .filter(lua, condition));
+    forward!(env, lua, input, stream, "where", move |lua,
+                                                     (condition, helpers): (
+        Value,
+        Option<Table>
+    )| stream
+        .filter(lua, condition, helpers));
+    forward!(env, lua, input, stream, "filter", move |lua,
+                                                      (condition, helpers): (
+        Value,
+        Option<Table>
+    )| stream
+        .filter(lua, condition, helpers));
     forward!(env, lua, input, stream, "between", move |lua,
                                                        (start, stop): (
         Value,

@@ -111,6 +111,8 @@ pub enum Node {
     Extend {
         parent: Rc<Node>,
         columns: Vec<SelectColumn>,
+        /// Whether a row that has one of the columns already is an error.
+        fresh: bool,
     },
     /// `format([template, columns...])`: each row as one value of text; see
     /// `stage::Format`.
@@ -1078,9 +1080,9 @@ fn stage_after(
                         };
                         Box::new(Begin::new(Box::new(begin), next))
                     }
-                    Node::Extend { columns, .. } => {
+                    Node::Extend { columns, fresh, .. } => {
                         let original = Rc::new(RefCell::new(Layout::unknown()));
-                        let spread = Box::new(Spread::new(original.clone(), next));
+                        let spread = Box::new(Spread::new(original.clone(), *fresh, next));
                         let windowed = columns
                             .iter()
                             .any(|column| matches!(column.expr, SelectExpr::Aggregate(..)));

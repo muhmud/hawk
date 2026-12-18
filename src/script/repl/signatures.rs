@@ -16,7 +16,7 @@ const SIGNATURES: &[(&str, &str)] = &[
     ("from", "{ { column = value, ... }, ... }"),
     // Methods of a stream.
     ("select", "{ column, name = expression, matching \"regex\", ... }"),
-    ("where", "(condition)"),
+    ("where", "(condition, { name = aggregate:over(column) })"),
     ("map", "(function(r, state, emit) ... end)"),
     ("update", "{ name = expression, ... }"),
     ("insert", "({ row, ... } or stream or function(r, state, emit) ... end)"),
@@ -54,6 +54,7 @@ const SIGNATURES: &[(&str, &str)] = &[
     ("match_all", "(condition) action ..."),
     ("threads", "(n)"),
     ("window", "{ by = column, order = { column, ... } }"),
+    ("over", "(column, ...)"),
     // Aggregates.
     ("count", "(column)"),
     ("count_distinct", "(column)"),

@@ -3489,7 +3489,94 @@ fn update_with_a_table_keeps_every_column() {
     let error = failure(&["-i", "csv", "update { 'id' }"], csv);
     assert!(error.contains("every column needs a name"), "{error}");
     let error = failure(&["-i", "csv", "update { n = count() }"], csv);
-    assert!(error.contains("needs window()"), "{error}");
+    assert!(error.contains("needs over() or window()"), "{error}");
+}
+
+/// The columns a `where` is given hold an aggregate of a whole group, and the rows that
+/// pass come out as they went in.
+#[test]
+fn a_condition_reads_aggregates_of_the_rows_group() {
+    let csv = "name,dept,team,pay\nann,eng,a,30\nbob,eng,b,20\ncat,ops,a,10\ndan,ops,a,50\n";
+    let ann = "ann,eng,a,30\n";
+    let dan = "dan,ops,a,50\n";
+    for (program, rows) in [
+        (
+            r#"where(|pay > mean|, { mean = avg("pay"):over("dept") })"#,
+            format!("{ann}{dan}"),
+        ),
+        (
+            r#"input:where("pay > mean", { mean = avg("pay"):over("dept") })"#,
+            format!("{ann}{dan}"),
+        ),
+        (r#"where(|pay == most|, { most = max("pay"):over() })"#, dan.to_string()),
+        (
+            r#"where(|n > 1|, { n = count():over("dept", "team") })"#,
+            format!("cat,ops,a,10\n{dan}"),
+        ),
+        (
+            r#"where(|pay > low * 2|, { low = min("pay"):where(|team == "a"|):over("dept") })"#,
+            dan.to_string(),
+        ),
+        (r#"where(|double > 90|, { double = |pay * 2| })"#, dan.to_string()),
+    ] {
+        let run = hawk(&["-i", "csv", "-o", "csv", program], csv);
+        assert_eq!(
+            run.stdout,
+            format!("name,dept,team,pay\n{rows}"),
+            "{program}: {}",
+            run.stderr
+        );
+    }
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "-o",
+            "csv",
+            r#"update { mean = avg("pay"):over("dept") }:select { "name", "mean" }"#,
+        ],
+        csv,
+    );
+    assert_eq!(
+        run.stdout, "name,mean\nann,25\nbob,25\ncat,30\ndan,30\n",
+        "{}",
+        run.stderr
+    );
+    let json = "{\"id\":1,\"pay\":2,\"tag\":\"a\"}\n{\"pay\":6,\"id\":2}\n";
+    let run = hawk(
+        &["-o", "json", r#"where(|pay > mean|, { mean = avg("pay"):over() })"#],
+        json,
+    );
+    assert_eq!(run.stdout, "{\"pay\":6,\"id\":2}\n", "{}", run.stderr);
+    for (input, program, expected) in [
+        (
+            csv,
+            r#"where(|pay > 1|, { pay = avg("pay"):over() })"#,
+            "already have a column \"pay\"",
+        ),
+        (
+            csv,
+            r#"where(|n > 1|, { n = count() })"#,
+            "where: count for \"n\" needs over() or window()",
+        ),
+        (
+            csv,
+            r#"where(|n > 1|, { n = count():over(dept) })"#,
+            "over: expected a column, got nil",
+        ),
+        (
+            csv,
+            r#"update { n = rank():over("dept") }"#,
+            "rank: takes no over; use window()",
+        ),
+    ] {
+        let error = failure(&["-i", "csv", program], input);
+        assert!(error.contains(expected), "{program}: {error}");
+    }
+    let error = failure(&["-o", "json", r#"where(|pay > 1|, { pay = count():over() })"#], json);
+    assert!(error.contains("already have a column \"pay\""), "{error}");
+    let error = failure(&[r#"where(|n > 1|, { n = count():over() })"#], "a 3\nb 4\n");
+    assert!(error.contains("the rows have no column names"), "{error}");
 }
 
 /// `matching` stands for the columns whose names a pattern matches, in input order,

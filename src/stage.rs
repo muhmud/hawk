@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 
 use crate::bits::Bits;
 use crate::blocks::Blocks;
@@ -1022,6 +1022,12 @@ impl Stage for Mark {
     }
 }
 
+const UNNAMED: &str = "where: the rows have no column names, so a condition on them takes no columns of its own";
+
+fn taken(name: &str) -> String {
+    format!("where: the rows already have a column \"{name}\"; give the condition's column another name")
+}
+
 /// Gives each row of a stream more columns, for `update { total = ... }`. A record it
 /// is pushed holds a row of the stream as `Row::fields()` gives it, and then the value
 /// of each added column. A column whose name the row already has replaces that one in
@@ -1035,13 +1041,17 @@ pub struct Spread {
     /// Where each added column goes in the output row, when the columns are the same
     /// for every row, and the number of columns of the output.
     places: Option<(Vec<usize>, usize)>,
+    /// Whether the added columns must be new to the rows, so that a `Drop` of their
+    /// names gives back the rows as they were.
+    fresh: bool,
     next: Box<dyn Stage>,
 }
 
 impl Spread {
-    pub fn new(original: Rc<RefCell<Layout>>, next: Box<dyn Stage>) -> Self {
+    pub fn new(original: Rc<RefCell<Layout>>, fresh: bool, next: Box<dyn Stage>) -> Self {
         Spread {
             original,
+            fresh,
             added: Vec::new(),
             places: None,
             next,
@@ -1055,11 +1065,13 @@ impl Stage for Spread {
         self.added = added.map(|name| name.clone().unwrap_or_default()).collect();
         let original = self.original.borrow().clone();
         let Some(columns) = original.columns() else {
+            ensure!(!self.fresh || original.names_in_records(), UNNAMED);
             return self.next.start(&original);
         };
         let mut columns = columns.to_vec();
         let mut places = Vec::new();
         for name in &self.added {
+            ensure!(!self.fresh || original.position(name).is_none(), taken(name));
             places.push(original.position(name).unwrap_or(columns.len()));
             if original.position(name).is_none() {
                 columns.push(Some(name.clone()));
@@ -1084,6 +1096,7 @@ impl Stage for Spread {
                 let mut fields = fields.into_owned();
                 for (name, value) in self.added.iter().zip(added) {
                     match fields.iter_mut().find(|(field, _)| field == name) {
+                        Some(_) if self.fresh => bail!(taken(name)),
                         Some((_, field)) => *field = value.owned(),
                         None => fields.push((name.clone(), value.owned())),
                     }
@@ -1091,6 +1104,7 @@ impl Stage for Spread {
                 self.next.push(&Value::Object(Cow::Owned(fields)))
             }
             (None, row) => {
+                ensure!(!self.fresh, UNNAMED);
                 let mut values: Vec<Value> = (0..row.len()).map(|position| row.get(position)).collect();
                 values.extend(added);
                 self.next.push(&values)

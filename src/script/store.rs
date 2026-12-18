@@ -1474,7 +1474,7 @@ impl LuaTable {
         // NOTE: the filter runs here, so it is not a stream that the program built and
         // left unused; see `Session::derived`.
         let derived = self.session.derived.get();
-        let passed = self.stream(Choice::Auto)?.filter(lua, filter)?;
+        let passed = self.stream(Choice::Auto)?.filter(lua, filter, None)?;
         self.session.derived.set(derived);
         let read = Rc::new(RefCell::new(Vec::new()));
         let kept = read.clone();

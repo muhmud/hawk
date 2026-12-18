@@ -390,12 +390,31 @@ impl Stream {
         })
     }
 
-    /// `where(function)` or `where("expression")`.
-    pub fn filter(&self, lua: &Lua, condition: Value) -> mlua::Result<Self> {
+    /// `where(function)` or `where("expression")`. `helpers` is a table of columns, as
+    /// `update` takes, that only the condition sees, e.g.
+    /// `where(|pay > mean|, { mean = avg("pay"):over("dept") })`.
+    pub fn filter(&self, lua: &Lua, condition: Value, helpers: Option<Table>) -> mlua::Result<Self> {
         let test = self.condition(lua, "where", condition)?;
-        Ok(self.derive(Node::Where {
+        let passing = |rows: &Self| {
+            rows.derive(Node::Where {
+                parent: rows.node.clone(),
+                test: test.into(),
+            })
+        };
+        let Some(helpers) = helpers else {
+            return Ok(passing(self));
+        };
+        let columns = self.added(lua, "where", helpers)?;
+        let names = columns.iter().filter_map(|column| column.name.clone());
+        let names = names.map(SelectExpr::Name).collect();
+        let passed = passing(&self.derive(Node::Extend {
             parent: self.node.clone(),
-            test: test.into(),
+            columns,
+            fresh: true,
+        }));
+        Ok(passed.derive(Node::Drop {
+            parent: passed.node.clone(),
+            columns: names,
         }))
     }
 
@@ -965,28 +984,33 @@ impl Stream {
                 )))
             }
         };
+        Ok(self.derive(Node::Extend {
+            parent: self.node.clone(),
+            columns: self.added(lua, "update", table)?,
+            fresh: false,
+        }))
+    }
+
+    /// The columns of `table` that `function` adds to each row.
+    fn added(&self, lua: &Lua, function: &str, table: Table) -> mlua::Result<Vec<SelectColumn>> {
+        let caller = function;
         let columns = self.columns(lua, table)?;
         for column in &columns {
             match (&column.name, &column.expr) {
                 (None, _) => {
-                    return Err(Error::runtime(
-                        "update: every column needs a name, e.g. update { total = |qty * price| }",
-                    ))
-                }
-                (Some(name), SelectExpr::Aggregate(function, _, None)) => {
                     return Err(Error::runtime(format!(
-                        "update: {function} for \"{name}\" needs window(); select is the step that groups rows",
-                        function = function.name()
+                        "{caller}: every column needs a name, e.g. {{ total = |qty * price| }}"
                     )))
                 }
+                (Some(name), SelectExpr::Aggregate(function, _, None)) => return Err(Error::runtime(format!(
+                    "{caller}: {function} for \"{name}\" needs over() or window(); select is the step that groups rows",
+                    function = function.name()
+                ))),
                 _ => {}
             }
         }
-        ordered(&columns, "update")?;
-        Ok(self.derive(Node::Extend {
-            parent: self.node.clone(),
-            columns,
-        }))
+        ordered(&columns, caller)?;
+        Ok(columns)
     }
 
     /// `format()` or `format(template, columns...)`: each row as one value of text. The
@@ -1258,6 +1282,9 @@ pub struct Aggregate(SelectExpr);
 impl UserData for Aggregate {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("window", |lua, this, options: Option<Table>| this.window(lua, options));
+        methods.add_method("over", |lua, this, columns: mlua::Variadic<Value>| {
+            this.over(lua, columns)
+        });
         methods.add_method("where", |lua, this, condition: Value| this.filtered(lua, condition));
         methods.add_method("filter", |lua, this, condition: Value| this.filtered(lua, condition));
         methods.add_method("as", |_, this, template: String| match &this.0 {
@@ -1470,6 +1497,28 @@ impl Aggregate {
             of.clone(),
             Some(Box::new(frame)),
         )))
+    }
+
+    /// `:over(columns...)`, which gives each row the aggregate of all the rows that are
+    /// equal to it in the columns, or of every row if there are none.
+    fn over(&self, lua: &Lua, columns: mlua::Variadic<Value>) -> mlua::Result<Self> {
+        let SelectExpr::Aggregate(function, ..) = &self.0 else {
+            unreachable!("an Aggregate always holds SelectExpr::Aggregate");
+        };
+        if !function.framed() {
+            return Err(Error::runtime(format!(
+                "{}: takes no over; use window()",
+                function.name()
+            )));
+        }
+        if columns.iter().any(Value::is_nil) {
+            return Err(Error::runtime("over: expected a column, got nil"));
+        }
+        let options = lua.create_table()?;
+        options.set("by", lua.create_sequence_from(columns)?)?;
+        options.set("preceding", f64::INFINITY)?;
+        options.set("following", f64::INFINITY)?;
+        self.window(lua, Some(options))
     }
 
     /// `:where(condition)`, which makes the aggregate take in only the rows that pass the
@@ -1703,8 +1752,12 @@ fn named_column(lua: &Lua, key: Value, value: Value) -> mlua::Result<SelectColum
 
 impl UserData for Stream {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("where", |lua, this, condition: Value| this.filter(lua, condition));
-        methods.add_method("filter", |lua, this, condition: Value| this.filter(lua, condition));
+        methods.add_method("where", |lua, this, (condition, helpers): (Value, Option<Table>)| {
+            this.filter(lua, condition, helpers)
+        });
+        methods.add_method("filter", |lua, this, (condition, helpers): (Value, Option<Table>)| {
+            this.filter(lua, condition, helpers)
+        });
         methods.add_method("between", |lua, this, (start, stop): (Value, Value)| {
             this.between(lua, start, stop)
         });

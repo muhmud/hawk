@@ -216,6 +216,22 @@ impl Stage for Sort {
 const LIMIT_SLACK: usize = 2;
 const LIMIT_FLOOR: usize = 1024;
 
+/// `work` of each of `tasks`, in order, on a thread each. A lone task runs on the
+/// calling thread, as starting a thread takes longer than sorting a few hundred rows.
+pub fn spread<T: Send, R: Send>(tasks: Vec<T>, work: impl Fn(T) -> R + Sync) -> Vec<R> {
+    if tasks.len() <= 1 {
+        return tasks.into_iter().map(work).collect();
+    }
+    let work = &work;
+    std::thread::scope(|scope| {
+        let running: Vec<_> = tasks.into_iter().map(|task| scope.spawn(move || work(task))).collect();
+        running
+            .into_iter()
+            .map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    })
+}
+
 /// Gives `write` the rows of `runs` at `places`, in order, in runs of about a chunk, until
 /// it gives `false`. `starts` has the place of the first row of each run. Threads gather
 /// the rows, each a part of `places`.
@@ -236,16 +252,7 @@ fn gathered(
     };
     for wave in places.chunks(GATHERED * threads) {
         crate::io::check()?;
-        let parts: Vec<Written> = std::thread::scope(|scope| {
-            let gathering: Vec<_> = wave
-                .chunks(GATHERED)
-                .map(|places| scope.spawn(move || part(places)))
-                .collect();
-            gathering
-                .into_iter()
-                .map(|part| part.join().expect("a thread that gathers rows panicked"))
-                .collect()
-        });
+        let parts: Vec<Written> = spread(wave.chunks(GATHERED).collect(), part);
         for written in parts {
             if !write(written)? {
                 return Ok(());
@@ -973,23 +980,12 @@ pub mod bytes {
     /// that fall between two splitters, which are keys taken at even steps from the runs.
     fn merged<K: Ord + Copy + Send + Sync>(rows: usize, size: usize, key: impl Fn(usize) -> K + Sync) -> Vec<u32> {
         let key = &key;
-        let runs: Vec<Vec<(K, u32)>> = std::thread::scope(|scope| {
-            let sorting: Vec<_> = (0..rows)
-                .step_by(size)
-                .map(|first| {
-                    scope.spawn(move || {
-                        let mut run: Vec<(K, u32)> = (first..(first + size).min(rows))
-                            .map(|row| (key(row), row as u32))
-                            .collect();
-                        run.sort_unstable_by_key(|(key, _)| *key);
-                        run
-                    })
-                })
+        let runs: Vec<Vec<(K, u32)>> = super::spread((0..rows).step_by(size).collect(), |first| {
+            let mut run: Vec<(K, u32)> = (first..(first + size).min(rows))
+                .map(|row| (key(row), row as u32))
                 .collect();
-            sorting
-                .into_iter()
-                .map(|run| run.join().expect("a sorting thread panicked"))
-                .collect()
+            run.sort_unstable_by_key(|(key, _)| *key);
+            run
         });
         if runs.len() <= 1 {
             return runs.into_iter().flatten().map(|(_, row)| row).collect();
@@ -1020,35 +1016,25 @@ pub mod bytes {
             })
             .collect();
         let (runs, bounds) = (&runs, &bounds);
-        let parts: Vec<Vec<u32>> = std::thread::scope(|scope| {
-            let merging: Vec<_> = (0..parts)
-                .map(|part| {
-                    scope.spawn(move || {
-                        let mut heads: Vec<&[(K, u32)]> = runs
-                            .iter()
-                            .zip(bounds)
-                            .map(|(run, bounds)| &run[bounds[part]..bounds[part + 1]])
-                            .collect();
-                        let mut merged = Vec::with_capacity(heads.iter().map(|head| head.len()).sum());
-                        loop {
-                            let next = heads
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(run, head)| Some((head.first()?.0, run)))
-                                .min_by_key(|(key, _)| *key);
-                            let Some((_, run)) = next else {
-                                return merged;
-                            };
-                            merged.push(heads[run][0].1);
-                            heads[run] = &heads[run][1..];
-                        }
-                    })
-                })
+        let parts: Vec<Vec<u32>> = super::spread((0..parts).collect(), |part| {
+            let mut heads: Vec<&[(K, u32)]> = runs
+                .iter()
+                .zip(bounds)
+                .map(|(run, bounds)| &run[bounds[part]..bounds[part + 1]])
                 .collect();
-            merging
-                .into_iter()
-                .map(|part| part.join().expect("a merging thread panicked"))
-                .collect()
+            let mut merged = Vec::with_capacity(heads.iter().map(|head| head.len()).sum());
+            loop {
+                let next = heads
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(run, head)| Some((head.first()?.0, run)))
+                    .min_by_key(|(key, _)| *key);
+                let Some((_, run)) = next else {
+                    return merged;
+                };
+                merged.push(heads[run][0].1);
+                heads[run] = &heads[run][1..];
+            }
         });
         parts.concat()
     }
@@ -1072,25 +1058,14 @@ pub mod bytes {
             false => crate::format::threads(),
         };
         let size = rows.div_ceil(threads).max(1);
-        let runs: Vec<Written> = std::thread::scope(|scope| {
-            let writers: Vec<_> = (0..rows)
-                .step_by(size)
-                .map(|first| {
-                    let (classes, rows) = (&classes, first..(first + size).min(rows));
-                    scope.spawn(move || {
-                        written(
-                            &values[rows.start * width..rows.end * width],
-                            rows.start,
-                            classes,
-                            directions,
-                        )
-                    })
-                })
-                .collect();
-            writers
-                .into_iter()
-                .map(|writer| writer.join().expect("a thread that writes keys panicked"))
-                .collect()
+        let runs: Vec<Written> = super::spread((0..rows).step_by(size).collect(), |first| {
+            let rows = first..(first + size).min(rows);
+            written(
+                &values[rows.start * width..rows.end * width],
+                rows.start,
+                &classes,
+                directions,
+            )
         });
         let key = |row: usize| runs[row / size].key(row % size);
         // A key that is no longer than 16, 24 or 32 bytes is sorted as one, one and a half

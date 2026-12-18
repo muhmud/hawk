@@ -10,3 +10,4 @@
 .vscode/
 *.swp
 docs/book
+.bench-data/

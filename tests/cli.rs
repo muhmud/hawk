@@ -2565,6 +2565,9 @@ fn hawk_mcp_runs_programs_over_the_files_of_its_root_alone() {
                 r#"{"program":"local names = {} for name in pairs(_ENV) do names[#names + 1] = name end table.sort(names) return table.concat(names, ' ')"}"#,
             ),
             ("run", r#"{"program":"return io, os.execute, load, require, env"}"#),
+            ("run", r#"{"program":"head(1)","files":["../missing.csv"]}"#),
+            ("run", r#"{"program":"source \"/no/such/file\""}"#),
+            ("run", r#"{"program":"head(1)","files":["missing.csv"]}"#),
         ],
     );
     assert!(run.success, "{}", run.stderr);
@@ -2612,6 +2615,14 @@ fn hawk_mcp_runs_programs_over_the_files_of_its_root_alone() {
     }
     assert!(names.split(' ').any(|name| name == "source"), "{names}");
     assert_eq!(told(&replies[12]), ("nil\tnil\tnil\tnil\tnil\n".to_string(), false));
+    for (reply, message) in [
+        (&replies[13], "is outside"),
+        (&replies[14], "is outside"),
+        (&replies[15], "cannot open missing.csv"),
+    ] {
+        let (text, error) = told(reply);
+        assert!(error && text.contains(message), "{message}: {text}");
+    }
     assert!(!dir.join("root/out.csv").exists());
 }
 

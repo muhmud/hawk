@@ -154,19 +154,42 @@ fn within(path: &Path, writing: bool) -> Result<()> {
             let folder = folder.with_context(|| format!("cannot find the folder of {}", path.display()))?;
             folder.join(path.file_name().unwrap_or_default())
         }
+        (Err(_), false) if !lexical(path).starts_with(root) => outside(path, root)?,
         (Err(error), false) => bail!("cannot open {}: {error}", path.display()),
     };
     let Ok(below) = resolved.strip_prefix(root) else {
-        bail!(
-            "{} is outside {}, the folder hawk may use",
-            path.display(),
-            root.display()
-        );
+        return outside(path, root);
     };
     if !hidden && below.iter().any(|name| name.to_string_lossy().starts_with('.')) {
         bail!("{} is hidden, as hawk mcp was started without --hidden", path.display());
     }
     Ok(())
+}
+
+fn outside<T>(path: &Path, root: &Path) -> Result<T> {
+    bail!(
+        "{} is outside {}, the folder hawk may use",
+        path.display(),
+        root.display()
+    )
+}
+
+/// `path` made absolute and rid of `.` and `..` without reading the file system, for a
+/// path that does not exist. A missing file outside the root is refused as outside, so
+/// that errors do not tell which files exist there.
+fn lexical(path: &Path) -> PathBuf {
+    let absolute = std::env::current_dir().unwrap_or_default().join(path);
+    let mut normal = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normal.pop();
+            }
+            other => normal.push(other),
+        }
+    }
+    normal
 }
 
 #[derive(Clone, Debug)]

@@ -286,7 +286,7 @@ select { id = "id", size = |{ w = width, h = height }| }
     them, as in `|seen >= start - days(7)|`. A column called `date`
     hides the type from a lambda that names no row, so write
     `|r => r.date >= date("2024-03-01")|` there. Anything else, such as a call of another
-    function, a field of a table or a `<const>` local, is worked out row by row as for
+    function, or a field of a table, is worked out row by row as for
     any other format. A row with a null in a column that is read, or a
     decimal too long for a number, is left to Lua on its own, as is a decimal that
     meets `//`, `%`, `^`, `..` or one of those functions. The results are the same

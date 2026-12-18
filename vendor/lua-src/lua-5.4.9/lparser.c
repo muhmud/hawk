@@ -27,6 +27,7 @@
 #include "lstate.h"
 #include "lstring.h"
 #include "ltable.h"
+#include "lvm.h"  /* hawk */
 
 
 
@@ -543,11 +544,35 @@ static int holdsfunc (LexState *ls, TString *name) {
 }
 
 
+/* hawk: keeps the name and the value of the compile-time constant 'var' in the
+   function that reads it, once for each */
+static void keepconstant (LexState *ls, TString *name, const expdesc *var) {
+  Proto *f = ls->fs->f;
+  const TValue *k = &ls->dyd->actvar.arr[var->u.info].k;
+  int n = f->sizefolded;
+  int i;
+  for (i = 0; i < n; i += 2) {
+    const TValue *known = &f->folded[i + 1];
+    if (tsvalue(&f->folded[i]) == name && rawtt(known) == rawtt(k) &&
+        luaV_rawequalobj(known, k))
+      return;
+  }
+  f->folded = cast(TValue *, luaM_saferealloc_(ls->L, f->folded,
+                     cast_sizet(n) * sizeof(TValue),
+                     cast_sizet(n + 2) * sizeof(TValue)));
+  setsvalue(ls->L, &f->folded[n], name);
+  setobj(ls->L, &f->folded[n + 1], k);
+  f->sizefolded = n + 2;
+  luaC_objbarrier(ls->L, f, name);
+  luaC_barrier(ls->L, f, k);
+}
+
+
 static void singlevar (LexState *ls, expdesc *var) {
   TString *varname = str_checkname(ls);
   FuncState *fs = ls->fs;
   singlevaraux(fs, varname, var, 1);
-  if (var->k == VCONST) fs->f->folds = 1;  /* hawk */
+  if (var->k == VCONST) keepconstant(ls, varname, var);  /* hawk */
   if (var->k == VVOID) {  /* global name? */
     expdesc key;
     singlevaraux(fs, ls->envn, var, 1);  /* get environment variable */

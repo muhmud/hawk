@@ -7628,10 +7628,19 @@ fn a_constant_of_the_program_is_not_read_as_a_column_of_its_name() {
             "x\n6\n10\n15\n",
         ),
         ("local lo <const> = 5; return select { x = |id + 1| }", "x\n2\n6\n11\n"),
+        // One name may be two constants, in two blocks of a function.
+        (
+            "local s = input
+             do local lo <const> = 2; s = s:where(|id > lo|) end
+             do local lo <const> = 9.5; s = s:where(|id < lo|) end
+             return s",
+            "id,lo\n5,9\n",
+        ),
     ] {
-        let run = hawk(&["-i", "csv", "-o", "csv", program], rows);
+        let run = hawk(&["--explain", "-i", "csv", "-o", "csv", program], rows);
         assert!(run.success, "{}", run.stderr);
         assert_eq!(run.stdout, expected, "{program}");
+        assert!(!run.stderr.contains("runs in Lua"), "{program}: {}", run.stderr);
     }
 }
 

@@ -389,13 +389,21 @@ fn combined(op: Op, left: &Expr, right: &Expr) -> Option<Expr> {
     constant_of(scalar::arithmetic(op.of_scalars()?, &a, &b).ok()?, makers)
 }
 
+/// A local of the program and the constant it stands for; see the glossary.
+pub struct Local {
+    pub name: String,
+    pub value: Expr,
+    /// Whether Lua compiles the value into the lambda as if it were written there, as it
+    /// does for `local x <const> = 5`.
+    pub written: bool,
+}
+
 /// What the names in a body are that are not columns.
 #[derive(Clone, Copy, Default)]
 pub struct Names<'a> {
     /// Names that are not columns whatever the row holds.
     pub reserved: &'a [&'a str],
-    /// The locals of the program, each with the constant it stands for.
-    pub locals: &'a [(String, Expr)],
+    pub locals: &'a [Local],
     /// The makers that the program has not replaced.
     pub makers: &'a [Maker],
 }
@@ -409,7 +417,7 @@ struct Parser<'a> {
     /// `|r => r.qty * 2|`. Without one a name is a column.
     row: Option<&'a str>,
     names: Names<'a>,
-    /// How many times a local has been read.
+    /// How many times a local that is not `Local::written` has been read.
     read: usize,
 }
 
@@ -421,12 +429,8 @@ impl Parser<'_> {
         token
     }
 
-    fn local(&self, name: &str) -> Option<&Expr> {
-        self.names
-            .locals
-            .iter()
-            .find(|(local, _)| local == name)
-            .map(|(_, value)| value)
+    fn local(&self, name: &str) -> Option<&Local> {
+        self.names.locals.iter().find(|local| local.name == name)
     }
 
     /// The maker that `name` is, where it is called.
@@ -524,8 +528,10 @@ impl Parser<'_> {
                 Expr::Call(function, arguments)
             }
             Token::Name(name) if self.local(&name).is_some() => {
-                self.read += 1;
-                self.local(&name)?.clone()
+                let local = self.local(&name)?;
+                let (value, written) = (local.value.clone(), local.written);
+                self.read += usize::from(!written);
+                value
             }
             Token::Name(name) => match self.row {
                 None if self.names.reserved.contains(&name.as_str()) => return None,
@@ -2948,7 +2954,13 @@ mod tests {
             ("word".to_string(), Expr::Text("ann".to_string())),
             ("math".to_string(), Expr::Int(1)),
             ("uuid".to_string(), Expr::Int(1)),
-        ];
+            ("nought".to_string(), Expr::Int(0)),
+        ]
+        .map(|(name, value)| Local {
+            written: name == "nought",
+            name,
+            value,
+        });
         let makers: Vec<Maker> = Maker::all().collect();
         let names = Names {
             locals: &locals,
@@ -2962,7 +2974,8 @@ mod tests {
             ("id ^ lo", None, "id ^ (-5)"),
             ("r.lo >= lo", Some("r"), "lo >= -5"),
             ("name == word", None, "name == \"ann\""),
-            // Only a 0 that the program writes is subtracted as Lua compiles it.
+            // Only a 0 that Lua has in the code is added.
+            ("id - nought", None, "id + 0"),
             ("id - zero", None, "id - 0"),
             ("id - 0", None, "id + 0"),
             (
@@ -2970,7 +2983,11 @@ mod tests {
                 None,
                 "seen > timestamp(\"2024-03-01T00:00:00Z\")",
             ),
-            ("seen + -hours(1.5) > seen", None, "seen + duration(\"-1h 30m\") > seen"),
+            (
+                "seen + -hours(1.5) > seen",
+                None,
+                "seen + duration(\"1h 30m ago\") > seen",
+            ),
             (
                 "r.date >= date('2024-03-01')",
                 Some("r"),

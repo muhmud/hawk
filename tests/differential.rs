@@ -61,6 +61,9 @@ fn table() -> &'static [PathBuf; 2] {
         let write = format!("write(\"{}\")", paths[1].display());
         let made = hawk(&write, &paths[0]);
         assert!(made.is_some(), "the Parquet file is written");
+        // A program that always fails would agree with any other.
+        let read = format!("{LOCALS}return select {{ x = |a + nought + zero + price| }}");
+        assert!(hawk(&read, &paths[0]).is_some(), "the locals can be read");
         paths
     })
 }
@@ -72,6 +75,11 @@ fn hawk(program: &str, input: &Path) -> Option<String> {
         .arg(input)
         .output()
         .unwrap();
+    assert!(
+        output.status.code().is_some(),
+        "{program} was killed: {}",
+        output.status
+    );
     output
         .status
         .success()
@@ -96,6 +104,7 @@ fn pick(choices: &[&'static str]) -> impl Strategy<Value = String> {
 
 /// The locals; see the glossary. None has the name of a column.
 const LOCALS: &str = "local zero, none, half, neg, big, small = 0, -0.0, 0.5, -3, 9223372036854775807, 1e-3; \
+                      local nought <const> = 0; local tenth <const> = 0.1; local word <const> = \"ann\"; \
                       local ann, digits = \"ann\", \"7\"; \
                       local price, loss, wide = decimal(\"2.50\"), decimal(\"-0.10\"), int128(7); ";
 
@@ -104,7 +113,7 @@ fn number() -> impl Strategy<Value = String> {
     prop_oneof![
         4 => pick(&["a", "b", "c"]),
         3 => pick(&["0", "1", "2", "-1", "2.5", "0.1", "1e2", "3", "10", "0.00", "1.0"]),
-        2 => pick(&["zero", "none", "half", "neg", "big", "small", "price", "loss", "wide"]),
+        2 => pick(&["zero", "none", "half", "neg", "big", "small", "price", "loss", "wide", "nought", "tenth"]),
     ]
 }
 
@@ -121,7 +130,7 @@ fn expression() -> impl Strategy<Value = String> {
                 .prop_map(|(a, op, b)| format!("({a} {op} {b})")),
             1 => (inner.clone(), pick(&["and", "or"]), inner.clone()).prop_map(|(a, op, b)| format!("({a} {op} {b})")),
             1 => (inner.clone(), inner.clone()).prop_map(|(a, b)| format!("({a} .. {b})")),
-            1 => (pick(&["s", "\"ann\"", "\"7\"", "\"\"", "ann"]), pick(&["==", "<", "~="]), pick(&["s", "\"Bob\"", "\"007\"", "digits"]))
+            1 => (pick(&["s", "\"ann\"", "\"7\"", "\"\"", "ann", "word"]), pick(&["==", "<", "~="]), pick(&["s", "\"Bob\"", "\"007\"", "digits"]))
                 .prop_map(|(a, op, b)| format!("({a} {op} {b})")),
             1 => (pick(&["-", "not "]), inner.clone()).prop_map(|(op, a)| format!("{op}({a})")),
             2 => (pick(&["math.abs", "math.floor", "math.ceil", "math.sqrt"]), inner.clone())

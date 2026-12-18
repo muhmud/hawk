@@ -325,12 +325,23 @@ LUA_API int lua_lambdaassigns (lua_State *L, int idx) {
 }
 
 
-/* hawk: whether the value at 'idx' is a function that reads a compile-time
-   constant, such as 'x' after 'local x <const> = 5'. Its value is part of the
-   code, so the name is not an upvalue */
-LUA_API int lua_functionfolds (lua_State *L, int idx) {
+/* hawk: pushes the name and the value of the compile-time constant 'n' that the
+   function at 'idx' reads, such as 'x' after 'local x <const> = 5'. Its value is
+   part of the code, so it is not an upvalue. Returns 0, and pushes nothing, if
+   there are fewer */
+LUA_API int lua_foldedconstant (lua_State *L, int idx, int n) {
   const TValue *o = index2value(L, idx);
-  return ttisLclosure(o) && clLvalue(o)->p->folds;
+  const Proto *p;
+  if (!ttisLclosure(o)) return 0;
+  p = clLvalue(o)->p;
+  if (n < 1 || n > p->sizefolded / 2) return 0;
+  lua_lock(L);
+  setobj2s(L, L->top.p, &p->folded[2 * n - 2]);
+  api_incr_top(L);
+  setobj2s(L, L->top.p, &p->folded[2 * n - 1]);
+  api_incr_top(L);
+  lua_unlock(L);
+  return 1;
 }
 
 

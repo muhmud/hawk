@@ -404,12 +404,6 @@ impl RowFunction {
             "_ENV" => (None, format!("|{body}|")),
             row => (Some(row), format!("|{row} => {body}|")),
         };
-        // NOTE: the constant may have the name of a column, which `parse_with()` would
-        // read.
-        if folds(&self.lua, &self.function).ok()? {
-            explain(&shown, "it reads a `<const>` local of the program");
-            return None;
-        }
         let mut env = mlua::Value::Nil;
         let mut locals = Vec::new();
         for upvalue in upvalues(&self.lua, &self.function).ok()? {
@@ -417,13 +411,29 @@ impl RowFunction {
                 env = upvalue.value;
                 continue;
             }
-            match constant(&upvalue) {
-                Ok(constant) => locals.push((upvalue.name, constant)),
+            let value = match upvalue.fixed {
+                true => constant(&upvalue.value),
+                false => Err("may change while the stream runs".to_string()),
+            };
+            match value {
+                Ok(value) => locals.push(native::Local {
+                    name: upvalue.name,
+                    value,
+                    written: false,
+                }),
                 Err(why) => {
                     explain(&shown, &format!("it reads `{}`, a local that {why}", upvalue.name));
                     return None;
                 }
             }
+        }
+        for (name, value) in compiled(&self.lua, &self.function).ok()? {
+            let value = constant(&value).ok()?;
+            locals.push(native::Local {
+                name,
+                value,
+                written: true,
+            });
         }
         let env = match (parameter, env) {
             (None, _) => self.lua.named_registry_value::<Table>(GLOBALS).ok(),
@@ -615,17 +625,30 @@ fn assigns(lua: &Lua, function: &Function) -> mlua::Result<bool> {
     }
 }
 
-/// Whether `function` reads a constant such as `x` after `local x <const> = 5`, whose
-/// name its text has but its upvalues do not.
-fn folds(lua: &Lua, function: &Function) -> mlua::Result<bool> {
-    // SAFETY: as for `assigns()`.
-    unsafe {
-        lua.exec_raw::<bool>(function, |state| {
-            let folds = lua_functionfolds(state, -1) != 0;
-            mlua::ffi::lua_pop(state, 1);
-            mlua::ffi::lua_pushboolean(state, folds as i32);
-        })
+/// The constants that `function` reads of those such as `x` after `local x <const> = 5`,
+/// whose names its text has but its upvalues do not.
+fn compiled(lua: &Lua, function: &Function) -> mlua::Result<Vec<(String, mlua::Value)>> {
+    // SAFETY: the closure reads the function on the stack and replaces it with a string
+    // and a value for each constant. It makes room for them first, and an error is caught
+    // by `exec_raw()`.
+    let found = unsafe {
+        lua.exec_raw::<mlua::MultiValue>(function, |state| {
+            let at = mlua::ffi::lua_gettop(state);
+            for n in 1.. {
+                mlua::ffi::luaL_checkstack(state, 3, std::ptr::null());
+                if lua_foldedconstant(state, at, n) == 0 {
+                    break;
+                }
+            }
+            mlua::ffi::lua_remove(state, at);
+        })?
+    };
+    let mut found = found.into_iter();
+    let mut constants = Vec::new();
+    while let (Some(name), Some(value)) = (found.next(), found.next()) {
+        constants.push((String::from_lua(name, lua)?, value));
     }
+    Ok(constants)
 }
 
 /// The text of a lambda's expression and the name of its first parameter, or `None` for
@@ -699,13 +722,10 @@ fn upvalues(lua: &Lua, function: &Function) -> mlua::Result<Vec<Upvalue>> {
     Ok(upvalues)
 }
 
-/// The constant that `local` stands for while a stream runs, or what it does that keeps
-/// its lambda in Lua.
-fn constant(local: &Upvalue) -> Result<native::Expr, String> {
-    if !local.fixed {
-        return Err("may change while the stream runs".to_string());
-    }
-    Ok(match &local.value {
+/// The constant that a local which holds `value` stands for, or what keeps its lambda in
+/// Lua.
+fn constant(value: &mlua::Value) -> Result<native::Expr, String> {
+    Ok(match value {
         mlua::Value::Nil => native::Expr::Nil,
         mlua::Value::Boolean(value) => native::Expr::Bool(*value),
         mlua::Value::Integer(value) => native::Expr::Int(*value),
@@ -907,7 +927,7 @@ unsafe extern "C-unwind" {
     // Whether a lambda's body is assignments; see `vendor/README.md`.
     fn lua_lambdaassigns(state: *mut mlua::ffi::lua_State, idx: c_int) -> c_int;
     // Whether a function reads a compile-time constant; see `vendor/README.md`.
-    fn lua_functionfolds(state: *mut mlua::ffi::lua_State, idx: c_int) -> c_int;
+    fn lua_foldedconstant(state: *mut mlua::ffi::lua_State, idx: c_int, n: c_int) -> c_int;
     // Whether a function's upvalue keeps its value; see `vendor/README.md`.
     fn lua_upvaluefixed(state: *mut mlua::ffi::lua_State, idx: c_int, n: c_int) -> c_int;
     // The decimals of hawk's Lua; see `vendor/README.md`.

@@ -264,7 +264,8 @@ Proto *luaF_newproto (lua_State *L) {
   f->source = NULL;
   f->body = NULL;  /* hawk */
   f->assigns = 0;  /* hawk */
-  f->folds = 0;  /* hawk */
+  f->folded = NULL;  /* hawk */
+  f->sizefolded = 0;  /* hawk */
   return f;
 }
 
@@ -277,6 +278,7 @@ void luaF_freeproto (lua_State *L, Proto *f) {
   luaM_freearray(L, f->abslineinfo, f->sizeabslineinfo);
   luaM_freearray(L, f->locvars, f->sizelocvars);
   luaM_freearray(L, f->upvalues, f->sizeupvalues);
+  luaM_freearray(L, f->folded, f->sizefolded);  /* hawk */
   luaM_free(L, f);
 }
 

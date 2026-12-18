@@ -11,3 +11,6 @@
 *.swp
 docs/book
 .bench-data/
+
+# Core dumps
+core.[0-9]*

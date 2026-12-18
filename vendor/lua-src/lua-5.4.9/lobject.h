@@ -588,6 +588,7 @@ typedef struct Proto {
   TString  *source;  /* used for debug information */
   TString  *body;  /* hawk: the text of the expression of a lambda, or NULL */
   lu_byte assigns;  /* hawk: whether the body of a lambda is assignments */
+  lu_byte folds;  /* hawk: whether it reads a compile-time constant by name */
   GCObject *gclist;
 } Proto;
 

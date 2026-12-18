@@ -325,6 +325,15 @@ LUA_API int lua_lambdaassigns (lua_State *L, int idx) {
 }
 
 
+/* hawk: whether the value at 'idx' is a function that reads a compile-time
+   constant, such as 'x' after 'local x <const> = 5'. Its value is part of the
+   code, so the name is not an upvalue */
+LUA_API int lua_functionfolds (lua_State *L, int idx) {
+  const TValue *o = index2value(L, idx);
+  return ttisLclosure(o) && clLvalue(o)->p->folds;
+}
+
+
 /* hawk: decimals; see LUA_VNUMDEC */
 LUA_API int lua_isdecimal (lua_State *L, int idx) {
   const TValue *o = index2value(L, idx);

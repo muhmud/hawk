@@ -47,6 +47,11 @@ a later Lua. Each change is marked `hawk:` in the source.
   `RowFunction::native()` of `src/script/row.rs` to work the expression out itself.
   The text is only kept when the reader gave the chunk in one piece, as
   `luaL_loadbuffer()` does and `luaL_loadfile()` does not.
+- **A function says whether it reads a compile-time constant** (`lparser.c`,
+  `lobject.h`, `lfunc.c`, `lapi.c`). Lua puts the value of `x` in the code after
+  `local x <const> = 5`, so `x` is not an upvalue of a lambda that reads it.
+  `lua_functionfolds()` tells `RowFunction::native()`, which would otherwise take `x` in
+  the lambda's text for a column.
 - **A decimal is a kind of number** (`lobject.h`, `lobject.c`, `ltm.c`, `lvm.c`,
   `ltable.c`, `lapi.c`, `lstate.h`, `lstate.c`, `lgc.c`, `lauxlib.c`, `lbaselib.c`,
   `lmathlib.c`). Beside integer and

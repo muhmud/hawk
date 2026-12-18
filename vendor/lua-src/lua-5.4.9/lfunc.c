@@ -262,6 +262,7 @@ Proto *luaF_newproto (lua_State *L) {
   f->source = NULL;
   f->body = NULL;  /* hawk */
   f->assigns = 0;  /* hawk */
+  f->folds = 0;  /* hawk */
   return f;
 }
 

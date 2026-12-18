@@ -196,6 +196,7 @@ LUA_API int             (lua_iscfunction) (lua_State *L, int idx);
 LUA_API int             (lua_isinteger) (lua_State *L, int idx);
 LUA_API void            (lua_lambdabody) (lua_State *L, int idx);
 LUA_API int             (lua_lambdaassigns) (lua_State *L, int idx);
+LUA_API int             (lua_functionfolds) (lua_State *L, int idx);
 LUA_API int             (lua_isdecimal) (lua_State *L, int idx);
 LUA_API lua_Integer     (lua_todecimal) (lua_State *L, int idx, int *scale);
 LUA_API void            (lua_pushdecimal) (lua_State *L, lua_Integer mantissa, int scale);

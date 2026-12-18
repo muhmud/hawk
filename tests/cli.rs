@@ -7614,6 +7614,27 @@ fn a_stored_table_is_read_by_page_as_lua_reads_it() {
     }
 }
 
+#[test]
+fn a_constant_of_the_program_is_not_read_as_a_column_of_its_name() {
+    let rows = "id,lo\n1,9\n5,9\n10,9\n";
+    for (program, expected) in [
+        ("local lo <const> = 5; return where(|id >= lo|)", "id,lo\n5,9\n10,9\n"),
+        (
+            "local lo <const> = 5; return where(|r => r.id >= lo and r.lo == 9|)",
+            "id,lo\n5,9\n10,9\n",
+        ),
+        (
+            "local lo <const> = 5; return select { x = |lo + id| }",
+            "x\n6\n10\n15\n",
+        ),
+        ("local lo <const> = 5; return select { x = |id + 1| }", "x\n2\n6\n11\n"),
+    ] {
+        let run = hawk(&["-i", "csv", "-o", "csv", program], rows);
+        assert!(run.success, "{}", run.stderr);
+        assert_eq!(run.stdout, expected, "{program}");
+    }
+}
+
 /// `--explain` names each lambda that Lua runs, once, and why, in the order the
 /// stages are planned, from the last.
 #[test]

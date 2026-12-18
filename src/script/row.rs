@@ -402,6 +402,11 @@ impl RowFunction {
             explain(&shown, &format!("it reads `{local}`, a local of the program"));
             return None;
         }
+        // NOTE: the constant may have the name of a column, which `parse()` would read.
+        if folds(&self.lua, &self.function).ok()? {
+            explain(&shown, "it reads a `<const>` local of the program");
+            return None;
+        }
         let Some(expr) = native::parse(&body, parameter, &[]) else {
             explain(&shown, &unread(&body, parameter, &[]));
             return None;
@@ -587,6 +592,19 @@ fn assigns(lua: &Lua, function: &Function) -> mlua::Result<bool> {
     }
 }
 
+/// Whether `function` reads a constant such as `x` after `local x <const> = 5`, whose
+/// name its text has but its upvalues do not.
+fn folds(lua: &Lua, function: &Function) -> mlua::Result<bool> {
+    // SAFETY: as for `assigns()`.
+    unsafe {
+        lua.exec_raw::<bool>(function, |state| {
+            let folds = lua_functionfolds(state, -1) != 0;
+            mlua::ffi::lua_pop(state, 1);
+            mlua::ffi::lua_pushboolean(state, folds as i32);
+        })
+    }
+}
+
 /// `function` in a form to call where there is no row, as `begin` and `finish` do. A
 /// lambda written without parameters, such as `|print("done")|`, is called with the
 /// names a program sees and no other argument.
@@ -768,6 +786,8 @@ unsafe extern "C-unwind" {
     fn lua_lambdabody(state: *mut mlua::ffi::lua_State, idx: c_int);
     // Whether a lambda's body is assignments; see `vendor/README.md`.
     fn lua_lambdaassigns(state: *mut mlua::ffi::lua_State, idx: c_int) -> c_int;
+    // Whether a function reads a compile-time constant; see `vendor/README.md`.
+    fn lua_functionfolds(state: *mut mlua::ffi::lua_State, idx: c_int) -> c_int;
     // The decimals of hawk's Lua; see `vendor/README.md`.
     fn lua_isdecimal(state: *mut mlua::ffi::lua_State, idx: c_int) -> c_int;
     fn lua_todecimal(state: *mut mlua::ffi::lua_State, idx: c_int, scale: *mut c_int) -> i64;

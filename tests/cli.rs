@@ -2654,6 +2654,54 @@ fn hawk_mcp_writes_with_write_and_serves_a_programs_model_beside_its_files() {
 }
 
 #[test]
+fn hawk_mcp_hides_dotted_paths_without_hidden_and_refuses_a_broad_default_root() {
+    let dir = dir("mcp_hidden");
+    let root = dir.join("root");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    file(&root, ".env", "TOKEN=s3cret\n");
+    file(&root, ".git/config", "a\n1\n");
+    file(&root, "data.csv", "a\n1\n");
+    std::os::unix::fs::symlink(root.join(".env"), root.join("plain.csv")).unwrap();
+    let calls = [
+        ("run", r#"{"program":"head(1)","files":[".env"]}"#),
+        ("run", r#"{"program":"head(1)","files":[".git/config"]}"#),
+        ("run", r#"{"program":"head(1)","files":["plain.csv"]}"#),
+        ("run", r#"{"program":"head(1)","files":["sub/../data.csv"]}"#),
+    ];
+    let root_name = root.to_str().unwrap();
+    let (replies, run) = mcp_calls(&["--root", root_name], &calls);
+    assert!(run.success, "{}", run.stderr);
+    for reply in &replies[1..4] {
+        let (text, error) = told(reply);
+        assert!(error && text.contains("started without --hidden"), "{text}");
+    }
+    assert_eq!(told(&replies[4]), ("a\n1\n".to_string(), false));
+    let (replies, run) = mcp_calls(&["--root", root_name, "--hidden"], &calls[..1]);
+    assert!(run.success, "{}", run.stderr);
+    let (text, error) = told(&replies[1]);
+    assert!(!error && text.contains("s3cret"), "{text}");
+
+    let served = |folder: &Path, home: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_hawk"))
+            .arg("mcp")
+            .current_dir(folder)
+            .env("HOME", home)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    for folder in [Path::new("/"), &root] {
+        let output = served(folder, &root);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{}", folder.display());
+        assert!(stderr.contains("holds too much to serve by default"), "{stderr}");
+    }
+    let output = served(&root.join("sub"), &root);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
 fn a_request_body_that_does_not_fit_its_schema_gets_422() {
     let program = r#"
         local order = schema { id = types.integer, qty = types.integer { min = 1 } }

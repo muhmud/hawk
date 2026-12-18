@@ -92,29 +92,35 @@ impl fmt::Display for Input {
     }
 }
 
-/// The folder that files are confined to, and whether they may be written; see
-/// `confine()`.
-static CONFINED: OnceLock<(PathBuf, bool)> = OnceLock::new();
+/// The files hawk may use; see `confine()`.
+struct Confined {
+    root: PathBuf,
+    write: bool,
+    hidden: bool,
+}
+
+static CONFINED: OnceLock<Confined> = OnceLock::new();
 
 /// Confines the files that hawk reads and writes to `root` and the folders below it for
-/// the rest of the process, and refuses every write unless `write`. Standard input and
-/// sockets are refused too. `hawk mcp` calls this, so that an AI assistant reaches only
-/// the files it was given.
+/// the rest of the process. Every write is refused unless `write`, and every path below
+/// `root` through a name that starts with `.` unless `hidden`, e.g. `.env` or
+/// `.ssh/id_ed25519`. Standard input and sockets are refused too. `hawk mcp` calls this,
+/// so that an AI assistant reaches only the files it was given.
 ///
 /// NOTE: inputs are checked by `admit()`, which `script::stream::Stream::read()` calls,
 /// and outputs by `Output::create()`. A new way to open a file has to call one of them.
-pub fn confine(root: &Path, write: bool) -> Result<()> {
+pub fn confine(root: &Path, write: bool, hidden: bool) -> Result<()> {
     let root = root
         .canonicalize()
         .with_context(|| format!("cannot find {}", root.display()))?;
     CONFINED
-        .set((root, write))
+        .set(Confined { root, write, hidden })
         .map_err(|_| anyhow!("files are already confined"))
 }
 
 /// The folder that files are confined to, if `confine()` was called.
 pub fn confined() -> Option<&'static Path> {
-    CONFINED.get().map(|(root, _)| root.as_path())
+    CONFINED.get().map(|confined| confined.root.as_path())
 }
 
 /// Fails if `input` may not be read, as `confine()` decides.
@@ -128,9 +134,10 @@ pub fn admit(input: &Input) -> Result<()> {
 }
 
 /// Fails if `path` may not be read, or written if `writing`, as `confine()` decides. A
-/// path is resolved through its links first, so a link cannot lead out of the root.
+/// path is resolved through its links first, so a link cannot lead out of the root or
+/// to a hidden file.
 fn within(path: &Path, writing: bool) -> Result<()> {
-    let Some((root, write)) = CONFINED.get() else {
+    let Some(Confined { root, write, hidden }) = CONFINED.get() else {
         return Ok(());
     };
     if writing && !write {
@@ -149,12 +156,15 @@ fn within(path: &Path, writing: bool) -> Result<()> {
         }
         (Err(error), false) => bail!("cannot open {}: {error}", path.display()),
     };
-    if !resolved.starts_with(root) {
+    let Ok(below) = resolved.strip_prefix(root) else {
         bail!(
             "{} is outside {}, the folder hawk may use",
             path.display(),
             root.display()
         );
+    };
+    if !hidden && below.iter().any(|name| name.to_string_lossy().starts_with('.')) {
+        bail!("{} is hidden, as hawk mcp was started without --hidden", path.display());
     }
     Ok(())
 }

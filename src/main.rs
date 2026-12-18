@@ -221,12 +221,12 @@ fn half_the_memory() -> Option<usize> {
 /// offers `run` and `describe`, which use the files of the root alone. A program given
 /// with -f runs first, and its `mcp()` adds the tools of a model.
 ///
-///   claude mcp add hawk -- hawk mcp --root ~/data
+///   claude mcp add -s user hawk -- hawk mcp
 #[derive(Parser, Debug)]
 #[command(name = "hawk mcp", verbatim_doc_comment)]
 struct Mcp {
     /// The folder whose files the tools may read, and paths are relative to (default:
-    /// the current folder)
+    /// the current folder, unless it is / or the home folder)
     #[arg(long, value_name = "DIR")]
     root: Option<PathBuf>,
 
@@ -234,15 +234,37 @@ struct Mcp {
     #[arg(long)]
     write: bool,
 
+    /// Let programs use files and folders whose names start with ".", such as .env
+    #[arg(long)]
+    hidden: bool,
+
     /// A program that calls mcp() to serve a model's streams too
     #[arg(short = 'f', long = "file", value_name = "SCRIPT")]
     file: Option<PathBuf>,
 }
 
+/// The current folder, as the root of `hawk mcp` given no `--root`. An assistant starts
+/// `hawk mcp` in a folder of its choosing, so / and the home folder are refused for
+/// holding too much, such as keys and other projects.
+fn default_root() -> Result<PathBuf> {
+    let current = std::env::current_dir()?.canonicalize()?;
+    let home = std::env::var_os("HOME").and_then(|home| PathBuf::from(home).canonicalize().ok());
+    if current.parent().is_none() || home.as_ref() == Some(&current) {
+        bail!(
+            "{} holds too much to serve by default; give --root {0} to serve it, or --root with a folder below it",
+            current.display()
+        );
+    }
+    Ok(current)
+}
+
 /// Runs `hawk mcp`; see `Mcp`.
 fn mcp(args: Mcp) -> Result<()> {
-    let root = args.root.unwrap_or_else(|| PathBuf::from("."));
-    io::confine(&root, args.write)?;
+    let root = match args.root {
+        Some(root) => root,
+        None => default_root()?,
+    };
+    io::confine(&root, args.write, args.hidden)?;
     std::env::set_current_dir(&root).with_context(|| format!("cannot use {}", root.display()))?;
     hawk::http::replies()?;
     let Some(path) = args.file else {

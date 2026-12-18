@@ -110,16 +110,22 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
 - `hawk mcp` lets an AI assistant use hawk over files, with no program and no port:
 
   ```sh
-  claude mcp add hawk -- hawk mcp --root ~/data
+  claude mcp add -s user hawk -- hawk mcp
   ```
 
   It offers two tools. `run` runs a program over files as `hawk PROGRAM FILES...`
   does, e.g. `{ "program": "where |qty > 5| { \"customer\" }", "files":
   ["orders.csv"] }`, and gives what it writes: CSV unless `output` asks for `tsv`,
   `json` or `text`. `describe` gives a file's format, its columns and its first rows.
-  - Files are read only in the root (`--root`, or else the current folder) and the
-    folders below it, and paths are relative to it. A link that leads out of it, a
-    socket and standard input are refused. Files are written only with `--write`.
+  - Files are read only in the root and the folders below it, and paths are relative
+    to it. The root is `--root`, or else the folder the assistant starts hawk in,
+    which for Claude Code is the session's project. With no `--root`, `/` and the
+    home folder are refused, as an assistant started in either would reach every
+    project and key.
+  - A file or folder whose name starts with `.`, such as `.env`, `.ssh` or `.git`,
+    is refused unless `--hidden` is given, and so is a link that leads to one.
+  - A link that leads out of the root, a socket and standard input are refused.
+    Files are written only with `--write`.
   - A call runs in a Lua state of its own, without `store`, `serve`, `env`, `exit`,
     or Lua's `io`, `load` and `require`, and with a model's time and memory limits.
   - An answer is cut at 32 KB, or at the `bytes` the call gives, and says so, so

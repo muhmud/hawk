@@ -277,13 +277,17 @@ select { id = "id", size = |{ w = width, h = height }| }
     given by name. So is a call of `math.abs`, `math.floor`, `math.ceil`,
     `math.sqrt`, `math.max`, `math.min`, `string.lower`, `string.upper`,
     `string.len` or `string.sub`, as in `name:lower()`, unless the program has
-    replaced the function or a column is called `math` or `string`. Anything else,
-    such as a call of another function or a local of the program, is worked out row
-    by row as for any other format. A row with a null in a column that is read, or a
+    replaced the function or a column is called `math` or `string`. A lambda may read
+    locals of the program that hold a number, text, a boolean or nil, as in
+    `local min = 5; where |qty > min|`, unless another function assigns the local, as
+    its value may then change from row to row. Anything else, such as a call of another
+    function, a field of a table or a `<const>` local, is worked out row by row as for
+    any other format. A row with a null in a column that is read, or a
     decimal too long for a number, is left to Lua on its own, as is a decimal that
     meets `//`, `%`, `^`, `..` or one of those functions. The results are the same
     either way. `--explain` names on standard error each lambda that Lua runs, and
-    why, e.g. ``|a > lim| runs in Lua, as it reads `lim`, a local of the program``.
+    why, e.g. ``|a > seen| runs in Lua, as it reads `seen`, a local that may change
+    while the stream runs``.
   - For a format read a row at a time, such as CSV, such an expression is worked
     out for each row without calling Lua, which Lua does instead for a row it
     cannot be sure of, such as one with a null.

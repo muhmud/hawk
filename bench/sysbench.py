@@ -76,9 +76,8 @@ for i = 1, N do rows[i] = { id = i, k = random(1, N), c = digits(10), pad = digi
 t:insert(rows)
 """ % SEED
 
-# A string `where` is planned as a range of keys, which a lambda reading a local is not.
 QUERIES = """
-local function ranged() local lo = id(); return "id >= " .. lo .. " and id <= " .. (lo + RANGE - 1) end
+local function ranged() local lo = id(); return |r => r.id >= lo and r.id < lo + RANGE| end
 local function point_select() local r = t:get(id()); return r and r.c end
 local function reads()
   for _ = 1, 10 do point_select() end

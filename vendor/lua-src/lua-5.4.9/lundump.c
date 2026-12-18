@@ -220,6 +220,7 @@ static void loadUpvalues (LoadState *S, Proto *f) {
     f->upvalues[i].instack = loadByte(S);
     f->upvalues[i].idx = loadByte(S);
     f->upvalues[i].kind = loadByte(S);
+    f->upvalues[i].assigned = 1;  /* hawk: a dump does not say */
   }
 }
 

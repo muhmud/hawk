@@ -6,6 +6,8 @@
 //!   table  a CSV file and a Parquet file of the same rows, which `table()` writes once.
 //!          `a` and `b` take every pair of `NUMBERS`, the edges of integers, decimals
 //!          and floats, as a bug may need two values to meet, e.g. `1.0 * 2.5`
+//!   locals the locals of the program that an expression may read, which native code
+//!          takes as constants and Lua reads as it goes
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -92,11 +94,16 @@ fn pick(choices: &[&'static str]) -> impl Strategy<Value = String> {
     prop::sample::select(choices.to_vec()).prop_map(str::to_string)
 }
 
-/// A number: a column or a literal.
+/// The locals; see the glossary. None has the name of a column.
+const LOCALS: &str = "local zero, none, half, neg, big, small = 0, -0.0, 0.5, -3, 9223372036854775807, 1e-3; \
+                      local ann, digits = \"ann\", \"7\"; ";
+
+/// A number: a column, a local or a literal.
 fn number() -> impl Strategy<Value = String> {
     prop_oneof![
         4 => pick(&["a", "b", "c"]),
         3 => pick(&["0", "1", "2", "-1", "2.5", "0.1", "1e2", "3", "10", "0.00", "1.0"]),
+        2 => pick(&["zero", "none", "half", "neg", "big", "small"]),
     ]
 }
 
@@ -106,14 +113,14 @@ fn expression() -> impl Strategy<Value = String> {
     number().prop_recursive(3, 12, 2, |inner| {
         prop_oneof![
             6 => (inner.clone(), pick(&["+", "-", "*"]), inner.clone()).prop_map(|(a, op, b)| format!("({a} {op} {b})")),
-            2 => (inner.clone(), pick(&["/", "//", "%"]), pick(&["2", "3", "0.5", "2.5", "-4", "1.0"]))
+            2 => (inner.clone(), pick(&["/", "//", "%"]), pick(&["2", "3", "0.5", "2.5", "-4", "1.0", "half", "neg"]))
                 .prop_map(|(a, op, b)| format!("({a} {op} {b})")),
             1 => (inner.clone(), pick(&["^"]), pick(&["2", "0.5", "3"])).prop_map(|(a, op, b)| format!("({a} {op} {b})")),
             2 => (inner.clone(), pick(&["==", "~=", "<", "<=", ">", ">="]), inner.clone())
                 .prop_map(|(a, op, b)| format!("({a} {op} {b})")),
             1 => (inner.clone(), pick(&["and", "or"]), inner.clone()).prop_map(|(a, op, b)| format!("({a} {op} {b})")),
             1 => (inner.clone(), inner.clone()).prop_map(|(a, b)| format!("({a} .. {b})")),
-            1 => (pick(&["s", "\"ann\"", "\"7\"", "\"\""]), pick(&["==", "<", "~="]), pick(&["s", "\"Bob\"", "\"007\""]))
+            1 => (pick(&["s", "\"ann\"", "\"7\"", "\"\"", "ann"]), pick(&["==", "<", "~="]), pick(&["s", "\"Bob\"", "\"007\"", "digits"]))
                 .prop_map(|(a, op, b)| format!("({a} {op} {b})")),
             1 => (pick(&["-", "not "]), inner.clone()).prop_map(|(op, a)| format!("{op}({a})")),
             2 => (pick(&["math.abs", "math.floor", "math.ceil", "math.sqrt"]), inner.clone())
@@ -136,10 +143,10 @@ proptest! {
     fn native_code_gives_what_lua_gives(expression in expression()) {
         for input in table() {
             let shapes = [
-                (format!("{{ x = |{expression}| }}"), format!("local id = function(v) return v end; return select {{ x = |id({expression})| }}")),
+                (format!("{LOCALS}return select {{ x = |{expression}| }}"), format!("{LOCALS}local id = function(v) return v end; return select {{ x = |id({expression})| }}")),
                 (
-                    format!("where(|{expression}|):select {{ n = count() }}"),
-                    format!("local id = function(v) return v end; return where(|id({expression})|):select {{ n = count() }}"),
+                    format!("{LOCALS}return where(|{expression}|):select {{ n = count() }}"),
+                    format!("{LOCALS}local id = function(v) return v end; return where(|id({expression})|):select {{ n = count() }}"),
                 ),
             ];
             for (native, lua) in shapes {

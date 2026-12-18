@@ -52,6 +52,13 @@ a later Lua. Each change is marked `hawk:` in the source.
   `local x <const> = 5`, so `x` is not an upvalue of a lambda that reads it.
   `lua_functionfolds()` tells `RowFunction::native()`, which would otherwise take `x` in
   the lambda's text for a column.
+- **An upvalue knows whether a closure may assign it** (`lcode.c`, `lparser.c`,
+  `lobject.h`, `lfunc.c`, `lvm.c`, `lundump.c`, `lapi.c`). The parser marks an upvalue
+  that a function assigns, in that function and in those around it, and `pushclosure()`
+  copies the mark to the `UpVal` that closures share. A function that only makes the
+  one that assigns is marked too, so the mark is there before anything is assigned.
+  `lua_upvaluefixed()` tells `RowFunction::native()` that a local keeps its value while
+  a stream runs, so that a lambda's reads of it can be one read.
 - **A decimal is a kind of number** (`lobject.h`, `lobject.c`, `ltm.c`, `lvm.c`,
   `ltable.c`, `lapi.c`, `lstate.h`, `lstate.c`, `lgc.c`, `lauxlib.c`, `lbaselib.c`,
   `lmathlib.c`). Beside integer and

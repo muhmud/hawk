@@ -7635,12 +7635,104 @@ fn a_constant_of_the_program_is_not_read_as_a_column_of_its_name() {
     }
 }
 
+/// A local that another function changes as the rows go by is read for each row, and one
+/// that only the program changes has the value it holds when the stream runs.
+#[test]
+fn a_lambda_reads_a_local_as_it_is_for_each_row() {
+    let rows = "id,lo\n1,9\n5,9\n10,9\n";
+    for (program, expected) in [
+        ("local lo = 5; return where(|id >= lo|)", "id,lo\n5,9\n10,9\n"),
+        (
+            "local lo = 5; return where(|r => r.id >= lo and r.lo == 9|)",
+            "id,lo\n5,9\n10,9\n",
+        ),
+        (
+            "local lo = 1; local s = where(|id >= lo|); lo = 6; return s",
+            "id,lo\n10,9\n",
+        ),
+        ("local lo; return where(|id == lo|)", "id,lo\n"),
+        ("local n = 0; return map(function(r) n = n + 4 end):where(|id > n|)", ""),
+        (
+            "local n = 12; return map(function(r) n = n - 4 end):where(|id > n|)",
+            "id,lo\n5,9\n10,9\n",
+        ),
+        // The function that assigns `n` is made as the rows go by.
+        (
+            "local n = 12
+             local function maker() return function() n = n - 4 end end
+             return map(function(r) maker()() end):where(|id > n|)",
+            "id,lo\n5,9\n10,9\n",
+        ),
+        // Only the coroutine whose local it is assigns `n`, and it is resumed as the rows
+        // go by.
+        (
+            "local step = coroutine.wrap(function()
+               local n = 12
+               coroutine.yield(|id > n|)
+               while true do n = n - 4; coroutine.yield() end
+             end)
+             local test = step()
+             return map(function(r) step() end):where(test)",
+            "id,lo\n5,9\n10,9\n",
+        ),
+        (
+            "local t = from { { id = 1 }, { id = 5 }, { id = 10 } }
+             for i = 1, 2 do t:where(|id == i * 5|):each(function(r) print(r.id) end) end",
+            "5\n10\n",
+        ),
+    ] {
+        let run = hawk(&["-i", "csv", "-o", "csv", program], rows);
+        assert!(run.success, "{program}: {}", run.stderr);
+        assert_eq!(run.stdout, expected, "{program}");
+    }
+}
+
+#[test]
+fn a_read_of_a_table_is_planned_with_the_values_of_locals() {
+    let dir = dir("planned_locals");
+    let program = format!(
+        r#"
+        local shop = store("{}/shop")
+        local low = 3
+        local t = shop:table("orders", schema({{
+          id = types.integer, customer = types.text, lo = types.integer,
+        }}, {{ key = "id", index = {{ "customer", {{ "lo", where = |lo > low| }} }} }}))
+        local rows = {{}}
+        for i = 1, 20000 do rows[i] = {{ id = i, customer = "c" .. i, lo = 0 }} end
+        t:insert(rows)
+        local function between(lo, hi) return t:rows():where |id >= lo and id < hi| end
+        print(between(100, 103):explain())
+        between(100, 103):each(function(r) print(r.id) end)
+        local who = "c7"
+        print(t:rows():where(|customer == who|):explain())
+        local function count() who = "c8" end
+        print(t:rows():where(|customer == who|):explain())
+        local last = 19998
+        print(t:delete(|id > last|))
+        "#,
+        dir.display()
+    );
+    let run = hawk(&[&program], "");
+    assert!(run.success, "{}", run.stderr);
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    assert!(lines[0].contains("id >= 100 and id < 103"), "{}", lines[0]);
+    assert_eq!(lines[1..4], ["100", "101", "102"]);
+    assert!(
+        lines[4].contains("the index on customer: customer == \"c7\""),
+        "{}",
+        lines[4]
+    );
+    assert!(lines[5].contains("every row"), "{}", lines[5]);
+    assert_eq!(lines[6], "2");
+}
+
 /// `--explain` names each lambda that Lua runs, once, and why, in the order the
 /// stages are planned, from the last.
 #[test]
 fn explain_names_the_lambdas_that_lua_runs() {
-    let program = "local lim = 1\n\
-                   return where(|a > lim|):select { x = |a % 2|, y = |tostring(a)|, z = |r => r.a .. r.s| }\
+    let program = "local lim, seen, limits = 1, 0, { a = 1 }\n\
+                   local function count() seen = seen + 1 end\n\
+                   return where(|a > lim|):where(|a > seen|):where(|a > limits.a|):select { x = |a % 2|, y = |tostring(a)|, z = |r => r.a .. r.s| }\
                    :where(|tostring(a) ~= nil|):where('x > 0')";
     let run = hawk(&["--explain", "-i", "csv", "-o", "json", program], "a,s\n1,p\n3,q\n");
     assert!(run.success, "{}", run.stderr);
@@ -7649,7 +7741,9 @@ fn explain_names_the_lambdas_that_lua_runs() {
         run.stderr,
         "hawk: explain: |tostring(a) ~= nil| runs in Lua, as hawk does not work out `tostring(a) ~= nil`\n\
          hawk: explain: |tostring(a)| runs in Lua, as hawk does not work out `tostring(a)`\n\
-         hawk: explain: |a > lim| runs in Lua, as it reads `lim`, a local of the program\n"
+         hawk: explain: |a > limits.a| runs in Lua, as it reads `limits`, a local that holds a table; \
+         copy the field it needs to a local\n\
+         hawk: explain: |a > seen| runs in Lua, as it reads `seen`, a local that may change while the stream runs\n"
     );
     let quiet = hawk(&["-i", "csv", "-o", "json", program], "a,s\n1,p\n3,q\n");
     assert_eq!(quiet.stderr, "");

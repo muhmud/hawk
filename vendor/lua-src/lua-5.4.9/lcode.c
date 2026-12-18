@@ -1044,6 +1044,19 @@ static void codeABRK (FuncState *fs, OpCode o, int a, int b,
 }
 
 
+/* hawk: marks the upvalue 'idx' of 'fs' as assigned, in 'fs' and in each
+   function around it up to the one whose local it is */
+static void markassigned (FuncState *fs, int idx) {
+  Upvaldesc *up = &fs->f->upvalues[idx];
+  up->assigned = 1;
+  while (!up->instack) {
+    fs = fs->prev;
+    up = &fs->f->upvalues[up->idx];
+    up->assigned = 1;
+  }
+}
+
+
 /*
 ** Generate code to store result of expression 'ex' into variable 'var'.
 */
@@ -1057,6 +1070,7 @@ void luaK_storevar (FuncState *fs, expdesc *var, expdesc *ex) {
     case VUPVAL: {
       int e = luaK_exp2anyreg(fs, ex);
       luaK_codeABC(fs, OP_SETUPVAL, e, var->u.info, 0);
+      markassigned(fs, var->u.info);  /* hawk */
       break;
     }
     case VINDEXUP: {

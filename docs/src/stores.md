@@ -147,7 +147,9 @@ orders:rows():where |qty > 2|:write()
     one it uses may be compared with `<`, `<=`, `>` or `>=`. The fields must be
     integers, numbers, decimals, 128-bit integers, text or booleans. An index with a
     `where` is used when the read's `where`s imply it. Rows still come in key order,
-    and each still passes the `where`s.
+    and each still passes the `where`s. A value may be a local that holds it, as in
+    `local who = "ann"; orders:rows():where |customer == who|`, unless another function
+    assigns that local.
   - Of the indexes a read can use, hawk takes the one whose rows fill the fewest of
     its pages, and reads every row instead where that index would read more than a
     fifth of its pages. `stream:explain()` gives what it chose, e.g.

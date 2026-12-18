@@ -51,6 +51,7 @@ void luaF_initupvals (lua_State *L, LClosure *cl) {
     GCObject *o = luaC_newobj(L, LUA_VUPVAL, sizeof(UpVal));
     UpVal *uv = gco2upv(o);
     uv->v.p = &uv->u.value;  /* make it closed */
+    uv->assigned = 0;  /* hawk */
     setnilvalue(uv->v.p);
     cl->upvals[i] = uv;
     luaC_objbarrier(L, cl, uv);
@@ -67,6 +68,7 @@ static UpVal *newupval (lua_State *L, StkId level, UpVal **prev) {
   UpVal *uv = gco2upv(o);
   UpVal *next = *prev;
   uv->v.p = s2v(level);  /* current value lives in the stack */
+  uv->assigned = 0;  /* hawk */
   uv->u.open.next = next;  /* link it to list of open upvalues */
   uv->u.open.previous = prev;
   if (next)

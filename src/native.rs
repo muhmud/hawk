@@ -8,6 +8,8 @@
 //!              `and`, `or`, `not`, `#` and brackets, and the calls of `Function`
 //!   function   one of Lua's own, e.g. `math.abs(qty)` or `name:lower()`, which is
 //!              native only while the program has not replaced it; see `Function`
+//!   local      a local of the program that a lambda reads, e.g. `lo` of `|id >= lo|`,
+//!              which stands for the value it holds; see `parse_with()`
 //!   vector     the values of one column, or of part of an expression, for every row
 //!              of a batch
 //!   give up    to return `None`, which leaves the rows to Lua. Every case whose
@@ -310,6 +312,10 @@ struct Parser<'a> {
     row: Option<&'a str>,
     /// Names that are not columns whatever the row holds.
     reserved: &'a [&'a str],
+    /// The locals of the program, each with the constant it stands for.
+    locals: &'a [(String, Expr)],
+    /// How many times a local has been read.
+    read: usize,
 }
 
 impl Parser<'_> {
@@ -318,6 +324,13 @@ impl Parser<'_> {
         self.furthest = self.furthest.max(self.at);
         self.at += 1;
         token
+    }
+
+    fn local(&self, name: &str) -> Option<&Expr> {
+        self.locals
+            .iter()
+            .find(|(local, _)| local == name)
+            .map(|(_, value)| value)
     }
 
     fn expect(&mut self, token: Token) -> Option<()> {
@@ -366,6 +379,7 @@ impl Parser<'_> {
             Token::Name(name)
                 if self.row != Some(name.as_str())
                     && !self.reserved.contains(&name.as_str())
+                    && self.local(&name).is_none()
                     && self.tokens.get(self.at) == Some(&Token::Dot) =>
             {
                 self.at += 1;
@@ -376,6 +390,10 @@ impl Parser<'_> {
                 let arguments = self.arguments()?;
                 function.takes(&arguments).then_some(())?;
                 Expr::Call(function, arguments)
+            }
+            Token::Name(name) if self.local(&name).is_some() => {
+                self.read += 1;
+                self.local(&name)?.clone()
             }
             Token::Name(name) => match self.row {
                 None if self.reserved.contains(&name.as_str()) => return None,
@@ -419,10 +437,12 @@ impl Parser<'_> {
                 break;
             }
             self.at += 1;
+            let read = self.read;
             let right = self.expr(op.right())?;
             // NOTE: Lua compiles `x - k`, for a small integer constant `k`, as `x + -k`.
             // Only `k` of 0 gives a different result: 0.0, where `x` is the float -0.0.
-            let op = if op == Op::Sub && matches!(right, Expr::Int(0)) {
+            // A local that holds 0 is subtracted.
+            let op = if op == Op::Sub && matches!(right, Expr::Int(0)) && self.read == read {
                 Op::Add
             } else {
                 op
@@ -632,12 +652,19 @@ pub fn functions(expr: &Expr) -> Vec<Function> {
 /// lambda's parameter where a column is written as a field of it, and `reserved` are
 /// names that are never columns.
 pub fn parse(body: &str, row: Option<&str>, reserved: &[&str]) -> Option<Expr> {
+    parse_with(body, row, reserved, &[])
+}
+
+/// As `parse()`, where each name of `locals` is the constant beside it and not a column.
+pub fn parse_with(body: &str, row: Option<&str>, reserved: &[&str], locals: &[(String, Expr)]) -> Option<Expr> {
     let mut parser = Parser {
         tokens: tokens(body)?,
         at: 0,
         furthest: 0,
         row,
         reserved,
+        locals,
+        read: 0,
     };
     let expr = parser.expr(0)?;
     (parser.at == parser.tokens.len()).then_some(expr)
@@ -646,9 +673,9 @@ pub fn parse(body: &str, row: Option<&str>, reserved: &[&str]) -> Option<Expr> {
 /// Whether `--explain` asks for the lambdas that Lua runs to be named.
 pub static EXPLAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The part of `body` from where `parse()` stops reading it as native, e.g. `f(a)`
+/// The part of `body` from where `parse_with()` stops reading it as native, e.g. `f(a)`
 /// of `a > 1 and f(a)`, or `None` if it is native.
-pub fn unread<'b>(body: &'b str, row: Option<&str>, reserved: &[&str]) -> Option<&'b str> {
+pub fn unread<'b>(body: &'b str, row: Option<&str>, reserved: &[&str], locals: &[(String, Expr)]) -> Option<&'b str> {
     let (tokens, starts) = match located(body) {
         Ok(located) => located,
         Err(at) => return Some(&body[at..]),
@@ -659,6 +686,8 @@ pub fn unread<'b>(body: &'b str, row: Option<&str>, reserved: &[&str]) -> Option
         furthest: 0,
         row,
         reserved,
+        locals,
+        read: 0,
     };
     let stop = match parser.expr(0) {
         Some(_) if parser.at == parser.tokens.len() => return None,
@@ -2628,6 +2657,32 @@ mod tests {
             "not (m <= 5 or m > 0)",
         ] {
             assert!(!excludes(body), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_local_is_the_constant_it_holds() {
+        let locals = [
+            ("lo".to_string(), Expr::Int(-5)),
+            ("zero".to_string(), Expr::Int(0)),
+            ("word".to_string(), Expr::Text("ann".to_string())),
+            ("math".to_string(), Expr::Int(1)),
+        ];
+        let read = |body: &str, row| parse_with(body, row, &[], &locals).map(|expr| expr.to_string());
+        for (body, row, written) in [
+            ("id >= lo", None, "id >= -5"),
+            ("id >= lo * 2 + 1", None, "id >= -9"),
+            ("id ^ lo", None, "id ^ (-5)"),
+            ("r.lo >= lo", Some("r"), "lo >= -5"),
+            ("name == word", None, "name == \"ann\""),
+            // Only a 0 that the program writes is subtracted as Lua compiles it.
+            ("id - zero", None, "id - 0"),
+            ("id - 0", None, "id + 0"),
+        ] {
+            assert_eq!(read(body, row).as_deref(), Some(written), "{body}");
+        }
+        for left in ["math.abs(id)", "lo.x", "lo(id)", "word 'x'"] {
+            assert_eq!(read(left, None), None, "{left}");
         }
     }
 

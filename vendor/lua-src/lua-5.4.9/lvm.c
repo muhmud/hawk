@@ -841,6 +841,7 @@ static void pushclosure (lua_State *L, Proto *p, UpVal **encup, StkId base,
       ncl->upvals[i] = luaF_findupval(L, base + uv[i].idx);
     else  /* get upvalue from enclosing function */
       ncl->upvals[i] = encup[uv[i].idx];
+    if (uv[i].assigned) ncl->upvals[i]->assigned = 1;  /* hawk */
     luaC_objbarrier(L, ncl, ncl->upvals[i]);
   }
 }

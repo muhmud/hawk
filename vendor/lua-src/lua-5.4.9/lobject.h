@@ -532,6 +532,7 @@ typedef struct Upvaldesc {
   lu_byte instack;  /* whether it is in stack (register) */
   lu_byte idx;  /* index of upvalue (in stack or in outer function's list) */
   lu_byte kind;  /* kind of corresponding variable */
+  lu_byte assigned;  /* hawk: whether this function or one inside it assigns it */
 } Upvaldesc;
 
 
@@ -646,6 +647,7 @@ typedef struct Proto {
 */
 typedef struct UpVal {
   CommonHeader;
+  lu_byte assigned;  /* hawk: whether a closure that has it may assign it */
   union {
     TValue *p;  /* points to stack or to its own value */
     ptrdiff_t offset;  /* used while the stack is being reallocated */

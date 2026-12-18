@@ -334,6 +334,21 @@ LUA_API int lua_functionfolds (lua_State *L, int idx) {
 }
 
 
+/* hawk: whether the upvalue 'n' of the function at 'idx' keeps its value until
+   control returns to the function whose local it is. No closure assigns it, and
+   that function has ended or is waiting below on this stack. One on the stack
+   of another coroutine may be resumed, and is not fixed */
+LUA_API int lua_upvaluefixed (lua_State *L, int idx, int n) {
+  const TValue *o = index2value(L, idx);
+  const UpVal *uv;
+  if (!ttisLclosure(o) || n < 1 || n > clLvalue(o)->p->sizeupvalues) return 0;
+  uv = clLvalue(o)->upvals[n - 1];
+  if (uv->assigned) return 0;
+  return !upisopen(uv) ||
+         (uplevel(uv) >= L->stack.p && uplevel(uv) < L->top.p);
+}
+
+
 /* hawk: decimals; see LUA_VNUMDEC */
 LUA_API int lua_isdecimal (lua_State *L, int idx) {
   const TValue *o = index2value(L, idx);

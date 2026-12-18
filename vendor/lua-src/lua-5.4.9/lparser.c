@@ -358,6 +358,7 @@ static Upvaldesc *allocupvalue (FuncState *fs) {
                   Upvaldesc, MAXUPVAL, "upvalues");
   while (oldsize < f->sizeupvalues)
     f->upvalues[oldsize++].name = NULL;
+  f->upvalues[fs->nups].assigned = 0;  /* hawk */
   return &f->upvalues[fs->nups++];
 }
 

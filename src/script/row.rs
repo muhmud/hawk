@@ -339,14 +339,14 @@ impl RowFunction {
     }
 
     /// What the function works out, where hawk can work it out itself. That needs a
-    /// lambda whose text Lua kept and which reads nothing but the row and Lua's own
-    /// functions. Its one upvalue may be `_ENV`, through which it finds them. Any other
-    /// is a local of the program, which may have the name of a column.
+    /// lambda whose text Lua kept and which reads nothing but the row, Lua's own functions
+    /// and locals of the program that `constant()` takes. A local stands for the value it
+    /// holds now, so this is called each time a stream runs.
     pub fn native(&self) -> Option<native::Expr> {
         if let Some(text) = &self.text {
             let shown = format!("'{text}'");
             let Some(expr) = native::parse(text, None, &["r", "at"]) else {
-                explain(&shown, &unread(text, None, &["r", "at"]));
+                explain(&shown, &unread(text, None, &["r", "at"], &[]));
                 return None;
             };
             return match self.replaced(&expr, self.globals.clone()) {
@@ -360,55 +360,35 @@ impl RowFunction {
         if self.emitter.is_some() {
             return None;
         }
-        // SAFETY: the closure reads the function on the stack and leaves its `_ENV`
-        // upvalue or nil, then three strings or nils, none of which can raise an error
-        // but for memory.
-        let (env, body, row, local) = unsafe {
-            self.lua
-                .exec_raw::<(mlua::Value, Option<String>, Option<String>, Option<String>)>(&self.function, |state| {
-                    let name = mlua::ffi::lua_getlocal(state, std::ptr::null(), 1);
-                    let first = mlua::ffi::lua_getupvalue(state, -1, 1);
-                    let local = match first.is_null() {
-                        true => {
-                            mlua::ffi::lua_pushnil(state);
-                            std::ptr::null()
-                        }
-                        false if std::ffi::CStr::from_ptr(first).to_bytes() == b"_ENV" => {
-                            let second = mlua::ffi::lua_getupvalue(state, -2, 2);
-                            if !second.is_null() {
-                                mlua::ffi::lua_pop(state, 1);
-                            }
-                            second
-                        }
-                        false => first,
-                    };
-                    lua_lambdabody(state, -2);
-                    for text in [name, local] {
-                        match text.is_null() {
-                            true => mlua::ffi::lua_pushnil(state),
-                            false => drop(mlua::ffi::lua_pushstring(state, text)),
-                        }
-                    }
-                    mlua::ffi::lua_remove(state, -5);
-                })
-                .ok()?
-        };
+        let (body, row) = written(&self.lua, &self.function).ok()?;
         let (body, row) = (body?, row?);
         let (parameter, shown) = match row.as_str() {
             "_ENV" => (None, format!("|{body}|")),
             row => (Some(row), format!("|{row} => {body}|")),
         };
-        if let Some(local) = local {
-            explain(&shown, &format!("it reads `{local}`, a local of the program"));
-            return None;
-        }
-        // NOTE: the constant may have the name of a column, which `parse()` would read.
+        // NOTE: the constant may have the name of a column, which `parse_with()` would
+        // read.
         if folds(&self.lua, &self.function).ok()? {
             explain(&shown, "it reads a `<const>` local of the program");
             return None;
         }
-        let Some(expr) = native::parse(&body, parameter, &[]) else {
-            explain(&shown, &unread(&body, parameter, &[]));
+        let mut env = mlua::Value::Nil;
+        let mut locals = Vec::new();
+        for upvalue in upvalues(&self.lua, &self.function).ok()? {
+            if upvalue.name == "_ENV" {
+                env = upvalue.value;
+                continue;
+            }
+            match constant(&upvalue) {
+                Ok(constant) => locals.push((upvalue.name, constant)),
+                Err(why) => {
+                    explain(&shown, &format!("it reads `{}`, a local that {why}", upvalue.name));
+                    return None;
+                }
+            }
+        }
+        let Some(expr) = native::parse_with(&body, parameter, &[], &locals) else {
+            explain(&shown, &unread(&body, parameter, &[], &locals));
             return None;
         };
         let env = match (parameter, env) {
@@ -605,6 +585,87 @@ fn folds(lua: &Lua, function: &Function) -> mlua::Result<bool> {
     }
 }
 
+/// The text of a lambda's expression and the name of its first parameter, or `None` for
+/// each that `function` does not have.
+fn written(lua: &Lua, function: &Function) -> mlua::Result<(Option<String>, Option<String>)> {
+    // SAFETY: the closure reads the function on the stack and replaces it with two
+    // strings or nils, which can raise an error only for memory.
+    unsafe {
+        lua.exec_raw(function, |state| {
+            lua_lambdabody(state, -1);
+            mlua::ffi::lua_pushvalue(state, -2);
+            let name = mlua::ffi::lua_getlocal(state, std::ptr::null(), 1);
+            match name.is_null() {
+                true => mlua::ffi::lua_pushnil(state),
+                false => drop(mlua::ffi::lua_pushstring(state, name)),
+            }
+            // The two copies of the function, below the name and below the text.
+            mlua::ffi::lua_remove(state, -2);
+            mlua::ffi::lua_remove(state, -3);
+        })
+    }
+}
+
+/// A name that a function reads from around it: a local of the program, or `_ENV`.
+struct Upvalue {
+    name: String,
+    value: mlua::Value,
+    /// Whether it keeps its value while a stream runs; see `vendor/README.md`.
+    fixed: bool,
+}
+
+fn upvalues(lua: &Lua, function: &Function) -> mlua::Result<Vec<Upvalue>> {
+    // SAFETY: the closure reads the function on the stack and replaces it with a value, a
+    // boolean and a string for each upvalue. It makes room for them first, and an error
+    // is caught by `exec_raw()`.
+    let found = unsafe {
+        lua.exec_raw::<mlua::MultiValue>(function, |state| {
+            let at = mlua::ffi::lua_gettop(state);
+            for n in 1.. {
+                mlua::ffi::luaL_checkstack(state, 4, std::ptr::null());
+                let name = mlua::ffi::lua_getupvalue(state, at, n);
+                if name.is_null() {
+                    break;
+                }
+                let fixed = lua_upvaluefixed(state, at, n);
+                mlua::ffi::lua_pushboolean(state, fixed);
+                mlua::ffi::lua_pushstring(state, name);
+            }
+            mlua::ffi::lua_remove(state, at);
+        })?
+    };
+    let mut found = found.into_iter();
+    let mut upvalues = Vec::new();
+    while let (Some(value), Some(fixed), Some(name)) = (found.next(), found.next(), found.next()) {
+        upvalues.push(Upvalue {
+            name: String::from_lua(name, lua)?,
+            value,
+            fixed: bool::from_lua(fixed, lua)?,
+        });
+    }
+    Ok(upvalues)
+}
+
+/// The constant that `local` stands for while a stream runs, or what it does that keeps
+/// its lambda in Lua.
+fn constant(local: &Upvalue) -> Result<native::Expr, String> {
+    if !local.fixed {
+        return Err("may change while the stream runs".to_string());
+    }
+    Ok(match &local.value {
+        mlua::Value::Nil => native::Expr::Nil,
+        mlua::Value::Boolean(value) => native::Expr::Bool(*value),
+        mlua::Value::Integer(value) => native::Expr::Int(*value),
+        mlua::Value::Number(value) if value.is_finite() => native::Expr::Float(*value),
+        mlua::Value::String(text) => match text.to_str() {
+            Ok(text) => native::Expr::Text(text.to_string()),
+            Err(_) => return Err("holds text that is not UTF-8".to_string()),
+        },
+        mlua::Value::Table(_) => return Err("holds a table; copy the field it needs to a local".to_string()),
+        other => return Err(format!("holds a {}", other.type_name())),
+    })
+}
+
 /// `function` in a form to call where there is no row, as `begin` and `finish` do. A
 /// lambda written without parameters, such as `|print("done")|`, is called with the
 /// names a program sees and no other argument.
@@ -635,9 +696,9 @@ fn scope(lua: &Lua, slot: &Rc<RowSlot>) -> mlua::Result<Table> {
     Ok(scope)
 }
 
-/// Why `body` is not native, from where `native::parse()` stops reading it.
-fn unread(body: &str, row: Option<&str>, reserved: &[&str]) -> String {
-    match native::unread(body, row, reserved) {
+/// Why `body` is not native, from where `native::parse_with()` stops reading it.
+fn unread(body: &str, row: Option<&str>, reserved: &[&str], locals: &[(String, native::Expr)]) -> String {
+    match native::unread(body, row, reserved, locals) {
         Some(part) => format!("hawk does not work out `{part}`"),
         None => "hawk does not work it out".to_string(),
     }
@@ -788,6 +849,8 @@ unsafe extern "C-unwind" {
     fn lua_lambdaassigns(state: *mut mlua::ffi::lua_State, idx: c_int) -> c_int;
     // Whether a function reads a compile-time constant; see `vendor/README.md`.
     fn lua_functionfolds(state: *mut mlua::ffi::lua_State, idx: c_int) -> c_int;
+    // Whether a function's upvalue keeps its value; see `vendor/README.md`.
+    fn lua_upvaluefixed(state: *mut mlua::ffi::lua_State, idx: c_int, n: c_int) -> c_int;
     // The decimals of hawk's Lua; see `vendor/README.md`.
     fn lua_isdecimal(state: *mut mlua::ffi::lua_State, idx: c_int) -> c_int;
     fn lua_todecimal(state: *mut mlua::ffi::lua_State, idx: c_int, scale: *mut c_int) -> i64;

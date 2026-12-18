@@ -1,7 +1,7 @@
 diff -ru a/lapi.c b/lapi.c
 --- a/lapi.c	2026-12-19 01:13:14.091021798 +0300
-+++ b/lapi.c	2026-12-19 01:13:40.970874024 +0300
-@@ -300,6 +300,63 @@
++++ b/lapi.c	2026-12-19 01:31:11.756719386 +0300
+@@ -300,6 +300,78 @@
  }
  
  
@@ -39,6 +39,21 @@ diff -ru a/lapi.c b/lapi.c
 +}
 +
 +
++/* hawk: whether the upvalue 'n' of the function at 'idx' keeps its value until
++   control returns to the function whose local it is. No closure assigns it, and
++   that function has ended or is waiting below on this stack. One on the stack
++   of another coroutine may be resumed, and is not fixed */
++LUA_API int lua_upvaluefixed (lua_State *L, int idx, int n) {
++  const TValue *o = index2value(L, idx);
++  const UpVal *uv;
++  if (!ttisLclosure(o) || n < 1 || n > clLvalue(o)->p->sizeupvalues) return 0;
++  uv = clLvalue(o)->upvals[n - 1];
++  if (uv->assigned) return 0;
++  return !upisopen(uv) ||
++         (uplevel(uv) >= L->stack.p && uplevel(uv) < L->top.p);
++}
++
++
 +/* hawk: decimals; see LUA_VNUMDEC */
 +LUA_API int lua_isdecimal (lua_State *L, int idx) {
 +  const TValue *o = index2value(L, idx);
@@ -65,7 +80,7 @@ diff -ru a/lapi.c b/lapi.c
  LUA_API int lua_isinteger (lua_State *L, int idx) {
    const TValue *o = index2value(L, idx);
    return ttisinteger(o);
-@@ -376,10 +433,42 @@
+@@ -376,10 +448,42 @@
  }
  
  
@@ -108,7 +123,7 @@ diff -ru a/lapi.c b/lapi.c
    if (pisnum)
      *pisnum = isnum;
    return n;
-@@ -390,6 +479,11 @@
+@@ -390,6 +494,11 @@
    lua_Integer res = 0;
    const TValue *o = index2value(L, idx);
    int isnum = tointeger(o, &res);
@@ -120,7 +135,7 @@ diff -ru a/lapi.c b/lapi.c
    if (pisnum)
      *pisnum = isnum;
    return res;
-@@ -785,8 +879,8 @@
+@@ -785,8 +894,8 @@
      case LUA_TUSERDATA:
        mt = uvalue(obj)->metatable;
        break;
@@ -131,7 +146,7 @@ diff -ru a/lapi.c b/lapi.c
        break;
    }
    if (mt != NULL) {
-@@ -960,7 +1054,8 @@
+@@ -960,7 +1069,8 @@
        break;
      }
      default: {
@@ -143,7 +158,7 @@ diff -ru a/lapi.c b/lapi.c
    }
 diff -ru a/lauxlib.c b/lauxlib.c
 --- a/lauxlib.c	2026-12-19 01:13:14.092065013 +0300
-+++ b/lauxlib.c	2026-12-19 01:13:40.970948812 +0300
++++ b/lauxlib.c	2026-12-19 01:31:11.756797277 +0300
 @@ -917,7 +917,11 @@
    else {
      switch (lua_type(L, idx)) {
@@ -159,7 +174,7 @@ diff -ru a/lauxlib.c b/lauxlib.c
            lua_pushfstring(L, "%f", (LUAI_UACNUMBER)lua_tonumber(L, idx));
 diff -ru a/lbaselib.c b/lbaselib.c
 --- a/lbaselib.c	2026-12-19 01:13:14.092170889 +0300
-+++ b/lbaselib.c	2026-12-19 01:13:40.971022752 +0300
++++ b/lbaselib.c	2026-12-19 01:31:11.756885071 +0300
 @@ -80,6 +80,13 @@
  
  static int luaB_tonumber (lua_State *L) {
@@ -196,10 +211,57 @@ diff -ru a/lbaselib.c b/lbaselib.c
      }
    }
    else {
+diff -ru a/lcode.c b/lcode.c
+--- a/lcode.c	2026-12-19 01:13:14.084017083 +0300
++++ b/lcode.c	2026-12-19 01:31:11.756929592 +0300
+@@ -1044,6 +1044,19 @@
+ }
+ 
+ 
++/* hawk: marks the upvalue 'idx' of 'fs' as assigned, in 'fs' and in each
++   function around it up to the one whose local it is */
++static void markassigned (FuncState *fs, int idx) {
++  Upvaldesc *up = &fs->f->upvalues[idx];
++  up->assigned = 1;
++  while (!up->instack) {
++    fs = fs->prev;
++    up = &fs->f->upvalues[up->idx];
++    up->assigned = 1;
++  }
++}
++
++
+ /*
+ ** Generate code to store result of expression 'ex' into variable 'var'.
+ */
+@@ -1057,6 +1070,7 @@
+     case VUPVAL: {
+       int e = luaK_exp2anyreg(fs, ex);
+       luaK_codeABC(fs, OP_SETUPVAL, e, var->u.info, 0);
++      markassigned(fs, var->u.info);  /* hawk */
+       break;
+     }
+     case VINDEXUP: {
 diff -ru a/lfunc.c b/lfunc.c
 --- a/lfunc.c	2026-12-19 01:13:14.092239769 +0300
-+++ b/lfunc.c	2026-12-19 01:13:40.971428383 +0300
-@@ -260,6 +260,9 @@
++++ b/lfunc.c	2026-12-19 01:31:11.757296179 +0300
+@@ -51,6 +51,7 @@
+     GCObject *o = luaC_newobj(L, LUA_VUPVAL, sizeof(UpVal));
+     UpVal *uv = gco2upv(o);
+     uv->v.p = &uv->u.value;  /* make it closed */
++    uv->assigned = 0;  /* hawk */
+     setnilvalue(uv->v.p);
+     cl->upvals[i] = uv;
+     luaC_objbarrier(L, cl, uv);
+@@ -67,6 +68,7 @@
+   UpVal *uv = gco2upv(o);
+   UpVal *next = *prev;
+   uv->v.p = s2v(level);  /* current value lives in the stack */
++  uv->assigned = 0;  /* hawk */
+   uv->u.open.next = next;  /* link it to list of open upvalues */
+   uv->u.open.previous = prev;
+   if (next)
+@@ -260,6 +262,9 @@
    f->linedefined = 0;
    f->lastlinedefined = 0;
    f->source = NULL;
@@ -211,7 +273,7 @@ diff -ru a/lfunc.c b/lfunc.c
  
 diff -ru a/lgc.c b/lgc.c
 --- a/lgc.c	2026-12-19 01:13:14.092346561 +0300
-+++ b/lgc.c	2026-12-19 01:13:40.971501072 +0300
++++ b/lgc.c	2026-12-19 01:31:11.757369731 +0300
 @@ -336,6 +336,7 @@
    int i;
    for (i=0; i < LUA_NUMTAGS; i++)
@@ -230,7 +292,7 @@ diff -ru a/lgc.c b/lgc.c
    for (i = 0; i < f->sizeupvalues; i++)  /* mark upvalue names */
 diff -ru a/llex.c b/llex.c
 --- a/llex.c	2026-12-19 01:13:14.092468603 +0300
-+++ b/llex.c	2026-12-19 01:13:40.971675905 +0300
++++ b/llex.c	2026-12-19 01:31:11.757542987 +0300
 @@ -43,7 +43,7 @@
      "in", "local", "nil", "not", "or", "repeat",
      "return", "then", "true", "until", "while",
@@ -259,7 +321,7 @@ diff -ru a/llex.c b/llex.c
        case '<': {
 diff -ru a/llex.h b/llex.h
 --- a/llex.h	2026-12-19 01:13:14.092539879 +0300
-+++ b/llex.h	2026-12-19 01:13:40.971710992 +0300
++++ b/llex.h	2026-12-19 01:31:11.757578292 +0300
 @@ -38,7 +38,7 @@
    /* other terminal symbols */
    TK_IDIV, TK_CONCAT, TK_DOTS, TK_EQ, TK_GE, TK_LE, TK_NE,
@@ -280,7 +342,7 @@ diff -ru a/llex.h b/llex.h
  
 diff -ru a/lmathlib.c b/lmathlib.c
 --- a/lmathlib.c	2026-12-19 01:13:14.092615520 +0300
-+++ b/lmathlib.c	2026-12-19 01:13:40.971771042 +0300
++++ b/lmathlib.c	2026-12-19 01:31:11.757640957 +0300
 @@ -32,6 +32,11 @@
      if (n < 0) n = (lua_Integer)(0u - (lua_Unsigned)n);
      lua_pushinteger(L, n);
@@ -305,7 +367,7 @@ diff -ru a/lmathlib.c b/lmathlib.c
      luaL_pushfail(L);
 diff -ru a/lobject.c b/lobject.c
 --- a/lobject.c	2026-12-19 01:13:14.092712168 +0300
-+++ b/lobject.c	2026-12-19 01:13:40.971917180 +0300
++++ b/lobject.c	2026-12-19 01:31:11.757776594 +0300
 @@ -352,9 +352,94 @@
  /*
  ** Convert a number object to a string, adding it to a buffer
@@ -403,7 +465,7 @@ diff -ru a/lobject.c b/lobject.c
    else {
 diff -ru a/lobject.h b/lobject.h
 --- a/lobject.h	2026-12-19 01:13:14.092801112 +0300
-+++ b/lobject.h	2026-12-19 01:13:40.971959178 +0300
++++ b/lobject.h	2026-12-19 01:31:11.757822370 +0300
 @@ -327,8 +327,25 @@
  #define ttisfloat(o)		checktag((o), LUA_VNUMFLT)
  #define ttisinteger(o)		checktag((o), LUA_VNUMINT)
@@ -431,7 +493,15 @@ diff -ru a/lobject.h b/lobject.h
  #define fltvalue(o)	check_exp(ttisfloat(o), val_(o).n)
  #define ivalue(o)	check_exp(ttisinteger(o), val_(o).i)
  
-@@ -569,6 +586,9 @@
+@@ -515,6 +532,7 @@
+   lu_byte instack;  /* whether it is in stack (register) */
+   lu_byte idx;  /* index of upvalue (in stack or in outer function's list) */
+   lu_byte kind;  /* kind of corresponding variable */
++  lu_byte assigned;  /* hawk: whether this function or one inside it assigns it */
+ } Upvaldesc;
+ 
+ 
+@@ -569,6 +587,9 @@
    AbsLineInfo *abslineinfo;  /* idem */
    LocVar *locvars;  /* information about local variables (debug information) */
    TString  *source;  /* used for debug information */
@@ -441,7 +511,15 @@ diff -ru a/lobject.h b/lobject.h
    GCObject *gclist;
  } Proto;
  
-@@ -702,6 +722,8 @@
+@@ -626,6 +647,7 @@
+ */
+ typedef struct UpVal {
+   CommonHeader;
++  lu_byte assigned;  /* hawk: whether a closure that has it may assign it */
+   union {
+     TValue *p;  /* points to stack or to its own value */
+     ptrdiff_t offset;  /* used while the stack is being reallocated */
+@@ -702,6 +724,8 @@
      lu_byte key_tt;  /* key type */
      int next;  /* for chaining */
      Value key_val;  /* key value */
@@ -450,7 +528,7 @@ diff -ru a/lobject.h b/lobject.h
    } u;
    TValue i_val;  /* direct access to node's value as a proper 'TValue' */
  } Node;
-@@ -744,6 +766,8 @@
+@@ -744,6 +768,8 @@
    Node *lastfree;  /* any free position is before this position */
    struct Table *metatable;
    GCObject *gclist;
@@ -461,7 +539,7 @@ diff -ru a/lobject.h b/lobject.h
  
 diff -ru a/lparser.c b/lparser.c
 --- a/lparser.c	2026-12-19 01:13:14.092945679 +0300
-+++ b/lparser.c	2026-12-19 01:13:40.970761628 +0300
++++ b/lparser.c	2026-12-19 01:31:11.756616165 +0300
 @@ -201,6 +201,7 @@
                    dyd->actvar.size, Vardesc, SHRT_MAX, "local variables");
    var = &dyd->actvar.arr[dyd->actvar.n++];
@@ -470,7 +548,15 @@ diff -ru a/lparser.c b/lparser.c
    var->vd.name = name;
    return dyd->actvar.n - 1 - fs->firstlocal;
  }
-@@ -460,10 +461,92 @@
+@@ -357,6 +358,7 @@
+                   Upvaldesc, MAXUPVAL, "upvalues");
+   while (oldsize < f->sizeupvalues)
+     f->upvalues[oldsize++].name = NULL;
++  f->upvalues[fs->nups].assigned = 0;  /* hawk */
+   return &f->upvalues[fs->nups++];
+ }
+ 
+@@ -460,10 +462,92 @@
  ** Find a variable with the given name 'n', handling global variables
  ** too.
  */
@@ -563,7 +649,7 @@ diff -ru a/lparser.c b/lparser.c
    if (var->k == VVOID) {  /* global name? */
      expdesc key;
      singlevaraux(fs, ls->envn, var, 1);  /* get environment variable */
-@@ -821,9 +904,12 @@
+@@ -821,9 +905,12 @@
  
  static void yindex (LexState *ls, expdesc *v) {
    /* index -> '[' expr ']' */
@@ -576,7 +662,7 @@ diff -ru a/lparser.c b/lparser.c
    checknext(ls, ']');
  }
  
-@@ -841,14 +927,25 @@
+@@ -841,14 +928,25 @@
    int nh;  /* total number of 'record' elements */
    int na;  /* number of array elements already stored */
    int tostore;  /* number of array elements pending to be stored */
@@ -603,7 +689,7 @@ diff -ru a/lparser.c b/lparser.c
    if (ls->t.token == TK_NAME)
      codename(ls, &key);
    else  /* ls->t.token == '[' */
-@@ -864,8 +961,32 @@
+@@ -864,8 +962,32 @@
  }
  
  
@@ -636,7 +722,7 @@ diff -ru a/lparser.c b/lparser.c
    luaK_exp2nextreg(fs, &cc->v);
    cc->v.k = VVOID;
    if (cc->tostore == LFIELDS_PER_FLUSH) {
-@@ -877,6 +998,16 @@
+@@ -877,6 +999,16 @@
  
  
  static void lastlistfield (FuncState *fs, ConsControl *cc) {
@@ -653,7 +739,7 @@ diff -ru a/lparser.c b/lparser.c
    if (cc->tostore == 0) return;
    if (hasmultret(cc->v.k)) {
      luaK_setmultret(fs, &cc->v);
-@@ -895,7 +1026,8 @@
+@@ -895,7 +1027,8 @@
  static void listfield (LexState *ls, ConsControl *cc) {
    /* listfield -> exp */
    expr(ls, &cc->v);
@@ -663,7 +749,7 @@ diff -ru a/lparser.c b/lparser.c
  }
  
  
-@@ -928,8 +1060,11 @@
+@@ -928,8 +1061,11 @@
    int line = ls->linenumber;
    int pc = luaK_codeABC(fs, OP_NEWTABLE, 0, 0, 0);
    ConsControl cc;
@@ -675,7 +761,7 @@ diff -ru a/lparser.c b/lparser.c
    cc.t = t;
    init_exp(t, VNONRELOC, fs->freereg);  /* table will be at stack top */
    luaK_reserveregs(fs, 1);
-@@ -940,12 +1075,13 @@
+@@ -940,12 +1076,13 @@
      if (ls->t.token == '}') break;
      closelistfield(fs, &cc);
      field(ls, &cc);
@@ -691,7 +777,7 @@ diff -ru a/lparser.c b/lparser.c
  }
  
  /* }====================================================================== */
-@@ -992,6 +1128,8 @@
+@@ -992,6 +1129,8 @@
    /* body ->  '(' parlist ')' block END */
    FuncState new_fs;
    BlockCnt bl;
@@ -700,7 +786,7 @@ diff -ru a/lparser.c b/lparser.c
    new_fs.f = addprototype(ls);
    new_fs.f->linedefined = line;
    open_func(ls, &new_fs, &bl);
-@@ -1004,12 +1142,96 @@
+@@ -1004,12 +1143,96 @@
    checknext(ls, ')');
    statlist(ls);
    new_fs.f->lastlinedefined = ls->linenumber;
@@ -797,7 +883,7 @@ diff -ru a/lparser.c b/lparser.c
  static int explist (LexState *ls, expdesc *v) {
    /* explist -> expr { ',' expr } */
    int n = 1;  /* at least one expression */
-@@ -1030,6 +1252,8 @@
+@@ -1030,6 +1253,8 @@
    int line = ls->linenumber;
    switch (ls->t.token) {
      case '(': {  /* funcargs -> '(' [ explist ] ')' */
@@ -806,7 +892,7 @@ diff -ru a/lparser.c b/lparser.c
        luaX_next(ls);
        if (ls->t.token == ')')  /* arg list is empty? */
          args.k = VVOID;
-@@ -1038,6 +1262,7 @@
+@@ -1038,6 +1263,7 @@
          if (hasmultret(args.k))
            luaK_setmultret(fs, &args);
        }
@@ -814,7 +900,7 @@ diff -ru a/lparser.c b/lparser.c
        check_match(ls, ')', '(', line);
        break;
      }
-@@ -1050,6 +1275,10 @@
+@@ -1050,6 +1276,10 @@
        luaX_next(ls);  /* must use 'seminfo' before 'next' */
        break;
      }
@@ -825,7 +911,7 @@ diff -ru a/lparser.c b/lparser.c
      default: {
        luaX_syntaxerror(ls, "function arguments expected");
      }
-@@ -1084,8 +1313,11 @@
+@@ -1084,8 +1314,11 @@
    switch (ls->t.token) {
      case '(': {
        int line = ls->linenumber;
@@ -837,7 +923,7 @@ diff -ru a/lparser.c b/lparser.c
        check_match(ls, ')', '(', line);
        luaK_dischargevars(ls->fs, v);
        return;
-@@ -1105,15 +1337,22 @@
+@@ -1105,15 +1338,22 @@
    /* suffixedexp ->
         primaryexp { '.' NAME | '[' exp ']' | ':' NAME funcargs | funcargs } */
    FuncState *fs = ls->fs;
@@ -860,7 +946,7 @@ diff -ru a/lparser.c b/lparser.c
          luaK_exp2anyregup(fs, v);
          yindex(ls, &key);
          luaK_indexed(fs, v, &key);
-@@ -1124,10 +1363,20 @@
+@@ -1124,10 +1364,20 @@
          luaX_next(ls);
          codename(ls, &key);
          luaK_self(fs, v, &key);
@@ -881,7 +967,7 @@ diff -ru a/lparser.c b/lparser.c
          luaK_exp2nextreg(fs, v);
          funcargs(ls, v);
          break;
-@@ -1184,6 +1433,10 @@
+@@ -1184,6 +1434,10 @@
        body(ls, v, 0, ls->linenumber);
        return;
      }
@@ -892,7 +978,7 @@ diff -ru a/lparser.c b/lparser.c
      default: {
        suffixedexp(ls, v);
        return;
-@@ -1272,6 +1525,8 @@
+@@ -1272,6 +1526,8 @@
    else simpleexp(ls, v);
    /* expand while operators have priorities higher than 'limit' */
    op = getbinopr(ls->t.token);
@@ -901,7 +987,7 @@ diff -ru a/lparser.c b/lparser.c
    while (op != OPR_NOBINOPR && priority[op].left > limit) {
      expdesc v2;
      BinOpr nextop;
-@@ -1394,6 +1649,13 @@
+@@ -1394,6 +1650,13 @@
      if (nexps != nvars)
        adjust_assign(ls, nvars, nexps, &e);
      else {
@@ -915,7 +1001,7 @@ diff -ru a/lparser.c b/lparser.c
        luaK_setoneret(ls->fs, &e);  /* close last expression */
        luaK_storevar(ls->fs, &lh->v, &e);
        return;  /* avoid default */
-@@ -1404,6 +1666,24 @@
+@@ -1404,6 +1667,24 @@
  }
  
  
@@ -940,7 +1026,7 @@ diff -ru a/lparser.c b/lparser.c
  static int cond (LexState *ls) {
    /* cond -> exp */
    expdesc v;
-@@ -1691,7 +1971,7 @@
+@@ -1691,7 +1972,7 @@
    expdesc b;
    FuncState *fs = ls->fs;
    int fvar = fs->nactvar;  /* function's variable index */
@@ -949,7 +1035,7 @@ diff -ru a/lparser.c b/lparser.c
    adjustlocalvars(ls, 1);  /* enter its scope */
    body(ls, &b, 0, ls->linenumber);  /* function created in next register */
    /* debug information will only see the variable after this point! */
-@@ -1744,8 +2024,11 @@
+@@ -1744,8 +2025,11 @@
      }
      nvars++;
    } while (testnext(ls, ','));
@@ -962,7 +1048,7 @@ diff -ru a/lparser.c b/lparser.c
    else {
      e.k = VVOID;
      nexps = 0;
-@@ -1786,6 +2069,8 @@
+@@ -1786,6 +2070,8 @@
    expdesc v, b;
    luaX_next(ls);  /* skip FUNCTION */
    ismethod = funcname(ls, &v);
@@ -973,7 +1059,7 @@ diff -ru a/lparser.c b/lparser.c
    luaK_storevar(ls->fs, &v, &b);
 diff -ru a/lparser.h b/lparser.h
 --- a/lparser.h	2026-12-19 01:13:14.093178065 +0300
-+++ b/lparser.h	2026-12-19 01:13:40.972115785 +0300
++++ b/lparser.h	2026-12-19 01:31:11.757997101 +0300
 @@ -99,6 +99,7 @@
      lu_byte kind;
      lu_byte ridx;  /* register holding the variable */
@@ -984,7 +1070,7 @@ diff -ru a/lparser.h b/lparser.h
    TValue k;  /* constant value (if any) */
 diff -ru a/lstate.c b/lstate.c
 --- a/lstate.c	2026-12-19 01:13:14.093244457 +0300
-+++ b/lstate.c	2026-12-19 01:13:40.972172586 +0300
++++ b/lstate.c	2026-12-19 01:31:11.758058871 +0300
 @@ -412,6 +412,7 @@
    setgcparam(g->genmajormul, LUAI_GENMAJORMUL);
    g->genminormul = LUAI_GENMINORMUL;
@@ -995,7 +1081,7 @@ diff -ru a/lstate.c b/lstate.c
      close_state(L);
 diff -ru a/lstate.h b/lstate.h
 --- a/lstate.h	2026-12-19 01:13:14.093313521 +0300
-+++ b/lstate.h	2026-12-19 01:13:40.972205167 +0300
++++ b/lstate.h	2026-12-19 01:31:11.758090919 +0300
 @@ -297,6 +297,7 @@
    TString *memerrmsg;  /* message for memory-allocation errors */
    TString *tmname[TM_N];  /* array with tag-method names */
@@ -1006,7 +1092,7 @@ diff -ru a/lstate.h b/lstate.h
    void *ud_warn;         /* auxiliary data to 'warnf' */
 diff -ru a/ltable.c b/ltable.c
 --- a/ltable.c	2026-12-19 01:13:14.093400574 +0300
-+++ b/ltable.c	2026-12-19 01:13:40.972360472 +0300
++++ b/ltable.c	2026-12-19 01:31:11.758249194 +0300
 @@ -92,7 +92,7 @@
  
  static const Node dummynode_ = {
@@ -1202,7 +1288,7 @@ diff -ru a/ltable.c b/ltable.c
    }
 diff -ru a/ltm.c b/ltm.c
 --- a/ltm.c	2026-12-19 01:13:14.093537278 +0300
-+++ b/ltm.c	2026-12-19 01:13:40.972460748 +0300
++++ b/ltm.c	2026-12-19 01:31:11.758351580 +0300
 @@ -77,6 +77,9 @@
      case LUA_TUSERDATA:
        mt = uvalue(o)->metatable;
@@ -1238,23 +1324,35 @@ diff -ru a/ltm.c b/ltm.c
  #if defined(LUA_COMPAT_LT_LE)
 diff -ru a/lua.h b/lua.h
 --- a/lua.h	2026-12-19 01:13:14.093611767 +0300
-+++ b/lua.h	2026-12-19 01:13:40.972518529 +0300
-@@ -194,6 +194,12 @@
++++ b/lua.h	2026-12-19 01:31:11.758410884 +0300
+@@ -194,6 +194,13 @@
  LUA_API int             (lua_isstring) (lua_State *L, int idx);
  LUA_API int             (lua_iscfunction) (lua_State *L, int idx);
  LUA_API int             (lua_isinteger) (lua_State *L, int idx);
 +LUA_API void            (lua_lambdabody) (lua_State *L, int idx);
 +LUA_API int             (lua_lambdaassigns) (lua_State *L, int idx);
 +LUA_API int             (lua_functionfolds) (lua_State *L, int idx);
++LUA_API int             (lua_upvaluefixed) (lua_State *L, int idx, int n);
 +LUA_API int             (lua_isdecimal) (lua_State *L, int idx);
 +LUA_API lua_Integer     (lua_todecimal) (lua_State *L, int idx, int *scale);
 +LUA_API void            (lua_pushdecimal) (lua_State *L, lua_Integer mantissa, int scale);
  LUA_API int             (lua_isuserdata) (lua_State *L, int idx);
  LUA_API int             (lua_type) (lua_State *L, int idx);
  LUA_API const char     *(lua_typename) (lua_State *L, int tp);
+diff -ru a/lundump.c b/lundump.c
+--- a/lundump.c	2026-12-19 01:13:14.085617550 +0300
++++ b/lundump.c	2026-12-19 01:31:11.758527772 +0300
+@@ -220,6 +220,7 @@
+     f->upvalues[i].instack = loadByte(S);
+     f->upvalues[i].idx = loadByte(S);
+     f->upvalues[i].kind = loadByte(S);
++    f->upvalues[i].assigned = 1;  /* hawk: a dump does not say */
+   }
+ }
+ 
 diff -ru a/lvm.c b/lvm.c
 --- a/lvm.c	2026-12-19 01:13:14.093722933 +0300
-+++ b/lvm.c	2026-12-19 01:13:40.972800026 +0300
++++ b/lvm.c	2026-12-19 01:31:11.758789109 +0300
 @@ -108,6 +108,10 @@
      *n = cast_num(ivalue(obj));
      return 1;
@@ -1329,7 +1427,15 @@ diff -ru a/lvm.c b/lvm.c
      case LUA_VNUMFLT: return luai_numeq(fltvalue(t1), fltvalue(t2));
      case LUA_VLIGHTUSERDATA: return pvalue(t1) == pvalue(t2);
      case LUA_VLCF: return fvalue(t1) == fvalue(t2);
-@@ -1628,7 +1658,11 @@
+@@ -811,6 +841,7 @@
+       ncl->upvals[i] = luaF_findupval(L, base + uv[i].idx);
+     else  /* get upvalue from enclosing function */
+       ncl->upvals[i] = encup[uv[i].idx];
++    if (uv[i].assigned) ncl->upvals[i]->assigned = 1;  /* hawk */
+     luaC_objbarrier(L, ncl, ncl->upvals[i]);
+   }
+ }
+@@ -1628,7 +1659,11 @@
          StkId ra = RA(i);
          TValue *rb = KB(i);
          /* basic types do not use '__eq'; we can use raw equality */
@@ -1342,7 +1448,7 @@ diff -ru a/lvm.c b/lvm.c
          docondjump();
          vmbreak;
        }
-@@ -1640,6 +1674,16 @@
+@@ -1640,6 +1675,16 @@
            cond = (ivalue(s2v(ra)) == im);
          else if (ttisfloat(s2v(ra)))
            cond = luai_numeq(fltvalue(s2v(ra)), cast_num(im));
@@ -1361,7 +1467,7 @@ diff -ru a/lvm.c b/lvm.c
          docondjump();
 diff -ru a/lzio.c b/lzio.c
 --- a/lzio.c	2026-12-19 01:13:14.093861186 +0300
-+++ b/lzio.c	2026-12-19 01:13:40.972730185 +0300
++++ b/lzio.c	2026-12-19 01:31:11.758711563 +0300
 @@ -31,6 +31,8 @@
      return EOZ;
    z->n = size - 1;  /* discount char being returned */
@@ -1382,7 +1488,7 @@ diff -ru a/lzio.c b/lzio.c
  
 diff -ru a/lzio.h b/lzio.h
 --- a/lzio.h	2026-12-19 01:13:14.093916933 +0300
-+++ b/lzio.h	2026-12-19 01:13:40.972759658 +0300
++++ b/lzio.h	2026-12-19 01:31:11.758742991 +0300
 @@ -55,6 +55,8 @@
  struct Zio {
    size_t n;			/* bytes still unread */

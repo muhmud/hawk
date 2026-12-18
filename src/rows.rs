@@ -286,6 +286,10 @@ impl Rows {
         self.places.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Adds a copy of `record`.
     pub fn push(&mut self, record: &dyn Record) {
         let mut row = std::mem::take(&mut self.scratch);

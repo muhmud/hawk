@@ -422,6 +422,10 @@ impl Keys {
         self.values.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Adds `value`, which is inferred, or fails for a value of a kind `Key` does not
     /// hold, such as a date.
     pub fn push(&mut self, value: &Value<'_>) -> Result<()> {

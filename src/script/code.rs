@@ -22,13 +22,16 @@ pub enum Code {
     Native(native::Expr),
 }
 
+/// A closure that maps a row; see `Closure::Map`.
+pub type Mapper = dyn Fn(Row<'_>, &mut Vec<Value<'static>>) -> Result<Acted>;
+
 /// A closure of Rust, by what it gives for a row.
 pub enum Closure {
     Test(Box<dyn Fn(Row<'_>) -> Result<bool>>),
     Compute(Box<dyn Fn(Row<'_>) -> Result<Value<'static>>>),
     /// What to pass on in place of the row, after the rows it adds to `emitted`; see
     /// `RowFunction::map()`.
-    Map(Box<dyn Fn(Row<'_>, &mut Vec<Value<'static>>) -> Result<Acted>>),
+    Map(Box<Mapper>),
     /// A test that gives what the expression gives, for every row, so that a stage may
     /// work the expression out where it can, and a reader of a store's table may find
     /// rows by an index. The test also gives it for a row the expression gives up on,

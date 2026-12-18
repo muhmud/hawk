@@ -686,7 +686,7 @@ impl Session {
             };
             let header = source(node).header == Some(true);
             consumers.entry(Rc::as_ptr(node)).or_default().push(match parts {
-                None => Consumer::Sink(output.clone(), format, header, look),
+                None => Consumer::Sink(output.clone(), format, header, Box::new(look)),
                 Some(parts) => {
                     let part = |part: &PathPart| match part {
                         PathPart::Text(text) => format::Part::Text(text.clone()),
@@ -941,7 +941,7 @@ enum Consumer {
     Right(Rc<Node>),
     /// An output, its format, whether its source was said to have a header row, and
     /// how a table is drawn.
-    Sink(Output, Format, bool, Look),
+    Sink(Output, Format, bool, Box<Look>),
     /// An output to the file each row names.
     Split(Box<format::Split>),
 }
@@ -1013,7 +1013,7 @@ fn stage_after(
     let mut stages: Vec<Box<dyn Stage>> = Vec::new();
     for consumer in consumers.remove(&Rc::as_ptr(node)).unwrap_or_default() {
         stages.push(match consumer {
-            Consumer::Sink(output, format, header, look) => format.sink(&output, header, look)?,
+            Consumer::Sink(output, format, header, look) => format.sink(&output, header, *look)?,
             Consumer::Split(split) => split,
             Consumer::Right(child) => Box::new(Port::right(&pair_of(&child, cursor, consumers, pairs)?)),
             Consumer::Node(child) if child.other().is_some() => {

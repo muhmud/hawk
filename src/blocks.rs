@@ -179,6 +179,10 @@ impl Blocks {
             .sum()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Calls `f` with each of `count` rows from row `start`, once `finish()` has been
     /// called.
     pub fn visit(&self, mut start: usize, mut count: usize, f: &mut dyn FnMut(&dyn Record)) {

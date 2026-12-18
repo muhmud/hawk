@@ -3853,7 +3853,7 @@ fn net(ops: Vec<Op>, undo: &[Undo], before: bool) -> Result<Vec<Op>> {
         Undo::Row(table, _, old) => Some((table, old)),
         Undo::Columns(..) => None,
     });
-    let mut order: Vec<(Option<(&Rc<Table>, &Vec<u8>)>, Op)> = Vec::with_capacity(ops.len());
+    let mut order = Vec::with_capacity(ops.len());
     let mut at: HashMap<(u64, Vec<u8>), usize> = HashMap::new();
     for op in ops {
         let (id, key) = match &op {

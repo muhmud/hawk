@@ -59,6 +59,10 @@ pub enum Outcome {
 pub trait Rows: Send + Default {
     fn len(&self) -> usize;
 
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Pushes the row at `row`, which passes the first `passed` tests; see
     /// `Stage::push_passed()`.
     fn push(&self, row: usize, passed: usize, stage: &mut dyn Stage) -> Result<()>;

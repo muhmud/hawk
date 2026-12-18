@@ -11,6 +11,10 @@ use crate::value::Value;
 pub trait Record {
     fn len(&self) -> usize;
 
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// The field at `position`, or `Value::Null` if the record is shorter than that.
     fn get(&self, position: usize) -> Value<'_>;
 

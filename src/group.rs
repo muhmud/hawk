@@ -991,6 +991,10 @@ impl Keys {
     pub fn len(&self) -> usize {
         self.table.len()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// A value of a key exactly as it is, for the kinds of value `Group::batch()`
@@ -1666,7 +1670,7 @@ mod tests {
         assert_eq!(compare("t", &float, &below).unwrap(), Ordering::Equal);
         assert_eq!(compare("t", &above, &below).unwrap(), Ordering::Greater);
         assert_eq!(
-            compare("t", &Value::Int(i64::MAX), &Value::Float(9.223372036854775807e18)).unwrap(),
+            compare("t", &Value::Int(i64::MAX), &Value::Float(i64::MAX as f64)).unwrap(),
             Ordering::Less
         );
         assert_eq!(

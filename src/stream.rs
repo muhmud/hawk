@@ -123,8 +123,10 @@ pub fn asc(column: &str) -> Key {
 
 /// Sorts by `column`, largest first.
 pub fn desc(column: &str) -> Key {
-    let mut direction = Direction::default();
-    direction.descending = true;
+    let direction = Direction {
+        descending: true,
+        ..Direction::default()
+    };
     Key(SelectExpr::Name(column.to_string()), direction)
 }
 

@@ -178,6 +178,10 @@ impl Ip {
         }
     }
 
+    pub fn addr(&self) -> IpAddr {
+        self.addr
+    }
+
     pub fn prefix(&self) -> Option<u8> {
         self.prefix
     }

@@ -6122,6 +6122,48 @@ fn a_store_on_disk_keeps_no_column_tables_yet() {
 }
 
 #[test]
+fn keys_of_hawks_kinds_come_in_the_order_of_their_values() {
+    let program = r#"
+        local shop = store()
+        local prices = shop:table("prices", schema({ price = types.decimal, n = types.integer }, { key = "price" }))
+        local rows = {}
+        for i = 1, 3000 do rows[#rows + 1] = { price = decimal(tostring(i % 2 == 0 and i or -i)) / 8, n = i } end
+        prices:insert(rows)
+        prices:insert { { price = 9.5625, n = 0 }, { price = decimal("0.10000000000000001"), n = 0 }, { price = 0.1, n = 0 } }
+        local found = {}
+        prices:rows():where(|price > -2 and price < 2|):each(function(row) found[#found + 1] = tostring(row.price) end)
+        print(table.concat(found, " "))
+        print(prices:rows():where(|price >= 0.1 and price <= 0.1|):explain())
+        local function count(read) local n = 0; read:each(function() n = n + 1 end); return n end
+        for _, test in ipairs { |price >= 0.1 and price <= 0.1|, |price > 100|, |price <= -0.125|, |price == 9.5| } do
+          print(count(prices:rows():where(test)), count(prices:rows { index = false }:where(test)))
+        end
+        local times = shop:table("times", schema({ at = types.timestamp }, { key = "at" }))
+        times:insert { { at = "2026-12-18T10:00:01Z" }, { at = "2026-12-18T10:00:00.9Z" }, { at = "1969-12-31T23:59:59.5Z" } }
+        local at = {}
+        times:rows():each(function(row) at[#at + 1] = tostring(row.at) end)
+        print(table.concat(at, " "))
+    "#;
+    let run = hawk(&[program], "");
+    assert!(run.success, "{}", run.stderr);
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    assert_eq!(
+        lines[0],
+        "-1.875 -1.625 -1.375 -1.125 -0.875 -0.625 -0.375 -0.125 0.1 0.10000000000000001 0.25 0.5 0.75 1 1.25 1.5 1.75"
+    );
+    assert!(
+        lines[1].starts_with("prices by its key: price >= 0.1 and price <= 0.1, about 1 of its "),
+        "{}",
+        lines[1]
+    );
+    assert_eq!(&lines[2..6], ["2\t2", "1100\t1100", "1500\t1500", "1\t1"]);
+    assert_eq!(
+        lines[6],
+        "1969-12-31T23:59:59.5Z 2026-12-18T10:00:00.9Z 2026-12-18T10:00:01Z"
+    );
+}
+
+#[test]
 fn a_read_of_a_table_takes_the_pages_of_a_range_of_its_keys_and_explains_how() {
     let program = r#"
         local shop = store()

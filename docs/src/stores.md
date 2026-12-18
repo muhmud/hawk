@@ -135,16 +135,19 @@ orders:rows():where |qty > 2|:write()
     index added to a schema is built from the rows when the table is declared, which
     fails if the rows break it, leaving the table as it was. One dropped from a schema
     is dropped.
-  - Integers and floats of the same value are the same in an index, so a unique
-    `types.number` field holds `1` or `1.0`, not both.
+  - Numbers of the same value are the same key and the same in an index, whatever
+    their kinds, so a unique `types.number` field holds `1` or `1.0`, not both, and a
+    `types.decimal` key holds `12.5` or `12.50`. Keys order by value, so decimals,
+    timestamps, dates, durations and money come in order, and a money key orders by
+    its currency, then its amount.
   - A read finds its rows by an index when the `where`s that follow `t:rows()`
     compare its first fields with values, e.g. `orders:rows():where |customer == "ann"|`
     by an index on `customer`, or `|customer == "ann" and day >= 20|` by one on
     `{ "customer", "day" }`. A field of an index is compared with `==`, and the last
     one it uses may be compared with `<`, `<=`, `>` or `>=`. The fields must be
-    integers, numbers, text or booleans. An index with a `where` is used when the
-    read's `where`s imply it. Rows still come in key order, and each still passes the
-    `where`s.
+    integers, numbers, decimals, 128-bit integers, text or booleans. An index with a
+    `where` is used when the read's `where`s imply it. Rows still come in key order,
+    and each still passes the `where`s.
   - Of the indexes a read can use, hawk takes the one whose rows fill the fewest of
     its pages, and reads every row instead where that index would read more than a
     fifth of its pages. `stream:explain()` gives what it chose, e.g.
@@ -154,7 +157,7 @@ orders:rows():where |qty > 2|:write()
   - A read takes only the pages of a range of keys when the `where`s that follow
     `t:rows()` compare the key's first fields with values, in the same way, e.g.
     `|id >= 100 and id < 200|` for the key `id`, or `|region == "eu" and id > 5000|`
-    for the key `{ "region", "id" }`. The fields must be integers, text or booleans.
+    for the key `{ "region", "id" }`. The fields must be of the kinds an index takes.
     A range is read in key order a page at a time, so hawk takes it over an index
     whose rows fill a larger share of its pages, e.g.
     `orders by its key: id >= 100 and id < 200, about 1 of its 3265 pages`.

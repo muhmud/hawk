@@ -100,7 +100,7 @@ fn dirty_limit() -> usize {
     DIRTY_BYTES.min(cache::held().1 / 2)
 }
 
-const MAGIC: &[u8; 8] = b"HAWKST04";
+const MAGIC: &[u8; 8] = b"HAWKST05";
 
 /// How far behind the last commit's time the clock may be before a commit warns; see
 /// `Store::commit()`.
@@ -521,7 +521,7 @@ impl Indexed {
 
 /// The version of `codec::indexed()`, which is in each index's stored name. NOTE:
 /// change it with the indexed form, so that every index is built again.
-const INDEXED: u32 = 1;
+const INDEXED: u32 = 2;
 
 /// A write that would give the values of a unique index to a second row.
 #[derive(Debug)]

@@ -24,6 +24,7 @@ use anyhow::{bail, Result};
 use super::{codec, Indexed, Table};
 use crate::native::{Expr, Op};
 use crate::record::Record;
+use crate::scalar::Kind as ScalarKind;
 use crate::schema::Kind;
 use crate::value::Value;
 
@@ -105,7 +106,7 @@ impl Table {
         for test in tests {
             joined(test, &mut conjuncts);
         }
-        let conditions: Vec<Condition> = conjuncts.iter().filter_map(|test| self.condition(test)).collect();
+        let conditions: Vec<Condition> = conjuncts.iter().flat_map(|test| self.conditions(test)).collect();
         let usable = |at: usize| -> Option<Lookup> {
             let indexed = &self.indexes[at];
             if !filtered_in(indexed, &conjuncts, &conditions) {
@@ -227,7 +228,7 @@ impl Table {
             });
             if let Some((value, condition)) = equal {
                 codec::key(&mut prefix, &value).ok()?;
-                used.push(condition.shown.clone());
+                shown(&mut used, &condition.shown);
                 continue;
             }
             let mut lower = prefix.clone();
@@ -245,7 +246,7 @@ impl Table {
                     Op::Lt => upper = lowest(upper, Some(bound)),
                     _ => upper = lowest(upper, after(&bound)),
                 }
-                used.push(condition.shown.clone());
+                shown(&mut used, &condition.shown);
                 ranged = true;
             }
             if ranged {
@@ -320,9 +321,19 @@ impl Table {
         Ok(())
     }
 
-    /// The condition that `test` is, for a field whose values an index orders as the
-    /// tests compare them: an integer, a number, text or a boolean.
-    fn condition(&self, test: &Expr) -> Option<Condition> {
+    /// The conditions that `test` is, for a field whose values an index orders as the
+    /// tests compare them: a number, text or a boolean. A float compared with a decimal
+    /// or a 128-bit integer field is widened, as `widened()` describes.
+    fn conditions(&self, test: &Expr) -> Vec<Condition> {
+        self.condition(test)
+            .map_or_else(Vec::new, |(condition, kind)| match kind {
+                Kind::Scalar(ScalarKind::Decimal | ScalarKind::Int128) => widened(condition),
+                _ => vec![condition],
+            })
+    }
+
+    /// The condition that `test` is, with the kind of its field.
+    fn condition(&self, test: &Expr) -> Option<(Condition, &Kind)> {
         let Expr::Binary(op, left, right) = test else {
             return None;
         };
@@ -357,41 +368,75 @@ impl Table {
         let (_, kind) = self.schema.fields.iter().find(|(name, _)| name == field)?;
         let fits = match (&kind.kind, &value) {
             (_, Value::Null) => op == Op::Eq,
-            (Kind::Integer | Kind::Number, Value::Int(_) | Value::Float(_)) => true,
+            (kind, Value::Int(_) | Value::Float(_)) => numeric(kind),
             (Kind::Text, Value::Str(_)) | (Kind::Boolean, Value::Bool(_)) => true,
             _ => false,
         };
-        (fits && matches!(op, Op::Eq | Op::Lt | Op::Le | Op::Gt | Op::Ge)).then(|| Condition {
+        let condition = Condition {
             field: field.clone(),
             op,
             value,
             shown: test.to_string(),
-        })
+        };
+        (fits && matches!(op, Op::Eq | Op::Lt | Op::Le | Op::Gt | Op::Ge)).then_some((condition, &kind.kind))
     }
 }
 
-/// Whether `codec::key()` orders the keys of a field of `kind` as the tests compare its
-/// values, so that a range of values is a range of keys.
-fn ranged(kind: &Kind) -> bool {
-    matches!(kind, Kind::Integer | Kind::Text | Kind::Boolean)
+/// Whether the conditions on a field of `kind` compare it with numbers.
+fn numeric(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Integer | Kind::Number | Kind::Scalar(ScalarKind::Decimal | ScalarKind::Int128)
+    )
 }
 
-/// The comparison of `condition` as one of a key field of `kind`, with its value as the
-/// field holds it. A float compared with an integer field is widened to the integers
-/// around it, e.g. `id > 1.5` to `id >= 1`, which takes in more rows but none fewer.
-/// `None` for a comparison no key can pass, such as `id == 1.5`, and one with nil.
+/// Whether a key field of `kind` is compared by conditions, whose values `codec::key()`
+/// orders as the tests compare them, so that a range of values is a range of keys.
+fn ranged(kind: &Kind) -> bool {
+    numeric(kind) || matches!(kind, Kind::Text | Kind::Boolean)
+}
+
+/// The comparison of `condition` as one of a key field of `kind`. `None` for one with
+/// nil, which no key holds.
 fn keyed(kind: &Kind, condition: &Condition) -> Option<(Op, Value<'static>)> {
     match (kind, &condition.value) {
-        (Kind::Integer, Value::Int(_)) | (Kind::Text, Value::Str(_)) | (Kind::Boolean, Value::Bool(_)) => {
-            Some((condition.op, condition.value.clone()))
-        }
-        (Kind::Integer, Value::Float(float)) if float.is_finite() && float.abs() < 9.0e18 => match condition.op {
-            Op::Eq if float.fract() == 0.0 => Some((Op::Eq, Value::Int(*float as i64))),
-            Op::Eq => None,
-            Op::Gt | Op::Ge => Some((Op::Ge, Value::Int(float.floor() as i64))),
-            _ => Some((Op::Le, Value::Int(float.ceil() as i64))),
-        },
+        (kind, Value::Int(_) | Value::Float(_)) if numeric(kind) => Some((condition.op, condition.value.clone())),
+        (Kind::Text, Value::Str(_)) | (Kind::Boolean, Value::Bool(_)) => Some((condition.op, condition.value.clone())),
         _ => None,
+    }
+}
+
+/// `condition`, with a float widened to the floats either side of it, e.g. `n < 1.5`
+/// to `n <= 1.5000000000000002`, which takes in more rows but none fewer. A decimal
+/// or a 128-bit integer is compared with a float as the float nearest it, so the
+/// decimals `0.1` and `0.10000000000000001` both equal the float `0.1`, though
+/// `codec::key()` orders them apart. A comparison with NaN gives no condition, as no
+/// row passes it.
+fn widened(condition: Condition) -> Vec<Condition> {
+    let Value::Float(float) = condition.value else {
+        return vec![condition];
+    };
+    if float.is_nan() {
+        return Vec::new();
+    }
+    let at = |op: Op, value: f64| Condition {
+        field: condition.field.clone(),
+        op,
+        value: Value::Float(value),
+        shown: condition.shown.clone(),
+    };
+    match condition.op {
+        Op::Gt | Op::Ge => vec![at(Op::Ge, float.next_down())],
+        Op::Lt | Op::Le => vec![at(Op::Le, float.next_up())],
+        _ => vec![at(Op::Ge, float.next_down()), at(Op::Le, float.next_up())],
+    }
+}
+
+/// Adds `shown` to `used` unless it is the last there, as a condition `widened()`
+/// makes two of is shown once.
+fn shown(used: &mut Vec<String>, shown: &str) {
+    if used.last().is_none_or(|last| last != shown) {
+        used.push(shown.to_string());
     }
 }
 
@@ -451,7 +496,7 @@ fn bounds(indexed: &Indexed, conditions: &[Condition]) -> Option<Bounds> {
             .find(|condition| condition.field == *field && condition.op == Op::Eq)
         {
             codec::indexed(&mut prefix, &equal.value).ok()?;
-            used.push(equal.shown.clone());
+            shown(&mut used, &equal.shown);
             continue;
         }
         let ranges: Vec<&Condition> = conditions
@@ -474,7 +519,7 @@ fn bounds(indexed: &Indexed, conditions: &[Condition]) -> Option<Bounds> {
                 Op::Lt => upper = lowest(upper, Some(bound)),
                 _ => upper = lowest(upper, after(&bound)),
             }
-            used.push(range.shown.clone());
+            shown(&mut used, &range.shown);
         }
         return Some((lower, upper, used, false));
     }
@@ -516,6 +561,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::scalar;
     use crate::schema::{Index, Schema, Type};
     use crate::store::{Durability, Put, Store};
 
@@ -811,5 +857,87 @@ mod tests {
             }
         }
         assert!(ranged > 250, "ranges were read {ranged} times");
+    }
+
+    /// A read by a range of decimal keys takes in every row that passes conditions
+    /// with integers and floats, as `scalar::compare()` orders them, among decimals
+    /// that a float cannot hold, such as `0.10000000000000001`.
+    #[test]
+    fn a_read_by_a_range_of_decimal_keys_takes_every_row_that_passes() {
+        let schema = Rc::new(Schema {
+            fields: vec![
+                ("d".to_string(), Type::new(Kind::Scalar(scalar::Kind::Decimal))),
+                ("pad".to_string(), Type::new(Kind::Text)),
+            ],
+            key: vec!["d".to_string()],
+            ..Schema::default()
+        });
+        let store = Store::open(None, Durability::None).unwrap();
+        let table = store.table("decimals", schema).unwrap();
+        let decimal =
+            |text: &str| scalar::convert(scalar::Kind::Decimal, &Value::Str(text.to_string().into())).unwrap();
+        let mut texts: Vec<String> = (-400..400)
+            .map(|eighths: i64| format!("{}", eighths as f64 / 8.0))
+            .collect();
+        for near in ["0.1", "0.3", "-0.7", "2.675"] {
+            texts.push(format!("{near}0000000000000001"));
+            texts.push(format!("{near}9999999999999999"));
+        }
+        texts.push("0.30000000000000004".to_string());
+        texts.push("0.09999999999999999".to_string());
+        let rows: Vec<Value<'static>> = texts.iter().map(|text| decimal(text)).collect();
+        store
+            .transaction(|| {
+                for row in &rows {
+                    let pad = Value::Str("x".repeat(500).into());
+                    store.put(&table, vec![row.clone(), pad].into(), Put::Insert)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let constants = [0.1, 0.3, 0.30000000000000004, -0.7, 2.675, 0.125, -3.5, 7.0];
+        let ops = [Op::Eq, Op::Lt, Op::Le, Op::Gt, Op::Ge];
+        let mut ranged = 0;
+        for (at, constant) in constants.iter().enumerate() {
+            for op in ops {
+                for value in [Value::Float(*constant), Value::Int(at as i64 - 4)] {
+                    let expr = match value {
+                        Value::Float(float) if float < 0.0 => Expr::Negate(Box::new(Expr::Float(-float))),
+                        Value::Float(float) => Expr::Float(float),
+                        Value::Int(int) if int < 0 => Expr::Negate(Box::new(Expr::Int(-int))),
+                        Value::Int(int) => Expr::Int(int),
+                        _ => unreachable!("only those are made"),
+                    };
+                    let tests = vec![Expr::Binary(
+                        op,
+                        Box::new(Expr::Column("d".to_string())),
+                        Box::new(expr),
+                    )];
+                    let Plan::Range(range) = table.plan(&tests, &Choice::Auto).unwrap() else {
+                        continue;
+                    };
+                    ranged += 1;
+                    let (lower, upper) = range.bounds();
+                    // The bounds are checked rather than the pages read, as a page that
+                    // holds a bound may hold the rows either side of it.
+                    let within = |row: &Value<'static>| {
+                        let key = table.key(&[row.clone(), Value::Null]).unwrap();
+                        key.as_slice() >= lower && upper.is_none_or(|upper| key.as_slice() < upper)
+                    };
+                    for row in &rows {
+                        let order = scalar::compare(row, &value).unwrap().unwrap();
+                        let passes = match op {
+                            Op::Eq => order.is_eq(),
+                            Op::Lt => order.is_lt(),
+                            Op::Le => order.is_le(),
+                            Op::Gt => order.is_gt(),
+                            _ => order.is_ge(),
+                        };
+                        assert!(!passes || within(row), "d {op:?} {value:?} misses {row:?}");
+                    }
+                }
+            }
+        }
+        assert!(ranged > 40, "ranges were read {ranged} times");
     }
 }

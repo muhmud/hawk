@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use bigdecimal::ToPrimitive;
 
+use crate::native::Maker;
 use crate::scalar::{self, Kind, Op, Scalar, Whole};
 use crate::temporal;
 use crate::value::Value;
@@ -226,6 +227,38 @@ fn ordered(a: Passed, b: Passed, holds: fn(std::cmp::Ordering) -> bool) -> mlua:
     }
 }
 
+/// The functions of `temporal::UNITS` by name. They are made once for `lua`, so that
+/// `own()` can tell them from a function of the program.
+fn units(lua: &Lua) -> mlua::Result<mlua::Table> {
+    const UNITS: &str = "hawk.units";
+    if let Some(units) = lua.named_registry_value::<Option<mlua::Table>>(UNITS)? {
+        return Ok(units);
+    }
+    let units = lua.create_table()?;
+    for (name, length) in temporal::UNITS {
+        let unit = lua.create_function(move |lua, count: f64| {
+            to_lua(
+                lua,
+                scalar::convert(Kind::Duration, &Value::Float(count * length)).map_err(failed)?,
+            )
+        })?;
+        units.raw_set(name, unit)?;
+    }
+    lua.set_named_registry_value(UNITS, &units)?;
+    Ok(units)
+}
+
+/// Whether the global of `env` that `maker` names is hawk's own.
+pub(super) fn own(lua: &Lua, env: &mlua::Table, maker: Maker) -> bool {
+    match (maker, env.get::<mlua::Value>(maker.name())) {
+        (Maker::Type(kind), Ok(mlua::Value::UserData(data))) => data.borrow::<Type>().is_ok_and(|own| own.0 == kind),
+        (Maker::Unit(name, _), Ok(mlua::Value::Function(function))) => units(lua)
+            .and_then(|units| units.get::<mlua::Function>(name))
+            .is_ok_and(|own| own == function),
+        _ => false,
+    }
+}
+
 /// The global for a kind. `decimal(value)` converts a value as `scalar::convert()` does,
 /// `money(amount, currency [, places])` makes money from an amount, and
 /// `date(text, format)` reads a date or time in a `strptime` format.
@@ -405,19 +438,9 @@ pub fn define(lua: &Lua, env: &mlua::Table) -> mlua::Result<()> {
         "bucket",
         lua.load(BUCKET).set_name("bucket").call::<mlua::Function>(bucket)?,
     )?;
-    for (name, length) in [
-        ("seconds", 1.0),
-        ("minutes", 60.0),
-        ("hours", 3600.0),
-        ("days", 86400.0),
-    ] {
-        let unit = lua.create_function(move |lua, count: f64| {
-            to_lua(
-                lua,
-                scalar::convert(Kind::Duration, &Value::Float(count * length)).map_err(failed)?,
-            )
-        })?;
-        env.set(name, unit)?;
+    let units = units(lua)?;
+    for (name, _) in temporal::UNITS {
+        env.set(name, units.get::<mlua::Function>(name)?)?;
     }
     // SAFETY: the closure sets the metatable on the stack as that of the decimal above
     // it and pops the decimal, neither of which can raise an error.

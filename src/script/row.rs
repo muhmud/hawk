@@ -7,7 +7,7 @@ use std::str::FromStr;
 use anyhow::{bail, Result};
 use mlua::{AnyUserData, FromLua, Function, IntoLua, Lua, MetaMethod, Table, UserData, UserDataMethods};
 
-use super::typed::{Type, Typed};
+use super::typed::{own, Typed};
 use crate::decimal::Decimal;
 use crate::native;
 use crate::record::Row;
@@ -380,7 +380,7 @@ impl RowFunction {
             let shown = format!("'{text}'");
             let names = native::Names {
                 reserved: &["r", "at"],
-                types: &types(self.globals.as_ref(), text),
+                makers: &makers(&self.lua, self.globals.as_ref(), text),
                 ..Default::default()
             };
             let Some(expr) = native::parse_with(text, None, names) else {
@@ -432,7 +432,7 @@ impl RowFunction {
         };
         let names = native::Names {
             locals: &locals,
-            types: &types(env.as_ref(), &body),
+            makers: &makers(&self.lua, env.as_ref(), &body),
             ..Default::default()
         };
         let Some(expr) = native::parse_with(&body, parameter, names) else {
@@ -649,16 +649,13 @@ fn written(lua: &Lua, function: &Function) -> mlua::Result<(Option<String>, Opti
     }
 }
 
-/// The kinds that `body` may name whose types in `env` are hawk's own.
-fn types(env: Option<&Table>, body: &str) -> Vec<Kind> {
-    let own = |kind: &Kind| {
-        env.and_then(|env| env.get::<AnyUserData>(kind.name()).ok())
-            .and_then(|data| data.borrow::<Type>().ok().map(|own| own.0 == *kind))
-            .unwrap_or(false)
+/// The makers that `body` may name which are hawk's own in `env`.
+fn makers(lua: &Lua, env: Option<&Table>, body: &str) -> Vec<native::Maker> {
+    let Some(env) = env else {
+        return Vec::new();
     };
-    Kind::ALL
-        .into_iter()
-        .filter(|kind| body.contains(kind.name()) && own(kind))
+    native::Maker::all()
+        .filter(|maker| body.contains(maker.name()) && own(lua, env, *maker))
         .collect()
 }
 

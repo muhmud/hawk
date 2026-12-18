@@ -282,7 +282,8 @@ select { id = "id", size = |{ w = width, h = height }| }
     [types](types.md) but money and enums, as in `local min = 5; where |qty > min|`,
     unless another function assigns the local, as
     its value may then change from row to row. It may also make a value of those kinds
-    from text or a number, as in `|day >= date("2024-03-01")|`. A column called `date`
+    from text or a number, as in `|day >= date("2024-03-01")|`, and do arithmetic on
+    them, as in `|seen >= start - days(7)|`. A column called `date`
     hides the type from a lambda that names no row, so write
     `|r => r.date >= date("2024-03-01")|` there. Anything else, such as a call of another
     function, a field of a table or a `<const>` local, is worked out row by row as for

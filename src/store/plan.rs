@@ -343,6 +343,11 @@ impl Table {
             ),
             _ => return None,
         };
+        // A field with the name of a maker hides it; see `Expr::Made`.
+        let constant = match constant {
+            Expr::Made(inner, makers) if makers.iter().all(|name| self.layout.position(name).is_none()) => inner,
+            constant => constant,
+        };
         let value = match constant {
             Expr::Int(int) => Value::Int(*int),
             Expr::Float(float) => Value::Float(*float),
@@ -350,7 +355,6 @@ impl Table {
             Expr::Bool(bool) => Value::Bool(*bool),
             Expr::Nil => Value::Null,
             Expr::Scalar(scalar) => Value::Scalar(scalar.clone()),
-            Expr::Made(scalar) if self.layout.position(scalar.kind().name()).is_none() => Value::Scalar(scalar.clone()),
             Expr::Negate(inner) => match &**inner {
                 Expr::Int(int) => Value::Int(int.checked_neg()?),
                 Expr::Float(float) => Value::Float(-float),

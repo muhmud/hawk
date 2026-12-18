@@ -335,6 +335,15 @@ pub fn arithmetic(op: Op, a: &Value<'_>, b: &Value<'_>) -> Result<Option<Value<'
     Ok(Some(Value::Scalar(scalar)))
 }
 
+/// The functions that make a duration of a number, e.g. `days(7)`, with the seconds in
+/// one of each.
+pub const UNITS: [(&str, f64); 4] = [
+    ("seconds", 1.0),
+    ("minutes", 60.0),
+    ("hours", 3600.0),
+    ("days", 86400.0),
+];
+
 /// Orders two temporals of a kind or two durations. `None` for any other pair.
 pub fn compare(a: &Scalar, b: &Scalar) -> Option<Ordering> {
     Some(match (a, b) {

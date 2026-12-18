@@ -10,8 +10,8 @@
 //!              native only while the program has not replaced it; see `Function`
 //!   local      a local of the program that a lambda reads, e.g. `lo` of `|id >= lo|`,
 //!              which stands for the value it holds; see `Names`
-//!   type       the global of a kind, e.g. `date`, which makes a constant of the text or
-//!              number it is called with, e.g. `date("2024-03-01")`
+//!   maker      a function of hawk's that makes a constant of the constant it is called
+//!              with, e.g. `date("2024-03-01")` and `days(7)`
 //!   vector     the values of one column, or of part of an expression, for every row
 //!              of a batch
 //!   give up    to return `None`, which leaves the rows to Lua. Every case whose
@@ -37,6 +37,7 @@ use crate::record::{Layout, Row};
 use crate::scalar::{self, Scalar};
 use crate::simd::{self, Test, Work};
 use crate::stage::{Batch, Bounds, Slice, Summary, NULL_CODE};
+use crate::temporal;
 use crate::value::Value;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -49,10 +50,10 @@ pub enum Expr {
     Nil,
     /// A constant that is not a Lua value of its own, e.g. a date.
     Scalar(Scalar),
-    /// A `Scalar` that a type makes in a lambda without a parameter, where a column with
-    /// the name of the type hides it, e.g. `date("2024-03-01")` and a column `date`. Such
-    /// rows are left to Lua.
-    Made(Scalar),
+    /// A constant that the makers named here make in a lambda without a parameter. A
+    /// column with one of those names hides the maker, e.g. a column `days` and
+    /// `date("2024-03-01") - days(7)`, and such rows are left to Lua.
+    Made(Box<Expr>, Vec<&'static str>),
     Not(Box<Expr>),
     Negate(Box<Expr>),
     Binary(Op, Box<Expr>, Box<Expr>),
@@ -310,6 +311,84 @@ fn located(body: &str) -> Result<(Vec<Token>, Vec<usize>), usize> {
     Ok((tokens, starts))
 }
 
+/// A maker; see the glossary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Maker {
+    Type(scalar::Kind),
+    /// One of `temporal::UNITS`.
+    Unit(&'static str, f64),
+}
+
+impl Maker {
+    pub fn all() -> impl Iterator<Item = Maker> {
+        let units = temporal::UNITS.iter().map(|(name, length)| Maker::Unit(name, *length));
+        scalar::Kind::ALL.into_iter().map(Maker::Type).chain(units)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Maker::Type(kind) => kind.name(),
+            Maker::Unit(name, _) => name,
+        }
+    }
+
+    /// What the maker gives for `value`, or `None` if it fails.
+    fn make(self, value: &Value<'_>) -> Option<Value<'static>> {
+        match (self, value) {
+            (Maker::Type(kind), value) => scalar::convert(kind, value).ok(),
+            (Maker::Unit(_, length), Value::Int(count)) => {
+                scalar::convert(scalar::Kind::Duration, &Value::Float(*count as f64 * length)).ok()
+            }
+            (Maker::Unit(_, length), Value::Float(count)) => {
+                scalar::convert(scalar::Kind::Duration, &Value::Float(count * length)).ok()
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The value of a constant that a maker or a scalar's arithmetic can take, and the
+/// makers it comes from as `Expr::Made` names them.
+fn known(expr: &Expr) -> Option<(Value<'static>, Vec<&'static str>)> {
+    let value = match expr {
+        Expr::Int(int) => Value::Int(*int),
+        Expr::Float(float) => Value::Float(*float),
+        Expr::Text(text) => Value::Str(text.clone().into()),
+        Expr::Scalar(scalar) => Value::Scalar(scalar.clone()),
+        Expr::Made(inner, makers) => return Some((known(inner)?.0, makers.clone())),
+        _ => return None,
+    };
+    Some((value, Vec::new()))
+}
+
+/// The constant of `value`, which `makers` made. Two amounts of money may have no order,
+/// so they are left to Lua.
+fn constant_of(value: Value<'static>, makers: Vec<&'static str>) -> Option<Expr> {
+    let constant = match value {
+        Value::Int(int) => Expr::Int(int),
+        Value::Float(float) if float.is_finite() => Expr::Float(float),
+        Value::Scalar(scalar) if !matches!(scalar.kind(), scalar::Kind::Money | scalar::Kind::Enum) => {
+            Expr::Scalar(scalar)
+        }
+        _ => return None,
+    };
+    Some(match makers.is_empty() {
+        true => constant,
+        false => Expr::Made(Box::new(constant), makers),
+    })
+}
+
+/// `left op right` for two constants of which one is a scalar, as the operators of
+/// `script::typed::Typed` work it out. `None` if that fails.
+fn combined(op: Op, left: &Expr, right: &Expr) -> Option<Expr> {
+    let ((a, mut makers), (b, others)) = (known(left)?, known(right)?);
+    if !matches!(a, Value::Scalar(_)) && !matches!(b, Value::Scalar(_)) {
+        return None;
+    }
+    makers.extend(others);
+    constant_of(scalar::arithmetic(op.of_scalars()?, &a, &b).ok()?, makers)
+}
+
 /// What the names in a body are that are not columns.
 #[derive(Clone, Copy, Default)]
 pub struct Names<'a> {
@@ -317,8 +396,8 @@ pub struct Names<'a> {
     pub reserved: &'a [&'a str],
     /// The locals of the program, each with the constant it stands for.
     pub locals: &'a [(String, Expr)],
-    /// The kinds whose types the program has not replaced.
-    pub types: &'a [scalar::Kind],
+    /// The makers that the program has not replaced.
+    pub makers: &'a [Maker],
 }
 
 struct Parser<'a> {
@@ -350,17 +429,16 @@ impl Parser<'_> {
             .map(|(_, value)| value)
     }
 
-    /// The kind whose type `name` is, where it is called.
-    fn kind(&self, name: &str) -> Option<scalar::Kind> {
+    /// The maker that `name` is, where it is called.
+    fn maker(&self, name: &str) -> Option<Maker> {
         let called = matches!(self.tokens.get(self.at), Some(Token::Open | Token::Text(_)));
         let hidden = self.row == Some(name) || self.local(name).is_some();
-        let mut types = self.names.types.iter().copied();
-        types.find(|kind| called && !hidden && kind.name() == name)
+        let mut makers = self.names.makers.iter().copied();
+        makers.find(|maker| called && !hidden && maker.name() == name)
     }
 
-    /// The constant that the type of `kind` makes, from what it is called with. Two
-    /// amounts of money may have no order, so they are left to Lua.
-    fn made(&mut self, kind: scalar::Kind) -> Option<Expr> {
+    /// The constant that `maker` makes, from what it is called with.
+    fn made(&mut self, maker: Maker) -> Option<Expr> {
         let furthest = self.furthest;
         let argument = match self.tokens.get(self.at).cloned() {
             Some(Token::Text(text)) => {
@@ -372,23 +450,18 @@ impl Parser<'_> {
                 .filter(|arguments| arguments.len() == 1)
                 .and_then(|mut arguments| arguments.pop()),
         };
-        let value = match argument {
-            Some(Expr::Text(text)) => Some(Value::Str(text.into())),
-            Some(Expr::Int(int)) => Some(Value::Int(int)),
-            Some(Expr::Float(float)) => Some(Value::Float(float)),
-            _ => None,
-        };
-        match value.and_then(|value| scalar::convert(kind, &value).ok()) {
-            Some(Value::Scalar(scalar)) if kind != scalar::Kind::Money => Some(match self.row {
-                Some(_) => Expr::Scalar(scalar),
-                None => Expr::Made(scalar),
-            }),
-            // The call as a whole is what is not native.
-            _ => {
-                self.furthest = furthest;
-                None
+        let made = argument.and_then(|argument| {
+            let (value, mut makers) = known(&argument)?;
+            if self.row.is_none() {
+                makers.push(maker.name());
             }
+            constant_of(maker.make(&value)?, makers)
+        });
+        if made.is_none() {
+            // The call as a whole is what is not native.
+            self.furthest = furthest;
         }
+        made
     }
 
     fn expect(&mut self, token: Token) -> Option<()> {
@@ -420,7 +493,7 @@ impl Parser<'_> {
             Token::Op(Op::Sub) => match self.expr(UNARY)? {
                 Expr::Int(value) => Expr::Int(value.wrapping_neg()),
                 Expr::Float(value) => Expr::Float(-value),
-                other => Expr::Negate(Box::new(other)),
+                other => combined(Op::Mul, &other, &Expr::Int(-1)).unwrap_or_else(|| Expr::Negate(Box::new(other))),
             },
             Token::Open => {
                 let inner = self.expr(0)?;
@@ -434,7 +507,7 @@ impl Parser<'_> {
             Token::False => Expr::Bool(false),
             Token::Nil => Expr::Nil,
             Token::Hash => Expr::Call(Function::Size, vec![self.expr(UNARY)?]),
-            Token::Name(name) if let Some(kind) = self.kind(&name) => self.made(kind)?,
+            Token::Name(name) if let Some(maker) = self.maker(&name) => self.made(maker)?,
             Token::Name(name)
                 if self.row != Some(name.as_str())
                     && !self.names.reserved.contains(&name.as_str())
@@ -506,7 +579,9 @@ impl Parser<'_> {
             } else {
                 op
             };
-            left = folded(op, &left, &right).unwrap_or_else(|| Expr::Binary(op, Box::new(left), Box::new(right)));
+            left = folded(op, &left, &right)
+                .or_else(|| combined(op, &left, &right))
+                .unwrap_or_else(|| Expr::Binary(op, Box::new(left), Box::new(right)));
         }
         Some(left)
     }
@@ -582,6 +657,17 @@ fn fractional(op: Op, a: f64, b: f64) -> f64 {
 }
 
 impl Op {
+    /// The operation on scalars that this is, for those that `scalar::arithmetic()` takes.
+    fn of_scalars(self) -> Option<scalar::Op> {
+        Some(match self {
+            Op::Add => scalar::Op::Add,
+            Op::Sub => scalar::Op::Sub,
+            Op::Mul => scalar::Op::Mul,
+            Op::Div => scalar::Op::Div,
+            _ => return None,
+        })
+    }
+
     fn symbol(self) -> &'static str {
         match self {
             Op::Add => "+",
@@ -622,7 +708,8 @@ impl std::fmt::Display for Expr {
                 Expr::Text(text) => write!(out, "{text:?}"),
                 Expr::Bool(bool) => write!(out, "{bool}"),
                 Expr::Nil => out.write_str("nil"),
-                Expr::Scalar(scalar) | Expr::Made(scalar) => write!(out, "{}(\"{scalar}\")", scalar.kind().name()),
+                Expr::Scalar(scalar) => write!(out, "{}(\"{scalar}\")", scalar.kind().name()),
+                Expr::Made(inner, _) => write(inner, least, out),
                 Expr::Not(inner) | Expr::Negate(inner) => {
                     let open = least > UNARY;
                     out.write_str(if open { "(" } else { "" })?;
@@ -1278,9 +1365,33 @@ fn compare(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'stat
     })
 }
 
+/// `left op right` where a side is scalars, e.g. dates and a duration. `None` if a row
+/// fails, or if the results are not of one kind that a vector holds.
+fn shifted(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Vector<'static>> {
+    let op = op.of_scalars()?;
+    let results = (0..left.len())
+        .map(|row| scalar::arithmetic(op, &left.value(row), &right.value(row)).ok())
+        .collect::<Option<Vec<_>>>()?;
+    if let Some(Value::Float(_)) = results.first() {
+        let floats = results.iter().map(|value| match value {
+            Value::Float(float) => Some(*float),
+            _ => None,
+        });
+        return Some(Vector::Float(floats.collect::<Option<Vec<_>>>()?.into()));
+    }
+    let scalars = results.into_iter().map(|value| match value {
+        Value::Scalar(scalar) if scalar.kind().self_ordered() => Some(scalar),
+        _ => None,
+    });
+    Some(Vector::Scalar(scalars.collect::<Option<Vec<_>>>()?.into()))
+}
+
 /// `left op right` for an arithmetic `op`. A decimal result that is not small is
 /// unsure.
 fn arithmetic(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Evaluated<'static>> {
+    if matches!(left, Vector::Scalar(_)) || matches!(right, Vector::Scalar(_)) {
+        return shifted(op, left, right).map(Evaluated::sure);
+    }
     if matches!(op, Op::IntDiv | Op::Mod | Op::Pow) {
         return rounded(op, left, right);
     }
@@ -1617,7 +1728,7 @@ fn gather<'e, 'a>(expr: &'e Expr, batch: &'a dyn Batch, layout: &Layout, leaves:
             true
         }
         Expr::Int(_) | Expr::Float(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Nil | Expr::Scalar(_) => true,
-        Expr::Made(scalar) => layout.position(scalar.kind().name()).is_none(),
+        Expr::Made(_, makers) => makers.iter().all(|name| layout.position(name).is_none()),
         Expr::Not(inner) | Expr::Negate(inner) => gather(inner, batch, layout, leaves)?,
         Expr::Binary(_, left, right) => gather(left, batch, layout, leaves)? && gather(right, batch, layout, leaves)?,
         // A column with the name of the library hides it from a lambda without
@@ -1669,14 +1780,15 @@ fn chunk<'s>(expr: &Expr, leaves: &'s Leaves<'_, '_>, range: Span<usize>) -> Opt
             nulls: Some(Bits::ones(rows)),
             unsure: None,
         },
-        Expr::Scalar(Scalar::Decimal(Decimal::Small(small))) | Expr::Made(Scalar::Decimal(Decimal::Small(small))) => {
+        Expr::Made(inner, _) => chunk(inner, leaves, range)?,
+        Expr::Scalar(Scalar::Decimal(Decimal::Small(small))) => {
             let (mantissa, scale) = small.parts();
             Evaluated::sure(Vector::Decimal(vec![mantissa; rows].into(), scale))
         }
-        Expr::Scalar(scalar) | Expr::Made(scalar) if scalar.kind().self_ordered() => {
+        Expr::Scalar(scalar) if scalar.kind().self_ordered() => {
             Evaluated::sure(Vector::Scalar(vec![scalar.clone(); rows].into()))
         }
-        Expr::Scalar(_) | Expr::Made(_) => return None,
+        Expr::Scalar(_) => return None,
         Expr::Not(inner) => {
             let inner = chunk(inner, leaves, range)?;
             Evaluated {
@@ -1938,15 +2050,7 @@ pub fn choose(expr: &Expr, batch: &dyn Batch, layout: &Layout) -> Result<Option<
 /// The value of `expr` for `row`, or `None` to leave the row to Lua. It gives what
 /// `evaluate()` gives for a batch of that one row, without making one.
 pub fn value(expr: &Expr, row: Row<'_>) -> Option<Value<'static>> {
-    Some(match single(expr, row)? {
-        One::Nil => Value::Null,
-        One::Int(value) => Value::Int(value),
-        One::Float(value) => Value::Float(value),
-        One::Decimal(mantissa, scale) => Value::Scalar(Scalar::Decimal(Decimal::fit(mantissa.into(), scale.into()))),
-        One::Text(text) => Value::Str(Cow::Owned(text.into_owned())),
-        One::Bool(value) => Value::Bool(value),
-        One::Scalar(scalar) => Value::Scalar(scalar),
-    })
+    single(expr, row).map(One::value)
 }
 
 /// The value of an expression for one row, as `Vector` holds those of many.
@@ -2008,9 +2112,9 @@ fn single<'r>(expr: &Expr, row: Row<'r>) -> Option<One<'r>> {
         Expr::Bool(value) => One::Bool(*value),
         Expr::Nil => One::Nil,
         Expr::Scalar(scalar) => one(scalar.clone())?,
-        Expr::Made(scalar) => match hidden(scalar.kind().name(), row) {
+        Expr::Made(inner, makers) => match makers.iter().any(|name| hidden(name, row)) {
             true => return None,
-            false => one(scalar.clone())?,
+            false => single(inner, row)?,
         },
         Expr::Not(inner) => One::Bool(!single(inner, row)?.truthy()),
         Expr::Call(function, arguments) => {
@@ -2079,6 +2183,20 @@ fn single<'r>(expr: &Expr, row: Row<'r>) -> Option<One<'r>> {
 }
 
 impl One<'_> {
+    fn value(self) -> Value<'static> {
+        match self {
+            One::Nil => Value::Null,
+            One::Int(value) => Value::Int(value),
+            One::Float(value) => Value::Float(value),
+            One::Decimal(mantissa, scale) => {
+                Value::Scalar(Scalar::Decimal(Decimal::fit(mantissa.into(), scale.into())))
+            }
+            One::Text(text) => Value::Str(Cow::Owned(text.into_owned())),
+            One::Bool(value) => Value::Bool(value),
+            One::Scalar(scalar) => Value::Scalar(scalar),
+        }
+    }
+
     /// Whether Lua takes the value as true: all but nil and `false` are.
     fn truthy(&self) -> bool {
         !matches!(self, One::Nil | One::Bool(false))
@@ -2155,6 +2273,13 @@ fn single_arithmetic<'r>(op: Op, a: One<'r>, b: One<'r>) -> Option<One<'r>> {
     };
     match (&a, &b) {
         (One::Nil, _) | (_, One::Nil) => None,
+        (One::Scalar(_), _) | (_, One::Scalar(_)) => {
+            match scalar::arithmetic(op.of_scalars()?, &a.value(), &b.value()).ok()? {
+                Value::Float(float) => Some(One::Float(float)),
+                Value::Scalar(scalar) if scalar.kind().self_ordered() => Some(One::Scalar(scalar)),
+                _ => None,
+            }
+        }
         (One::Int(_), One::Int(0)) if matches!(op, Op::IntDiv | Op::Mod) => None,
         (One::Int(a), One::Int(b)) if matches!(op, Op::IntDiv | Op::Mod) => Some(One::Int(whole(op, *a, *b))),
         (_, _) if matches!(op, Op::IntDiv | Op::Mod | Op::Pow) => {
@@ -2401,7 +2526,10 @@ fn range(expr: &Expr, summary: &dyn Summary, layout: &Layout) -> Option<Range> {
             let (mantissa, scale) = small.parts();
             bounded(Bounds::Decimal(mantissa.into(), mantissa.into(), scale.into()))
         }
-        Expr::Scalar(_) | Expr::Made(_) | Expr::Bool(_) | Expr::Nil | Expr::Call(..) => None,
+        Expr::Made(inner, makers) if makers.iter().all(|name| layout.position(name).is_none()) => {
+            self::range(inner, summary, layout)
+        }
+        Expr::Scalar(_) | Expr::Made(..) | Expr::Bool(_) | Expr::Nil | Expr::Call(..) => None,
         Expr::Negate(inner) => match range(inner, summary, layout)? {
             Range::Number {
                 low,
@@ -2821,9 +2949,10 @@ mod tests {
             ("math".to_string(), Expr::Int(1)),
             ("uuid".to_string(), Expr::Int(1)),
         ];
+        let makers: Vec<Maker> = Maker::all().collect();
         let names = Names {
             locals: &locals,
-            types: &scalar::Kind::ALL,
+            makers: &makers,
             ..Names::default()
         };
         let read = |body: &str, row| parse_with(body, row, names).map(|expr| expr.to_string());
@@ -2836,6 +2965,12 @@ mod tests {
             // Only a 0 that the program writes is subtracted as Lua compiles it.
             ("id - zero", None, "id - 0"),
             ("id - 0", None, "id + 0"),
+            (
+                "seen > timestamp('2024-03-08T00:00:00Z') - days(7)",
+                None,
+                "seen > timestamp(\"2024-03-01T00:00:00Z\")",
+            ),
+            ("seen + -hours(1.5) > seen", None, "seen + duration(\"-1h 30m\") > seen"),
             (
                 "r.date >= date('2024-03-01')",
                 Some("r"),
@@ -2859,6 +2994,8 @@ mod tests {
             "date('')",
             "date('2024-03-01', '%Y')",
             "date('2024-03-01').year",
+            "days('7')",
+            "days(id)",
             "money('1 EUR')",
             "uuid('0188a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b')",
         ] {

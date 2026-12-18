@@ -7853,6 +7853,7 @@ fn a_date_written_in_a_lambda_is_a_constant_unless_something_hides_its_type() {
         (r#"u:rows():where |day < date("2000-01-03")|"#, true),
         (r#"u:rows():where |day < date "2000-01-03"|"#, true),
         (r#"u:rows():where 'day < date("2000-01-03")'"#, true),
+        (r#"u:rows():where |day < date("2000-01-10") - days(7)|"#, true),
         (r#"t:rows():where |r => r.date < date("2000-01-03")|"#, true),
         (r#"t:rows():where |date < date("2000-01-03")|"#, false),
     ] {
@@ -7867,9 +7868,13 @@ fn a_date_written_in_a_lambda_is_a_constant_unless_something_hides_its_type() {
         }
     }
     // A program's own `date` is called.
-    let own = r#"date = function() return 5 end; return where |id >= date("2024-03-01")|"#;
-    let run = hawk(&["-i", "csv", "-o", "csv", own], "id\n1\n5\n");
-    assert_eq!(run.stdout, "id\n5\n", "{}", run.stderr);
+    for own in [
+        r#"date = function() return 5 end; return where |id >= date("2024-03-01")|"#,
+        "days = function() return 5 end; return where |id >= days(7)|",
+    ] {
+        let run = hawk(&["-i", "csv", "-o", "csv", own], "id\n1\n5\n");
+        assert_eq!(run.stdout, "id\n5\n", "{}", run.stderr);
+    }
 }
 
 /// `--explain` names each lambda that Lua runs, once, and why, in the order the

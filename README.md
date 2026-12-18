@@ -79,6 +79,7 @@ hawk 'where |qty > 1| { "customer", total = |qty * price| }' orders.csv
 - Update CSV, JSON, YAML, TOML, etc. files, not just read them
 - Use a nice, modern-looking REPL
 - Serve your data as a REST API directly out of `hawk`
+- Let AI assistants query your files through `hawk mcp`
 
 ## Examples
 
@@ -128,6 +129,19 @@ hawk --repl
 ```
 
 ## Use it from AI agents
+
+### As an MCP server
+
+`hawk mcp` lets AI tools run hawk programs over files and get data
+back, as well as describe files.
+
+Register it once for use in all your projects:
+
+```sh
+claude mcp add -s user hawk -- hawk mcp
+```
+
+### As a skill
 
 [skills/hawk](skills/hawk/SKILL.md) is a skill that teaches an agent to use hawk in
 place of a throwaway Python script. For Claude Code, install it with:

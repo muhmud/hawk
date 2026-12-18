@@ -7982,8 +7982,7 @@ fn upgrading_a_version_moves_its_rows_into_the_next_and_every_stored_version_is_
         print(v1:upgrade())
         local _, upgraded = pcall(function() return v1:get(1) end)
         print((tostring(upgraded):gsub("\n.*", "")))
-        local _, alone = pcall(function() return shop:upgrade("people") end)
-        print((tostring(alone):gsub("\n.*", "")))
+        print(shop:upgrade("people"))
         shop:log {{ from = before + 1 }}:select {{ "table", "op", "key" }}:write()"#
     ));
     let run = hawk(&[&upgrade], "");
@@ -7992,7 +7991,7 @@ fn upgrading_a_version_moves_its_rows_into_the_next_and_every_stored_version_is_
         "runtime error: people@2: version 2 is not the lowest declared, 1, which upgrades first",
         "2",
         "runtime error: people: the version is upgraded into the next, which holds its rows",
-        "runtime error: people: no version after 2 is declared to upgrade into",
+        "0",
         r#"{"table":"people","op":"delete","key":{"id":1}}"#,
         r#"{"table":"people@2","op":"insert","key":{"id":1}}"#,
         r#"{"table":"people","op":"delete","key":{"id":2}}"#,
@@ -8022,6 +8021,86 @@ fn upgrading_a_version_moves_its_rows_into_the_next_and_every_stored_version_is_
         "{}",
         run.stderr
     );
+}
+
+#[test]
+fn upgrading_a_family_upgrades_each_version_into_the_next_until_the_newest_is_left() {
+    let directory = dir("versions_upgrade_all");
+    let shop = directory.join("shop");
+    let program = |up3: &str, body: &str| {
+        format!(
+            r#"local shop = store("{}")
+            local v1 = shop:table("t", schema({{ id = types.integer, a = types.integer }}, {{ key = "id" }}))
+            local v2 = shop:table("t", schema({{ id = types.integer, b = types.integer }}, {{ key = "id" }}), {{
+              version = 2, up = function(r) return {{ id = r.id, b = r.a * 10 }} end,
+            }})
+            local v3 = shop:table("t", schema({{ id = types.integer, c = types.integer }}, {{ key = "id" }}), {{
+              version = 3, up = function(r) {up3} return {{ id = r.id, c = r.b + 1 }} end,
+            }})
+            {body}"#,
+            shop.display()
+        )
+    };
+    let fill = r#"v1:insert { id = 1, a = 1 }
+        v1:insert { id = 2, a = 2 }
+        v2:insert { id = 3, b = 30 }
+        v3:insert { id = 4, c = 40 }"#;
+    // A step that fails leaves the steps before it committed.
+    let failing = r#"if r.id == 3 then error("no") end"#;
+    let run = hawk(
+        &[&program(
+            failing,
+            &format!(
+                r#"{fill}
+                local ok, e = pcall(function() return shop:upgrade("t") end)
+                print(ok, (tostring(e):gsub("\n.*", "")))"#
+            ),
+        )],
+        "",
+    );
+    assert!(run.success, "{}", run.stderr);
+    assert!(
+        run.stdout
+            .starts_with("false\truntime error: t: a row cannot be upgraded into t@3"),
+        "{}",
+        run.stdout
+    );
+    let run = hawk(&[&program("", "")], "");
+    assert!(
+        run.stderr.contains("t: version 1 is upgraded into version 2"),
+        "{}",
+        run.stderr
+    );
+    let after = |body: &str| {
+        format!(
+            r#"local shop = store("{}")
+            local v2 = shop:table("t", schema({{ id = types.integer, b = types.integer }}, {{ key = "id" }}), {{ version = 2 }})
+            local v3 = shop:table("t", schema({{ id = types.integer, c = types.integer }}, {{ key = "id" }}), {{
+              version = 3, up = function(r) return {{ id = r.id, c = r.b + 1 }} end,
+            }})
+            {body}"#,
+            shop.display()
+        )
+    };
+    let run = hawk(
+        &[&after(
+            r#"local before = shop:lsn()
+            print(shop:upgrade("t"))
+            v3:rows():write()
+            shop:log { from = before + 1 }:where(|op == "drop"|):select { "table" }:write()"#,
+        )],
+        "",
+    );
+    assert!(run.success, "{}", run.stderr);
+    let expected = [
+        "3",
+        r#"{"id":1,"c":11}"#,
+        r#"{"id":2,"c":21}"#,
+        r#"{"id":3,"c":31}"#,
+        r#"{"id":4,"c":40}"#,
+        r#"{"table":"t@2"}"#,
+    ];
+    assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected, "{}", run.stdout);
 }
 
 #[test]

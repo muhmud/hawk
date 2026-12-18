@@ -101,7 +101,10 @@ orders:rows():where |qty > 2|:write()
     shared unique index fails if two versions hold the same value.
   - `v1:upgrade()` moves the rows of version 1, the lowest declared, into version 2,
     through version 2's `up()`, and drops version 1, in one commit. It gives how many
-    rows moved. `shop:upgrade("people")` does the same to the lowest version declared.
+    rows moved. `shop:upgrade("people")` upgrades the lowest version declared, again
+    and again, until only the newest is left, and gives how many rows moved in all.
+    Each step is a commit of its own, so a step that fails, e.g. on a row whose
+    `up()` errors, leaves the steps before it done, and calling it again goes on.
     A version above the lowest fails, e.g. `people@2: version 2 is not the lowest
     declared, 1, which upgrades first`. From then on the program declares version 2
     as the lowest, keeping its declaration as it is, and leaves version 1 out.

@@ -2524,17 +2524,24 @@ impl Store {
         Ok(())
     }
 
-    /// Upgrades the lowest version of `family` declared; see `upgrade()`.
+    /// Upgrades the lowest version of `family` declared until only the newest is left,
+    /// each step a commit of its own, and gives how many rows moved in all. A step that
+    /// fails leaves those before it committed; see `upgrade()`.
     pub fn upgrade_family(&self, family: &str) -> Result<usize> {
-        let lowest = self
-            .versions
-            .borrow()
-            .get(family)
-            .and_then(|versions| versions.values().next())
-            .map(|version| version.table.clone());
-        match lowest {
-            Some(lowest) => self.upgrade(&lowest),
-            None => bail!("no table of this name is declared"),
+        if !self.versions.borrow().contains_key(family) {
+            bail!("no table of this name is declared");
+        }
+        let mut moved = 0;
+        loop {
+            let lowest = {
+                let versions = self.versions.borrow();
+                let declared = versions.get(family).expect("checked above");
+                match declared.len() {
+                    0 | 1 => return Ok(moved),
+                    _ => declared.values().next().expect("a version is declared").table.clone(),
+                }
+            };
+            moved += self.upgrade(&lowest)?;
         }
     }
 

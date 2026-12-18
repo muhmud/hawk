@@ -808,8 +808,9 @@ impl UserData for LuaStore {
                 .map_err(failed("once"));
             dispatched(&this.store, ran)
         });
-        // `shop:upgrade("people")`: upgrades the lowest version of `people` declared into
-        // the next, as `v1:upgrade()` does; see `Store::upgrade()`.
+        // `shop:upgrade("people")`: upgrades the lowest version of `people` declared, as
+        // `v1:upgrade()` does, until only the newest is left; see
+        // `Store::upgrade_family()`.
         methods.add_method("upgrade", |_, this, name: String| {
             let moved = this.store.upgrade_family(&name).map_err(failed(&name));
             dispatched(&this.store, moved)

@@ -3136,8 +3136,10 @@ impl Running {
     /// The first line from now on that contains `part`.
     fn line(&self, part: &str) -> String {
         let mut seen = Vec::new();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
-            match self.lines.recv_timeout(std::time::Duration::from_secs(20)) {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            match self.lines.recv_timeout(left) {
                 Ok(line) if line.contains(part) => return line,
                 Ok(line) => seen.push(line),
                 Err(_) => panic!("no line has {part:?}, after {seen:#?}"),
@@ -3340,6 +3342,52 @@ fn a_follower_takes_commits_as_they_are_made_and_outlives_its_server() {
         "{}",
         copied.stderr
     );
+}
+
+#[test]
+fn a_follower_stops_after_too_many_failures_and_says_how_it_is() {
+    let dir = dir("follow_status");
+    let program = r#"
+        local shop = store("data", { keep = "1h" })
+        local orders = shop:table("orders", schema({ id = types.integer }, { key = "id" }))
+        orders:insert { id = 1 }
+        orders:insert { id = 2 }
+        serve("hawk://127.0.0.1:0"):store("shop", shop)
+        every("50ms", function()
+            for _, reader in ipairs(shop:readers()) do
+                print("reader", reader.name, reader.lsn, reader.lag, reader.following)
+            end
+        end)
+    "#;
+    let server = Running::start(&dir, "server.lua", program);
+    let line = server.line("serving hawk://");
+    let address = line.rsplit("hawk://").next().unwrap();
+    let follow = format!(
+        r#"
+        follower = connect("hawk://{address}/shop"):reader("billing"):follow(function(tx)
+            for change in tx:changes() do
+                if change.key.id == 2 then error("no twos") end
+            end
+        end, {{ tries = 3 }})
+        "#
+    );
+    let timed = format!(
+        r#"{follow} every("50ms", function()
+            local is = follower:status()
+            print(is.state, is.lsn, is.lag, is.failures, is.error)
+        end)"#
+    );
+    let following = Running::start(&dir, "timed.lua", &timed);
+    let line = following.line("retrying\t2\t1\t1");
+    assert!(line.contains("no twos"), "{line}");
+    following.line("failed too many times");
+    following.line("stopped\t2\t1\t3");
+    server.line("reader\tbilling\t2\t1\ttrue");
+    drop(following);
+    // The position is logged as the follower goes, which is a commit more.
+    server.line("reader\tbilling\t2\t2\tfalse");
+    let run = hawk(&[&follow], "");
+    assert!(!run.success && run.stderr.contains("no twos"), "{}", run.stderr);
 }
 
 #[test]

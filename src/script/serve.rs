@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use crate::wire::follow::{Feed, Followed, Outcome, What};
+use crate::wire::follow::{Control, Feed, Followed, Outcome, State, What};
 use crate::wire::server::Position;
 use mlua::{AnyUserData, Function, Lua, MultiValue, Table, UserData, UserDataMethods, Value};
 
@@ -41,9 +41,11 @@ struct Serving {
     servers: Vec<Vec<Route>>,
     /// The origins each server lets browsers read its responses from; see `Cors`.
     cors: Vec<Option<Cors>>,
-    timers: Vec<(Function, Arc<AtomicBool>)>,
-    /// The handlers of the stores that the program follows, and whether each is stopped.
-    followers: Vec<(crate::store::Handler, Arc<AtomicBool>)>,
+    /// The function of each timer, the flag that a tick of it waits or runs, and whether it
+    /// is stopped.
+    timers: Vec<(Function, Arc<AtomicBool>, Arc<AtomicBool>)>,
+    /// The handlers of the stores that the program follows.
+    followers: Vec<(crate::store::Handler, Arc<Control>)>,
     /// The servers of hawk's own protocol, by number; see `peer`.
     peers: std::collections::HashMap<usize, super::peer::Serving>,
     /// The address each server was given, while it serves, by which `serve()` finds
@@ -256,7 +258,7 @@ pub(super) fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
             }
             let stopped = Arc::new(AtomicBool::new(false));
             let pending = server::every(serving.timers.len(), interval, stopped.clone());
-            serving.timers.push((function, pending));
+            serving.timers.push((function, pending, stopped.clone()));
             Ok(Timer(stopped))
         })?,
     )?;
@@ -353,6 +355,30 @@ impl UserData for Timer {
         methods.add_method("stop", |_, this, ()| {
             this.0.store(true, Ordering::SeqCst);
             Ok(())
+        });
+    }
+}
+
+/// What `follow()` gives for a store of another hawk: `follower:stop()` ends it, and
+/// `follower:status()` is a table of its `state`, the `lsn` it has handled, how far that is
+/// behind as `lag`, its `failures` in a row, and the last `error`.
+pub(super) struct Follower(Arc<Control>);
+
+impl UserData for Follower {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("stop", |_, this, ()| {
+            this.0.stop();
+            Ok(())
+        });
+        methods.add_method("status", |lua, this, ()| {
+            let status = this.0.status();
+            let table = lua.create_table()?;
+            table.set("state", status.state.name())?;
+            table.set("lsn", status.lsn)?;
+            table.set("lag", status.lsn.map(|lsn| status.end.saturating_sub(lsn)))?;
+            table.set("failures", status.failures)?;
+            table.set("error", status.error)?;
+            Ok(table)
         });
     }
 }
@@ -1013,6 +1039,7 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
     };
     let serving = serving(lua);
     let mut stopping = false;
+    let mut failed = None;
     // The requests answered whose replies are not yet finished. They are finished
     // together once no request waits, so that one sync covers their commits; see
     // `store::log`.
@@ -1060,7 +1087,12 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
             }
             Event::Peer(request) => held.push(peer(lua, session, &serving, *request)),
             Event::Position(at) => position(&serving, at),
-            Event::Followed(from) => followed(session, &serving, *from),
+            Event::Followed(from) => {
+                let number = from.number;
+                followed(session, &serving, *from);
+                failed = serving.borrow().idle(number);
+                stopping |= failed.is_some();
+            }
             Event::Tick(number) => tick(session, &serving, number),
             Event::Stop => stopping = true,
         }
@@ -1073,12 +1105,33 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
     crate::store::log::defer(false);
     http::wait_for_responses();
     synced?;
-    Ok(true)
+    match failed {
+        Some(error) => Err(anyhow::anyhow!("follow: {error}")),
+        None => Ok(true),
+    }
 }
 
-/// Has `handle` called with the transactions of `feed` as they come, until the timer it
-/// gives is stopped.
-pub(super) fn follow(lua: &Lua, feed: Feed, handle: crate::store::Handler) -> mlua::Result<Timer> {
+impl Serving {
+    /// Why follower `number` stopped, if it failed and the program has nothing else to
+    /// stay up for.
+    fn idle(&self, number: usize) -> Option<String> {
+        let error = match self.followers[number].1.status() {
+            status if status.state == State::Stopped => status.error?,
+            _ => return None,
+        };
+        let running = !self.servers.is_empty()
+            || self
+                .timers
+                .iter()
+                .any(|(_, _, stopped)| !stopped.load(Ordering::SeqCst))
+            || self.followers.iter().any(|(_, control)| !control.stopped());
+        (!running).then_some(error)
+    }
+}
+
+/// Has `handle` called with the transactions of `feed` as they come, until the follower it
+/// gives is stopped, or `handle` fails `tries` times in a row on one of them.
+pub(super) fn follow(lua: &Lua, feed: Feed, handle: crate::store::Handler, tries: u32) -> mlua::Result<Follower> {
     let serving = serving(lua);
     let mut serving = serving.borrow_mut();
     if serving.refused {
@@ -1087,22 +1140,20 @@ pub(super) fn follow(lua: &Lua, feed: Feed, handle: crate::store::Handler) -> ml
              program with -f",
         ));
     }
-    let stopped = Arc::new(AtomicBool::new(false));
-    crate::wire::follow::follow(serving.followers.len(), feed, stopped.clone());
-    serving.followers.push((handle, stopped.clone()));
-    Ok(Timer(stopped))
+    let control = Arc::new(Control::new(tries));
+    crate::wire::follow::follow(serving.followers.len(), feed, control.clone());
+    serving.followers.push((handle, control.clone()));
+    Ok(Follower(control))
 }
 
 /// Handles what comes from a store that the program follows. The transactions are said to
 /// be handled only once what their handler wrote is on disk.
 fn followed(session: &Rc<Session>, serving: &Shared, followed: Followed) {
-    let (handle, stopped) = serving.borrow().followers[followed.number].clone();
-    if stopped.load(Ordering::SeqCst) {
-        return;
-    }
+    let (handle, control) = serving.borrow().followers[followed.number].clone();
     let (mut left, done) = match followed.what {
+        What::Transactions(..) if control.stopped() => return,
         What::Transactions(txs, done) => (txs, done),
-        What::Failed(why) => return note(serving, Note::Failed(why)),
+        What::Lost(why) | What::Stopped(why) => return note(serving, Note::Failed(why)),
     };
     let mut handled = None;
     while let Some(tx) = left.front() {
@@ -1113,18 +1164,23 @@ fn followed(session: &Rc<Session>, serving: &Shared, followed: Followed) {
         session.forget();
         if let Err(error) = outcome {
             let (lsn, error) = (tx.lsn, super::message(&error));
+            let then = match control.failed(&format!("LSN {lsn}: {error}")) {
+                true => "trying it again",
+                false => "it has failed too many times, so it is no longer followed",
+            };
             note(
                 serving,
-                Note::Failed(format!("hawk: follow: LSN {lsn}: {error}; trying it again")),
+                Note::Failed(format!("hawk: follow: LSN {lsn}: {error}; {then}")),
             );
             break;
         }
+        control.handled(tx.lsn);
         handled = Some(tx.lsn);
         left.pop_front();
     }
     if let Err(error) = crate::store::log::sync_pending() {
         // The store takes no more commits, so no later try can succeed.
-        stopped.store(true, Ordering::SeqCst);
+        control.fail(format!("cannot sync a store: {error}"));
         return note(
             serving,
             Note::Failed(format!("hawk: follow: cannot sync a store: {error}")),
@@ -1160,7 +1216,7 @@ fn position(serving: &Shared, position: Position) {
 }
 
 fn tick(session: &Rc<Session>, serving: &Shared, number: usize) {
-    let (function, pending) = serving.borrow().timers[number].clone();
+    let (function, pending, _) = serving.borrow().timers[number].clone();
     if let Err(error) = function
         .call::<()>(())
         .map_err(anyhow::Error::from)

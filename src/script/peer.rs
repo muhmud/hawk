@@ -28,7 +28,7 @@ use crate::record::{Layout, Row};
 use crate::store::{Put, Store};
 use crate::value::Value as Field;
 use crate::wire::client::{self, Client};
-use crate::wire::follow::Feed;
+use crate::wire::follow::{Feed, TRIES};
 use crate::wire::server::{Cancel, Frames, Token};
 use crate::wire::{Param, Program, Request};
 
@@ -111,7 +111,10 @@ impl Offered {
         match lsn {
             Some(lsn) if self.store.reader(name).is_none_or(|position| position < lsn) => self.store.seek(name, lsn),
             Some(_) => {}
-            None => self.store.save()?,
+            None => {
+                self.store.followed(name, false);
+                self.store.save()?;
+            }
         }
         Ok(())
     }
@@ -174,6 +177,9 @@ impl Offered {
                 reply.values(&[Field::Bool(deleted)])
             }
             Request::Follow { reader, from, once } => {
+                // NOTE: `handled()` takes it back as the connection ends, also when this
+                // fails.
+                self.store.followed(&reader, true);
                 own_reader(&reader)?;
                 let from = from.or(self.store.reader(&reader).map(|position| position + 1));
                 reply.feed(self.store.feed(from, once)?);
@@ -631,11 +637,19 @@ impl UserData for RemoteReader {
         // after the reader's position, then with each later commit, while the program
         // runs, as a timer does. One may come again, so the function must be idempotent.
         // With `{ live = false }`, it ends with the last commit there is, and returns.
+        // With `{ tries = 3 }`, it stops once the function has failed three times in a row
+        // on one transaction.
         methods.add_method("follow", |lua, this, (function, options): (Function, Option<Table>)| {
-            let mut live = true;
+            let (mut live, mut tries) = (true, TRIES);
             for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
                 match pair? {
                     (name, Value::Boolean(value)) if name == "live" => live = value,
+                    (name, Value::Integer(value)) if name == "tries" && (1..=u32::MAX as i64).contains(&value) => {
+                        tries = value as u32;
+                    }
+                    (name, _) if name == "tries" => {
+                        return Err(mlua::Error::runtime("follow: tries is a whole number from 1"));
+                    }
                     (name, _) if name == "live" => {
                         return Err(mlua::Error::runtime("follow: live is true or false"));
                     }
@@ -648,7 +662,7 @@ impl UserData for RemoteReader {
             let open = |client| Feed::open(client, &this.name, !live);
             let feed = client.and_then(open).map_err(failed("follow"))?;
             match live {
-                true => super::serve::follow(lua, feed, handler(lua, function))?.into_lua(lua),
+                true => super::serve::follow(lua, feed, handler(lua, function), tries)?.into_lua(lua),
                 false => this.caught_up(lua, feed, function).map(|()| Value::Nil),
             }
         });

@@ -21,7 +21,9 @@ const SIGNATURES: &[(&str, &str)] = &[
     ("run", "(function(...) ... end, ...)"),
     ("pipelined", "()"),
     ("reader", "(name)"),
-    ("follow", "(function(tx) ... end, { live = false })"),
+    ("readers", "()"),
+    ("status", "()"),
+    ("follow", "(function(tx) ... end, { live = false, tries = 10 })"),
     ("seek", "(lsn)"),
     // Methods of a stream.
     ("select", "{ column, name = expression, matching \"regex\", ... }"),

@@ -244,14 +244,21 @@ end, "ann")
   ```
 
   - `follow(fn)` gives `fn` each transaction after the position, then each new one as it is
-    committed, as `follow()` of a [store's own reader](stores.md) does. It returns at once,
-    and the program goes on until Ctrl-C. `timer:stop()` on what it returns ends it.
+    committed, as `follow()` of a [store's own reader](stores.md) does. It returns a follower
+    at once, and the program goes on until Ctrl-C. `follower:stop()` ends it.
   - `follow(fn, { live = false })` stops at the last commit there is, and returns. Run from
     cron, it handles what is new since the last run.
   - A connection that is lost is made again, and the reader goes on from where it was. A
     transaction whose `fn` fails is given to it again after a wait, and those after it wait
-    too. So each is handled at least once, in order, and `fn` must be safe to repeat, e.g. by
+    too. After 10 failures in a row it stops, or as many as `{ tries = 3 }` says, and the
+    position stays before that transaction. So each is handled at least once, in order, and `fn` must be safe to repeat, e.g. by
     upserting by key.
+  - `follower:status()` is a table of its `state`, which is `"following"`, `"reconnecting"`,
+    `"retrying"` or `"stopped"`, the `lsn` it has handled, its `lag` behind the server in
+    commits, its `failures` in a row, and the last `error`. On the server, `shop:readers()`
+    lists each reader with its `name`, `lsn`, `lag` and whether it is `following` now.
+  - If a follower fails for good and the program has nothing else to stay up for, hawk exits
+    with an error.
   - It ends, and says so, if the server no longer has the log from its position on, if the
     address now serves another store, or if another program follows as the same reader.
   - NOTE: a `fn` that writes to the store it follows is given its own commits too.

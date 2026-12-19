@@ -1586,6 +1586,8 @@ pub struct Store {
     /// logs the positions in `unsaved`.
     readers: RefCell<BTreeMap<String, u64>>,
     unsaved: RefCell<BTreeSet<String>>,
+    /// How many peers follow as each reader; see `Store::followed()`.
+    followed: RefCell<BTreeMap<String, usize>>,
     listeners: RefCell<Vec<Listener>>,
     /// The commits that `dispatch()` has yet to give the listeners, each with the id
     /// of the listener whose handler made it.
@@ -1696,6 +1698,7 @@ impl Store {
             transaction: RefCell::new(None),
             readers: RefCell::default(),
             unsaved: RefCell::default(),
+            followed: RefCell::default(),
             listeners: RefCell::default(),
             queue: RefCell::default(),
             running: RefCell::new(None),
@@ -3412,6 +3415,40 @@ impl Store {
     /// The LSN the reader `name` has handled, if it has handled any.
     pub fn reader(&self, name: &str) -> Option<u64> {
         self.readers.borrow().get(name).copied()
+    }
+
+    /// Counts a peer that begins to follow as the reader `name`, or one that has ended.
+    pub fn followed(&self, name: &str, begins: bool) {
+        let mut followed = self.followed.borrow_mut();
+        let count = followed.entry(name.to_string()).or_default();
+        *count = if begins { *count + 1 } else { count.saturating_sub(1) };
+        if *count == 0 {
+            followed.remove(name);
+        }
+    }
+
+    /// The program's readers: the name of each, the LSN it has handled, if any, and
+    /// whether it follows now, in this program or as a peer.
+    pub fn followers(&self) -> Vec<(String, Option<u64>, bool)> {
+        let (readers, followed) = (self.readers.borrow(), self.followed.borrow());
+        let listeners = self.listeners.borrow();
+        let here: BTreeSet<&String> = listeners
+            .iter()
+            .filter_map(|listener| listener.reader.as_ref())
+            .collect();
+        let names: BTreeSet<&String> = readers
+            .keys()
+            .chain(followed.keys())
+            .chain(here.iter().copied())
+            .filter(|name| !name.starts_with(':'))
+            .collect();
+        names
+            .into_iter()
+            .map(|name| {
+                let following = followed.contains_key(name) || here.contains(name);
+                (name.clone(), readers.get(name).copied(), following)
+            })
+            .collect()
     }
 
     /// Runs `body` as one transaction, with the record that it ran, unless a run named

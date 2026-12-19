@@ -921,6 +921,20 @@ impl UserData for LuaStore {
             this.store.on_commit(handler(lua, function));
             Ok(())
         });
+        // `shop:readers()`: a list of the program's readers, each with its `name`, the `lsn`
+        // it has handled, how far that is behind as `lag`, and whether it is `following`.
+        methods.add_method("readers", |lua, this, ()| {
+            let list = lua.create_table()?;
+            for (name, lsn, following) in this.store.followers() {
+                let reader = lua.create_table()?;
+                reader.set("name", name)?;
+                reader.set("lsn", lsn)?;
+                reader.set("lag", lsn.map(|lsn| this.store.lsn().saturating_sub(lsn)))?;
+                reader.set("following", following)?;
+                list.push(reader)?;
+            }
+            Ok(list)
+        });
         // `shop:reader(name)`: the reader `name`, whose position the store keeps; see
         // `LuaReader`.
         methods.add_method("reader", |_, this, name: String| {

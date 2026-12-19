@@ -155,8 +155,11 @@ impl Feed {
         }
     }
 
-    /// The next records, in order, once `ready()` has returned.
+    /// The next records, in order, or none while there is none to give.
     pub async fn batch(&mut self) -> Result<Vec<Encoded>> {
+        if self.read.is_empty() && self.next > self.end() {
+            return Ok(Vec::new());
+        }
         if self.read.is_empty() && !self.held() {
             self.load().await?;
         }
@@ -173,7 +176,7 @@ impl Feed {
     }
 
     /// The last LSN that can be given now.
-    fn end(&self) -> u64 {
+    pub fn end(&self) -> u64 {
         let synced = *self.tail.synced.borrow();
         self.last.map_or(synced, |last| last.min(synced))
     }

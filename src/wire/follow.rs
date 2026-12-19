@@ -4,8 +4,11 @@
 //! Glossary:
 //!   feed      the frames that answer `Request::Follow`. The first whole payload is the
 //!             header of a segment; see `store::log`. Each later one is records, framed as
-//!             a segment frames them. A `Log` frame with no payload is a beat
-//!   beat      a frame that only says that the server is there, sent when no record is
+//!             a segment frames them, after `end` as a u64
+//!   end       the last LSN that the server could send as it sent the payload, by which
+//!             a follower knows how far behind it is
+//!   beat      a payload without records, sent when there is none to send, which says
+//!             that the server is there
 //!   position  the LSN that a reader has handled, which its store keeps. The follower
 //!             says it with a `Handled` frame, which has no reply
 //!
@@ -16,7 +19,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -43,6 +46,10 @@ const LONGEST_WAIT: Duration = Duration::from_secs(30);
 /// handled between them.
 const MOST_AT_ONCE: usize = 64;
 
+/// How many times in a row a transaction's handler fails before the follower stops,
+/// unless the program says.
+pub const TRIES: u32 = 10;
+
 /// A failure that the server gave as its answer, and that trying again would only give
 /// again.
 #[derive(Debug)]
@@ -57,9 +64,12 @@ impl fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 /// The payload for `records`, before it is cut into pieces.
-pub(super) fn payload(records: &[Encoded], compress: bool) -> Result<Vec<u8>> {
-    let framed: Vec<u8> = records.iter().flat_map(|record| log::frame(record)).collect();
-    deflate(&framed, compress)
+pub(super) fn payload(end: u64, records: &[Encoded], compress: bool) -> Result<Vec<u8>> {
+    let mut payload = end.to_le_bytes().to_vec();
+    for record in records {
+        payload.extend_from_slice(&log::frame(record));
+    }
+    deflate(&payload, compress)
 }
 
 /// A feed as the follower receives it.
@@ -72,6 +82,8 @@ pub struct Feed {
     catalog: Catalog,
     /// The LSN after the last that was handled, from which a new connection goes on.
     next: Option<u64>,
+    /// See `end` in the glossary.
+    end: u64,
     pieces: Vec<u8>,
     ended: bool,
 }
@@ -87,6 +99,7 @@ impl Feed {
             store: 0,
             catalog: Catalog::new(),
             next: None,
+            end: 0,
             pieces: Vec::new(),
             ended: false,
         };
@@ -159,7 +172,10 @@ impl Feed {
             return Ok(None);
         };
         let mut txs = VecDeque::new();
-        let mut rest = &payload[..];
+        let (end, mut rest) = payload
+            .split_first_chunk()
+            .context("a payload of the feed is damaged")?;
+        self.end = u64::from_le_bytes(*end);
         while !rest.is_empty() {
             let (record, size) = log::framed(rest).context("a record of the feed is damaged")?;
             txs.push_back(Tx::of(log::decoded(record)?, &mut self.catalog)?);
@@ -175,6 +191,107 @@ impl Feed {
     }
 }
 
+/// How a follower is doing, which its program can ask at any time.
+#[derive(Clone)]
+pub struct Status {
+    pub state: State,
+    /// The last LSN handled since the program began to follow.
+    pub lsn: Option<u64>,
+    /// See `end` in the glossary.
+    pub end: u64,
+    /// How many times in a row the next transaction's handler has failed.
+    pub failures: u32,
+    /// Why the follower last lost its connection, failed or stopped.
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum State {
+    Following,
+    Reconnecting,
+    /// Waiting to give the handler a transaction that it failed on.
+    Retrying,
+    Stopped,
+}
+
+impl State {
+    pub fn name(self) -> &'static str {
+        match self {
+            State::Following => "following",
+            State::Reconnecting => "reconnecting",
+            State::Retrying => "retrying",
+            State::Stopped => "stopped",
+        }
+    }
+}
+
+/// What the program and the thread of a follower share.
+pub struct Control {
+    stopped: AtomicBool,
+    tries: u32,
+    status: Mutex<Status>,
+}
+
+impl Control {
+    /// For a follower that stops once a transaction's handler has failed `tries` times in
+    /// a row.
+    pub fn new(tries: u32) -> Control {
+        Control {
+            stopped: AtomicBool::new(false),
+            tries,
+            status: Mutex::new(Status {
+                state: State::Following,
+                lsn: None,
+                end: 0,
+                failures: 0,
+                error: None,
+            }),
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Status> {
+        self.status.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.lock().state = State::Stopped;
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Stops the follower for `error`.
+    pub fn fail(&self, error: String) {
+        self.stop();
+        self.lock().error = Some(error);
+    }
+
+    /// Takes how a transaction's handler failed, and gives whether it is to be tried
+    /// again. If not, the follower is stopped.
+    pub fn failed(&self, error: &str) -> bool {
+        let mut status = self.lock();
+        status.failures += 1;
+        status.error = Some(error.to_string());
+        let again = status.failures < self.tries;
+        status.state = if again { State::Retrying } else { State::Stopped };
+        self.stopped.fetch_or(!again, Ordering::SeqCst);
+        again
+    }
+
+    pub fn handled(&self, lsn: u64) {
+        let mut status = self.lock();
+        status.lsn = Some(lsn);
+        status.failures = 0;
+        status.state = State::Following;
+    }
+}
+
 /// Something from the follower of number `number`, for the Lua thread.
 pub struct Followed {
     pub number: usize,
@@ -184,8 +301,10 @@ pub struct Followed {
 pub enum What {
     /// Transactions to handle in order, and where to say how that went.
     Transactions(VecDeque<Tx>, Sender<Outcome>),
-    /// A connection that was lost, or a follower that has ended, and why.
-    Failed(String),
+    /// A connection that was lost, and why.
+    Lost(String),
+    /// A follower that has stopped, as trying again would not help, and why.
+    Stopped(String),
 }
 
 /// What the handler did with the transactions it was given.
@@ -198,14 +317,14 @@ pub struct Outcome {
     pub _sending: Sending,
 }
 
-/// Starts the thread that takes `feed` for follower `number`, until `stopped`. A
+/// Starts the thread that takes `feed` for follower `number`, until it is stopped. A
 /// connection that is lost is made again, and a transaction whose handler fails is given
 /// to it again, so each is handled at least once and in order.
-pub fn follow(number: usize, feed: Feed, stopped: Arc<AtomicBool>) {
+pub fn follow(number: usize, feed: Feed, control: Arc<Control>) {
     let mut follower = Follower {
         number,
         feed,
-        stopped,
+        control,
         events: server::events(),
         wait: FIRST_WAIT,
     };
@@ -218,7 +337,7 @@ pub fn follow(number: usize, feed: Feed, stopped: Arc<AtomicBool>) {
 struct Follower {
     number: usize,
     feed: Feed,
-    stopped: Arc<AtomicBool>,
+    control: Arc<Control>,
     events: Sender<Event>,
     /// How long to wait after the next failure.
     wait: Duration,
@@ -237,16 +356,27 @@ impl Follower {
                 }
                 let url = self.feed.client.url().to_string();
                 if error.downcast_ref::<Refused>().is_some() {
-                    self.tell(format!("hawk: follow: {url}: {error:#}; it is no longer followed"));
+                    let why = format!("{url}: {error:#}; it is no longer followed");
+                    self.control.fail(why.clone());
+                    self.tell(What::Stopped(format!("hawk: follow: {why}")));
                     return;
                 }
+                {
+                    let mut status = self.control.lock();
+                    status.state = State::Reconnecting;
+                    status.error = Some(format!("{error:#}"));
+                }
                 if !told {
-                    self.tell(format!("hawk: follow: {error:#}; trying again"));
+                    self.tell(What::Lost(format!("hawk: follow: {error:#}; trying again")));
                     told = true;
                 }
                 self.pause();
                 match self.feed.reopen() {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        self.wait = FIRST_WAIT;
+                        self.control.lock().state = State::Following;
+                        break;
+                    }
                     Err(failed) => error = failed,
                 }
             }
@@ -254,7 +384,7 @@ impl Follower {
     }
 
     fn over(&self) -> bool {
-        server::stopping() || self.stopped.load(Ordering::SeqCst)
+        server::stopping() || self.control.stopped()
     }
 
     fn pause(&mut self) {
@@ -265,10 +395,10 @@ impl Follower {
         }
     }
 
-    fn tell(&self, why: String) {
+    fn tell(&self, what: What) {
         let _ = self.events.send(Event::Followed(Box::new(Followed {
             number: self.number,
-            what: What::Failed(why),
+            what,
         })));
     }
 
@@ -276,6 +406,7 @@ impl Follower {
     /// is over, and fails if the feed does.
     fn take(&mut self) -> Result<()> {
         while let Some(mut txs) = self.feed.transactions()? {
+            self.control.lock().end = self.feed.end;
             while !txs.is_empty() {
                 if self.over() {
                     return Ok(());

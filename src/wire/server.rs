@@ -543,15 +543,11 @@ impl FeedSender {
                     None => return Ok(()),
                     Some(_) => continue,
                 },
-                ready = timeout(follow::BEAT, feed.ready()) => if ready.is_err() {
-                    if !self.frame(&[], 0).await {
-                        return Ok(());
-                    }
-                    continue;
-                },
+                // A batch without records is a beat.
+                _ = timeout(follow::BEAT, feed.ready()) => {}
             }
-            let records = feed.batch().await?;
-            let payload = tokio::task::spawn_blocking(move || follow::payload(&records, compress)).await??;
+            let (end, records) = (feed.end(), feed.batch().await?);
+            let payload = tokio::task::spawn_blocking(move || follow::payload(end, &records, compress)).await??;
             if !self.payload(&payload).await {
                 return Ok(());
             }

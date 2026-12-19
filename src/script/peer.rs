@@ -21,7 +21,7 @@ use super::model::{Limits, Query};
 use super::plan::Session;
 use super::remote::{plain, RemoteStream};
 use super::row::{from_lua, portable, to_lua};
-use super::store::{failed, handler, incoming, many, own_reader, LuaStore, LuaTable};
+use super::store::{failed, handler, incoming, many, own_reader, LuaStore, LuaTable, MIRRORS_NO_READER};
 use super::stream::Stream;
 use crate::blocks::Blocks;
 use crate::record::{Layout, Row};
@@ -29,7 +29,8 @@ use crate::store::{Put, Store};
 use crate::value::Value as Field;
 use crate::wire::client::{self, Client};
 use crate::wire::follow::{Feed, TRIES};
-use crate::wire::server::{Cancel, Frames, Token};
+use crate::wire::mirror::{self, Mirroring, Peer};
+use crate::wire::server::{Cancel, Frames, Joined, Token};
 use crate::wire::{Param, Program, Request};
 
 /// A server of hawk's own protocol.
@@ -67,6 +68,7 @@ pub(super) fn token(function: &str, options: Option<Table>) -> mlua::Result<Opti
 
 pub(super) struct Offered {
     pub store: Rc<Store>,
+    mirroring: Option<Arc<Mirroring>>,
     limits: Limits,
     /// The programs run before, by their source, with the bytes of those sources.
     compiled: RefCell<(HashMap<String, Function>, usize)>,
@@ -81,8 +83,8 @@ const MOST_COMPILED: usize = 1 << 20;
 impl Offered {
     /// `server:store(name, store, { timeout, memory })`.
     pub fn new(store: &AnyUserData, options: Option<Table>) -> mlua::Result<Offered> {
-        let store = match store.borrow::<LuaStore>() {
-            Ok(store) => store.store.clone(),
+        let (store, mirroring) = match store.borrow::<LuaStore>() {
+            Ok(store) => (store.store.clone(), store.mirroring.clone()),
             Err(_) => return Err(mlua::Error::runtime("store: expected a store, as store() makes")),
         };
         let mut limits = Limits::default();
@@ -99,6 +101,7 @@ impl Offered {
         }
         Ok(Offered {
             store,
+            mirroring,
             limits,
             compiled: RefCell::default(),
             feeds: RefCell::default(),
@@ -181,6 +184,7 @@ impl Offered {
                 // fails.
                 self.store.followed(&reader, true);
                 own_reader(&reader)?;
+                ensure!(!self.store.is_mirror(), MIRRORS_NO_READER);
                 let from = from.or(self.store.reader(&reader).map(|position| position + 1));
                 reply.feed(self.store.feed(from, once)?);
                 if let Some(previous) = self.feeds.borrow_mut().insert(reader, cancel.clone()) {
@@ -196,6 +200,27 @@ impl Offered {
                 }
                 let position = self.store.reader(&name);
                 reply.values(&[position.map_or(Field::Null, |lsn| Field::Int(lsn as i64))])
+            }
+            Request::Mirror { name, claim } => {
+                let (answer, base, feed, connection) = self.store.join(&name, claim)?;
+                let joined = Joined {
+                    tail: self.store.tail()?,
+                    name,
+                    connection,
+                };
+                reply.mirror(answer, base, feed, joined);
+                Ok(())
+            }
+            Request::Promise { term } => {
+                if let Some(term) = term {
+                    self.store.promise(term)?;
+                }
+                reply.values(&Peer::of(&self.store).values())
+            }
+            Request::Promote { others, force } => {
+                let token = self.mirroring.as_ref().map_or("", |mirroring| &mirroring.homes.token);
+                let term = mirror::promote(&self.store, &others, token, force)?;
+                reply.values(&[Field::Int(term as i64)])
             }
             Request::Run { program, params } => self.run(lua, session, program, params, cancel, reply),
         })
@@ -580,6 +605,18 @@ impl UserData for Remote {
         methods.add_method("wait", |_, this, ()| {
             let settled = this.connection.client.borrow_mut().settle();
             settled.map_err(failed("wait"))
+        });
+        // `remote:status()`: what `shop:status()` gives on the server, but for its connection.
+        methods.add_method("status", |lua, this, ()| {
+            let peer = Peer::ask(&mut this.connection.client.borrow_mut(), None).map_err(failed("status"))?;
+            super::mirror::described(lua, &peer)
+        });
+        // `remote:promote { others = { ... } }`: promotes the server's mirror, as
+        // `shop:promote()` does there.
+        methods.add_method("promote", |lua, this, options: Option<Table>| {
+            let (others, force) = super::mirror::promotion(options)?;
+            this.connection
+                .send(lua, "promote", &Request::Promote { others, force })
         });
         // `remote:reader(name)`: the reader `name`, whose position the server's store keeps;
         // see `RemoteReader`.

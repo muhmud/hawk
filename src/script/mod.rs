@@ -21,6 +21,7 @@ mod crud;
 mod files;
 pub mod mcp;
 mod merge;
+mod mirror;
 mod model;
 mod peer;
 pub mod plan;
@@ -650,6 +651,7 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stre
     serve::define(lua, env)?;
     store::define(lua, env, session)?;
     peer::define(lua, env, session)?;
+    mirror::define(lua, env, session)?;
     lua.set_named_registry_value(FUNCTIONS, functions(lua, env)?)
 }
 

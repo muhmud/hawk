@@ -39,8 +39,8 @@ const SILENCE: Duration = Duration::from_secs(40);
 
 /// How long a follower waits before it tries again, at first and at most. Each failure
 /// in a row doubles it.
-const FIRST_WAIT: Duration = Duration::from_millis(200);
-const LONGEST_WAIT: Duration = Duration::from_secs(30);
+pub(super) const FIRST_WAIT: Duration = Duration::from_millis(200);
+pub(super) const LONGEST_WAIT: Duration = Duration::from_secs(30);
 
 /// The most transactions the Lua thread is given at once, so that other events are
 /// handled between them.
@@ -72,70 +72,31 @@ pub(super) fn payload(end: u64, records: &[Encoded], compress: bool) -> Result<V
     deflate(&payload, compress)
 }
 
-/// A feed as the follower receives it.
-pub struct Feed {
-    client: Client,
+/// The payloads of a feed as they are received, over a connection of its own.
+pub(super) struct Payloads {
+    pub client: Client,
     id: u32,
-    reader: String,
-    /// The store the feed is of, whose LSNs mean nothing in another.
-    store: u128,
-    catalog: Catalog,
-    /// The LSN after the last that was handled, from which a new connection goes on.
-    next: Option<u64>,
-    /// See `end` in the glossary.
-    end: u64,
     pieces: Vec<u8>,
     ended: bool,
 }
 
-impl Feed {
-    /// Follows the store of `client`, which nothing else uses, from the position of
-    /// `reader`. With `once`, the feed ends with the last commit there is now.
-    pub fn open(client: Client, reader: &str, once: bool) -> Result<Feed> {
-        let mut feed = Feed {
+impl Payloads {
+    /// Sends `request`, which a feed answers, over `client`.
+    pub fn start(mut client: Client, request: &Request) -> Result<Payloads> {
+        let id = client.start(request)?;
+        Ok(Payloads {
             client,
-            id: 0,
-            reader: reader.to_string(),
-            store: 0,
-            catalog: Catalog::new(),
-            next: None,
-            end: 0,
+            id,
             pieces: Vec::new(),
             ended: false,
-        };
-        feed.start(once)?;
-        Ok(feed)
-    }
-
-    fn start(&mut self, once: bool) -> Result<()> {
-        self.pieces.clear();
-        self.id = self.client.start(&Request::Follow {
-            reader: self.reader.clone(),
-            from: self.next,
-            once,
-        })?;
-        let payload = self.payload()?.context("the feed has no header")?;
-        let (header, _) = log::framed(&payload).context("the feed's header is damaged")?;
-        let header = log::header(header)?;
-        if self.store != 0 && self.store != header.store {
-            bail!(Refused(format!(
-                "{} is another store than the one that was followed",
-                self.client.url()
-            )));
-        }
-        self.store = header.store;
-        self.catalog = header.catalog;
-        Ok(())
-    }
-
-    /// Connects again, and goes on after the last transaction that was handled.
-    fn reopen(&mut self) -> Result<()> {
-        self.client = self.client.again()?;
-        self.start(false)
+        })
     }
 
     /// The next whole payload, or `None` at the end of the feed.
-    fn payload(&mut self) -> Result<Option<Vec<u8>>> {
+    pub fn next(&mut self) -> Result<Option<Vec<u8>>> {
+        if self.ended {
+            return Ok(None);
+        }
         loop {
             let bytes = self.client.frame(Instant::now() + SILENCE)?;
             let frame = Frame::read(&bytes)?;
@@ -163,31 +124,99 @@ impl Feed {
         }
     }
 
+    /// Sends `frame`, which `make` makes for the id of the feed's request.
+    pub fn post(&mut self, make: impl FnOnce(u32) -> Vec<u8>) -> Result<()> {
+        let frame = make(self.id);
+        self.client.post(&frame)
+    }
+}
+
+/// The mark of `payload` and its records; see `end` in the glossary.
+pub(super) fn marked(payload: &[u8]) -> Result<(u64, Vec<&[u8]>)> {
+    let (mark, mut rest) = payload
+        .split_first_chunk()
+        .context("a payload of the feed is damaged")?;
+    let mut records = Vec::new();
+    while !rest.is_empty() {
+        let (record, size) = log::framed(rest).context("a record of the feed is damaged")?;
+        records.push(record);
+        rest = &rest[size..];
+    }
+    Ok((u64::from_le_bytes(*mark), records))
+}
+
+/// A feed as the follower receives it.
+pub struct Feed {
+    payloads: Payloads,
+    reader: String,
+    /// The store the feed is of, whose LSNs mean nothing in another.
+    store: u128,
+    catalog: Catalog,
+    /// The LSN after the last that was handled, from which a new connection goes on.
+    next: Option<u64>,
+    /// See `end` in the glossary.
+    end: u64,
+}
+
+impl Feed {
+    /// Follows the store of `client`, which nothing else uses, from the position of
+    /// `reader`. With `once`, the feed ends with the last commit there is now.
+    pub fn open(client: Client, reader: &str, once: bool) -> Result<Feed> {
+        let (payloads, header) = Feed::start(client, reader, None, once)?;
+        Ok(Feed {
+            payloads,
+            reader: reader.to_string(),
+            store: header.store,
+            catalog: header.catalog,
+            next: None,
+            end: 0,
+        })
+    }
+
+    fn start(client: Client, reader: &str, from: Option<u64>, once: bool) -> Result<(Payloads, log::Header)> {
+        let request = Request::Follow {
+            reader: reader.to_string(),
+            from,
+            once,
+        };
+        let mut payloads = Payloads::start(client, &request)?;
+        let payload = payloads.next()?.context("the feed has no header")?;
+        let (header, _) = log::framed(&payload).context("the feed's header is damaged")?;
+        Ok((payloads, log::header(header)?))
+    }
+
+    /// Connects again, and goes on after the last transaction that was handled.
+    fn reopen(&mut self) -> Result<()> {
+        let client = self.payloads.client.again()?;
+        let (payloads, header) = Feed::start(client, &self.reader, self.next, false)?;
+        self.payloads = payloads;
+        if self.store != header.store {
+            bail!(Refused(format!(
+                "{} is another store than the one that was followed",
+                self.payloads.client.url()
+            )));
+        }
+        self.catalog = header.catalog;
+        Ok(())
+    }
+
     /// The next transactions, in order, or `None` at the end of the feed.
     pub fn transactions(&mut self) -> Result<Option<VecDeque<Tx>>> {
-        if self.ended {
-            return Ok(None);
-        }
-        let Some(payload) = self.payload()? else {
+        let Some(payload) = self.payloads.next()? else {
             return Ok(None);
         };
-        let mut txs = VecDeque::new();
-        let (end, mut rest) = payload
-            .split_first_chunk()
-            .context("a payload of the feed is damaged")?;
-        self.end = u64::from_le_bytes(*end);
-        while !rest.is_empty() {
-            let (record, size) = log::framed(rest).context("a record of the feed is damaged")?;
-            txs.push_back(Tx::of(log::decoded(record)?, &mut self.catalog)?);
-            rest = &rest[size..];
-        }
-        Ok(Some(txs))
+        let (end, records) = marked(&payload)?;
+        self.end = end;
+        let txs = records
+            .into_iter()
+            .map(|record| Tx::of(log::decoded(record)?, &mut self.catalog));
+        txs.collect::<Result<_>>().map(Some)
     }
 
     /// Says that the transactions up to `lsn` are handled.
     pub fn handled(&mut self, lsn: u64) -> Result<()> {
         self.next = Some(lsn + 1);
-        self.client.post(&super::handled(self.id, lsn))
+        self.payloads.post(|id| super::handled(id, lsn))
     }
 }
 
@@ -253,7 +282,7 @@ impl Control {
         self.lock().clone()
     }
 
-    fn lock(&self) -> MutexGuard<'_, Status> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, Status> {
         self.status.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
@@ -354,7 +383,7 @@ impl Follower {
                 if self.over() {
                     return;
                 }
-                let url = self.feed.client.url().to_string();
+                let url = self.feed.payloads.client.url().to_string();
                 if error.downcast_ref::<Refused>().is_some() {
                     let why = format!("{url}: {error:#}; it is no longer followed");
                     self.control.fail(why.clone());

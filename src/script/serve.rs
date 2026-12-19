@@ -16,13 +16,18 @@
 //! with the program's session. Outputs they register with `write()` run when they end.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
+use crate::store::mirror::{self, Seen};
+use crate::store::Store;
 use crate::wire::follow::{Control, Feed, Followed, Outcome, State, What};
+use crate::wire::mirror::{Kept, Mirrored, Mirroring};
 use crate::wire::server::Position;
 use mlua::{AnyUserData, Function, Lua, MultiValue, Table, UserData, UserDataMethods, Value};
 
@@ -46,6 +51,8 @@ struct Serving {
     timers: Vec<(Function, Arc<AtomicBool>, Arc<AtomicBool>)>,
     /// The handlers of the stores that the program follows.
     followers: Vec<(crate::store::Handler, Arc<Control>)>,
+    /// The mirrors that the program keeps.
+    mirrors: Vec<(Rc<Store>, Arc<Mirroring>)>,
     /// The servers of hawk's own protocol, by number; see `peer`.
     peers: std::collections::HashMap<usize, super::peer::Serving>,
     /// The address each server was given, while it serves, by which `serve()` finds
@@ -381,6 +388,24 @@ impl UserData for Follower {
             Ok(table)
         });
     }
+}
+
+/// Fails if the program cannot stay up to do what the function called `function` asks.
+pub(super) fn served(lua: &Lua, function: &str) -> mlua::Result<()> {
+    match serving(lua).borrow().refused {
+        true => Err(mlua::Error::runtime(format!(
+            "{function}: only the full-screen REPL stays up for it; give {{ live = false }}, or run the program with -f"
+        ))),
+        false => Ok(()),
+    }
+}
+
+/// Keeps `store`, a mirror in `directory`, linked to its primary while the program runs.
+pub(super) fn mirror(lua: &Lua, store: &Rc<Store>, mirroring: Arc<Mirroring>, directory: std::path::PathBuf) {
+    let serving = serving(lua);
+    let mut serving = serving.borrow_mut();
+    crate::wire::mirror::start(serving.mirrors.len(), mirroring.clone(), directory);
+    serving.mirrors.push((store.clone(), mirroring));
 }
 
 /// Makes `serve()` and `every()` fail, for the REPL that reads lines.
@@ -988,9 +1013,15 @@ fn read_as(content_type: Option<&str>) -> Option<Format> {
 enum Handled {
     Http(http::Request, Result<()>),
     Peer(crate::wire::server::Reply, Result<()>),
+    /// The primary's records that a mirror has logged, and where to say so.
+    Mirrored(Rc<Store>, std::sync::mpsc::Sender<Kept>),
 }
 
 impl Handled {
+    fn failed(&self) -> bool {
+        matches!(self, Handled::Http(_, Err(_)) | Handled::Peer(_, Err(_)))
+    }
+
     fn conclude(self, serving: &Shared) {
         match self {
             Handled::Http(request, outcome) => conclude(serving, request, outcome),
@@ -1005,6 +1036,139 @@ impl Handled {
                 }
                 reply.send();
             }
+            Handled::Mirrored(store, done) => {
+                let kept = match crate::store::log::sync_pending() {
+                    Ok(()) => Ok((store.logged(), store.lsn())),
+                    Err(error) => Err(format!("cannot sync the mirror: {error}")),
+                };
+                let _ = done.send(kept);
+            }
+        }
+    }
+
+    /// Has the reply say that the commits it would have shown were undone.
+    fn undone(self, error: anyhow::Error) -> Handled {
+        match self {
+            Handled::Http(request, _) => Handled::Http(request, Err(error)),
+            Handled::Peer(reply, _) => Handled::Peer(reply, Err(error)),
+            mirrored => mirrored,
+        }
+    }
+}
+
+/// The replies that are not finished. They are finished together once no request waits, so
+/// that one sync covers their commits; see `store::log`. One that shows commits which
+/// mirrors have yet to confirm waits longer, until they are confirmed or undone; see
+/// `store::mirror`.
+#[derive(Default)]
+struct Waiting {
+    held: Vec<(Handled, Vec<Seen>)>,
+    parked: Vec<(Handled, Vec<Seen>)>,
+}
+
+impl Waiting {
+    /// Takes a request that has been handled. `shows` is whether its reply can show a row,
+    /// which that of one that failed does not.
+    fn hold(&mut self, handled: Handled, shows: bool) {
+        let seen = if shows && !handled.failed() {
+            mirror::seen()
+        } else {
+            Vec::new()
+        };
+        self.held.push((handled, seen));
+    }
+
+    /// How long the loop waits for an event before it looks at what is due.
+    fn idle_for(&self) -> Duration {
+        let parked = self.parked.iter().flat_map(|(_, seen)| seen).map(|seen| seen.until);
+        let until = parked.chain(mirror::deadline()).min();
+        let until = until.map(|until| until.saturating_duration_since(Instant::now()));
+        until.map_or(Duration::from_secs(1), |until| until.min(Duration::from_secs(1)))
+    }
+
+    /// Finishes the replies held, but for those that have to be parked.
+    fn conclude(&mut self, serving: &Shared) {
+        let held = std::mem::take(&mut self.held);
+        if held.iter().any(|(_, seen)| !seen.is_empty()) {
+            // Mirrors get a commit once it is on disk, and their replies need no sync.
+            if let Err(error) = crate::store::log::sync_pending() {
+                note(serving, Note::Failed(format!("hawk: cannot sync a store: {error}")));
+            }
+        }
+        for (handled, seen) in held {
+            match seen.is_empty() {
+                true => handled.conclude(serving),
+                false => self.parked.push((handled, seen)),
+            }
+        }
+    }
+
+    /// Undoes the commits that have waited too long, finishes the parked replies whose
+    /// commits are confirmed or undone, and gives what is confirmed to the stores'
+    /// listeners.
+    fn settle(&mut self, serving: &Shared) {
+        for error in mirror::expire() {
+            note(serving, Note::Failed(format!("hawk: {error:#}")));
+        }
+        for (handled, seen) in std::mem::take(&mut self.parked) {
+            let refused = seen.iter().find(|seen| match seen.outcome() {
+                mirror::Outcome::Undone => true,
+                mirror::Outcome::Waiting => seen.until <= Instant::now(),
+                mirror::Outcome::Confirmed => false,
+            });
+            if let Some(seen) = refused {
+                handled.undone(seen.error()).conclude(serving);
+            } else if seen.iter().all(|seen| seen.outcome() == mirror::Outcome::Confirmed) {
+                handled.conclude(serving);
+            } else {
+                self.parked.push((handled, seen));
+            }
+        }
+        for error in mirror::dispatch() {
+            note(serving, Note::Failed(format!("hawk: on_commit: {error:#}")));
+        }
+    }
+}
+
+/// Says that the program serves, so that commits which mirrors do not confirm are undone.
+/// `Event::Confirmed` follows a commit that they do confirm. Several share one.
+fn confirmable(told: &Arc<AtomicBool>) {
+    let (told, events) = (told.clone(), std::sync::Mutex::new(server::events()));
+    mirror::serves(Arc::new(move || {
+        if !told.swap(true, Ordering::SeqCst) {
+            let events = events.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = events.send(Event::Confirmed);
+        }
+    }));
+}
+
+/// Does what the thread of a mirror asks, and gives what is left to say once the log is
+/// synced.
+fn mirrored(serving: &Shared, mirrored: Mirrored) -> Option<Handled> {
+    use crate::wire::mirror::What;
+    let store = serving.borrow().mirrors[mirrored.number].0.clone();
+    let (outcome, done) = match mirrored.what {
+        What::Lost(why) => {
+            note(serving, Note::Failed(why));
+            return None;
+        }
+        // NOTE: a sender that is dropped ends the thread.
+        _ if !store.is_mirror() => return None,
+        What::Claim(done) => {
+            let _ = done.send(store.claim());
+            return None;
+        }
+        What::Join(answer, done) => (crate::wire::mirror::join(&store, &answer), done),
+        What::Records(records, confirmed, done) => (store.receive(&records, confirmed), done),
+    };
+    if let Err(error) = store.dispatch() {
+        note(serving, Note::Failed(format!("hawk: on_commit: {error:#}")));
+    }
+    match outcome {
+        Ok(()) => Some(Handled::Mirrored(store, done)),
+        Err(error) => {
+            let _ = done.send(Err(format!("{error:#}")));
+            None
         }
     }
 }
@@ -1040,13 +1204,12 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
     let serving = serving(lua);
     let mut stopping = false;
     let mut failed = None;
-    // The requests answered whose replies are not yet finished. They are finished
-    // together once no request waits, so that one sync covers their commits; see
-    // `store::log`.
-    let mut held: Vec<Handled> = Vec::new();
+    let mut waiting = Waiting::default();
+    let told = Arc::new(AtomicBool::new(false));
+    confirmable(&told);
     crate::store::log::defer(true);
     loop {
-        let event = match (stopping, held.is_empty()) {
+        let event = match (stopping, waiting.held.is_empty()) {
             (true, _) => match events.try_recv() {
                 Ok(event) => event,
                 Err(_) => break,
@@ -1054,14 +1217,15 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
             (false, false) => match events.try_recv() {
                 Ok(event) => event,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    held.drain(..).for_each(|handled| handled.conclude(&serving));
+                    waiting.conclude(&serving);
                     continue;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             },
-            (false, true) => match events.recv_timeout(std::time::Duration::from_secs(1)) {
+            (false, true) => match events.recv_timeout(waiting.idle_for()) {
                 Ok(event) => event,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    waiting.settle(&serving);
                     for error in crate::store::schedule::run_due() {
                         note(&serving, Note::Failed(format!("hawk: schedule: {error:#}")));
                     }
@@ -1083,9 +1247,23 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
         match event {
             Event::Request(request) => {
                 let outcome = answer(lua, session, &serving, &request);
-                held.push(Handled::Http(request, outcome));
+                waiting.hold(Handled::Http(request, outcome), true);
             }
-            Event::Peer(request) => held.push(peer(lua, session, &serving, *request)),
+            Event::Peer(request) => {
+                let shows = request.request.shows();
+                waiting.hold(peer(lua, session, &serving, *request), shows);
+            }
+            Event::Mirrored(from) => {
+                let number = from.number;
+                let handled = mirrored(&serving, *from);
+                handled.into_iter().for_each(|handled| waiting.hold(handled, false));
+                failed = serving.borrow().unmirrored(number);
+                stopping |= failed.is_some();
+            }
+            Event::Confirmed => {
+                told.store(false, Ordering::SeqCst);
+                waiting.settle(&serving);
+            }
             Event::Position(at) => position(&serving, at),
             Event::Followed(from) => {
                 let number = from.number;
@@ -1096,17 +1274,25 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
             Event::Tick(number) => tick(session, &serving, number),
             Event::Stop => stopping = true,
         }
-        if held.len() >= MOST_HELD {
-            held.drain(..).for_each(|handled| handled.conclude(&serving));
+        if waiting.held.len() >= MOST_HELD {
+            waiting.conclude(&serving);
+        }
+        if mirror::deadline().is_some_and(|deadline| deadline <= Instant::now()) {
+            waiting.settle(&serving);
         }
     }
-    held.drain(..).for_each(|handled| handled.conclude(&serving));
+    waiting.conclude(&serving);
+    if !waiting.parked.is_empty() {
+        // The parked replies say what fails.
+        let _ = mirror::settle();
+    }
+    waiting.settle(&serving);
     let synced = crate::store::log::sync_pending();
     crate::store::log::defer(false);
     http::wait_for_responses();
     synced?;
     match failed {
-        Some(error) => Err(anyhow::anyhow!("follow: {error}")),
+        Some(error) => Err(anyhow::anyhow!(error)),
         None => Ok(true),
     }
 }
@@ -1119,13 +1305,25 @@ impl Serving {
             status if status.state == State::Stopped => status.error?,
             _ => return None,
         };
-        let running = !self.servers.is_empty()
+        (!self.running()).then(|| format!("follow: {error}"))
+    }
+
+    /// `idle()` for mirror `number`.
+    fn unmirrored(&self, number: usize) -> Option<String> {
+        let status = self.mirrors[number].1.control.status();
+        let error = status.error.filter(|_| status.state == State::Stopped)?;
+        (!self.running()).then(|| format!("mirror: {error}"))
+    }
+
+    /// Whether the program has anything to stay up for.
+    fn running(&self) -> bool {
+        !self.servers.is_empty()
             || self
                 .timers
                 .iter()
                 .any(|(_, _, stopped)| !stopped.load(Ordering::SeqCst))
-            || self.followers.iter().any(|(_, control)| !control.stopped());
-        (!running).then_some(error)
+            || self.followers.iter().any(|(_, control)| !control.stopped())
+            || self.mirrors.iter().any(|(_, mirroring)| !mirroring.control.stopped())
     }
 }
 
@@ -1155,7 +1353,7 @@ fn followed(session: &Rc<Session>, serving: &Shared, followed: Followed) {
         What::Transactions(txs, done) => (txs, done),
         What::Lost(why) | What::Stopped(why) => return note(serving, Note::Failed(why)),
     };
-    let mut handled = None;
+    let mut handled = VecDeque::new();
     while let Some(tx) = left.front() {
         let outcome = match tx.changes.is_empty() {
             true => Ok(()),
@@ -1175,8 +1373,14 @@ fn followed(session: &Rc<Session>, serving: &Shared, followed: Followed) {
             break;
         }
         control.handled(tx.lsn);
-        handled = Some(tx.lsn);
-        left.pop_front();
+        handled.extend(left.pop_front());
+    }
+    if let Err(error) = mirror::settle() {
+        // What the handler wrote is undone, so it is given all of them again.
+        control.failed(&format!("{error:#}"));
+        note(serving, Note::Failed(format!("hawk: follow: {error:#}")));
+        handled.append(&mut left);
+        std::mem::swap(&mut handled, &mut left);
     }
     if let Err(error) = crate::store::log::sync_pending() {
         // The store takes no more commits, so no later try can succeed.
@@ -1187,7 +1391,7 @@ fn followed(session: &Rc<Session>, serving: &Shared, followed: Followed) {
         );
     }
     let _ = done.send(Outcome {
-        handled,
+        handled: handled.back().map(|tx| tx.lsn),
         left,
         _sending: http::Sending::counted(),
     });
@@ -1238,12 +1442,26 @@ fn tick(session: &Rc<Session>, serving: &Shared, number: usize) {
 /// is left to the REPL.
 pub(super) fn between(lua: &Lua, session: &Rc<Session>, event: Event) {
     let serving = serving(lua);
+    // The commits of an entry may still wait, and are confirmed or undone with this event's.
+    confirmable(&Arc::default());
+    let settled = |handled: Handled| match mirror::settle() {
+        _ if handled.failed() => handled.conclude(&serving),
+        Ok(()) => handled.conclude(&serving),
+        Err(error) => handled.undone(error).conclude(&serving),
+    };
     match event {
         Event::Request(request) => {
             let outcome = answer(lua, session, &serving, &request);
-            conclude(&serving, request, outcome);
+            settled(Handled::Http(request, outcome));
         }
+        Event::Peer(request) if request.request.shows() => settled(peer(lua, session, &serving, *request)),
         Event::Peer(request) => peer(lua, session, &serving, *request).conclude(&serving),
+        Event::Mirrored(from) => {
+            if let Some(handled) = mirrored(&serving, *from) {
+                handled.conclude(&serving);
+            }
+        }
+        Event::Confirmed => {}
         Event::Position(at) => position(&serving, at),
         Event::Followed(from) => followed(session, &serving, *from),
         Event::Tick(number) => tick(session, &serving, number),

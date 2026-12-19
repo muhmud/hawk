@@ -16,8 +16,8 @@
 //!   captured  a local that a function sent to be run reads, by name
 //!   texts     the programs' texts that both ends of a connection hold, so that each is
 //!             sent once; see `Texts`
-//!   feed      the reply to `Follow`, which goes on as the store takes commits; see
-//!             `follow`
+//!   feed      the reply to `Follow` or `Mirror`, which goes on as the store takes commits;
+//!             see `follow` and `mirror`
 //!   cancel    a frame with no payload and no reply, whose id is that of the request to
 //!             stop. That request still has its own reply
 //!
@@ -31,6 +31,7 @@
 
 pub mod client;
 pub mod follow;
+pub mod mirror;
 pub mod server;
 
 use std::collections::HashMap;
@@ -42,11 +43,12 @@ use anyhow::{anyhow, bail, ensure, Result};
 use crate::blocks::Blocks;
 use crate::record::Layout;
 use crate::store::codec::{self, Reader};
+use crate::store::mirror::Claim;
 use crate::store::Put;
 use crate::value::Value;
 
 /// What a connection's first payload starts with: the protocol and its version.
-const MAGIC: &str = "hawk/4";
+const MAGIC: &str = "hawk/5";
 
 /// The most bytes of a frame after its length.
 const LARGEST_FRAME: usize = 64 << 20;
@@ -87,6 +89,10 @@ enum Kind {
     Follow,
     Handled,
     Reader,
+    Mirror,
+    Kept,
+    Promise,
+    Promote,
     Values = 16,
     Columns,
     Rows,
@@ -98,7 +104,8 @@ impl Kind {
     fn of(byte: u8) -> Result<Kind> {
         use Kind::*;
         [
-            Hello, Run, Get, Put, Delete, Cancel, More, Follow, Handled, Reader, Values, Columns, Rows, Failed, Log,
+            Hello, Run, Get, Put, Delete, Cancel, More, Follow, Handled, Reader, Mirror, Kept, Promise, Promote,
+            Values, Columns, Rows, Failed, Log,
         ]
         .into_iter()
         .find(|kind| *kind as u8 == byte)
@@ -316,6 +323,21 @@ pub enum Request {
         name: String,
         seek: Option<u64>,
     },
+    /// Replies with a feed for the mirror `name`, which has `claim`.
+    Mirror {
+        name: String,
+        claim: Claim,
+    },
+    /// Replies with what the store is and has, after it promises `term` if that is given;
+    /// see `mirror::Peer`.
+    Promise {
+        term: Option<u64>,
+    },
+    /// Promotes the mirror, whose fellow mirrors are at `others`. Replies with its term.
+    Promote {
+        others: Vec<String>,
+        force: bool,
+    },
     /// Replies with whether there was a row to delete.
     Delete {
         table: String,
@@ -324,6 +346,19 @@ pub enum Request {
 }
 
 impl Request {
+    /// Whether the reply can show a row of the store. A feed gives only what is confirmed.
+    pub fn shows(&self) -> bool {
+        !matches!(
+            self,
+            Request::Hello { .. }
+                | Request::Follow { .. }
+                | Request::Reader { .. }
+                | Request::Mirror { .. }
+                | Request::Promise { .. }
+                | Request::Promote { .. }
+        )
+    }
+
     /// The frame of the request, numbered `id`, for the connection whose texts are
     /// `texts`. The connection must then send it.
     fn frame(&self, id: u32, texts: &mut Texts) -> Result<Vec<u8>> {
@@ -335,6 +370,9 @@ impl Request {
             Request::Delete { .. } => Kind::Delete,
             Request::Follow { .. } => Kind::Follow,
             Request::Reader { .. } => Kind::Reader,
+            Request::Mirror { .. } => Kind::Mirror,
+            Request::Promise { .. } => Kind::Promise,
+            Request::Promote { .. } => Kind::Promote,
         };
         let mut out = Vec::new();
         let start = begin(&mut out, kind, id);
@@ -372,6 +410,16 @@ impl Request {
             Request::Reader { name, seek } => {
                 codec::text(&mut out, name);
                 put_lsn(&mut out, *seek);
+            }
+            Request::Mirror { name, claim } => {
+                codec::text(&mut out, name);
+                claim.put(&mut out);
+            }
+            Request::Promise { term } => put_lsn(&mut out, *term),
+            Request::Promote { others, force } => {
+                out.push(*force as u8);
+                codec::varint(&mut out, others.len() as u64);
+                others.iter().for_each(|other| codec::text(&mut out, other));
             }
             Request::Get { table, key } | Request::Delete { table, key } => {
                 codec::text(&mut out, table);
@@ -441,6 +489,19 @@ impl Request {
                 name: reader.text()?.to_string(),
                 seek: read_lsn(reader)?,
             },
+            Kind::Mirror => Request::Mirror {
+                name: reader.text()?.to_string(),
+                claim: Claim::read(reader)?,
+            },
+            Kind::Promise => Request::Promise {
+                term: read_lsn(reader)?,
+            },
+            Kind::Promote => Request::Promote {
+                force: reader.byte()? != 0,
+                others: (0..reader.count()?)
+                    .map(|_| Ok(reader.text()?.to_string()))
+                    .collect::<Result<_>>()?,
+            },
             Kind::Get => Request::Get {
                 table: reader.text()?.to_string(),
                 key: reader.value()?,
@@ -484,6 +545,17 @@ fn handled(id: u32, lsn: u64) -> Vec<u8> {
     let start = begin(&mut out, Kind::Handled, id);
     out.extend_from_slice(&lsn.to_le_bytes());
     end(&mut out, start, LAST).expect("a number is short");
+    out
+}
+
+/// The frame that says that the mirror of feed `id` has the log on disk up to `logged`,
+/// and has applied it up to `applied`.
+fn kept(id: u32, logged: u64, applied: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    let start = begin(&mut out, Kind::Kept, id);
+    out.extend_from_slice(&logged.to_le_bytes());
+    out.extend_from_slice(&applied.to_le_bytes());
+    end(&mut out, start, LAST).expect("two numbers are short");
     out
 }
 

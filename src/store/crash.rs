@@ -126,7 +126,7 @@ fn commit(store: &Store, table: &Rc<Table>, changes: &[Change], failing: bool) -
 }
 
 /// A random number below the one it is given, from `seed`.
-fn generator(mut seed: u64) -> impl FnMut(u64) -> u64 {
+pub fn generator(mut seed: u64) -> impl FnMut(u64) -> u64 {
     move |below: u64| {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (seed >> 33) % below.max(1)
@@ -166,7 +166,7 @@ pub fn seeds(default: u64) -> u64 {
 
 /// The seeds a test runs: `HAWK_SEED` alone, to run again one that failed, or the first
 /// `seeds(default)`.
-fn runs(default: u64) -> std::ops::Range<u64> {
+pub fn runs(default: u64) -> std::ops::Range<u64> {
     match std::env::var("HAWK_SEED")
         .ok()
         .and_then(|seed| seed.parse::<u64>().ok())

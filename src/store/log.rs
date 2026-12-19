@@ -6,6 +6,8 @@
 //!   record   a commit's changes, framed as `[length u32][crc32 u32][payload]`, where
 //!            the payload is the LSN, the commit's time, its tag and the changes
 //!   LSN      the number of a record, which rises by one each commit
+//!   term     a record's term, and `confirmed`, the LSN up to which commits stood as it was
+//!            made; see `mirror`
 //!   time     when a commit was made, in microseconds since 1970 UTC. A record's time
 //!            is never before that of the record ahead of it; see `Store::commit()`
 //!   tag      a name a transaction gives its commit, e.g. `"checkout"`, or none
@@ -124,10 +126,14 @@ pub struct Entry {
     pub shape: String,
 }
 
+#[derive(Clone)]
 pub struct Record {
     pub lsn: u64,
     /// See `time` in the glossary.
     pub at: i64,
+    /// See `term` in the glossary.
+    pub term: u64,
+    pub confirmed: u64,
     pub tag: Option<String>,
     pub ops: Vec<Op>,
 }
@@ -475,6 +481,8 @@ pub struct Log {
     pub archived: Option<u64>,
     /// What the feeds of the log read; see `feed`.
     tail: Arc<Tail>,
+    /// See `fail()`.
+    failed: AtomicBool,
 }
 
 /// A segment as its header and footer describe it, which `describe()` gives.
@@ -621,7 +629,7 @@ const END: &[u8; 8] = b"HLOGEND\0";
 const FRAME: usize = 1 << 20;
 
 /// The version of the format of segments, which a reader checks.
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 
 /// The bytes the open segment grows by; see `reserve()`.
 const RESERVED: u64 = 4 << 20;
@@ -842,7 +850,7 @@ impl Log {
                 .with_context(|| format!("cannot make {}", directory.display()))?;
         }
         for name in disk.list(directory).unwrap_or_default() {
-            if name.ends_with(".hlog.tmp") && !read_only {
+            if name.ends_with(".tmp") && !read_only {
                 disk.remove(&directory.join(name))?;
             }
         }
@@ -885,6 +893,7 @@ impl Log {
             since: 0,
             archived: None,
             tail: Arc::new(Tail::new(after)),
+            failed: AtomicBool::new(false),
         };
         let mut records = Vec::new();
         for (at, (first, path)) in found.iter().enumerate() {
@@ -985,15 +994,28 @@ impl Log {
     /// segment is begun with `catalog()` in its header when the open one is full; see
     /// `Settings`.
     pub fn append(&mut self, record: &Record, sync: bool, catalog: &dyn Fn() -> Catalog) -> Result<()> {
-        if let Some(open) = &self.open {
-            anyhow::ensure!(
-                !open.shared.failed.load(Ordering::SeqCst),
-                "the store's log failed a write or a sync, so it takes no more commits until the store is opened again"
-            );
-        }
+        self.append_encoded(record.lsn, record.at, &encoded(record), sync, catalog)
+    }
+
+    /// Appends the record `payload`, whose LSN and time are `lsn` and `at`, as `append()`
+    /// does.
+    pub fn append_encoded(
+        &mut self,
+        lsn: u64,
+        at: i64,
+        payload: &[u8],
+        sync: bool,
+        catalog: &dyn Fn() -> Catalog,
+    ) -> Result<()> {
+        let open = self.open.as_ref();
+        let failed = open.is_some_and(|open| open.shared.failed.load(Ordering::SeqCst));
+        anyhow::ensure!(
+            !failed && !self.failed.load(Ordering::SeqCst),
+            "the store's log failed a write or a sync, so it takes no more commits until the store is opened again"
+        );
         let full = self.open.as_ref().is_some_and(|open| {
             let empty = open.placed.last.0 < open.placed.first;
-            let aged = |age: i64| !empty && record.at - open.placed.at >= age;
+            let aged = |age: i64| !empty && at - open.placed.at >= age;
             match self.settings.segment {
                 Segment::Bytes(bytes) => open.end >= bytes || self.settings.keep.is_some_and(aged),
                 Segment::Period(period) => aged(period),
@@ -1003,10 +1025,9 @@ impl Log {
             self.close()?;
         }
         if self.open.is_none() {
-            self.begin(record, catalog())?;
+            self.begin(lsn, at, catalog())?;
         }
-        let payload = encoded(record);
-        let framed = frame(&payload);
+        let framed = frame(payload);
         let open = self.open.as_mut().expect("a segment is open");
         reserve(open, open.end + framed.len() as u64)?;
         if let Err(error) = open.shared.file.write_at(&framed, open.end) {
@@ -1015,14 +1036,14 @@ impl Log {
         }
         open.end += framed.len() as u64;
         if open.placed.last.0 < open.placed.first {
-            open.placed.at = record.at;
+            open.placed.at = at;
         }
-        open.placed.last = (record.lsn, record.at);
-        open.shared.written.store(record.lsn, Ordering::SeqCst);
-        self.tail.append(record.lsn, &payload);
+        open.placed.last = (lsn, at);
+        open.shared.written.store(lsn, Ordering::SeqCst);
+        self.tail.append(lsn, payload);
         self.since += framed.len() as u64;
         match (sync, DEFERRING.load(Ordering::SeqCst)) {
-            (false, _) => self.tail.synced(record.lsn),
+            (false, _) => self.tail.synced(lsn),
             (true, false) => {
                 open.shared.sync().context("cannot sync the store's log")?;
             }
@@ -1038,16 +1059,16 @@ impl Log {
         Ok(())
     }
 
-    /// Makes a segment whose first record is `record`, with `catalog` in its header,
-    /// and syncs it and its name.
-    fn begin(&mut self, record: &Record, catalog: Catalog) -> Result<()> {
+    /// Makes a segment whose first record is of `lsn` and `at`, with `catalog` in its
+    /// header, and syncs it and its name.
+    fn begin(&mut self, lsn: u64, at: i64, catalog: Catalog) -> Result<()> {
         let header = Header {
             store: self.store,
-            first: record.lsn,
-            at: record.at,
+            first: lsn,
+            at,
             catalog,
         };
-        let path = self.directory.join(segment_name(record.lsn));
+        let path = self.directory.join(segment_name(lsn));
         let file = self
             .disk
             .open(&path)
@@ -1060,9 +1081,9 @@ impl Log {
         self.open = Some(Open {
             placed: Placed {
                 path,
-                first: record.lsn,
-                at: record.at,
-                last: (record.lsn - 1, record.at),
+                first: lsn,
+                at,
+                last: (lsn - 1, at),
             },
             end: framed.len() as u64,
             size: framed.len() as u64,
@@ -1070,7 +1091,7 @@ impl Log {
                 file,
                 pending: AtomicBool::new(false),
                 failed: AtomicBool::new(false),
-                written: AtomicU64::new(record.lsn - 1),
+                written: AtomicU64::new(lsn - 1),
                 tail: self.tail.clone(),
             }),
         });
@@ -1155,6 +1176,101 @@ impl Log {
         Ok(())
     }
 
+    /// Removes the records after LSN `last`. If it fails, the log takes no more records; see
+    /// `fail()`.
+    pub fn truncate(&mut self, last: u64) -> Result<()> {
+        self.tail.truncated(last);
+        // NOTE: the newest goes first, as a record missing before others stops an open.
+        while let Some(placed) = self.placed().pop().filter(|placed| placed.first > last) {
+            if self.open.take().is_none() {
+                self.closed.pop();
+            }
+            self.disk.remove(&placed.path)?;
+            self.disk.sync_dir(&self.directory)?;
+        }
+        if self.placed().last().is_some_and(|placed| placed.last.0 > last) {
+            self.cut(last)?;
+        }
+        self.tail.place(self.placed());
+        Ok(())
+    }
+
+    /// Cuts the last segment after LSN `last`, which it holds, and leaves it open.
+    fn cut(&mut self, last: u64) -> Result<()> {
+        let mut placed = self.placed().pop().expect("the log has a segment");
+        let bytes = self.disk.read(&placed.path)?;
+        let (_, start) = framed(&bytes).context("the segment's header is damaged")?;
+        let mut plain = bytes[..start].to_vec();
+        let records = match is_compressed(&placed.path) {
+            true => decompressed(&placed.path, &bytes)?,
+            false => bytes[start..].to_vec(),
+        };
+        let mut at = 0;
+        while let Some((payload, size)) = framed(&records[at..]) {
+            let mut reader = Reader::new(payload);
+            let (lsn, time) = (reader.u64()?, reader.u64()? as i64);
+            if lsn > last {
+                break;
+            }
+            placed.last = (lsn, time);
+            at += size;
+        }
+        plain.extend_from_slice(&records[..at]);
+        if is_compressed(&placed.path) {
+            let path = placed.path.with_extension("log");
+            let temporary = placed.path.with_extension("log.tmp");
+            let file = self.disk.open(&temporary)?;
+            file.set_len(0)?;
+            file.write_at(&plain, 0)?;
+            file.sync(true)?;
+            self.disk.rename(&temporary, &path)?;
+            self.disk.sync_dir(&self.directory)?;
+            self.disk.remove(&placed.path)?;
+            self.disk.sync_dir(&self.directory)?;
+            placed.path = path;
+        }
+        let end = plain.len() as u64;
+        match &mut self.open {
+            Some(open) => {
+                open.shared.file.set_len(end)?;
+                open.shared.file.sync(true)?;
+                open.shared.written.store(last, Ordering::SeqCst);
+                (open.placed, open.end, open.size) = (placed, end, end);
+            }
+            None => {
+                self.closed.pop();
+                let file = self.disk.open(&placed.path)?;
+                file.set_len(end)?;
+                file.sync(true)?;
+                self.open = Some(Open {
+                    placed,
+                    end,
+                    size: end,
+                    shared: Arc::new(Shared {
+                        file,
+                        pending: AtomicBool::new(false),
+                        failed: AtomicBool::new(false),
+                        written: AtomicU64::new(last),
+                        tail: self.tail.clone(),
+                    }),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Has the log take no more records until it is opened again.
+    pub fn fail(&self) {
+        self.failed.store(true, Ordering::SeqCst);
+        if let Some(open) = &self.open {
+            open.shared.failed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn tail(&self) -> &Arc<Tail> {
+        &self.tail
+    }
+
     /// The closed segments that are not archived, oldest first; see `archived`.
     pub fn unarchived(&self) -> Vec<Placed> {
         let archived = self.archived.unwrap_or(0);
@@ -1178,15 +1294,15 @@ impl Log {
         Ok(())
     }
 
+    /// The records from LSN `from` on, with those not confirmed, for a mirror.
+    pub fn feed_mirror(&self, from: u64) -> feed::Feed {
+        feed::Feed::mirror(self.tail.clone(), self.disk.clone(), self.store, from)
+    }
+
     /// The records from LSN `from`, and from each later commit unless `last` ends them;
     /// see `feed`. `catalog` has the tables before the first, if they are known.
     pub fn feed(&self, catalog: Option<Catalog>, from: u64, last: Option<u64>) -> feed::Feed {
         feed::Feed::new(self.tail.clone(), self.disk.clone(), self.store, catalog, from, last)
-    }
-
-    #[cfg(test)]
-    pub fn tail_for_test(&self) -> &Tail {
-        &self.tail
     }
 
     /// Drops the closed segments whose last record is before `time`.
@@ -1371,6 +1487,8 @@ fn encoded(record: &Record) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.extend_from_slice(&record.lsn.to_le_bytes());
     payload.extend_from_slice(&record.at.to_le_bytes());
+    codec::varint(&mut payload, record.term);
+    codec::varint(&mut payload, record.lsn - record.confirmed);
     codec::text(&mut payload, record.tag.as_deref().unwrap_or(""));
     codec::varint(&mut payload, record.ops.len() as u64);
     for op in &record.ops {
@@ -1451,6 +1569,8 @@ pub fn decoded(payload: &[u8]) -> Result<Record> {
     let mut reader = Reader::new(payload);
     let lsn = reader.u64()?;
     let at = reader.u64()? as i64;
+    let term = reader.varint()?;
+    let confirmed = lsn.saturating_sub(reader.varint()?);
     let tag = Some(reader.text()?.to_string()).filter(|tag| !tag.is_empty());
     let count = reader.count()?;
     let mut ops = Vec::with_capacity(count);
@@ -1484,7 +1604,14 @@ pub fn decoded(payload: &[u8]) -> Result<Record> {
             tag => bail!("no change has the tag {tag}"),
         });
     }
-    Ok(Record { lsn, at, tag, ops })
+    Ok(Record {
+        lsn,
+        at,
+        term,
+        confirmed,
+        tag,
+        ops,
+    })
 }
 
 #[cfg(test)]
@@ -1509,6 +1636,8 @@ mod tests {
         Record {
             lsn,
             at: lsn as i64 * 1_000_000,
+            term: 1,
+            confirmed: lsn,
             tag: None,
             ops: vec![Op::Delete {
                 id: 1,

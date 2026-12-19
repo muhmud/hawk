@@ -23,6 +23,7 @@
 - [Serving](serving.md)
 - [Schemas](schemas.md)
 - [Stores](stores.md)
+- [Mirrors](mirrors.md)
 
 # Project
 

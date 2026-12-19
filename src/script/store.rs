@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use mlua::{AnyUserData, Function, Lua, MultiValue, Table, UserData, UserDataMethods, Value};
 
@@ -20,9 +21,11 @@ use super::row::{from_lua, present, to_lua};
 use super::stream::Stream;
 use crate::schema::Invalid;
 use crate::store::log::Segment;
+use crate::store::mirror::Confirm;
 use crate::store::plan::Choice;
 use crate::store::{self, Durability, Options, Put, Row, Store};
 use crate::value::Value as Field;
+use crate::wire::mirror::Mirroring;
 
 pub(super) struct LuaStore {
     pub(super) store: Rc<Store>,
@@ -30,6 +33,8 @@ pub(super) struct LuaStore {
     session: Rc<Session>,
     /// The views declared, by name; see `LuaView`.
     views: RefCell<std::collections::HashMap<String, AnyUserData>>,
+    /// For a store that `mirror()` opened as a mirror, how that is doing.
+    pub(super) mirroring: Option<Arc<Mirroring>>,
 }
 
 /// `shop:view(name, fn)`: a named stream, which `fn` makes each time the view is read.
@@ -96,6 +101,10 @@ pub(super) fn own_reader(name: &str) -> mlua::Result<()> {
 }
 
 /// `shop:reader(name)`; see `reader` in `store::log`.
+/// The error of following a mirror as a reader, whose position only the primary can keep.
+pub(super) const MIRRORS_NO_READER: &str =
+    "follow: the store is a mirror, which keeps no reader's position; follow the primary, or use on_commit()";
+
 struct LuaReader {
     store: Rc<Store>,
     name: String,
@@ -108,6 +117,9 @@ impl UserData for LuaReader {
         // does. A transaction may come again after the program stops, so the function
         // must be idempotent.
         methods.add_method("follow", |lua, this, function: Function| {
+            if this.store.is_mirror() {
+                return Err(mlua::Error::runtime(MIRRORS_NO_READER));
+            }
             let result =
                 this.store
                     .follow(&this.name, handler(lua, function))
@@ -190,15 +202,11 @@ fn timestamp(at: i64) -> Field<'static> {
 }
 
 pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Result<()> {
-    let opened = session.clone();
+    let program = session.clone();
     env.set(
         "store",
         lua.create_function(move |lua, (directory, options): (Option<String>, Option<Table>)| {
-            let Opened {
-                options,
-                archive,
-                bases,
-            } = match options {
+            let options = match options {
                 Some(options) => {
                     store_options(&options).map_err(|error| mlua::Error::runtime(format!("store: {error}")))?
                 }
@@ -208,30 +216,7 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
                     bases: None,
                 },
             };
-            if archive.is_some() && directory.is_none() {
-                return Err(mlua::Error::runtime("store: archive is for a store on disk"));
-            }
-            let disk: std::sync::Arc<dyn store::disk::Disk> = std::sync::Arc::new(store::disk::Real);
-            let store = Store::open_on(disk, directory.as_deref().map(Path::new), options).map_err(failed("store"))?;
-            if let Some(function) = archive {
-                store.set_archiver(archiver(lua, function));
-                store.dispatch().map_err(failed("store"))?;
-            }
-            let store = Rc::new(store);
-            if let Some((when, destination, catch_up)) = bases {
-                let weak = Rc::downgrade(&store);
-                let run: store::schedule::Run = Rc::new(move || {
-                    let store = weak.upgrade().ok_or_else(|| anyhow::anyhow!("the store is closed"))?;
-                    store::base::write(&store, &destination).map(|_| ())
-                });
-                store::schedule::watch(&store);
-                store.schedule(":base", when, catch_up, run).map_err(failed("store"))?;
-            }
-            Ok(LuaStore {
-                store,
-                session: opened.clone(),
-                views: RefCell::default(),
-            })
+            opened(lua, &program, directory.as_deref().map(Path::new), options, None)
         })?,
     )?;
     // `archive.to(destination)`: a function that copies the segment it is given into
@@ -469,6 +454,49 @@ fn log_options(
     Ok((from, to, tables))
 }
 
+/// Opens the store in `directory`, or one in memory, with what `store_options()` read.
+pub(super) fn opened(
+    lua: &Lua,
+    session: &Rc<Session>,
+    directory: Option<&Path>,
+    options: Opened,
+    mirroring: Option<Arc<Mirroring>>,
+) -> mlua::Result<LuaStore> {
+    let Opened {
+        options,
+        archive,
+        bases,
+    } = options;
+    if archive.is_some() && directory.is_none() {
+        return Err(mlua::Error::runtime("store: archive is for a store on disk"));
+    }
+    if options.confirm.count > 0 && (directory.is_none() || options.read_only) {
+        return Err(mlua::Error::runtime(
+            "store: mirrors confirm the commits of a store on disk",
+        ));
+    }
+    let store = super::mirror::open(directory, options).map_err(failed("store"))?;
+    if let Some(function) = archive {
+        store.set_archiver(archiver(lua, function));
+        store.dispatch().map_err(failed("store"))?;
+    }
+    if let Some((when, destination, catch_up)) = bases {
+        let weak = Rc::downgrade(&store);
+        let run: store::schedule::Run = Rc::new(move || {
+            let store = weak.upgrade().ok_or_else(|| anyhow::anyhow!("the store is closed"))?;
+            store::base::write(&store, &destination).map(|_| ())
+        });
+        store::schedule::watch(&store);
+        store.schedule(":base", when, catch_up, run).map_err(failed("store"))?;
+    }
+    Ok(LuaStore {
+        store,
+        session: session.clone(),
+        views: RefCell::default(),
+        mirroring,
+    })
+}
+
 /// The options of `store(directory, options)`:
 /// - `sync = "commit" | "none"`, whether a commit waits for the log to reach the disk,
 /// - `keep = "30d"`, how long the log keeps records a checkpoint holds,
@@ -481,8 +509,11 @@ fn log_options(
 /// - `archive = function(segment) ... end`, which the store gives each segment of its
 ///   log once it closes, e.g. `archive.to("/backups/shop")`; see `Store::archive()`,
 /// - `bases = { every = "30d", to = "/backups/bases", catch_up = true }`, a schedule
-///   that writes a base; see `store::base` and `store::schedule`.
-fn store_options(table: &Table) -> Result<Opened, String> {
+///   that writes a base; see `store::base` and `store::schedule`,
+/// - `mirrors = { confirm = 1, at = "disk", timeout = "5s" }`, how many mirrors must have a
+///   commit on disk, or with `at = "applied"` also show it, before its caller is told; see
+///   `store::mirror`.
+pub(super) fn store_options(table: &Table) -> Result<Opened, String> {
     let mut options = Options::new(Durability::Commit);
     let (mut archive, mut bases) = (None, None);
     for pair in table.pairs::<String, Value>() {
@@ -550,6 +581,7 @@ fn store_options(table: &Table) -> Result<Opened, String> {
                     .map_err(|error| error.to_string())?;
                 bases = Some((when, to, catch_up.unwrap_or(false)));
             }
+            ("mirrors", _) => options.confirm = confirm(&value)?,
             ("archive", _) => {
                 let Value::Function(function) = value else {
                     return Err("\"archive\" is a function, e.g. archive.to(\"/backups/shop\")".to_string());
@@ -558,6 +590,9 @@ fn store_options(table: &Table) -> Result<Opened, String> {
             }
             (name, _) => return Err(format!("no option is called \"{name}\"")),
         }
+    }
+    if options.confirm.count > 0 && options.log.keep.is_none() {
+        return Err("mirrors need keep, e.g. keep = \"1d\", as they copy the log".to_string());
     }
     if archive.is_some() {
         if options.read_only {
@@ -577,9 +612,36 @@ fn store_options(table: &Table) -> Result<Opened, String> {
     })
 }
 
+/// The `mirrors` of `store_options()`.
+fn confirm(value: &Value) -> Result<Confirm, String> {
+    let invalid =
+        || "\"mirrors\" is a table, e.g. { confirm = 1, at = \"disk\" or \"applied\", timeout = \"5s\" }".to_string();
+    let Value::Table(table) = value else {
+        return Err(invalid());
+    };
+    let mut confirm = Confirm::default();
+    for pair in table.pairs::<String, Value>() {
+        let (name, value) = pair.map_err(|error| error.to_string())?;
+        let text = match &value {
+            Value::String(text) => text.to_string_lossy(),
+            _ => String::new(),
+        };
+        match (name.as_str(), &value, text.as_str()) {
+            ("confirm", Value::Integer(count), _) if (0..=64).contains(count) => confirm.count = *count as usize,
+            ("at", _, "disk") => confirm.applied = false,
+            ("at", _, "applied") => confirm.applied = true,
+            ("timeout", Value::String(_), text) => {
+                confirm.timeout = crate::server::interval(text).map_err(|error| error.to_string())?
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(confirm)
+}
+
 /// What `store_options()` reads.
-struct Opened {
-    options: Options,
+pub(super) struct Opened {
+    pub(super) options: Options,
     archive: Option<Function>,
     /// When to write a base, where, and whether a missed one is written at open.
     bases: Option<(store::schedule::When, String, bool)>,
@@ -761,6 +823,11 @@ impl UserData for LuaStore {
                 let given = |rows: Table| -> mlua::Result<Vec<Row>> {
                     rows.sequence_values::<Value>().map(|row| table.row(row?, None)).collect()
                 };
+                // A mirror has the rows that its primary's program gave.
+                let (reference, made) = match this.store.is_mirror() {
+                    true => (None, false),
+                    false => (reference, made),
+                };
                 if let Some(rows) = reference {
                     let rows = given(rows)?;
                     let changed = this.store.reference(&table.table, rows).map_err(failed("table"));
@@ -806,6 +873,9 @@ impl UserData for LuaStore {
         // `shop:once(name, fn)`: calls `fn` as one transaction unless the store has run
         // `name` before, and gives whether it ran; see `Store::once()`.
         methods.add_method("once", |_, this, (name, body): (String, Function)| {
+            if this.store.is_mirror() {
+                return Ok(false);
+            }
             let ran = this
                 .store
                 .once(&name, || {
@@ -821,15 +891,22 @@ impl UserData for LuaStore {
             let moved = this.store.upgrade_family(&name).map_err(failed(&name));
             dispatched(&this.store, moved)
         });
-        // `shop:transaction(fn, { tag = "checkout" })`: calls `fn`, whose writes are one
-        // commit if it returns and are undone if it fails. Gives what `fn` gives. The tag
-        // names the commit in the log.
+        // `shop:transaction(fn, { tag = "checkout", confirm = 0 })`: calls `fn`, whose writes
+        // are one commit if it returns and are undone if it fails. Gives what `fn` gives. The
+        // tag names the commit in the log, and `confirm` is how many mirrors confirm it, in
+        // place of what the store's `mirrors` option says.
         methods.add_method("transaction", |_, this, (body, options): (Function, Option<Table>)| {
-            let mut tag = None;
+            let (mut tag, mut confirm) = (None, None);
             for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
                 match pair? {
                     (name, Value::String(text)) if name == "tag" => tag = Some(text.to_str()?.to_string()),
                     (name, _) if name == "tag" => return Err(mlua::Error::runtime("transaction: tag is a name")),
+                    (name, Value::Integer(count)) if name == "confirm" && (0..=64).contains(&count) => {
+                        confirm = Some(count as usize)
+                    }
+                    (name, _) if name == "confirm" => {
+                        return Err(mlua::Error::runtime("transaction: confirm is a number of mirrors"))
+                    }
                     (name, _) => {
                         return Err(mlua::Error::runtime(format!(
                             "transaction: no option is called \"{name}\""
@@ -838,7 +915,7 @@ impl UserData for LuaStore {
                 }
             }
             let raised = RefCell::new(None);
-            let result = this.store.transaction(|| {
+            let result = this.store.transaction_confirmed(confirm, || {
                 if let Some(tag) = &tag {
                     this.store.tag(tag)?;
                 }
@@ -934,6 +1011,17 @@ impl UserData for LuaStore {
                 list.push(reader)?;
             }
             Ok(list)
+        });
+        // `shop:status()` and `shop:mirrors()`; see `mirror::status()` and
+        // `mirror::mirrors()`.
+        methods.add_method("status", |lua, this, ()| super::mirror::status(lua, this));
+        methods.add_method("mirrors", |lua, this, ()| super::mirror::mirrors(lua, &this.store));
+        // `shop:promote { others = { "hawk://c:7070/shop" } }`: makes this mirror the primary,
+        // and gives its term; see `wire::mirror::promote()`.
+        methods.add_method("promote", |_, this, options: Option<Table>| {
+            let (others, force) = super::mirror::promotion(options)?;
+            let token = this.mirroring.as_ref().map_or("", |mirroring| &mirroring.homes.token);
+            crate::wire::mirror::promote(&this.store, &others, token, force).map_err(failed("promote"))
         });
         // `shop:reader(name)`: the reader `name`, whose position the store keeps; see
         // `LuaReader`.

@@ -9,7 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{bail, ensure, Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -29,7 +29,8 @@ use crate::http::{Held, Sending, PATIENCE};
 use crate::record::Layout;
 use crate::server::{self, Event};
 use crate::store::codec;
-use crate::store::feed::Feed;
+use crate::store::feed::{Feed, Tail};
+use crate::store::mirror::{Answer, Base};
 use crate::value::Value;
 
 /// The most bytes of a frame before the peer has shown the token.
@@ -37,6 +38,9 @@ const LARGEST_HELLO: usize = 4 << 10;
 
 /// The most bytes of a reply.
 const MOST_REPLY: usize = 64 << 20;
+
+/// The bytes of a base's data file in one payload.
+const BASE_PART: u64 = 1 << 20;
 
 /// Why a feed ends when another follower takes its reader.
 const REPLACED: &str = "another program follows as the same reader";
@@ -104,7 +108,7 @@ struct Sent {
     bytes: Vec<u8>,
     /// The rows to send after `bytes`.
     rows: Option<Blocks>,
-    feed: Option<Box<Feed>>,
+    feed: Option<Box<Fed>>,
     cancel: Arc<Cancel>,
     _held: Held,
     _waiting: OwnedSemaphorePermit,
@@ -119,6 +123,7 @@ impl Reply {
                 bytes: Vec::new(),
                 rows: None,
                 feed: None,
+                joined: None,
             },
             cancel: Arc::default(),
             out: out.clone(),
@@ -159,7 +164,29 @@ pub struct Frames {
     bytes: Vec<u8>,
     /// The rows that `write()` sends after `bytes`.
     rows: Option<Blocks>,
-    feed: Option<Box<Feed>>,
+    feed: Option<Box<Fed>>,
+    /// Where the connection of a mirror learns that the store took it.
+    joined: Option<Arc<OnceLock<Joined>>>,
+}
+
+/// The feed that a connection is given to, and what goes before it for a mirror.
+struct Fed {
+    feed: Feed,
+    mirror: Option<(Answer, Option<Base>)>,
+}
+
+/// A mirror that a store has taken, which the store is told has gone once this is dropped.
+pub struct Joined {
+    pub tail: Arc<Tail>,
+    pub name: String,
+    /// The number of its connection; see `Tail::joined()`.
+    pub connection: u64,
+}
+
+impl Drop for Joined {
+    fn drop(&mut self) {
+        self.tail.left(&self.name, self.connection);
+    }
 }
 
 impl Frames {
@@ -209,7 +236,16 @@ impl Frames {
 
     /// Answers with `feed`, which takes the connection to itself.
     pub fn feed(&mut self, feed: Feed) {
-        self.feed = Some(Box::new(feed));
+        self.feed = Some(Box::new(Fed { feed, mirror: None }));
+    }
+
+    /// Answers the mirror `joined` with `answer`, the base if it needs one, and `feed`.
+    pub fn mirror(&mut self, answer: Answer, base: Option<Base>, feed: Feed, joined: Joined) {
+        let mirror = Some((answer, base));
+        self.feed = Some(Box::new(Fed { feed, mirror }));
+        if let Some(place) = self.joined.take() {
+            let _ = place.set(joined);
+        }
     }
 
     /// Answers with `message` in place of anything written before.
@@ -292,6 +328,7 @@ async fn read(
     let waiting = Arc::new(Semaphore::new(MOST_WAITING));
     let mut store: Option<Arc<str>> = None;
     let mut texts = Texts::default();
+    let mut mirroring: Option<Arc<OnceLock<Joined>>> = None;
     // Those of the requests that may still run, by id. The rest are dropped as it grows.
     let mut cancels: HashMap<u32, Arc<Cancel>> = HashMap::new();
     loop {
@@ -331,8 +368,21 @@ async fn read(
             }))?;
             continue;
         }
-        ensure!(following.is_none(), "a feed has its connection to itself");
-        let reply = Reply::new(id, &out, waited);
+        if length == HEAD + 16 && head[0] == Kind::Kept as u8 {
+            let logged = timeout(PATIENCE, reader.read_u64_le()).await??;
+            let applied = timeout(PATIENCE, reader.read_u64_le()).await??;
+            let joined = mirroring.as_ref().and_then(|joined| joined.get());
+            let joined = joined.context("the peer mirrors nothing")?;
+            joined
+                .tail
+                .acknowledged(&joined.name, joined.connection, logged, applied);
+            continue;
+        }
+        ensure!(
+            following.is_none() && mirroring.is_none(),
+            "a feed has its connection to itself"
+        );
+        let mut reply = Reply::new(id, &out, waited);
         let mut held = Held::default();
         if held.take(length).is_err() {
             drop(held);
@@ -394,6 +444,11 @@ async fn read(
         cancels.insert(id, reply.cancel.clone());
         if let Request::Follow { reader, .. } = &request {
             *following = Some((opened.clone(), reader.clone()));
+        }
+        if let Request::Mirror { .. } = &request {
+            let joined = Arc::default();
+            reply.frames.joined = Some(Arc::clone(&joined));
+            mirroring = Some(joined);
         }
         server::events().send(Event::Peer(Box::new(Peer {
             server: number,
@@ -522,7 +577,7 @@ impl FeedSender {
     /// is for the follower.
     async fn send(
         &mut self,
-        mut feed: Feed,
+        fed: Fed,
         written: &mut UnboundedReceiver<Sent>,
         cancel: &Cancel,
         compress: bool,
@@ -530,9 +585,18 @@ impl FeedSender {
         let cancelled = Arc::new(Notify::new());
         let notify = cancelled.clone();
         cancel.stops(move || notify.notify_one());
-        let header = super::deflate(&crate::store::log::frame(&feed.header().await?), compress)?;
-        if !self.payload(&header).await {
+        let Fed { mut feed, mirror } = fed;
+        let first = match &mirror {
+            Some((answer, _)) => answer.encoded(),
+            None => crate::store::log::frame(&feed.header().await?),
+        };
+        if !self.payload(&super::deflate(&first, compress)?).await {
             return Ok(());
+        }
+        if let Some((_, Some(base))) = mirror {
+            if !self.base(base, compress).await? {
+                return Ok(());
+            }
         }
         while !feed.ended() {
             tokio::select! {
@@ -546,7 +610,7 @@ impl FeedSender {
                 // A batch without records is a beat.
                 _ = timeout(follow::BEAT, feed.ready()) => {}
             }
-            let (end, records) = (feed.end(), feed.batch().await?);
+            let (end, records) = (feed.mark(), feed.batch().await?);
             let payload = tokio::task::spawn_blocking(move || follow::payload(end, &records, compress)).await??;
             if !self.payload(&payload).await {
                 return Ok(());
@@ -554,6 +618,28 @@ impl FeedSender {
         }
         self.frame(&[], LAST).await;
         Ok(())
+    }
+
+    /// Sends the manifest of `base`, then its data file in parts. False once the connection
+    /// has ended.
+    async fn base(&mut self, base: Base, compress: bool) -> Result<bool> {
+        if !self.payload(&super::deflate(&base.manifest, compress)?).await {
+            return Ok(false);
+        }
+        let mut sent = 0;
+        while sent < base.size {
+            let (data, length) = (base.data.clone(), (base.size - sent).min(BASE_PART));
+            let read = move || -> Result<Vec<u8>> {
+                let mut part = vec![0; length as usize];
+                data.read_at(&mut part, sent)?;
+                super::deflate(&part, compress)
+            };
+            if !self.payload(&tokio::task::spawn_blocking(read).await??).await {
+                return Ok(false);
+            }
+            sent += length;
+        }
+        Ok(true)
     }
 
     /// Sends `payload` in pieces as the window allows. False once the connection has ended.

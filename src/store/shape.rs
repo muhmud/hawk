@@ -19,6 +19,10 @@
 //! A declaration's fields keep the stored order, with the fields it adds after them, so
 //! that a stored row reads without being rewritten; see `ordered()`.
 
+use std::rc::Rc;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
 use serde_json::{json, Map, Value as Json};
 
 use crate::schema::{Kind, Schema, Type};
@@ -70,6 +74,62 @@ fn typed(kind: &Type) -> Map<String, Json> {
         shape.insert("places".to_string(), json!(places));
     }
     shape
+}
+
+/// The schema that `shape`, the shape of a whole schema, describes, without what a shape
+/// does not hold: indexes, checks, defaults and generated fields. A field that a default or
+/// a function filled in is optional, as a row stored before it was added lacks it.
+pub fn schema(shape: &Json) -> Result<Schema> {
+    let key = shape["key"].as_array().context("a shape has a key")?;
+    Ok(Schema {
+        fields: fields_of(&shape["fields"])?,
+        key: key.iter().filter_map(Json::as_str).map(str::to_string).collect(),
+        ..Schema::default()
+    })
+}
+
+fn fields_of(fields: &Json) -> Result<Vec<(String, Type)>> {
+    let fields = fields.as_array().context("a shape has fields")?;
+    let field = |field: &Json| {
+        let name = field["name"].as_str().context("a field of a shape has a name")?;
+        Ok((name.to_string(), type_of(field)?))
+    };
+    fields.iter().map(field).collect()
+}
+
+fn type_of(shape: &Json) -> Result<Type> {
+    let kind = match &shape["kind"] {
+        Json::String(name) => match name.as_str() {
+            "integer" => Kind::Integer,
+            "number" => Kind::Number,
+            "text" => Kind::Text,
+            "boolean" => Kind::Boolean,
+            "any" => Kind::Any,
+            name => {
+                let scalar = crate::scalar::Kind::ALL.into_iter().find(|kind| kind.name() == name);
+                Kind::Scalar(scalar.with_context(|| format!("no kind is called {name:?}"))?)
+            }
+        },
+        kind if !kind["enum"].is_null() => {
+            let labels = kind["enum"].as_array().into_iter().flatten();
+            Kind::Enum(Arc::new(labels.filter_map(Json::as_str).map(str::to_string).collect()))
+        }
+        kind if !kind["list"].is_null() => Kind::List(Box::new(type_of(&kind["list"])?)),
+        kind => Kind::Object(Rc::new(Schema {
+            fields: fields_of(&kind["object"])?,
+            ..Schema::default()
+        })),
+    };
+    let set = |name: &str| shape[name] == json!(true);
+    let matches = shape["matches"].as_str().map(regex::Regex::new).transpose()?;
+    Ok(Type {
+        optional: set("optional") || set("filled"),
+        min: shape["min"].as_f64(),
+        max: shape["max"].as_f64(),
+        matches,
+        places: shape["places"].as_u64().map(|places| places as u8),
+        ..Type::new(kind)
+    })
 }
 
 /// The kind of the field `field` of `schema`, as its shape gives it, or none if it has

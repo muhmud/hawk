@@ -55,8 +55,11 @@ pub mod columns;
 #[cfg(test)]
 mod crash;
 pub mod disk;
+#[cfg(test)]
+mod failover;
 pub mod feed;
 pub mod log;
+pub mod mirror;
 pub mod plan;
 pub mod remote;
 pub mod schedule;
@@ -102,7 +105,7 @@ fn dirty_limit() -> usize {
 }
 
 /// What a manifest starts with: `HAWKST` and the version of the store's files.
-const MAGIC: &[u8; 8] = b"HAWKST06";
+const MAGIC: &[u8; 8] = b"HAWKST07";
 
 /// How far behind the last commit's time the clock may be before a commit warns; see
 /// `Store::commit()`.
@@ -123,6 +126,9 @@ pub struct Options {
     /// Whether the store is opened only to be read, as while another process writes
     /// it; see `Store::open_on()`.
     pub read_only: bool,
+    /// Whether the store is opened as a mirror; see `mirror`.
+    pub mirror: bool,
+    pub confirm: mirror::Confirm,
 }
 
 impl Options {
@@ -133,6 +139,8 @@ impl Options {
             ahead: Some(3_600_000_000),
             logged: true,
             read_only: false,
+            mirror: false,
+            confirm: mirror::Confirm::default(),
         }
     }
 }
@@ -489,6 +497,8 @@ pub struct Table {
     /// Whether `Store::upgrade()` has moved the rows into the next version and dropped
     /// the table, which then takes no reads or writes.
     upgraded: Cell<bool>,
+    /// Whether a mirror took another table in its place; see `Store::retire()`.
+    retired: Cell<bool>,
 }
 
 /// An index of a table, whose entries hold no fields. An entry's key is the indexed
@@ -1561,6 +1571,8 @@ struct Transaction {
     tag: Option<String>,
     /// The entry each change replaced, to put back if the transaction fails.
     undo: Vec<Undo>,
+    /// How many mirrors are to confirm it, if not as many as the store's `Confirm` says.
+    confirm: Option<usize>,
 }
 
 pub struct Store {
@@ -1612,6 +1624,18 @@ pub struct Store {
     /// The families whose stored versions the program has each declared; see
     /// `whole()`.
     whole: RefCell<HashSet<String>>,
+    /// See `mirror` for these.
+    standing: Cell<mirror::Standing>,
+    terms: RefCell<Vec<(u64, u64)>>,
+    /// The commits that mirrors have yet to confirm, in LSN order.
+    unconfirmed: RefCell<VecDeque<mirror::Unconfirmed>>,
+    /// The first LSN of each undo, in the order they were done.
+    undone: RefCell<Vec<u64>>,
+    /// The records a mirror has logged and not applied.
+    unapplied: RefCell<mirror::Unapplied>,
+    bare: RefCell<BTreeSet<String>>,
+    /// Whether the program answers others; see `Store::serves()`.
+    serving: Cell<bool>,
 }
 
 /// A function that converts a row, as an object, to the next version or back; see
@@ -1711,6 +1735,13 @@ impl Store {
             versions: RefCell::default(),
             families: RefCell::default(),
             whole: RefCell::default(),
+            standing: Cell::new(mirror::Standing::FIRST),
+            terms: RefCell::default(),
+            unconfirmed: RefCell::default(),
+            undone: RefCell::default(),
+            unapplied: RefCell::default(),
+            bare: RefCell::default(),
+            serving: Cell::new(false),
         };
         let Some(directory) = directory else {
             let directory = cache::directory().join(format!("hawk-store-{}-{}", std::process::id(), cache::number()));
@@ -1757,6 +1788,20 @@ impl Store {
                 Some(lock)
             }
         };
+        if !options.read_only {
+            mirror::swap(&*disk, directory)?;
+            let standing = mirror::Standing::read(&*disk, directory)?;
+            if standing.mirror && !options.mirror {
+                bail!(
+                    "{} is a mirror; open it with mirror(), or promote it first",
+                    directory.display()
+                );
+            }
+            store.standing.set(mirror::Standing {
+                mirror: options.mirror,
+                ..standing
+            });
+        }
         let mut data = "data.0".to_string();
         let made = disk.exists(&manifest);
         if made {
@@ -1769,6 +1814,7 @@ impl Store {
             *store.kept.borrow_mut() = manifested.kept;
             *store.catalog.borrow_mut() = manifested.catalog;
             *store.readers.borrow_mut() = manifested.readers;
+            *store.terms.borrow_mut() = manifested.terms;
         }
         if options.read_only && !disk.exists(&directory.join(&data)) {
             bail!("{}: {data} is gone, as a compaction replaced it", directory.display());
@@ -1793,7 +1839,17 @@ impl Store {
             disk.sync_dir(parent.unwrap_or(Path::new(".")))?;
             disk.sync_dir(directory)?;
         }
+        // The commits after this one may not have been confirmed.
+        let confirmed = records
+            .iter()
+            .map(|record| record.confirmed)
+            .fold(store.lsn.get(), u64::max);
         for record in records {
+            if store.is_mirror() && record.lsn > confirmed {
+                store.unapplied.borrow_mut().push_back(record);
+                continue;
+            }
+            store.in_term(record.term, record.lsn);
             store.lsn.set(record.lsn);
             store.time.set(store.time.get().max(record.at));
             for op in record.ops {
@@ -1840,7 +1896,19 @@ impl Store {
             log.borrow_mut().archived = Some(store.reader(ARCHIVED).unwrap_or(0));
         }
         store.files = Some(files);
+        if !store.is_mirror() && !options.read_only {
+            store.reopened(confirmed)?;
+        }
         Ok(store)
+    }
+
+    /// The tables by the ids their rows are logged with.
+    fn named(&self) -> log::Catalog {
+        let catalog = self.catalog.borrow();
+        catalog
+            .iter()
+            .map(|(name, known)| (known.id, known.entry(name)))
+            .collect()
     }
 
     /// Takes `op`, from a record of the log, into the catalog or into `pending`.
@@ -2016,7 +2084,11 @@ impl Store {
         if name.contains('\0') {
             bail!("{name:?}: a table's name has no NUL in it");
         }
-        if self.tables.borrow().contains_key(name) || self.columns.borrow().contains_key(name) {
+        let bare = match self.bare.borrow().contains(name) {
+            true => self.tables.borrow().get(name).cloned(),
+            false => None,
+        };
+        if bare.is_none() && self.tables.borrow().contains_key(name) || self.columns.borrow().contains_key(name) {
             bail!("{name}: the table is declared already");
         }
         let known = self.catalog.borrow().get(name).cloned();
@@ -2031,6 +2103,24 @@ impl Store {
             .as_ref()
             .map(|stored| shape::compare(stored, &declared))
             .unwrap_or_default();
+        if self.is_mirror() && (known.is_none() || !difference.is_empty()) {
+            bail!("{name}: the primary has no table with this schema, and a mirror has the primary's tables alone");
+        }
+        let rewritten = !difference.refused.is_empty() || !difference.added.is_empty() || !difference.filled.is_empty();
+        // A bare table's pages are the declared one's, unless its rows have to be rewritten.
+        let bare = match bare {
+            Some(_) if rewritten => {
+                self.settled();
+                if !self.unconfirmed.borrow().is_empty() {
+                    bail!(
+                        "{name}: the schema cannot change while the store has commits that mirrors have not confirmed"
+                    );
+                }
+                self.retire(name)?;
+                None
+            }
+            bare => bare,
+        };
         let migrating = !difference.refused.is_empty();
         if migrating && !migrate {
             bail!(
@@ -2079,6 +2169,7 @@ impl Store {
             layout: Layout::named(fields.iter().cloned()),
             reading: Cell::new(0),
             upgraded: Cell::new(false),
+            retired: Cell::new(false),
         });
         // What the store holds for the table is taken from it only once the table is
         // declared, so that a declaration that fails loses none of it.
@@ -2119,6 +2210,9 @@ impl Store {
                 };
             }
         } else {
+            if let Some(bare) = &bare {
+                *table.tree.pages.borrow_mut() = bare.tree.pages.borrow().clone();
+            }
             if let Some(rows) = &rows {
                 table.tree.load(&rows.pages);
                 if !fields.starts_with(&rows.fields) || !difference.filled.is_empty() {
@@ -2164,9 +2258,10 @@ impl Store {
         // The rows that follow are logged with the schema's fields. The catalog takes
         // them before the commit, as the commit may checkpoint, which empties the log.
         let key = schema.key.clone();
-        let changed = known
-            .as_ref()
-            .is_none_or(|known| known.fields != fields || known.key != key || known.shape != shape);
+        let changed = !self.is_mirror()
+            && known
+                .as_ref()
+                .is_none_or(|known| known.fields != fields || known.key != key || known.shape != shape);
         if changed {
             let now = Known {
                 id,
@@ -2182,7 +2277,21 @@ impl Store {
             self.catalog.borrow_mut().insert(name.to_string(), now);
             let committed = match migrating {
                 true => self.moved(&table, op, moving),
-                false => self.commit(vec![op], &[], None),
+                false => {
+                    let mut ops = vec![op];
+                    // A mirror cannot call a default, which is a function of the program.
+                    if self.keeps_log() && !difference.filled.is_empty() {
+                        table.scan(|_, row| {
+                            ops.push(Op::Put {
+                                id,
+                                values: row.iter().map(Value::owned).collect(),
+                                before: Before::Unlogged,
+                            });
+                            Ok(true)
+                        })?;
+                    }
+                    self.commit(ops, &mut Vec::new(), None, None)
+                }
             };
             if let Err(error) = committed {
                 let mut catalog = self.catalog.borrow_mut();
@@ -2206,6 +2315,10 @@ impl Store {
             kept.remove(known);
         }
         self.pending.borrow_mut().remove(name);
+        if let Some(bare) = bare {
+            bare.retired.set(true);
+            self.bare.borrow_mut().remove(name);
+        }
         self.tables.borrow_mut().insert(name.to_string(), table.clone());
         Ok(table)
     }
@@ -2363,6 +2476,9 @@ impl Store {
     pub fn put(&self, table: &Rc<Table>, row: Row, put: Put) -> Result<()> {
         self.writable()?;
         self.whole(table)?;
+        if self.is_bare(table) {
+            bail!("the program has not declared the table with its schema, which a write is checked by");
+        }
         let others = self.others(table);
         if others.is_empty() {
             return self.put_in(table, row, put);
@@ -2527,6 +2643,9 @@ impl Store {
     fn whole(&self, table: &Table) -> Result<()> {
         if table.upgraded.get() {
             bail!("the version is upgraded into the next, which holds its rows");
+        }
+        if table.retired.get() {
+            bail!("the primary changed the table's schema, so declare the table again");
         }
         let families = self.families.borrow();
         let Some((family, _)) = families.get(&table.name) else {
@@ -2801,7 +2920,7 @@ impl Store {
     fn writable(&self) -> Result<()> {
         match &self.files {
             Some(files) if files.read_only => bail!("{}: the store is open read-only", files.directory.display()),
-            _ => Ok(()),
+            _ => self.stands(),
         }
     }
 
@@ -2821,11 +2940,12 @@ impl Store {
             }
             return Ok(());
         }
-        if let Err(error) = self.commit(vec![op], std::slice::from_ref(&undone), None) {
-            undo(vec![undone]);
-            return Err(error);
+        let mut undone = vec![undone];
+        let committed = self.commit(vec![op], &mut undone, None, None);
+        if committed.is_err() {
+            undo(undone);
         }
-        Ok(())
+        committed
     }
 
     /// The column table `name`, whose rows fit `schema` and are ordered by the field
@@ -2864,7 +2984,10 @@ impl Store {
     /// The record also logs the readers' positions in `unsaved`, and, while a reader's
     /// handler runs, that the record is its own. With listeners, the commit is queued
     /// for `dispatch()`.
-    fn commit(&self, ops: Vec<Op>, undo: &[Undo], tag: Option<String>) -> Result<()> {
+    ///
+    /// If mirrors are to confirm the commit, `confirm` of them or as many as the store's
+    /// `Confirm` says, it takes `undo` and keeps it until they have.
+    fn commit(&self, ops: Vec<Op>, undo: &mut Vec<Undo>, tag: Option<String>, confirm: Option<usize>) -> Result<()> {
         let mut ops = net(ops, undo, self.options.log.keep.is_some())?;
         // The tables dropped leave the catalog once the record is logged and given to
         // the listeners, which name their deletes by it, and before a checkpoint.
@@ -2925,6 +3048,7 @@ impl Store {
                 false => return Ok(()),
             }
         }
+        self.stands()?;
         let (now, last) = (now(), self.time.get());
         if now < last - BEHIND && !self.warned.replace(true) {
             eprintln!(
@@ -2936,32 +3060,57 @@ impl Store {
         let lsn = self.lsn.get() + 1;
         let at = now.max(last);
         let listened = changed && !self.listeners.borrow().is_empty();
-        let record = Record { lsn, at, tag, ops };
+        let count = confirm.unwrap_or(self.options.confirm.count);
+        let record = Record {
+            lsn,
+            at,
+            term: self.standing.get().term,
+            confirmed: match (self.waits_from(false), count) {
+                (Some(from), _) => from - 1,
+                (None, 0) => lsn,
+                (None, _) => lsn - 1,
+            },
+            tag,
+            ops,
+        };
         let logged = match &files.log {
             Some(log) => {
-                let catalog = || {
-                    self.catalog
-                        .borrow()
-                        .iter()
-                        .map(|(name, known)| (known.id, known.entry(name)))
-                        .collect()
-                };
+                // NOTE: it waits before it is written, as a sync at once tells the feeds of it.
+                let waits = count > 0;
+                if waits {
+                    log.borrow().tail().waits(lsn, lsn, count, self.options.confirm.applied);
+                }
                 let sync = self.sync == Durability::Commit && !files.memory;
-                log.borrow_mut().append(&record, sync, &catalog)?;
+                let appended = log.borrow_mut().append(&record, sync, &|| self.named());
+                if let Err(error) = appended {
+                    if waits {
+                        log.borrow().tail().forgets(lsn);
+                    }
+                    return Err(error);
+                }
                 log.borrow().since()
             }
             None => 0,
         };
         self.lsn.set(lsn);
         self.time.set(at);
+        self.in_term(record.term, lsn);
+        self.settled();
+        if self.waits_from(false).is_some() {
+            let of_table = record
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::Table { .. } | Op::Drop { .. }));
+            self.unconfirmed.borrow_mut().push_back(mirror::Unconfirmed {
+                lsn,
+                undo: (self.serving.get() && !of_table).then(|| std::mem::take(undo)),
+                readers: self.unsaved.borrow().iter().cloned().collect(),
+                deadline: std::time::Instant::now() + self.options.confirm.timeout,
+            });
+        }
         self.unsaved.borrow_mut().clear();
         if listened {
-            let mut catalog = self
-                .catalog
-                .borrow()
-                .iter()
-                .map(|(name, known)| (known.id, known.entry(name)))
-                .collect();
+            let mut catalog = self.named();
             let tx = log::Tx::of(record, &mut catalog)?;
             let origin = running.map(|(id, _)| id);
             self.queue.borrow_mut().push_back((Rc::new(tx), origin));
@@ -2970,7 +3119,11 @@ impl Store {
         if logged > LOG_BYTES || (lsn.is_multiple_of(1024) && self.dirty() > dirty_limit()) {
             // NOTE: a logged commit is replayed when the store opens, so it must succeed
             // even when this checkpoint fails, and the next commit tries it again.
-            match (self.checkpoint(), files.memory) {
+            let checkpointed = match logged > 2 * LOG_BYTES {
+                true => self.settle().and_then(|()| self.checkpoint()),
+                false => self.checkpoint(),
+            };
+            match (checkpointed, files.memory) {
                 (Err(error), false) => eprintln!(
                     "hawk: warning: {}: cannot checkpoint, so the log keeps growing: {error:#}",
                     files.directory.display()
@@ -2985,6 +3138,12 @@ impl Store {
     /// are undone if it fails. A transaction within one is part of it, whose changes
     /// alone are undone if it fails, e.g. when the outer one catches its error.
     pub fn transaction<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.transaction_confirmed(None, body)
+    }
+
+    /// Runs `body` as `transaction()` does, with its commit confirmed by `confirm` mirrors
+    /// if that is given. One within another takes what the outer one was given.
+    pub fn transaction_confirmed<T>(&self, confirm: Option<usize>, body: impl FnOnce() -> Result<T>) -> Result<T> {
         let mark = self
             .transaction
             .borrow()
@@ -3004,16 +3163,22 @@ impl Store {
             ops: Vec::new(),
             tag: None,
             undo: Vec::new(),
+            confirm,
         });
         let result = body();
-        let transaction = self
+        let mut transaction = self
             .transaction
             .borrow_mut()
             .take()
             .expect("the transaction is running");
         let result = result.and_then(|value| {
-            self.commit(transaction.ops, &transaction.undo, transaction.tag)
-                .map(|()| value)
+            self.commit(
+                transaction.ops,
+                &mut transaction.undo,
+                transaction.tag,
+                transaction.confirm,
+            )
+            .map(|()| value)
         });
         if result.is_err() {
             undo(transaction.undo);
@@ -3021,7 +3186,7 @@ impl Store {
         result
     }
 
-    /// The LSN of the last commit.
+    /// The LSN of the last commit, or for a mirror, of the last it has applied.
     pub fn lsn(&self) -> u64 {
         self.lsn.get()
     }
@@ -3038,6 +3203,11 @@ impl Store {
 
     /// The table called `name` that the program has declared.
     pub fn find(&self, name: &str) -> Option<Rc<Table>> {
+        if self.is_mirror() && !self.tables.borrow().contains_key(name) {
+            if let Err(error) = self.complete() {
+                eprintln!("hawk: warning: the tables of the mirror cannot be made: {error:#}");
+            }
+        }
         self.tables.borrow().get(name).cloned()
     }
 
@@ -3226,15 +3396,8 @@ impl Store {
                 from - 1
             );
         }
-        let catalog = || {
-            let catalog = self.catalog.borrow();
-            catalog
-                .iter()
-                .map(|(name, known)| (known.id, known.entry(name)))
-                .collect()
-        };
-        let catalog = (from == last + 1).then(catalog);
-        Ok(log.borrow().feed(catalog, from, once.then_some(last)))
+        let catalog = (from == last + 1).then(|| self.named());
+        Ok(log.borrow().feed(catalog, from, once.then(|| self.confirmed())))
     }
 
     /// Adds `handle` as a listener, which `dispatch()` gives each later commit that a
@@ -3262,6 +3425,22 @@ impl Store {
         let saved = self.save();
         result?;
         saved?;
+        // The commits that wait to be confirmed, which `dispatch()` gives once they are.
+        let last = self.lsn.get();
+        let from = self.reader(name).map_or(1, |lsn| lsn + 1);
+        if from <= last && self.waits_from(false).is_some() {
+            let queued = self.queue.borrow().front().map_or(last + 1, |(tx, _)| tx.lsn);
+            let mut waiting = Vec::new();
+            self.transactions(Some(Position::Lsn(from)), Some(Position::Lsn(queued - 1)), &mut |tx| {
+                waiting.push((Rc::new(tx), None));
+                Ok(true)
+            })?;
+            waiting.retain(|(tx, _): &(Rc<log::Tx>, _)| !tx.changes.is_empty());
+            waiting
+                .into_iter()
+                .rev()
+                .for_each(|queued| self.queue.borrow_mut().push_front(queued));
+        }
         self.listeners.borrow_mut().push(Listener {
             id,
             reader: Some(name.to_string()),
@@ -3275,7 +3454,7 @@ impl Store {
     fn caught_up(&self, name: &str, handle: &Handler) -> Result<()> {
         loop {
             let from = self.reader(name).map(|lsn| Position::Lsn(lsn + 1));
-            let to = self.lsn.get();
+            let to = self.confirmed();
             if from.is_some_and(|from| matches!(from, Position::Lsn(lsn) if lsn > to)) {
                 return Ok(());
             }
@@ -3287,7 +3466,7 @@ impl Store {
                 Ok(true)
             };
             self.transactions(from, Some(Position::Lsn(to)), &mut each)?;
-            if self.lsn.get() == to {
+            if self.confirmed() == to {
                 self.seek(name, to);
                 return Ok(());
             }
@@ -3332,7 +3511,7 @@ impl Store {
     /// at the time its `when` gives after now. Fails with the first that fails, after
     /// running the rest.
     pub fn run_due(&self) -> Result<()> {
-        if self.scheduling.replace(true) {
+        if self.is_mirror() || self.scheduling.replace(true) {
             return Ok(());
         }
         let now = now();
@@ -3381,13 +3560,19 @@ impl Store {
         let Some(log) = self.files.as_ref().and_then(|files| files.log.as_ref()) else {
             return Ok(());
         };
+        if self.is_mirror() {
+            return Ok(());
+        }
         if now {
+            self.settle()?;
             log.borrow_mut().rotate()?;
         }
-        let (disk, segments) = {
+        let confirmed = self.confirmed();
+        let (disk, mut segments) = {
             let log = log.borrow();
             (log.disk(), log.unarchived())
         };
+        segments.retain(|placed| placed.last.0 <= confirmed);
         for placed in segments {
             let described = disk
                 .read(&placed.path)
@@ -3472,6 +3657,11 @@ impl Store {
         Ok(true)
     }
 
+    /// Whether `table` is one that the program has yet to declare; see `bare` in `mirror`.
+    pub fn is_bare(&self, table: &Table) -> bool {
+        self.bare.borrow().contains(&table.name)
+    }
+
     /// Whether the store holds the table `name`, declared or not.
     pub fn holds(&self, name: &str) -> bool {
         self.catalog.borrow().contains_key(name)
@@ -3526,7 +3716,7 @@ impl Store {
         if self.unsaved.borrow().is_empty() || self.transaction.borrow().is_some() {
             return Ok(());
         }
-        self.commit(Vec::new(), &[], None)
+        self.commit(Vec::new(), &mut Vec::new(), None, None)
     }
 
     /// Gives each queued commit to the listeners, and moves each reader's position
@@ -3547,7 +3737,9 @@ impl Store {
         }
         let result = (|| -> Result<()> {
             loop {
-                let next = self.queue.borrow_mut().pop_front();
+                let from = self.waits_from(false);
+                let confirmed = |(tx, _): &mut (Rc<log::Tx>, _)| from.is_none_or(|from| tx.lsn < from);
+                let next = self.queue.borrow_mut().pop_front_if(confirmed);
                 let Some((tx, origin)) = next else {
                     return Ok(());
                 };
@@ -3595,6 +3787,13 @@ impl Store {
             return Ok(());
         };
         let durable = !files.memory;
+        if self.is_mirror() {
+            self.complete()?;
+        }
+        self.settled();
+        if !self.unconfirmed.borrow().is_empty() {
+            return Ok(());
+        }
         if durable && (self.pending.borrow().values().any(|ops| !ops.is_empty()) || self.transaction.borrow().is_some())
         {
             return Ok(());
@@ -3774,6 +3973,12 @@ impl Store {
         for (name, lsn) in readers.iter() {
             codec::text(&mut out, name);
             codec::varint(&mut out, *lsn);
+        }
+        let terms = self.terms.borrow();
+        codec::varint(&mut out, terms.len() as u64);
+        for (term, first) in terms.iter() {
+            codec::varint(&mut out, *term);
+            codec::varint(&mut out, *first);
         }
         let framed = log::frame(&out);
         let temporary = files.directory.join("manifest.tmp");
@@ -4060,6 +4265,8 @@ struct Manifested {
     kept: BTreeMap<String, Kept>,
     catalog: BTreeMap<String, Known>,
     readers: BTreeMap<String, u64>,
+    /// See `terms` in `mirror`.
+    terms: Vec<(u64, u64)>,
 }
 
 fn manifested(bytes: &[u8]) -> Result<Manifested> {
@@ -4119,6 +4326,9 @@ fn manifested(bytes: &[u8]) -> Result<Manifested> {
         let name = reader.text()?.to_string();
         readers.insert(name, reader.varint()?);
     }
+    let terms = (0..reader.count()?)
+        .map(|_| Ok((reader.varint()?, reader.varint()?)))
+        .collect::<Result<_>>()?;
     Ok(Manifested {
         lsn,
         id,
@@ -4127,6 +4337,7 @@ fn manifested(bytes: &[u8]) -> Result<Manifested> {
         kept: tables,
         catalog,
         readers,
+        terms,
     })
 }
 
@@ -4618,6 +4829,8 @@ mod tests {
         let record = Record {
             lsn: 1,
             at: 0,
+            term: 1,
+            confirmed: 0,
             tag: None,
             ops,
         };

@@ -9935,3 +9935,193 @@ fn a_view_is_a_named_stream_read_like_a_table_and_served_by_crud() {
         run.stdout
     );
 }
+
+/// The text of a program that declares the tables of `kept()` in `shop`.
+const DECLARED: &str = r#"
+    shop:table("orders", schema({ id = types.integer, qty = types.integer }, { key = "id" }))
+    shop:table("other", schema({ id = types.integer }, { key = "id" }))
+"#;
+
+/// A mirror in `name` of `dir` of the store at one of `urls`, which serves what it has at
+/// `address`.
+fn mirrored(dir: &Path, name: &str, urls: &[&str], address: &str, options: &str) -> (Running, String) {
+    let urls: Vec<String> = urls.iter().map(|url| format!("\"hawk://{url}/shop\"")).collect();
+    let program = format!(
+        r#"
+        shop = mirror({{ {} }}, "{name}", {{ name = "{name}"{options} }})
+        {DECLARED}
+        serve("hawk://{address}"):store("shop", shop)
+        "#,
+        urls.join(", ")
+    );
+    let running = Running::start(dir, &format!("{name}.lua"), &program);
+    let line = running.line("serving hawk://");
+    let address = line.rsplit("hawk://").next().unwrap().to_string();
+    (running, address)
+}
+
+/// What `program` prints, given `shop` and `orders` at `address`.
+fn asked(address: &str, program: &str) -> String {
+    let run = hawk(
+        &[&format!(
+            "shop = connect('hawk://{address}/shop'); orders = shop:table('orders')\n{program}"
+        )],
+        "",
+    );
+    run.stdout + &run.stderr
+}
+
+/// Runs `program` at `address` until it prints `wanted`.
+fn until(address: &str, program: &str, wanted: &str) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let printed = asked(address, program);
+        if printed.trim() == wanted {
+            return;
+        }
+        assert!(std::time::Instant::now() < end, "{program} still gives {printed}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+const COUNT: &str = "shop:run(function() return orders:rows():select { n = count() } end):write()";
+
+#[test]
+fn a_mirror_copies_a_store_and_keeps_up_with_it() {
+    let dir = dir("mirror");
+    let (primary, address) = kept(&dir, "data", "127.0.0.1:0", "");
+    asked(&address, "for id = 1, 500 do orders:insert { id = id, qty = id } end");
+    let (mirror, copy) = mirrored(&dir, "copy", &[&address], "127.0.0.1:0", "");
+    until(&copy, COUNT, "{\"n\":500}");
+    asked(
+        &address,
+        "orders:upsert { id = 500, qty = 1 } orders:delete(1) orders:insert { id = 501, qty = 7 }",
+    );
+    until(
+        &copy,
+        "print(orders:get(500).qty, orders:get(1), orders:get(501) and 1)",
+        "1\tnil\t1",
+    );
+    let refused = asked(&copy, "orders:delete(2)");
+    assert!(refused.contains("a mirror, which takes no writes"), "{refused}");
+    let refused = asked(&copy, "shop:reader('x'):follow(print, { live = false })");
+    assert!(refused.contains("follow the primary"), "{refused}");
+    assert_eq!(
+        asked(&copy, "local s = shop:status() print(s.role, s.term)"),
+        "mirror\t1\n"
+    );
+    assert_eq!(asked(&address, "print(shop:status().role)"), "primary\n");
+    // It finds the primary again, with what was written while it was away.
+    primary.stop();
+    assert_eq!(asked(&copy, COUNT), "{\"n\":500}\n");
+    let (primary, _) = kept(&dir, "data", &address, "");
+    asked(&address, "orders:insert { id = 502, qty = 1 }");
+    until(&copy, COUNT, "{\"n\":501}");
+    mirror.stop();
+    asked(&address, "orders:insert { id = 503, qty = 1 }");
+    let once = format!(
+        "shop = mirror('hawk://{address}/shop', '{}', {{ name = 'copy', live = false }})
+        local status = shop:status()
+        print(status.role)
+        shop:table('orders', schema({{ id = types.integer, qty = types.integer }}, {{ key = 'id' }})):rows():select {{ n = count() }}:write()",
+        dir.join("copy").display()
+    );
+    assert_eq!(hawk(&[&once], "").stdout, "mirror\n{\"n\":502}\n");
+    let opened = hawk(&[&format!("store '{}'", dir.join("copy").display())], "");
+    assert!(
+        opened.stderr.contains("is a mirror; open it with mirror()"),
+        "{}",
+        opened.stderr
+    );
+    drop(primary);
+}
+
+#[test]
+fn a_commit_that_mirrors_do_not_confirm_is_undone() {
+    let dir = dir("mirror_confirm");
+    let options = ", mirrors = { confirm = 1, timeout = \"600ms\" }";
+    let (_primary, address) = kept(&dir, "data", "127.0.0.1:0", options);
+    let refused = asked(&address, "orders:insert { id = 1, qty = 1 }");
+    assert!(
+        refused.contains("needs 1 mirrors to confirm it, and 0 are connected"),
+        "{refused}"
+    );
+    let (mirror, copy) = mirrored(&dir, "copy", &[&address], "127.0.0.1:0", "");
+    until(
+        &address,
+        "print((pcall(orders.upsert, orders, { id = 1, qty = 1 })))",
+        "true",
+    );
+    // A mirror that is stopped keeps its connection, and confirms nothing.
+    let signal = |name: &str| {
+        let pid = mirror.child.id().to_string();
+        Command::new("kill").args([name, &pid]).status().unwrap();
+    };
+    signal("-STOP");
+    let began = std::time::Instant::now();
+    let undone = asked(&address, "orders:insert { id = 2, qty = 1 }");
+    assert!(
+        undone.contains("was not confirmed by 1 mirror in time, so it is undone"),
+        "{undone}"
+    );
+    assert!(began.elapsed() >= std::time::Duration::from_millis(600));
+    assert_eq!(asked(&address, "print(orders:get(2))"), "nil\n");
+    signal("-CONT");
+    until(
+        &address,
+        "print((pcall(orders.upsert, orders, { id = 3, qty = 1 })))",
+        "true",
+    );
+    until(
+        &copy,
+        "print(orders:get(1) and 1, orders:get(2), orders:get(3) and 1)",
+        "1\tnil\t1",
+    );
+}
+
+#[test]
+fn a_mirror_is_promoted_and_the_others_and_the_old_primary_follow_it() {
+    let dir = dir("mirror_promote");
+    let options = ", mirrors = { confirm = 1, timeout = \"2s\" }";
+    let (mut primary, a) = kept(&dir, "a", "127.0.0.1:0", options);
+    let (b_running, b) = mirrored(&dir, "b", &[&a], "127.0.0.1:0", options);
+    let (c_running, c) = mirrored(&dir, "c", &[&a, &b], "127.0.0.1:0", options);
+    until(&a, "print((pcall(orders.upsert, orders, { id = 1, qty = 1 })))", "true");
+    asked(&a, "for id = 2, 50 do orders:upsert { id = id, qty = id } end");
+    until(&b, COUNT, "{\"n\":50}");
+    until(&c, COUNT, "{\"n\":50}");
+    primary.child.kill().unwrap();
+    primary.child.wait().unwrap();
+    let unnamed = asked(&b, "shop:promote()");
+    assert!(unnamed.contains("other mirrors, as others ="), "{unnamed}");
+    let few = asked(&b, "shop:promote { others = { 'hawk://127.0.0.1:1/shop' } }");
+    assert!(few.contains("2 mirrors have to answer"), "{few}");
+    let promoted = asked(
+        &b,
+        &format!("print(shop:promote {{ others = {{ 'hawk://{c}/shop' }} }})"),
+    );
+    assert_eq!(promoted, "2\n");
+    until(
+        &b,
+        "print((pcall(orders.upsert, orders, { id = 51, qty = 1 })))",
+        "true",
+    );
+    until(&c, COUNT, "{\"n\":51}");
+    assert_eq!(asked(&c, "print(shop:status().term)"), "2\n");
+    // The old primary comes back as a mirror of the new one.
+    let (_a_running, a) = mirrored(&dir, "a", &[&b, &c], &a, "");
+    until(&a, COUNT, "{\"n\":51}");
+    assert_eq!(asked(&a, "print(shop:status().role)"), "mirror\n");
+    // One that was promoted stays the primary when its program starts again.
+    b_running.stop();
+    let (_b_running, b) = mirrored(&dir, "b", &[&a, &c], &b, options);
+    assert_eq!(asked(&b, "print(shop:status().role)"), "primary\n");
+    until(
+        &b,
+        "print((pcall(orders.upsert, orders, { id = 52, qty = 1 })))",
+        "true",
+    );
+    until(&a, COUNT, "{\"n\":52}");
+    until(&c, COUNT, "{\"n\":52}");
+    drop(c_running);
+}

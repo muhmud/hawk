@@ -291,3 +291,4 @@ end, "ann")
   take as much as the `memory` of `server:store()`.
 - `connect(url, { compress = true })` has the server compress the rows it sends, which pays
   over a network and not on one machine.
+- `mirror(url, dir)` keeps a copy of a served store; see [Mirrors](mirrors.md).

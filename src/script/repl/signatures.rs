@@ -22,6 +22,12 @@ const SIGNATURES: &[(&str, &str)] = &[
     ("pipelined", "()"),
     ("reader", "(name)"),
     ("readers", "()"),
+    (
+        "mirror",
+        "(\"hawk://:7070/store\" or { url, ... }, dir, { name =, token =, live =, replace =, mirrors = })",
+    ),
+    ("mirrors", "()"),
+    ("promote", "{ others = { url, ... }, force = true }"),
     ("status", "()"),
     ("follow", "(function(tx) ... end, { live = false, tries = 10 })"),
     ("seek", "(lsn)"),

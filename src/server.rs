@@ -28,6 +28,10 @@ pub enum Event {
     Position(wire::server::Position),
     /// Transactions of a store that the program follows.
     Followed(Box<wire::follow::Followed>),
+    /// What a mirror of the program has from its primary.
+    Mirrored(Box<wire::mirror::Mirrored>),
+    /// A commit that was waiting is confirmed by enough mirrors.
+    Confirmed,
     /// The timer of this number is due.
     Tick(usize),
     /// Ctrl-C or SIGTERM: take no more requests and end.

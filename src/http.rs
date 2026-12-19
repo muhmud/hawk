@@ -127,6 +127,15 @@ struct Replying {
 }
 
 impl Replying {
+    /// `send()` while the request is being handled, when no one has yet waited for the
+    /// commits that the response may show.
+    fn send_early(&mut self) -> io::Result<()> {
+        if self.head.is_some() {
+            crate::store::mirror::settle().map_err(|error| io::Error::other(format!("{error:#}")))?;
+        }
+        self.send()
+    }
+
     /// Sends the head, if it is not yet sent, and then the bytes gathered. The commits
     /// of stores are synced before the head; see `store::log`.
     fn send(&mut self) -> io::Result<()> {
@@ -171,13 +180,13 @@ impl Write for Replying {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.buffer.extend_from_slice(bytes);
         if self.buffer.len() >= SENT_AT {
-            self.send()?;
+            self.send_early()?;
         }
         Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.send()
+        self.send_early()
     }
 }
 

@@ -13,6 +13,7 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::net::IpAddr;
+use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -777,10 +778,6 @@ impl Number {
     }
 }
 
-/// The significant digits a division is rounded to when it does not come out, as in
-/// `1 / 3`. A division of numbers with more digits than this keeps as many as they have.
-const DIVISION_DIGITS: u64 = 34;
-
 /// What the operators `//`, `%` and `^` give for two numbers of which at least one is
 /// an `Int128` or a `Decimal`.
 #[derive(Clone, Copy, PartialEq)]
@@ -847,17 +844,20 @@ fn decimals(op: Op, a: BigDecimal, b: BigDecimal) -> Result<BigDecimal> {
         Op::Mul => (a * b).with_scale(scale + other),
         Op::Div if b.is_zero() => bail!("cannot divide {} by zero", a.to_plain_string()),
         Op::Div => {
-            let digits = DIVISION_DIGITS.max(a.digits()).max(b.digits());
+            let digits = u64::from(crate::decimal::QUOTIENT_DIGITS)
+                .max(a.digits())
+                .max(b.digits());
             let quotient = a / b;
-            match quotient.digits() > digits {
-                true => quotient.with_prec(digits),
-                false => quotient,
+            // NOTE: `with_prec()` rounds only what is above 0, and cuts the rest.
+            match NonZeroU64::new(digits).filter(|digits| quotient.digits() > digits.get()) {
+                Some(digits) => quotient.with_precision_round(digits, RoundingMode::HalfUp),
+                None => quotient,
             }
         }
     })
 }
 
-/// `a op b` for a small decimal and another or an `Int`, when it is not a division.
+/// `a op b` for a small decimal and another or an `Int`. `None` leaves it to `decimals()`.
 fn small(op: Op, a: &Value<'_>, b: &Value<'_>) -> Option<Decimal> {
     let part = |value: &Value<'_>| match value {
         Value::Scalar(Scalar::Decimal(decimal @ Decimal::Small(..))) => Some(decimal.clone()),
@@ -872,7 +872,7 @@ fn small(op: Op, a: &Value<'_>, b: &Value<'_>) -> Option<Decimal> {
         Op::Add => a.sum(&b, false),
         Op::Sub => a.sum(&b, true),
         Op::Mul => a.product(&b),
-        Op::Div => None,
+        Op::Div => a.quotient(&b),
     }
 }
 
@@ -1009,6 +1009,38 @@ mod tests {
     use std::borrow::Cow;
 
     use super::*;
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(20_000))]
+
+        /// A small decimal is divided as `BigDecimal` divides it, with its scale.
+        #[test]
+        fn a_small_quotient_is_what_bigdecimal_says(
+            a in quotient_part(), b in quotient_part(), scales in (0i64..19, 0i64..19)
+        ) {
+            let (a, b) = (Decimal::fit(a.into(), scales.0), Decimal::fit(b.into(), scales.1));
+            let ours = a.quotient(&b).map(|ours| ours.big().into_bigint_and_exponent());
+            match decimals(Op::Div, a.big(), b.big()) {
+                Ok(theirs) => {
+                    let theirs = theirs.into_bigint_and_exponent();
+                    proptest::prop_assert!(ours.is_none() || ours == Some(theirs), "{ours:?}");
+                }
+                Err(_) => proptest::prop_assert_eq!(ours, None),
+            }
+        }
+    }
+
+    /// Mantissas, many of them small or near a power of ten.
+    fn quotient_part() -> impl proptest::prelude::Strategy<Value = i64> {
+        use proptest::prelude::*;
+        prop_oneof![
+            -50i64..50,
+            -100_000i64..100_000,
+            (0u32..17, -3i64..4).prop_map(|(power, near)| 10i64.pow(power) + near),
+            (0u32..56, -2i64..3).prop_map(|(power, near)| 2i64.pow(power) + near),
+            -crate::decimal::MANTISSA..=crate::decimal::MANTISSA,
+        ]
+    }
 
     fn text(text: &str) -> Value<'_> {
         Value::Text(Cow::Borrowed(text))

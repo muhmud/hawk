@@ -14,19 +14,16 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use anyhow::{ensure, Context, Result};
-use jiff::civil::Date;
 
 use crate::blocks::BLOCK;
-use crate::decimal::Decimal;
+use crate::column::{Column, Values};
 use crate::group::Keys;
 use crate::ints::Ints;
 use crate::pair::{JoinKind, Rest};
 use crate::record::{Layout, Record, Row};
-use crate::scalar::Scalar;
 use crate::stage::{self, picked, Batch, Bounds, Coded, Expr, Reader, Slice, Stage, Summary, NULL_CODE};
 use crate::value::Value;
 
@@ -36,287 +33,6 @@ const NONE: u32 = Ints::NONE;
 /// The most rows of a side that is numbered early. The keys of a larger one are better
 /// looked up in those of the other, which may be fewer.
 const MOST_EARLY: usize = 1 << 21;
-
-/// The values of a column for every row, with a stand-in for a null.
-#[derive(Default)]
-enum Values {
-    /// Of a column whose every row is null.
-    #[default]
-    Empty,
-    Int(Vec<i64>),
-    Float(Vec<f64>),
-    /// Small decimals as their mantissas, with the scale they share.
-    Decimal(Vec<i64>, u8),
-    Date(Vec<Date>),
-    Coded(Words),
-    /// Text, and where that of each row ends.
-    Text(String, Vec<usize>),
-    Other(Vec<Value<'static>>),
-}
-
-/// Text as a code for each row and the word of each code.
-#[derive(Default)]
-struct Words {
-    codes: Vec<u32>,
-    words: Vec<Box<str>>,
-    known: HashMap<Box<str>, u32, foldhash::fast::FixedState>,
-}
-
-#[derive(Default)]
-struct Column {
-    rows: usize,
-    values: Values,
-    /// Whether each row is null, if one is. `Values::Empty` goes without.
-    nulls: Option<Vec<bool>>,
-}
-
-impl Column {
-    /// Adds a value as a program sees it; see `Value::infer()`.
-    fn push(&mut self, value: Value<'_>) {
-        let value = value.infer();
-        if value == Value::Null {
-            return self.push_null();
-        }
-        match (&mut self.values, &value) {
-            (Values::Int(values), Value::Int(value)) => values.push(*value),
-            (Values::Float(values), Value::Float(value)) => values.push(*value),
-            (Values::Decimal(values, scale), Value::Scalar(Scalar::Decimal(Decimal::Small(value))))
-                if value.scale() == *scale =>
-            {
-                values.push(value.mantissa())
-            }
-            (Values::Date(values), Value::Scalar(Scalar::Date(value))) => values.push(*value),
-            (Values::Text(text, ends), Value::Str(value)) => {
-                text.push_str(value);
-                ends.push(text.len());
-            }
-            (Values::Other(values), value) => values.push(value.owned()),
-            (Values::Empty, value) => {
-                self.begin(match value {
-                    Value::Int(_) => Values::Int(Vec::new()),
-                    Value::Float(_) => Values::Float(Vec::new()),
-                    Value::Scalar(Scalar::Decimal(Decimal::Small(value))) => Values::Decimal(Vec::new(), value.scale()),
-                    Value::Scalar(Scalar::Date(_)) => Values::Date(Vec::new()),
-                    Value::Str(_) => Values::Text(String::new(), Vec::new()),
-                    _ => Values::Other(Vec::new()),
-                });
-                return self.push(value.borrowed());
-            }
-            _ => {
-                self.loosen();
-                return self.push(value);
-            }
-        }
-        if let Some(nulls) = &mut self.nulls {
-            nulls.push(false);
-        }
-        self.rows += 1;
-    }
-
-    fn push_null(&mut self) {
-        if !matches!(self.values, Values::Empty) {
-            self.nulls.get_or_insert_with(|| vec![false; self.rows]).push(true);
-            self.stand_in(1);
-        }
-        self.rows += 1;
-    }
-
-    /// Adds the values that stand in for `count` nulls.
-    fn stand_in(&mut self, count: usize) {
-        fn more<T: Clone>(values: &mut Vec<T>, count: usize, value: T) {
-            values.resize(values.len() + count, value);
-        }
-        match &mut self.values {
-            Values::Empty => {}
-            Values::Int(values) | Values::Decimal(values, _) => more(values, count, 0),
-            Values::Float(values) => more(values, count, 0.0),
-            Values::Date(values) => more(values, count, Date::default()),
-            Values::Coded(words) => more(&mut words.codes, count, 0),
-            Values::Text(text, ends) => more(ends, count, text.len()),
-            Values::Other(values) => more(values, count, Value::Null),
-        }
-    }
-
-    /// Has an empty column hold `values`, which are none yet.
-    fn begin(&mut self, values: Values) {
-        self.values = values;
-        if self.rows > 0 {
-            self.nulls = Some(vec![true; self.rows]);
-            self.stand_in(self.rows);
-        }
-    }
-
-    /// Holds coded text as text, and any other values as `Values::Other`.
-    fn loosen(&mut self) {
-        let values = match &self.values {
-            Values::Coded(words) => {
-                let (mut text, mut ends) = (String::new(), Vec::with_capacity(self.rows));
-                for row in 0..self.rows {
-                    if !self.is_null(row) {
-                        text.push_str(&words.words[words.codes[row] as usize]);
-                    }
-                    ends.push(text.len());
-                }
-                Values::Text(text, ends)
-            }
-            _ => Values::Other((0..self.rows).map(|row| self.value(row).owned()).collect()),
-        };
-        self.values = values;
-    }
-
-    fn is_null(&self, row: usize) -> bool {
-        match &self.nulls {
-            Some(nulls) => nulls[row],
-            None => matches!(self.values, Values::Empty),
-        }
-    }
-
-    fn value(&self, row: usize) -> Value<'_> {
-        if self.is_null(row) {
-            return Value::Null;
-        }
-        match &self.values {
-            Values::Empty => Value::Null,
-            Values::Int(values) => Value::Int(values[row]),
-            Values::Float(values) => Value::Float(values[row]),
-            Values::Decimal(values, scale) => {
-                Value::Scalar(Scalar::Decimal(Decimal::fit(values[row].into(), (*scale).into())))
-            }
-            Values::Date(values) => Value::Scalar(Scalar::Date(values[row])),
-            Values::Coded(words) => Value::Str(Cow::Borrowed(&words.words[words.codes[row] as usize])),
-            Values::Text(text, ends) => {
-                let start = if row == 0 { 0 } else { ends[row - 1] };
-                Value::Str(Cow::Borrowed(&text[start..ends[row]]))
-            }
-            Values::Other(values) => values[row].borrowed(),
-        }
-    }
-
-    /// Adds the column of `batch` at `position`.
-    fn extend(&mut self, batch: &dyn Batch, position: usize) -> Result<()> {
-        if matches!(self.values, Values::Empty | Values::Coded(_)) {
-            if let Some(coded) = batch.codes(position).filter(|coded| !coded.untyped) {
-                self.extend_coded(&coded);
-                return Ok(());
-            }
-        }
-        let wide = |values: &[i32]| Cow::Owned(values.iter().map(|value| i64::from(*value)).collect());
-        let slice = match batch.column(position)? {
-            Slice::Int32(values) => Slice::Int64(wide(&values)),
-            Slice::Decimal32(values, scale) => Slice::Decimal64(wide(&values), scale),
-            slice => slice,
-        };
-        if let Values::Empty = &self.values {
-            match &slice {
-                Slice::Int64(values) if !values.is_empty() => self.begin(Values::Int(Vec::new())),
-                Slice::Double(values) if !values.is_empty() => self.begin(Values::Float(Vec::new())),
-                Slice::Decimal64(values, scale) if !values.is_empty() => {
-                    if let Ok(scale) = u8::try_from(*scale) {
-                        self.begin(Values::Decimal(Vec::new(), scale));
-                    }
-                }
-                _ => {}
-            }
-        }
-        match (&mut self.values, &slice) {
-            (Values::Int(into), Slice::Int64(values)) => {
-                dense(into, &mut self.nulls, values, batch, position);
-                self.rows += batch.rows();
-            }
-            (Values::Float(into), Slice::Double(values)) => {
-                dense(into, &mut self.nulls, values, batch, position);
-                self.rows += batch.rows();
-            }
-            (Values::Decimal(into, held), Slice::Decimal64(values, scale)) if i64::from(*held) == *scale => {
-                dense(into, &mut self.nulls, values, batch, position);
-                self.rows += batch.rows();
-            }
-            (_, Slice::Other(value)) => (0..batch.rows()).for_each(|row| self.push(value(row))),
-            _ => (0..batch.rows()).for_each(|row| self.push(batch.value(position, row))),
-        }
-        Ok(())
-    }
-
-    fn extend_coded(&mut self, coded: &Coded<'_>) {
-        if let Values::Empty = &self.values {
-            if coded.codes.iter().all(|code| *code == NULL_CODE) {
-                self.rows += coded.codes.len();
-                return;
-            }
-            self.begin(Values::Coded(Words::default()));
-        }
-        let Values::Coded(Words { codes, words, known }) = &mut self.values else {
-            unreachable!("the column is coded");
-        };
-        // The code here of each of the batch's words, once a row has it.
-        let mut own = vec![NULL_CODE; coded.words.len()];
-        for (row, code) in coded.codes.iter().enumerate() {
-            if *code == NULL_CODE {
-                self.nulls
-                    .get_or_insert_with(|| vec![false; self.rows + row])
-                    .push(true);
-                codes.push(0);
-                continue;
-            }
-            let own = &mut own[*code as usize];
-            if *own == NULL_CODE {
-                let word = coded.words[*code as usize];
-                *own = *known.entry(word.into()).or_insert_with(|| {
-                    words.push(word.into());
-                    words.len() as u32 - 1
-                });
-            }
-            codes.push(*own);
-            if let Some(nulls) = &mut self.nulls {
-                nulls.push(false);
-            }
-        }
-        self.rows += coded.codes.len();
-    }
-
-    /// The whole numbers of the column, or `None` if it has anything else that is not null.
-    /// Those of an empty column are none.
-    fn ints(&self) -> Option<&[i64]> {
-        match &self.values {
-            Values::Empty => Some(&[]),
-            Values::Int(values) => Some(values),
-            _ => None,
-        }
-    }
-}
-
-/// Adds to `into` the column of `batch` at `position`, whose values that are not null are
-/// `values`, with a stand-in for each null.
-fn dense<T: Copy + Default>(
-    into: &mut Vec<T>,
-    nulls: &mut Option<Vec<bool>>,
-    values: &[T],
-    batch: &dyn Batch,
-    position: usize,
-) {
-    let (before, rows) = (into.len(), batch.rows());
-    if values.len() == rows {
-        into.extend_from_slice(values);
-        if let Some(nulls) = nulls {
-            nulls.resize(before + rows, false);
-        }
-        return;
-    }
-    let nulls = nulls.get_or_insert_with(|| vec![false; before]);
-    let known = batch.nulls(position);
-    let mut values = values.iter();
-    for row in 0..rows {
-        let null = match &known {
-            Some(known) => known.get(row),
-            None => batch.is_null(position, row),
-        };
-        nulls.push(null);
-        into.push(match null {
-            true => T::default(),
-            false => *values.next().expect("a row that is not null has a value"),
-        });
-    }
-}
 
 /// The numbers of the keys of a side, which are whole numbers.
 struct Known {
@@ -457,7 +173,7 @@ impl Side {
                 for row in 0..batch.rows() {
                     batch.visit(row, &mut |record| {
                         let layout = &self.layout;
-                        column.push(reader.read(Row { layout, record })?);
+                        column.push(reader.read(Row { layout, record })?.infer());
                         Ok(())
                     })?;
                 }
@@ -468,12 +184,12 @@ impl Side {
 
     fn push(&mut self, record: &dyn Record) -> Result<()> {
         for (position, column) in self.columns.iter_mut().enumerate() {
-            column.push(record.get(position));
+            column.push(record.get(position).infer());
         }
         for key in &mut self.keys {
             if let Key::Worked(reader, column) = key {
                 let layout = &self.layout;
-                column.push(reader.read(Row { layout, record })?);
+                column.push(reader.read(Row { layout, record })?.infer());
             }
         }
         self.grow(1)
@@ -583,7 +299,7 @@ impl Joined {
             let mut key = Vec::with_capacity(places.len());
             let (mut null, mut other) = (false, false);
             for place in places {
-                match record.get(place) {
+                match record.get(place).infer() {
                     Value::Int(value) => key.push(value),
                     Value::Null => null = true,
                     _ => other = true,

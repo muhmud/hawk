@@ -6,6 +6,7 @@ pub use stream::Stream;
 pub mod bits;
 pub mod blocks;
 pub mod chunks;
+pub mod column;
 pub mod csv;
 pub mod database;
 pub mod decimal;

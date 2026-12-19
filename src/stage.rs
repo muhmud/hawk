@@ -2007,7 +2007,12 @@ pub mod testing {
     /// A column of rows, most of which have values of one kind.
     fn column(rows: usize) -> impl Strategy<Value = Vec<Value<'static>>> {
         let of = move |one: BoxedStrategy<Value<'static>>| {
-            proptest::collection::vec(prop_oneof![6 => one, 1 => Just(Value::Null)], rows).boxed()
+            let some = prop_oneof![6 => one.clone(), 1 => Just(Value::Null)];
+            prop_oneof![
+                proptest::collection::vec(some, rows),
+                proptest::collection::vec(one, rows),
+            ]
+            .boxed()
         };
         prop_oneof![
             4 => of((0i64..12).prop_map(Value::Int).boxed()),

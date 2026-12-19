@@ -25,6 +25,10 @@ pub const MANTISSA: i64 = (1 << 55) - 1;
 /// NOTE: this is `LUA_DECSCALE` of hawk's Lua, in `lobject.h`.
 pub const SCALE: u8 = 18;
 
+/// The significant digits a division is rounded to when it does not come out, as in
+/// `1 / 3`. A division of big decimals with more digits than this keeps as many as they have.
+pub const QUOTIENT_DIGITS: u32 = 34;
+
 /// The largest scale, either side of zero, of a big decimal read from bytes from
 /// outside hawk, as one written out has a digit or a zero for each place of its scale.
 pub const BIG_SCALE: i64 = 1 << 16;
@@ -150,6 +154,54 @@ impl Decimal {
             i128::from(a.mantissa) * i128::from(b.mantissa),
             i64::from(a.scale) + i64::from(b.scale),
         ))
+    }
+
+    /// `self / other`, if both are small and `other` is not 0. A quotient that does not come
+    /// out is rounded to `QUOTIENT_DIGITS`, half away from zero. `None` leaves it to
+    /// `BigDecimal`, whose scale it has.
+    pub fn quotient(&self, other: &Decimal) -> Option<Decimal> {
+        let (Decimal::Small(a), Decimal::Small(b)) = (self, other) else {
+            return None;
+        };
+        if b.mantissa == 0 {
+            return None;
+        }
+        if a.mantissa == 0 || i128::from(b.mantissa) == power(b.scale) {
+            return Some(self.clone());
+        }
+        let mut scale = i64::from(a.scale) - i64::from(b.scale);
+        let divisor = u128::from(b.mantissa.unsigned_abs());
+        let mut dividend = u128::from(a.mantissa.unsigned_abs());
+        while dividend < divisor {
+            dividend *= 10;
+            scale += 1;
+        }
+        let (mut digits, mut left) = (dividend / divisor, dividend % divisor);
+        let whole = scale;
+        let mut room = QUOTIENT_DIGITS - digits.ilog10() - 1;
+        while left > 0 && room > 0 {
+            // As many digits at once as a remainder, which is less than 2^57, leaves room for.
+            let more = room.min(18);
+            let shifted = left * 10u128.pow(more);
+            digits = digits * 10u128.pow(more) + shifted / divisor;
+            left = shifted % divisor;
+            room -= more;
+            scale += i64::from(more);
+        }
+        if left == 0 {
+            while scale > whole && digits % 10 == 0 {
+                digits /= 10;
+                scale -= 1;
+            }
+        } else if left * 2 >= divisor {
+            digits += 1;
+            if digits == 10u128.pow(QUOTIENT_DIGITS) {
+                return None;
+            }
+        }
+        let digits = digits as i128;
+        let negative = (a.mantissa < 0) != (b.mantissa < 0);
+        Some(Decimal::fit(if negative { -digits } else { digits }, scale))
     }
 }
 

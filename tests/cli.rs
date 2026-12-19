@@ -2956,6 +2956,150 @@ fn a_lag_keeps_its_default_in_a_window() {
 }
 
 #[test]
+fn a_remote_stream_gives_what_the_server_s_own_does() {
+    let steps = [
+        "",
+        ":where(|qty > 5 or id == 2|):select { 'id', 'qty' }",
+        ":where(|r => r.customer == 'ann'|)",
+        ":where(function(r) return r.id > 1 end)",
+        ":where 'id >= 2'",
+        ":between(|id == 2|, |id == 3|)",
+        ":select { 'customer', -1, 1, double = |id * 2| }",
+        ":select { matching('^c'):as 'the_{}', matching '^i' }",
+        ":sort { desc 'customer', nulls_first 'qty' }",
+        ":sort { desc(|id % 2|), desc(nulls_first 'qty'), 'id' }",
+        ":select { 'customer', sum 'qty', n = count(), big = count():where(|id > 1|), p = percentile('id', 0.25) }",
+        ":select { median 'id', names = string_agg('customer', '; \"'), all = collect 'id', count_distinct 'customer', any(|id > 2|) }",
+        ":select { 'id', row_number(), lag('id', 2, -1), lead 'qty', first_value 'id', nth_value('id', -1) }",
+        ":select { 'id', rank():window { order = { desc 'customer' }, by = 'id' }, ntile(2) }",
+        ":select { 'id', sum('id'):over 'customer', near = avg('id'):window { order = 'id', preceding = 1, following = 1 } }",
+        ":select { 'id', sum('id'):window { order = 'id', preceding = { 2, 1 } }, max('id'):window { order = 'id', following = { 1, unbounded } } }",
+        ":select { 'id', sum('id'):window { order = 'id', unit = 'range', preceding = 1.5, exclude = 'current' } }",
+        ":select { 'id', last_value('qty'):window { order = 'id', ignore_nulls = true }, count():where 'id > 1':window { unit = 'groups', order = 'customer' } }",
+        ":update { qty = |id + 0.5| }",
+        ":map(function(r, state, emit) emit { id = r.id } return r end)",
+        ":match(|id == 1|) { 'id' } (|id > 2|) { 'id', 'qty' } { 'customer' }",
+        ":drop { 'at', 2 }",
+        ":skip(1):head(1)",
+        ":tail(2)",
+        ":stop(|id == 3|)",
+        ":distinct { 'customer' }",
+        ":expect { 'id', 'customer', 'qty', 'at' }",
+        ":insert { { id = 9, customer = 'new', at = timestamp '2024-03-01T00:00:00Z' } }",
+        ":join(orders:rows():select { 'id', other = 'customer' }, 'id')",
+        ":join(orders:rows():where(|id < 3|), { left = 'id', right = 'qty', kind = 'left' })",
+        ":concat(orders:rows():head(1)):union(orders:rows())",
+        ":select { 'customer', sum 'qty' }:rollup()",
+        ":summarize()",
+        ":finish(function(_, emit) emit { id = 0 } end)",
+    ];
+    peers("peer_steps", |address| {
+        let out = dir("peer_steps_out");
+        for (at, step) in steps.iter().enumerate() {
+            let (here, there) = (
+                out.join(format!("{at}.here.json")),
+                out.join(format!("{at}.there.json")),
+            );
+            let run = peer(
+                address,
+                &format!(
+                    "orders:rows(){step}:write({:?})\nshop:run(function() return orders:rows(){step} end):write({:?})",
+                    here, there
+                ),
+            );
+            assert!(run.success, "{step}: {}", run.stderr);
+            let (here, there) = (
+                std::fs::read_to_string(here).unwrap(),
+                std::fs::read_to_string(there).unwrap(),
+            );
+            assert!(!there.is_empty(), "{step}");
+            assert_eq!(here, there, "{step}");
+        }
+    });
+}
+
+#[test]
+fn a_remote_stream_is_used_as_a_stream_is() {
+    peers("peer_streams", |address| {
+        let run = peer(
+            address,
+            r#"
+            local least, who, since = 5, "ann", timestamp("2024-01-01T00:00:00Z")
+            local anns = orders:rows():where(|customer == who and qty >= least|)
+            anns:select { "id" }:write()
+            least = least
+            for _, n in ipairs { 1, 2 } do
+                orders:rows():where(function(r) return r.id == n end):each(|r => print("each", r.customer)|)
+            end
+            orders:rows():reduce(1000, |sum, r => sum + r.id|):write()
+            from { { id = 3, note = "here" } }:join(orders:rows(), "id"):select { "note", "customer" }:write()
+            from { { id = 8 } }:concat(orders:rows():select { "id" }):select { total = sum "id" }:write()
+            print("insert", orders:upsert(orders:rows():where(|id == 1|):update { id = |id + 10| }))
+            print("get", orders:get(11).customer)
+            local later = shop:pipelined()
+            local coming = later:table("orders"):rows():head(1):snapshot()
+            coming:wait():select { first = "id" }:write()
+            print("plan", (orders:rows():where(|id == 1|):explain()))
+            "#,
+        );
+        assert!(run.success, "{}", run.stderr);
+        for part in [
+            "{\"id\":1}\n{\"id\":3}",
+            "each\tann\neach\tbob",
+            "[1006]\n",
+            "{\"note\":\"here\",\"customer\":\"ann\"}",
+            "{\"total\":14}",
+            "insert\t1",
+            "get\tann",
+            "{\"first\":1}",
+            "plan\t",
+        ] {
+            assert!(run.stdout.contains(part), "{part} is not in {}", run.stdout);
+        }
+        // A program may be a remote stream alone.
+        assert_eq!(
+            peer(address, "return orders:rows():select { n = count() }").stdout,
+            "{\"n\":4}\n"
+        );
+        for (program, expected) in [
+            (
+                "orders:rows():join(from { { id = 1 } }, 'id')",
+                "join: the other stream is of this program",
+            ),
+            (
+                "orders:rows():where(print)",
+                "where: expected text, or a function written as",
+            ),
+            (
+                "orders:rows():update(|qty = 2|)",
+                "update: a lambda that assigns cannot be sent",
+            ),
+            (
+                "local n = 0; orders:rows():where(function(r) n = n + 1 return true end)",
+                "where: a function assigns the local `n`",
+            ),
+            (
+                "local t = {}; orders:rows():where(|t[id]|)",
+                "where: the local `t` holds a table",
+            ),
+            (
+                "orders:rows():select { matching(|n => true|) }",
+                "select: matching() with a function",
+            ),
+            ("return orders:rows():sort { 'none' }", "none"),
+            ("orders:rows():wher(|id|)", "wher"),
+        ] {
+            let run = peer(address, program);
+            assert!(
+                !run.success && run.stderr.contains(expected),
+                "{program}: {}",
+                run.stderr
+            );
+        }
+    });
+}
+
+#[test]
 fn a_peer_is_held_to_the_sandbox_and_its_limits() {
     peers("peer_limits", |address| {
         for (program, expected) in [

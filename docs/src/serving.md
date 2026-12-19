@@ -206,6 +206,21 @@ end, "ann")
 - A remote table has `get`, `insert`, `upsert`, `update` and `delete` by key, with a row or
   a key as a table of the store takes them. `insert` and `upsert` also take a list of rows
   or a stream, which they write in one transaction.
+- `orders:rows()` is a stream of the table whose steps run on the server, so that only the
+  rows they give are sent:
+
+  ```lua
+  orders:rows():where(|customer == who and qty >= least|):select { "id", "qty" }:write()
+  ```
+
+  - It takes the steps that a stream does, and runs when its rows are needed: when it is
+    written, read by `each()` or `reduce()`, or given to a stream of your program, as in
+    `source("new.csv"):join(orders:rows(), "id")`. Each use runs it again, and
+    `snapshot()` holds its rows here.
+  - A function in a step is sent as `shop:run()` sends one, with the same limits on what
+    it reads. An error in a step is found when the stream runs.
+  - The other stream of a `join`, `merge`, `concat`, `union`, `intersect` or `except` has to
+    be of the same server. For one of your program, use `snapshot()` and join here.
 - `shop:run(function, ...)` runs the function on the server as one transaction, which is
   undone if it fails, and gives what the function returns. A stream comes back as a stream
   of your program, whose rows are held here, and written to files past `--memory`.

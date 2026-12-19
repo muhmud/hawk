@@ -24,6 +24,7 @@ mod merge;
 mod model;
 mod peer;
 pub mod plan;
+mod remote;
 pub mod repl;
 mod row;
 mod schema;
@@ -107,6 +108,10 @@ pub fn run(
 /// `--exit-status`: a lone `false` gives status 1. A server is not shown, so that
 /// `serve(address):model(...)` can be a whole program.
 pub(super) fn show(lua: &Lua, input: &Stream, values: MultiValue) -> Result<()> {
+    let values = values
+        .into_iter()
+        .map(|value| remote::local(lua, value))
+        .collect::<mlua::Result<MultiValue>>()?;
     let stream = |value: &Value| {
         matches!(value, Value::Table(_)) || matches!(value, Value::UserData(data) if data.is::<Stream>())
     };
@@ -557,10 +562,10 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stre
         .insert(lua, rows));
     forward!(env, lua, input, stream, "merge", move |lua,
                                                      (other, options): (
-        mlua::UserDataRef<Stream>,
+        remote::Given,
         Table
     )| {
-        stream.merge(lua, &other, options)
+        stream.merge(lua, &other.0, options)
     });
     forward!(env, lua, input, stream, "drop", move |_lua, columns: Table| stream
         .drop(columns));
@@ -625,10 +630,10 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stre
     });
     forward!(env, lua, input, stream, "join", move |lua,
                                                     (other, options): (
-        mlua::UserDataRef<Stream>,
+        remote::Given,
         Value
     )| {
-        stream.join(lua, &other, options)
+        stream.join(lua, &other.0, options)
     });
     forward!(env, lua, input, stream, "select", move |lua, columns: Table| stream
         .select(lua, columns));

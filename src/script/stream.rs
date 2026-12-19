@@ -7,6 +7,7 @@ use mlua::{Error, Function, Lua, MetaMethod, Table, UserData, UserDataMethods, V
 use super::code::Code;
 use super::merge::{policy, Policy};
 use super::plan::{Frame, Held, MatchOutput, MatchRule, Node, PathPart, SelectColumn, SelectExpr, Session, Unpivoted};
+use super::remote::Given;
 use super::row::{self, RowFunction, State, Template};
 use crate::blocks::Blocks;
 use crate::format::{Format, Look, Ragged, Source};
@@ -953,6 +954,7 @@ impl Stream {
     /// `insert(rows)`, `insert(stream)` or `insert(function)`: the rows of this stream,
     /// and then the rows given, or those the function adds for each row.
     pub fn insert(&self, lua: &Lua, rows: Value) -> mlua::Result<Self> {
+        let rows = super::remote::local(lua, rows)?;
         match rows {
             Value::Function(function) => Ok(self.derive(Node::Insert {
                 parent: self.node.clone(),
@@ -1284,7 +1286,7 @@ fn format(function: &str, name: &str) -> mlua::Result<Format> {
 
 /// The Lua object for an aggregate, e.g. what `sum("qty")` returns.
 #[derive(Clone)]
-pub struct Aggregate(SelectExpr);
+pub struct Aggregate(pub(super) SelectExpr);
 
 impl UserData for Aggregate {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
@@ -1698,7 +1700,7 @@ impl Pattern {
 /// The Lua object that `desc(column)` and `nulls_first(column)` return, for `sort` and
 /// the order of a window.
 #[derive(Clone)]
-pub struct Descending(SelectExpr, Direction);
+pub struct Descending(pub(super) SelectExpr, pub(super) Direction);
 
 impl UserData for Descending {}
 
@@ -1786,10 +1788,9 @@ impl UserData for Stream {
         methods.add_method("map", |lua, this, change: Value| this.map(lua, change));
         methods.add_method("update", |lua, this, change: Value| this.update(lua, change));
         methods.add_method("insert", |lua, this, rows: Value| this.insert(lua, rows));
-        methods.add_method(
-            "merge",
-            |lua, this, (other, options): (mlua::UserDataRef<Stream>, Table)| this.merge(lua, &other, options),
-        );
+        methods.add_method("merge", |lua, this, (other, options): (Given, Table)| {
+            this.merge(lua, &other.0, options)
+        });
         // `each(function)` runs the stream now, and calls the function with each row.
         methods.add_method("each", |lua, this, function: mlua::Function| {
             this.unconfined("each")?;
@@ -1822,19 +1823,16 @@ impl UserData for Stream {
         methods.add_method("summarize", |_, this, statistics: Option<Table>| {
             this.summarize(statistics)
         });
-        methods.add_method(
-            "join",
-            |lua, this, (other, options): (mlua::UserDataRef<Stream>, Value)| this.join(lua, &other, options),
-        );
+        methods.add_method("join", |lua, this, (other, options): (Given, Value)| {
+            this.join(lua, &other.0, options)
+        });
         for (name, op) in [
             ("concat", SetOp::Concat),
             ("union", SetOp::Union),
             ("intersect", SetOp::Intersect),
             ("except", SetOp::Except),
         ] {
-            methods.add_method(name, move |_, this, other: mlua::UserDataRef<Stream>| {
-                Ok(this.combine(&other, op))
-            });
+            methods.add_method(name, move |_, this, other: Given| Ok(this.combine(&other.0, op)));
         }
         methods.add_method("pivot", |lua, this, options: Table| this.pivot(lua, options));
         methods.add_method("unpivot", |_, this, options: Table| this.unpivot(options));

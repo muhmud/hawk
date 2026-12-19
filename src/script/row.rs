@@ -100,6 +100,15 @@ impl RowFunction {
         })
     }
 
+    pub(super) fn function(&self) -> &Function {
+        &self.function
+    }
+
+    /// The text of a function compiled by `expression()`.
+    pub(super) fn text(&self) -> Option<&str> {
+        self.text.as_deref()
+    }
+
     /// The same function, passed the state of a stream after the row.
     pub fn with_state(mut self, state: Option<Rc<State>>) -> Self {
         self.state = state;
@@ -745,6 +754,59 @@ pub(super) fn portable(lua: &Lua, function: &Function) -> mlua::Result<Portable>
             "expected text, or a function written as function(...) ... end",
         ));
     };
+    Ok(Portable {
+        text: format!("function{text}"),
+        captured: captured(lua, function)?,
+    })
+}
+
+/// `function`, which may be a lambda, as it can be sent to another hawk.
+pub(super) fn portable_lambda(lua: &Lua, function: &Function) -> mlua::Result<Portable> {
+    if assigns(lua, function)? {
+        return Err(mlua::Error::runtime(
+            "a lambda that assigns cannot be sent; give the columns in a table, e.g. update { qty = |qty * 2| }",
+        ));
+    }
+    let (Some(body), _) = written(lua, function)? else {
+        return portable(lua, function);
+    };
+    let parameters = parameters(lua, function)?;
+    Ok(Portable {
+        text: match parameters.first().map(String::as_str) {
+            Some("_ENV") => format!("|{body}|"),
+            _ => format!("|{} => {body}|", parameters.join(", ")),
+        },
+        captured: captured(lua, function)?,
+    })
+}
+
+/// The names of the parameters of `function`.
+fn parameters(lua: &Lua, function: &Function) -> mlua::Result<Vec<String>> {
+    // SAFETY: the closure reads the function on the stack and replaces it with a string
+    // for each parameter. It makes room for them first, and an error is caught by
+    // `exec_raw()`.
+    let names = unsafe {
+        lua.exec_raw::<mlua::MultiValue>(function, |state| {
+            let at = mlua::ffi::lua_gettop(state);
+            for n in 1.. {
+                mlua::ffi::luaL_checkstack(state, 3, std::ptr::null());
+                mlua::ffi::lua_pushvalue(state, at);
+                // This reads the function at the top of the stack.
+                let name = mlua::ffi::lua_getlocal(state, std::ptr::null(), n);
+                mlua::ffi::lua_pop(state, 1);
+                if name.is_null() {
+                    break;
+                }
+                mlua::ffi::lua_pushstring(state, name);
+            }
+            mlua::ffi::lua_remove(state, at);
+        })?
+    };
+    names.into_iter().map(|name| String::from_lua(name, lua)).collect()
+}
+
+/// The locals that `function` reads from around it, or why they cannot be sent.
+fn captured(lua: &Lua, function: &Function) -> mlua::Result<Vec<(String, mlua::Value)>> {
     let mut captured = compiled(lua, function)?;
     for upvalue in upvalues(lua, function)? {
         if upvalue.name == "_ENV" {
@@ -759,10 +821,7 @@ pub(super) fn portable(lua: &Lua, function: &Function) -> mlua::Result<Portable>
         }
         captured.push((upvalue.name, upvalue.value));
     }
-    Ok(Portable {
-        text: format!("function{text}"),
-        captured,
-    })
+    Ok(captured)
 }
 
 /// The constant that a local which holds `value` stands for, or what keeps its lambda in

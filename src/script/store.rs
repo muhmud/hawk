@@ -1571,7 +1571,7 @@ impl LuaTable {
 /// Whether `rows` is a stream or a list of rows, and not one row.
 pub(super) fn many(rows: &Value) -> bool {
     match rows {
-        Value::UserData(data) => data.is::<Stream>(),
+        Value::UserData(data) => data.is::<Stream>() || data.is::<super::remote::RemoteStream>(),
         Value::Table(table) => {
             table.raw_len() > 0 && matches!(table.raw_get::<Value>(1), Ok(Value::Table(_) | Value::UserData(_)))
         }
@@ -1579,26 +1579,33 @@ pub(super) fn many(rows: &Value) -> bool {
     }
 }
 
+/// The rows of `stream`, which is run now, each as an object without its null fields.
+fn present_rows(stream: &Stream) -> mlua::Result<Vec<Field<'static>>> {
+    let read = Rc::new(RefCell::new(Vec::new()));
+    let kept = read.clone();
+    let each: super::plan::Each = Rc::new(RefCell::new(move |row: crate::record::Row<'_>| {
+        kept.borrow_mut().push(present(row.fields()));
+        Ok(())
+    }));
+    stream
+        .each(each)
+        .map_err(|error| match crate::schema::invalid(&error) {
+            Some(invalid) => mlua::Error::external(Invalid(invalid.0.clone())),
+            None => mlua::Error::runtime(format!("{error:#}")),
+        })?;
+    Ok(read.take())
+}
+
 /// The rows of `rows`, a stream or a list of rows, each as an object. A stream is run
 /// now, and its null fields are left out, so that defaults fill them in.
 pub(super) fn incoming(rows: Value) -> mlua::Result<Vec<Field<'static>>> {
-    match rows {
-        Value::UserData(data) if data.is::<Stream>() => {
-            let stream = data.borrow::<Stream>()?;
-            let read = Rc::new(RefCell::new(Vec::new()));
-            let kept = read.clone();
-            let each: super::plan::Each = Rc::new(RefCell::new(move |row: crate::record::Row<'_>| {
-                kept.borrow_mut().push(present(row.fields()));
-                Ok(())
-            }));
-            stream
-                .each(each)
-                .map_err(|error| match crate::schema::invalid(&error) {
-                    Some(invalid) => mlua::Error::external(Invalid(invalid.0.clone())),
-                    None => mlua::Error::runtime(format!("{error:#}")),
-                })?;
-            Ok(read.take())
+    if let Value::UserData(data) = &rows {
+        if let Some(stream) = super::remote::taken(data) {
+            return present_rows(&stream?);
         }
+    }
+    match rows {
+        Value::UserData(data) if data.is::<Stream>() => present_rows(&*data.borrow::<Stream>()?),
         Value::Table(rows) => rows
             .sequence_values::<Value>()
             .map(|row| from_lua(row?, 0).map_err(|error| mlua::Error::runtime(error.to_string())))

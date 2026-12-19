@@ -19,6 +19,7 @@ use mlua::{AnyUserData, Function, Lua, MultiValue, Table, UserData, UserDataMeth
 
 use super::model::{Limits, Query};
 use super::plan::Session;
+use super::remote::{plain, RemoteStream};
 use super::row::{from_lua, portable, to_lua};
 use super::store::{failed, incoming, many, LuaStore, LuaTable};
 use super::stream::Stream;
@@ -337,13 +338,13 @@ struct Remote {
 }
 
 /// `remote:table(name)`: the server's table of that name.
-struct RemoteTable {
+pub(super) struct RemoteTable {
     connection: Connection,
     name: String,
 }
 
 #[derive(Clone)]
-struct Connection {
+pub(super) struct Connection {
     client: Rc<RefCell<Client>>,
     session: Rc<Session>,
     /// Whether a method gives a `Pending` in place of waiting for its reply.
@@ -353,7 +354,7 @@ struct Connection {
 impl Connection {
     /// Sends `request` for the method called `method`, and gives what the server
     /// replies, or a `Pending`.
-    fn send(&self, lua: &Lua, method: &'static str, request: &Request) -> mlua::Result<MultiValue> {
+    pub(super) fn send(&self, lua: &Lua, method: &'static str, request: &Request) -> mlua::Result<MultiValue> {
         let ticket = self.client.borrow_mut().start(request).map_err(failed(method))?;
         match self.pipelined {
             true => {
@@ -366,6 +367,56 @@ impl Connection {
                 Ok(MultiValue::from_iter([Value::UserData(pending)]))
             }
             false => self.finish(lua, method, ticket),
+        }
+    }
+
+    /// What `value`, which the local or argument called `name` holds, is sent as.
+    pub(super) fn param(&self, name: &str, value: Value) -> mlua::Result<Param> {
+        if let Value::UserData(data) = &value {
+            if let Ok(table) = data.borrow::<RemoteTable>() {
+                if Rc::ptr_eq(&table.connection.client, &self.client) {
+                    return Ok(Param::Table(table.name.clone()));
+                }
+            }
+            if let Ok(remote) = data.borrow::<Remote>() {
+                if Rc::ptr_eq(&remote.connection.client, &self.client) {
+                    return Ok(Param::Store);
+                }
+            }
+        }
+        let kind = value.type_name();
+        from_lua(value, 0).map(Param::Value).map_err(|_| {
+            mlua::Error::runtime(format!(
+                "{name} holds a {kind} that cannot be sent; a function can be written inside the one that is run"
+            ))
+        })
+    }
+
+    /// What the locals that a function reads are sent as.
+    pub(super) fn captured(&self, captured: Vec<(String, Value)>) -> mlua::Result<Vec<(String, Param)>> {
+        let sent = captured.into_iter().map(|(name, value)| {
+            if value.is_table() {
+                return Err(mlua::Error::runtime(format!(
+                    "the local `{name}` holds a table, which the server could not change here; copy what the \
+                     function needs to locals, or give run() the table as an argument"
+                )));
+            }
+            let value = self.param(&format!("the local `{name}`"), value)?;
+            Ok((name, value))
+        });
+        sent.collect()
+    }
+
+    /// Whether the two are to the same store over the same connection.
+    pub(super) fn same(&self, other: &Connection) -> bool {
+        Rc::ptr_eq(&self.client, &other.client)
+    }
+
+    /// Sends `request` for `method`, and gives the rows it replies with.
+    pub(super) fn stream(&self, method: &str, request: &Request) -> mlua::Result<Stream> {
+        match self.client.borrow_mut().send(request).map_err(failed(method))? {
+            client::Reply::Rows(layout, rows) => Ok(Stream::held(&self.session, layout, *rows)),
+            client::Reply::Values(_) => Err(mlua::Error::runtime(format!("{method}: the server gave no stream"))),
         }
     }
 
@@ -423,46 +474,18 @@ impl Drop for Pending {
 }
 
 impl Remote {
-    /// What `value`, which the local or argument called `name` holds, is sent as.
-    fn param(&self, name: &str, value: Value) -> mlua::Result<Param> {
-        if let Value::UserData(data) = &value {
-            if let Ok(table) = data.borrow::<RemoteTable>() {
-                if Rc::ptr_eq(&table.connection.client, &self.connection.client) {
-                    return Ok(Param::Table(table.name.clone()));
-                }
-            }
-            if let Ok(remote) = data.borrow::<Remote>() {
-                if Rc::ptr_eq(&remote.connection.client, &self.connection.client) {
-                    return Ok(Param::Store);
-                }
-            }
-        }
-        let kind = value.type_name();
-        from_lua(value, 0).map(Param::Value).map_err(|_| {
-            mlua::Error::runtime(format!(
-                "run: {name} holds a {kind} that cannot be sent; a function can be written inside the one that is run"
-            ))
-        })
-    }
-
     /// `remote:run(program, ...)`.
     fn run(&self, lua: &Lua, program: Value, arguments: Variadic<Value>) -> mlua::Result<MultiValue> {
         let program = match program {
             Value::String(text) => Program::Text((&*text.to_str()?).into()),
             Value::Function(function) => {
-                let portable =
-                    portable(lua, &function).map_err(|error| mlua::Error::runtime(format!("run: {error}")))?;
-                let captured = portable.captured.into_iter().map(|(name, value)| {
-                    if value.is_table() {
-                        return Err(mlua::Error::runtime(format!(
-                            "run: the local `{name}` holds a table, which the server could not change here; give it \
-                             as an argument"
-                        )));
-                    }
-                    let value = self.param(&format!("the local `{name}`"), value)?;
-                    Ok((name, value))
-                });
-                Program::Function(portable.text.into(), captured.collect::<mlua::Result<_>>()?)
+                let portable = portable(lua, &function)
+                    .map_err(|error| mlua::Error::runtime(format!("run: {}", plain(&error))))?;
+                let captured = self
+                    .connection
+                    .captured(portable.captured)
+                    .map_err(|error| mlua::Error::runtime(format!("run: {}", plain(&error))))?;
+                Program::Function(portable.text.into(), captured)
             }
             other => {
                 return Err(mlua::Error::runtime(format!(
@@ -474,7 +497,11 @@ impl Remote {
         let params = arguments
             .into_iter()
             .enumerate()
-            .map(|(at, value)| self.param(&format!("argument {}", at + 1), value))
+            .map(|(at, value)| {
+                self.connection
+                    .param(&format!("argument {}", at + 1), value)
+                    .map_err(|error| mlua::Error::runtime(format!("run: {}", plain(&error))))
+            })
             .collect::<mlua::Result<_>>()?;
         self.connection.send(lua, "run", &Request::Run { program, params })
     }
@@ -549,6 +576,10 @@ impl RemoteTable {
 impl UserData for RemoteTable {
     /// The methods of `LuaTable` of the same names that need no Lua on the server.
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        // `remote:rows([options])`: a stream whose steps the server runs; see `remote`.
+        methods.add_method("rows", |lua, this, options: Option<Table>| {
+            RemoteStream::new(lua, &this.connection, &this.name, options)
+        });
         methods.add_method("get", |lua, this, key: Value| {
             let (table, key) = (this.name.clone(), this.key("get", key)?);
             this.connection.send(lua, "get", &Request::Get { table, key })

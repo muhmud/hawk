@@ -267,14 +267,6 @@ impl Table {
     /// Calls `each` with the fields of each row that `lookup` finds, in key order, as
     /// the table is when the call begins, until it gives false.
     pub fn lookup(&self, lookup: &Lookup, mut each: impl FnMut(&dyn Record) -> Result<bool>) -> Result<()> {
-        struct Reading<'a>(&'a std::cell::Cell<usize>);
-        impl Drop for Reading<'_> {
-            fn drop(&mut self) {
-                self.0.set(self.0.get() - 1);
-            }
-        }
-        self.reading.set(self.reading.get() + 1);
-        let _reading = Reading(&self.reading);
         let indexed = &self.indexes[lookup.index];
         // The versions of the index and of the rows are taken together, so that each
         // key the index gives is that of a row of the same version.

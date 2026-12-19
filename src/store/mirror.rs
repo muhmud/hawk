@@ -882,7 +882,7 @@ impl Store {
             let pages = tree.pages.borrow();
             let pages = pages.iter();
             let pages = pages
-                .map(|(first, slot)| (first.to_vec(), slot.place.get().expect("the pages were written")))
+                .map(|(first, slot)| (first.to_vec(), slot.place().expect("the pages were written")))
                 .collect();
             kept.insert(stored, Kept { fields, pages });
         }
@@ -946,7 +946,7 @@ impl Store {
             for (stored, _, tree) in table.manifested() {
                 *tree.pages.borrow_mut() = Default::default();
                 if let Some(pages) = kept.remove(&stored) {
-                    tree.load(&pages.pages);
+                    tree.load(&pages.pages, &self.data());
                     if let Some(indexed) = table
                         .indexes
                         .iter()

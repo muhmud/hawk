@@ -21,8 +21,8 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::rc::{Rc, Weak};
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 
 use anyhow::{anyhow, Context, Result};
@@ -175,7 +175,7 @@ pub(super) fn write_manifest(disk: &dyn Disk, directory: &Path, manifest: &[u8])
 
 /// A page that a manifest names.
 pub(super) enum Named<'a> {
-    Slot(&'a Rc<Slot>),
+    Slot(&'a Arc<Slot>),
     /// The page at a position of `Kept::pages`.
     Kept(&'a str, usize, Place),
 }
@@ -305,9 +305,10 @@ impl Store {
         let (mut live, mut written) = (0u64, 0u64);
         for tree in tables.values().flat_map(|table| table.trees()) {
             for slot in tree.pages.borrow().values() {
-                match slot.dirty.borrow().as_ref() {
-                    Some(page) => written += page.bytes() as u64,
-                    None => live += u64::from(slot.place.get().map_or(0, |place| place.length)),
+                let held = slot.held();
+                match (&held.dirty, &held.place) {
+                    (Some(page), _) => written += page.bytes() as u64,
+                    (None, place) => live += place.as_ref().map_or(0, |(place, _)| u64::from(place.length)),
                 }
             }
         }
@@ -316,10 +317,7 @@ impl Store {
         }
         let (name, data) = files.data.borrow().clone();
         let end = data.size()?;
-        // NOTE: a scan that began before this may hold pages that the tables no longer do,
-        // which a compaction would not move.
-        let reading = tables.values().any(|table| table.reading.get() > 0);
-        let fresh = !reading && end + written > 2 * (live + written) + SLACK;
+        let fresh = end + written > 2 * (live + written) + SLACK;
         let number: u64 = name.trim_start_matches("data.").parse().unwrap_or(0) + 1;
         let fresh = fresh.then(|| format!("data.{number}"));
         let mut old = files.old.borrow().clone();
@@ -330,12 +328,12 @@ impl Store {
         let manifest = self.manifest(fresh.as_ref().unwrap_or(&name), &tables, |page, at| {
             let (owner, source) = match page {
                 Named::Slot(slot) => {
-                    let dirty = slot.dirty.borrow().clone();
+                    let dirty = slot.held().dirty.clone();
                     let source = match &dirty {
                         Some(page) => Source::Page(page.clone()),
-                        None => Source::Moved(slot.place.get().expect("a clean page has a place")),
+                        None => Source::Moved(slot.place().expect("a clean page has a place")),
                     };
-                    (Owner::Slot(Rc::downgrade(slot), dirty), source)
+                    (Owner::Slot(Arc::downgrade(slot), dirty), source)
                 }
                 Named::Kept(name, position, place) => (Owner::Kept(name.to_string(), position), Source::Moved(place)),
             };
@@ -370,14 +368,12 @@ impl Store {
     fn take_in(&self, checkpoint: Checkpoint, written: Result<Written>) -> Result<()> {
         let written = written?;
         let files = self.files.as_ref().expect("a checkpoint has files");
-        if let Some(data) = written.data {
+        let replaced = written.data.map(|data| {
             let (name, before) = std::mem::replace(&mut *files.data.borrow_mut(), data);
             files.old.borrow_mut().push(files.directory.join(name));
-            // The last handle of a removed file frees its blocks, which takes a while.
-            if files.disk.threaded() {
-                std::thread::spawn(move || drop(before));
-            }
-        }
+            before
+        });
+        let data = files.data.borrow().1.clone();
         let mut clean = Vec::new();
         let mut kept = self.kept.borrow_mut();
         for (owner, place) in checkpoint.owners.into_iter().zip(written.places) {
@@ -386,13 +382,13 @@ impl Store {
                     let Some(slot) = slot.upgrade() else {
                         continue;
                     };
-                    slot.place.set(Some(place));
+                    let mut held = slot.held();
+                    held.place = Some((place, data.clone()));
                     let Some(page) = page else {
                         continue;
                     };
-                    let mut dirty = slot.dirty.borrow_mut();
-                    if dirty.as_ref().is_some_and(|now| Arc::ptr_eq(now, &page)) {
-                        dirty.take();
+                    if held.dirty.as_ref().is_some_and(|now| Arc::ptr_eq(now, &page)) {
+                        held.dirty = None;
                         clean.push((slot.id, page));
                     }
                 }
@@ -404,6 +400,11 @@ impl Store {
             }
         }
         drop(kept);
+        // The last handle of a removed file frees its blocks, which takes a while. The slots
+        // have let go of theirs above, so this is the last unless a version holds one.
+        if let Some(before) = replaced.filter(|_| files.disk.threaded()) {
+            std::thread::spawn(move || drop(before));
+        }
         for (id, page) in clean {
             let bytes = page.bytes();
             cache::hold_page(id, page as Arc<dyn Any + Send + Sync>, bytes)?;

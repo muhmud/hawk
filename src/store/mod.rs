@@ -76,7 +76,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{anyhow, bail, Context, Result};
 
@@ -439,18 +439,46 @@ struct Place {
 struct Slot {
     /// The page's number in the run's cache.
     id: u64,
-    /// Where the page was last written, if it was.
-    place: Cell<Option<Place>>,
-    dirty: RefCell<Option<Arc<Page>>>,
+    held: Mutex<Held>,
+}
+
+/// Where a slot's page is. A slot has a place, a dirty page or both, but for one that a
+/// write has taken the page of; see `Tree::writable()`.
+#[derive(Default)]
+struct Held {
+    /// Where the page was last written, if it was, and the file that is in, which stays
+    /// readable for as long as a version holds the slot, though a compaction removed it.
+    place: Option<(Place, Arc<dyn Handle>)>,
+    dirty: Option<Arc<Page>>,
 }
 
 impl Slot {
-    fn dirty(page: Page) -> Rc<Slot> {
-        Rc::new(Slot {
+    fn new(held: Held) -> Arc<Slot> {
+        Arc::new(Slot {
             id: cache::number(),
-            place: Cell::new(None),
-            dirty: RefCell::new(Some(Arc::new(page))),
+            held: Mutex::new(held),
         })
+    }
+
+    fn dirty(page: Page) -> Arc<Slot> {
+        Slot::new(Held {
+            place: None,
+            dirty: Some(Arc::new(page)),
+        })
+    }
+
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Where the page was last written, if it was.
+    fn place(&self) -> Option<Place> {
+        self.held().place.as_ref().map(|(place, _)| *place)
+    }
+
+    /// Takes `page`, which has changed.
+    fn put(&self, page: Page) {
+        self.held().dirty = Some(Arc::new(page));
     }
 }
 
@@ -460,7 +488,7 @@ impl Drop for Slot {
     }
 }
 
-type Pages = Index<Rc<Slot>>;
+type Pages = Index<Arc<Slot>>;
 
 /// The files of a store, which its tables read pages from. A store in memory has a
 /// data file in a directory of its own under `--temp-dir`, removed when it is dropped,
@@ -502,8 +530,6 @@ pub struct Table {
     indexes: Vec<Indexed>,
     /// The names of the schema's fields, by which an index's test reads a row.
     layout: Layout,
-    /// The scans running, whose versions may hold pages that only the data file has.
-    reading: Cell<usize>,
     /// Whether `Store::upgrade()` has moved the rows into the next version and dropped
     /// the table, which then takes no reads or writes.
     upgraded: Cell<bool>,
@@ -565,7 +591,6 @@ struct Tree {
     name: String,
     /// The pages by their first key. A read clones it; see `version` in the glossary.
     pages: RefCell<Pages>,
-    files: Option<Rc<Files>>,
 }
 
 /// How a write treats a row whose key the table has.
@@ -594,14 +619,6 @@ impl Table {
     /// Calls `each` with the key and fields of every row in key order, as the table is
     /// when the call begins. Text is borrowed from the page.
     pub fn scan(&self, mut each: impl FnMut(&[u8], &[Value<'_>]) -> Result<bool>) -> Result<()> {
-        struct Reading<'a>(&'a Cell<usize>);
-        impl Drop for Reading<'_> {
-            fn drop(&mut self) {
-                self.0.set(self.0.get() - 1);
-            }
-        }
-        self.reading.set(self.reading.get() + 1);
-        let _reading = Reading(&self.reading);
         let pages = self.tree.pages.borrow().clone();
         for slot in pages.values() {
             let page = self.tree.page(slot)?;
@@ -631,14 +648,6 @@ impl Table {
         upper: Option<&[u8]>,
         mut each: impl FnMut(&Columns<'_>) -> Result<bool>,
     ) -> Result<()> {
-        struct Reading<'a>(&'a Cell<usize>);
-        impl Drop for Reading<'_> {
-            fn drop(&mut self) {
-                self.0.set(self.0.get() - 1);
-            }
-        }
-        self.reading.set(self.reading.get() + 1);
-        let _reading = Reading(&self.reading);
         let pages = self.tree.pages.borrow().clone();
         for (first, slot) in pages.from(lower) {
             if upper.is_some_and(|upper| **first >= *upper) {
@@ -1002,21 +1011,19 @@ impl Table {
 }
 
 impl Tree {
-    fn new(name: String, files: Option<Rc<Files>>) -> Tree {
+    fn new(name: String) -> Tree {
         Tree {
             name,
             pages: RefCell::default(),
-            files,
         }
     }
 
-    /// Takes the pages of the manifest, each by its first key and place.
-    fn load(&self, pages: &[(Vec<u8>, Place)]) {
+    /// Takes the pages of the manifest, each by its first key and place in `data`.
+    fn load(&self, pages: &[(Vec<u8>, Place)], data: &Arc<dyn Handle>) {
         let slots = pages.iter().map(|(first, place)| {
-            let slot = Rc::new(Slot {
-                id: cache::number(),
-                place: Cell::new(Some(*place)),
-                dirty: RefCell::new(None),
+            let slot = Slot::new(Held {
+                place: Some((*place, data.clone())),
+                dirty: None,
             });
             (first.as_slice().into(), slot)
         });
@@ -1066,15 +1073,18 @@ impl Tree {
 
     /// The page of `slot`, read from the data file if the cache has let it go.
     fn page(&self, slot: &Slot) -> Result<Arc<Page>> {
-        if let Some(page) = slot.dirty.borrow().as_ref() {
-            return Ok(page.clone());
-        }
+        let place = {
+            let held = slot.held();
+            if let Some(page) = &held.dirty {
+                return Ok(page.clone());
+            }
+            held.place.clone()
+        };
         if let Some(page) = cache::page(slot.id).and_then(|page| page.downcast::<Page>().ok()) {
             return Ok(page);
         }
-        let place = slot.place.get().expect("a clean page has a place");
-        let files = self.files.as_ref().expect("a clean page has a data file");
-        let payload = read(&*files.data.borrow().1, place)?;
+        let (place, file) = place.expect("a clean page has a place");
+        let payload = read(&*file, place)?;
         let page = Arc::new(Page::parsed(payload).with_context(|| format!("{}: a page is damaged", self.name))?);
         cache::hold_page(slot.id, page.clone() as Arc<dyn Any + Send + Sync>, page.bytes())?;
         Ok(page)
@@ -1120,10 +1130,10 @@ impl Tree {
         let split = page.split();
         let starts: Key = page.key(0).into();
         if starts == first {
-            *slot.dirty.borrow_mut() = Some(Arc::new(page));
+            slot.put(page);
         } else {
             index.remove(&first);
-            *slot.dirty.borrow_mut() = Some(Arc::new(page));
+            slot.put(page);
             index.insert(starts, slot);
         }
         if let Some(page) = split {
@@ -1157,11 +1167,11 @@ impl Tree {
                 0 => {
                     index.remove(&first);
                 }
-                _ if *page.key(0) == *first => *slot.dirty.borrow_mut() = Some(Arc::new(page)),
+                _ if *page.key(0) == *first => slot.put(page),
                 _ => {
                     let starts = page.key(0).into();
                     index.remove(&first);
-                    *slot.dirty.borrow_mut() = Some(Arc::new(page));
+                    slot.put(page);
                     index.insert(starts, slot);
                 }
             }
@@ -1190,7 +1200,7 @@ impl Tree {
             let (mut page, slot) = self.writable(index, &first, slot)?;
             let old = page.replace_sorted(mine);
             let mut pieces = page.pieces().into_iter();
-            *slot.dirty.borrow_mut() = Some(Arc::new(pieces.next().expect("a page has a piece")));
+            slot.put(pieces.next().expect("a page has a piece"));
             for piece in pieces {
                 index.insert(piece.key(0).into(), Slot::dirty(piece));
             }
@@ -1218,11 +1228,11 @@ impl Tree {
             0 => {
                 index.remove(&first);
             }
-            _ if *page.key(0) == *first => *slot.dirty.borrow_mut() = Some(Arc::new(page)),
+            _ if *page.key(0) == *first => slot.put(page),
             _ => {
                 let starts = page.key(0).into();
                 index.remove(&first);
-                *slot.dirty.borrow_mut() = Some(Arc::new(page));
+                slot.put(page);
                 index.insert(starts, slot);
             }
         }
@@ -1237,19 +1247,15 @@ impl Tree {
     ///
     /// NOTE: the slot holds no page until the caller gives it back, so a caller fails
     /// before it calls this, not after.
-    fn writable(&self, index: &mut Pages, first: &Key, slot: Rc<Slot>) -> Result<(Page, Rc<Slot>)> {
+    fn writable(&self, index: &mut Pages, first: &Key, slot: Arc<Slot>) -> Result<(Page, Arc<Slot>)> {
         index.own(first);
-        if Rc::strong_count(&slot) > 2 {
+        if Arc::strong_count(&slot) > 2 {
             let page = (*self.page(&slot)?).clone();
-            let fresh = Rc::new(Slot {
-                id: cache::number(),
-                place: Cell::new(None),
-                dirty: RefCell::new(None),
-            });
+            let fresh = Slot::new(Held::default());
             index.insert(first.clone(), fresh.clone());
             return Ok((page, fresh));
         }
-        let taken = slot.dirty.borrow_mut().take();
+        let taken = slot.held().dirty.take();
         let page = match taken {
             Some(page) => page,
             None => {
@@ -1266,7 +1272,7 @@ impl Tree {
         self.pages
             .borrow()
             .values()
-            .filter_map(|slot| slot.dirty.borrow().as_ref().map(|page| page.bytes()))
+            .filter_map(|slot| slot.held().dirty.as_ref().map(|page| page.bytes()))
             .sum()
     }
 }
@@ -2166,7 +2172,7 @@ impl Store {
                     .map(|field| fields.iter().position(|known| known == field))
                     .collect::<Option<_>>()
                     .expect("a schema's index names its fields"),
-                tree: Tree::new(format!("{name}: the index on {}", index.name()), self.files.clone()),
+                tree: Tree::new(format!("{name}: the index on {}", index.name())),
                 index: index.clone(),
                 built: Cell::new(false),
                 fresh: Cell::new(false),
@@ -2176,10 +2182,9 @@ impl Store {
             name: name.to_string(),
             id,
             schema: schema.clone(),
-            tree: Tree::new(name.to_string(), self.files.clone()),
+            tree: Tree::new(name.to_string()),
             indexes,
             layout: Layout::named(fields.iter().cloned()),
-            reading: Cell::new(0),
             upgraded: Cell::new(false),
             retired: Cell::new(false),
         });
@@ -2226,7 +2231,7 @@ impl Store {
                 *table.tree.pages.borrow_mut() = bare.tree.pages.borrow().clone();
             }
             if let Some(rows) = &rows {
-                table.tree.load(&rows.pages);
+                table.tree.load(&rows.pages, &self.data());
                 if !fields.starts_with(&rows.fields) || !difference.filled.is_empty() {
                     // Every row is put again, which fills in each index.
                     self.rewrite(&table, &rows.fields)?;
@@ -2238,7 +2243,7 @@ impl Store {
             }
             for indexed in table.indexes.iter().filter(|indexed| !indexed.built.get()) {
                 if let Some(pages) = stored_indexes.get(&indexed.stored_name(name)) {
-                    indexed.tree.load(&pages.pages);
+                    indexed.tree.load(&pages.pages, &self.data());
                     indexed.built.set(true);
                 }
             }
@@ -2408,6 +2413,13 @@ impl Store {
         Ok(rows)
     }
 
+    /// The data file of a store that has files.
+    fn data(&self) -> Arc<dyn Handle> {
+        let files = self.files.as_ref().expect("stored pages have files");
+        let data = files.data.borrow().1.clone();
+        data
+    }
+
     /// Rewrites every row of `table`, stored with `fields`, as its schema fills it.
     fn rewrite(&self, table: &Table, fields: &[String]) -> Result<()> {
         let pages: Vec<(Vec<u8>, Place)> = table
@@ -2415,7 +2427,7 @@ impl Store {
             .pages
             .borrow()
             .iter()
-            .map(|(first, slot)| (first.to_vec(), slot.place.get().expect("a stored page has a place")))
+            .map(|(first, slot)| (first.to_vec(), slot.place().expect("a stored page has a place")))
             .collect();
         let rows = self.stored_rows(&pages, fields)?;
         *table.tree.pages.borrow_mut() = Pages::default();
@@ -4622,6 +4634,39 @@ mod tests {
             format!("{error:#}").contains("no record names the table 7"),
             "{error:#}"
         );
+    }
+
+    #[test]
+    fn a_version_reads_its_pages_after_a_compaction_removed_their_file() {
+        fn shared<T: Send + Sync>(_: &T) {}
+        let sim = disk::Sim::new();
+        let store = on(&sim);
+        let t = store.table("t", texts(&["v"])).unwrap();
+        let fill = |text: &str| {
+            for id in 0..400 {
+                let row = row(&[Value::Int(id), Value::Str(text.repeat(100).into())]);
+                store.put(&t, row, Put::Upsert).unwrap();
+            }
+            store.checkpoint().unwrap();
+        };
+        let named = || store.files.as_ref().unwrap().data.borrow().0.clone();
+        fill("a");
+        let (version, file) = (t.tree.pages.borrow().clone(), named());
+        shared(&version);
+        ["b", "c", "d", "e"].into_iter().for_each(fill);
+        assert_ne!(named(), file);
+        assert!(!sim.exists(&Path::new("/store").join(&file)));
+        let mut rows = 0;
+        for slot in version.values() {
+            // Without the cache, the page is read from the file.
+            cache::forget_page(slot.id);
+            let page = t.tree.page(slot).unwrap();
+            for at in 0..page.len() {
+                assert_eq!(t.row(page.entry(at)).unwrap()[1].text(), "a".repeat(100));
+                rows += 1;
+            }
+        }
+        assert_eq!(rows, 400);
     }
 
     #[test]

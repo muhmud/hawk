@@ -263,6 +263,7 @@ Proto *luaF_newproto (lua_State *L) {
   f->lastlinedefined = 0;
   f->source = NULL;
   f->body = NULL;  /* hawk */
+  f->text = NULL;  /* hawk */
   f->assigns = 0;  /* hawk */
   f->folded = NULL;  /* hawk */
   f->sizefolded = 0;  /* hawk */

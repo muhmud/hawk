@@ -39,6 +39,8 @@ struct Serving {
     /// The origins each server lets browsers read its responses from; see `Cors`.
     cors: Vec<Option<Cors>>,
     timers: Vec<(Function, Arc<AtomicBool>)>,
+    /// The servers of hawk's own protocol, by number; see `peer`.
+    peers: std::collections::HashMap<usize, super::peer::Serving>,
     /// The address each server was given, while it serves, by which `serve()` finds
     /// it again, e.g. `http://:8080`.
     addresses: Vec<Option<String>>,
@@ -157,6 +159,9 @@ pub(super) fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
     env.set(
         "serve",
         lua.create_function(|lua, (address, options): (String, Option<Table>)| {
+            if address.starts_with("hawk://") {
+                return serve_peers(lua, address, options);
+            }
             let failed = |message: &str| mlua::Error::runtime(format!("serve: {message}"));
             let mut cors = None;
             for pair in options
@@ -175,34 +180,20 @@ pub(super) fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
             }
             let serving = serving(lua);
             let mut serving = serving.borrow_mut();
-            if serving.refused {
-                return Err(mlua::Error::runtime(
-                    "serve: only the full-screen REPL serves; run the program with -f",
-                ));
-            }
-            if let Some(number) = serving
-                .addresses
-                .iter()
-                .position(|known| known.as_deref() == Some(&address))
-            {
+            if let Some(number) = known(&serving, &address)? {
                 serving.cors[number] = cors;
-                return Ok(Server(number));
+                return lua.create_userdata(Server(number));
             }
             let number = serving.servers.len();
             let local =
                 http::listen(number, &address).map_err(|error| mlua::Error::runtime(format!("serve: {error:#}")))?;
-            serving.servers.push(Vec::new());
-            serving.cors.push(cors);
-            // An address with port 0 asks for any free port, so a server is never
-            // found again by it.
-            let any = address.trim_end_matches('/').ends_with(":0");
-            serving.addresses.push((!any).then_some(address));
+            added(&mut serving, address, cors);
             drop(serving);
             note(
                 &self::serving(lua),
                 Note::Serving(format!("hawk: serving http://{local}")),
             );
-            Ok(Server(number))
+            lua.create_userdata(Server(number))
         })?,
     )?;
     env.set(
@@ -268,6 +259,85 @@ pub(super) fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
         "response",
         lua.create_function(|_, options: Table| Response::new(options))?,
     )
+}
+
+/// The number of the server at `address`, if it is served already. Fails where nothing
+/// can be served.
+fn known(serving: &Serving, address: &str) -> mlua::Result<Option<usize>> {
+    if serving.refused {
+        return Err(mlua::Error::runtime(
+            "serve: only the full-screen REPL serves; run the program with -f",
+        ));
+    }
+    let mut addresses = serving.addresses.iter();
+    Ok(addresses.position(|known| known.as_deref() == Some(address)))
+}
+
+/// Adds a server at `address`, which has no routes yet, under the next number.
+fn added(serving: &mut Serving, address: String, cors: Option<Cors>) {
+    serving.servers.push(Vec::new());
+    serving.cors.push(cors);
+    // An address with port 0 asks for any free port, so a server is never found again by
+    // it.
+    let any = address.trim_end_matches('/').ends_with(":0");
+    serving.addresses.push((!any).then_some(address));
+}
+
+/// `serve("hawk://:7070", { token = "..." })`, whose stores other hawks use; see `peer`.
+fn serve_peers(lua: &Lua, address: String, options: Option<Table>) -> mlua::Result<AnyUserData> {
+    let token = super::peer::token("serve", options)?;
+    let shared = serving(lua);
+    let mut serving = shared.borrow_mut();
+    if let Some(number) = known(&serving, &address)? {
+        let peers = serving.peers.get(&number).expect("a hawk:// address is of peers");
+        *peers.token.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = token;
+        return lua.create_userdata(Peers(number));
+    }
+    let number = serving.servers.len();
+    let peers = super::peer::Serving::new(token);
+    let local = crate::wire::server::listen(number, &address, peers.token.clone())
+        .map_err(|error| mlua::Error::runtime(format!("serve: {error:#}")))?;
+    serving.peers.insert(number, peers);
+    added(&mut serving, address, None);
+    drop(serving);
+    note(&shared, Note::Serving(format!("hawk: serving hawk://{local}")));
+    lua.create_userdata(Peers(number))
+}
+
+/// The server that `serve()` gives for a `hawk://` address.
+struct Peers(usize);
+
+impl UserData for Peers {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        // `server:store("shop", shop, { timeout = "5s", memory = "64MB" })` lets peers use
+        // `shop` as `hawk://host:port/shop`, with limits on each program they run.
+        methods.add_function(
+            "store",
+            |lua, (this, name, store, options): (AnyUserData, String, AnyUserData, Option<Table>)| {
+                let number = this.borrow::<Peers>()?.0;
+                let offered = super::peer::Offered::new(&store, options)?;
+                let serving = serving(lua);
+                let mut serving = serving.borrow_mut();
+                if let Some(peers) = serving.peers.get_mut(&number) {
+                    peers.stores.insert(name, Rc::new(offered));
+                }
+                Ok(this)
+            },
+        );
+        // `server:stop()` frees the server's address. Connections it took go on, and have
+        // no store.
+        methods.add_function("stop", |lua, this: AnyUserData| {
+            let number = this.borrow::<Peers>()?.0;
+            http::close(number);
+            let serving = serving(lua);
+            let mut serving = serving.borrow_mut();
+            serving.addresses[number] = None;
+            if let Some(peers) = serving.peers.get_mut(&number) {
+                peers.stores.clear();
+            }
+            Ok(())
+        });
+    }
 }
 
 /// What `every()` gives: `timer:stop()` ends the timer.
@@ -883,6 +953,50 @@ fn read_as(content_type: Option<&str>) -> Option<Format> {
     })
 }
 
+/// A request that has been handled, and how that went, whose reply is not yet finished.
+enum Handled {
+    Http(http::Request, Result<()>),
+    Peer(crate::wire::server::Reply, Result<()>),
+}
+
+impl Handled {
+    fn conclude(self, serving: &Shared) {
+        match self {
+            Handled::Http(request, outcome) => conclude(serving, request, outcome),
+            Handled::Peer(mut reply, outcome) => {
+                let synced = outcome.and_then(|()| Ok(crate::store::log::sync_pending()?));
+                if let Err(error) = synced {
+                    // The peer's own Lua error says that it is one.
+                    let message = super::message(&error);
+                    reply
+                        .frames
+                        .fail(message.strip_prefix("runtime error: ").unwrap_or(&message));
+                }
+                reply.send();
+            }
+        }
+    }
+}
+
+/// Handles `peer`, a request over hawk's own protocol.
+fn peer(lua: &Lua, session: &Rc<Session>, serving: &Shared, peer: crate::wire::server::Peer) -> Handled {
+    let offered = {
+        let serving = serving.borrow();
+        let stores = serving.peers.get(&peer.server).map(|peers| &peers.stores);
+        stores.and_then(|stores| stores.get(&*peer.store)).cloned()
+    };
+    let mut reply = peer.reply;
+    let Some(offered) = offered else {
+        let error = anyhow::anyhow!("the server has no store called \"{}\"", peer.store);
+        return Handled::Peer(reply, Err(error));
+    };
+    let outcome = offered.answer(lua, session, peer.request, &mut reply.frames);
+    if let Err(error) = offered.store.dispatch() {
+        note(serving, Note::Failed(format!("hawk: on_commit: {error:#}")));
+    }
+    Handled::Peer(reply, outcome)
+}
+
 /// Answers the events of the servers and timers the program made, if any, until a
 /// stop. Gives whether there were any.
 pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
@@ -894,7 +1008,7 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
     // The requests answered whose replies are not yet finished. They are finished
     // together once no request waits, so that one sync covers their commits; see
     // `store::log`.
-    let mut held: Vec<(http::Request, Result<()>)> = Vec::new();
+    let mut held: Vec<Handled> = Vec::new();
     crate::store::log::defer(true);
     loop {
         let event = match (stopping, held.is_empty()) {
@@ -905,8 +1019,7 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
             (false, false) => match events.try_recv() {
                 Ok(event) => event,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    held.drain(..)
-                        .for_each(|(request, outcome)| conclude(&serving, request, outcome));
+                    held.drain(..).for_each(|handled| handled.conclude(&serving));
                     continue;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
@@ -935,18 +1048,17 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
         match event {
             Event::Request(request) => {
                 let outcome = answer(lua, session, &serving, &request);
-                held.push((request, outcome));
-                if held.len() >= MOST_HELD {
-                    held.drain(..)
-                        .for_each(|(request, outcome)| conclude(&serving, request, outcome));
-                }
+                held.push(Handled::Http(request, outcome));
             }
+            Event::Peer(request) => held.push(peer(lua, session, &serving, request)),
             Event::Tick(number) => tick(session, &serving, number),
             Event::Stop => stopping = true,
         }
+        if held.len() >= MOST_HELD {
+            held.drain(..).for_each(|handled| handled.conclude(&serving));
+        }
     }
-    held.drain(..)
-        .for_each(|(request, outcome)| conclude(&serving, request, outcome));
+    held.drain(..).for_each(|handled| handled.conclude(&serving));
     let synced = crate::store::log::sync_pending();
     crate::store::log::defer(false);
     http::wait_for_responses();
@@ -982,6 +1094,7 @@ pub(super) fn between(lua: &Lua, session: &Rc<Session>, event: Event) {
             let outcome = answer(lua, session, &serving, &request);
             conclude(&serving, request, outcome);
         }
+        Event::Peer(request) => peer(lua, session, &serving, request).conclude(&serving),
         Event::Tick(number) => tick(session, &serving, number),
         Event::Stop => {}
     }

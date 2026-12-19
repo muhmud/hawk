@@ -2190,8 +2190,9 @@ fn serving(test: &str, program: &str, send: impl FnOnce(&str)) -> Run {
     let mut stderr = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
     stderr.read_line(&mut line).unwrap();
-    if let Some(address) = line.trim().strip_prefix("hawk: serving http://") {
-        send(address);
+    if let Some(address) = line.trim().strip_prefix("hawk: serving ") {
+        let address = address.strip_prefix("http://").or(address.strip_prefix("hawk://"));
+        send(address.expect("an address"));
     }
     Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
@@ -2809,6 +2810,235 @@ fn serving_is_refused_in_the_repl_that_reads_lines() {
         "{}",
         run.stderr
     );
+}
+
+/// A server of hawk's own protocol, which `peer()` connects to.
+const PEERS: &str = r#"
+    local shop = store("data")
+    orders = shop:table("orders", schema({
+        id = types.integer, customer = types.text, qty = types.optional(types.integer),
+        at = types.optional(types.timestamp),
+    }, { key = "id" }))
+    shop:table("log", schema({ n = types.integer }, { key = "n" }))
+    orders:upsert { { id = 1, customer = "ann", qty = 5 }, { id = 2, customer = "bob" }, { id = 3, customer = "ann", qty = 9 } }
+    local server = serve("hawk://127.0.0.1:0", { token = "secret" })
+    server:store("shop", shop, { timeout = "1s" })
+"#;
+
+/// Serves `PEERS` while `send` runs, which is given its address.
+fn peers(test: &str, send: impl FnOnce(&str)) {
+    let mut sent = false;
+    let run = serving(test, PEERS, |address| {
+        send(address);
+        sent = true;
+    });
+    assert!(sent && run.success, "{}", run.stderr);
+}
+
+/// Runs `program` in another hawk, where `shop` is the store that `PEERS` serves.
+fn peer(address: &str, program: &str) -> Run {
+    let connect =
+        format!("shop = connect('hawk://{address}/shop', {{ token = 'secret' }}); orders = shop:table('orders')");
+    hawk(&[&format!("{connect}\n{program}")], "")
+}
+
+#[test]
+fn a_peer_reads_and_writes_the_rows_of_a_store() {
+    peers("peer_rows", |address| {
+        let run = peer(
+            address,
+            r#"
+            local row = orders:get(1)
+            print(row.customer, row.qty, orders:get(2).qty == null, orders:get(7))
+            local made = orders:insert { id = 4, customer = "cat", at = timestamp("2024-03-01T00:00:00Z") }
+            print(made.id, made.at, made.qty == null)
+            print(orders:insert { { id = 5, customer = "dan" }, { id = 6, customer = "eve" } })
+            print(orders:upsert(from { { id = 6, customer = "fay", qty = 1 } }))
+            print(orders:update { id = 6, qty = 2 }.customer)
+            print(orders:delete(5), orders:delete { id = 5 })
+            for _, bad in ipairs {
+                function() orders:insert { id = 1, customer = "ann" } end,
+                function() orders:insert { id = "x", customer = "ann" } end,
+                function() orders:insert { { id = 8, customer = "ok" }, { id = 1, customer = "ann" } } end,
+                function() orders:update { id = 70, qty = 1 } end,
+                function() shop:table("none"):get(1) end,
+                function() orders:delete(function(r) return true end) end,
+            } do
+                local _, error = pcall(bad)
+                print((tostring(error):gsub("\nstack.*", "")))
+            end
+            print(orders:get(8))
+            "#,
+        );
+        assert!(run.success, "{}", run.stderr);
+        let lines: Vec<&str> = run.stdout.lines().collect();
+        assert_eq!(
+            lines[..6],
+            [
+                "ann\t5\ttrue\tnil",
+                "4\t2024-03-01T00:00:00Z\ttrue",
+                "2",
+                "1",
+                "fay",
+                "true\tfalse"
+            ],
+            "{}",
+            run.stdout
+        );
+        for (line, expected) in lines[6..].iter().zip([
+            "insert: orders: a row has this key",
+            "id",
+            "orders: a row has this key",
+            "update: orders: no row has this key",
+            "the store has no table called \"none\"",
+            "a function is for the server to run",
+            "nil",
+        ]) {
+            assert!(line.contains(expected), "{line} lacks {expected}");
+        }
+        assert_eq!(lines.len(), 13, "{}", run.stdout);
+    });
+}
+
+/// A function runs on the server as one transaction, with the locals and constants it
+/// reads, and a local that holds a table of the server's is that table there.
+#[test]
+fn a_peer_sends_a_function_to_run() {
+    peers("peer_run", |address| {
+        let run = peer(
+            address,
+            r##"
+            local shop, orders = shop, orders
+            local least <const> = 4
+            local who, since = "ann", timestamp("2024-01-01T00:00:00Z")
+            shop:run(function(most)
+                return orders:rows():where(|qty >= least and qty <= most and customer == who|):select { "id", "qty" }
+            end, 6):write()
+            print(shop:run(function(a, ...) return a.n, select("#", ...), since, nil, "end" end, { n = 2.5 }, nil, 1))
+            print(shop:run(function() return shop:table("orders"):get(3).qty end))
+            print(shop:run("orders:get(...).customer", 2))
+            print(shop:run("local n = ...; return n * 2", 4))
+            local function add(n)
+                log:insert { n = n }
+                if n > 1 then error("too many") end
+                return log:rows():select { n = count() }
+            end
+            shop:run(add, 1):write()
+            local _, failed = pcall(function() return shop:run(add, 2) end)
+            print((tostring(failed):gsub("\nstack.*", "")))
+            print(shop:run("log:get(2)"))
+            "##,
+        );
+        assert!(run.success, "{}", run.stderr);
+        // Rows that are none still have their columns.
+        let none = file(&dir("peer_none"), "none.csv", "");
+        let program = format!("shop:run('orders:rows():where(|id > 100|)'):write('{none}')");
+        assert!(peer(address, &program).success);
+        assert_eq!(std::fs::read_to_string(none).unwrap(), "id,customer,qty,at\n");
+        for part in ["{\"id\":1,\"qty\":5}", "{\"n\":1}"] {
+            assert!(run.stdout.contains(part), "{part} is not in {}", run.stdout);
+        }
+        let printed: Vec<&str> = run.stdout.lines().filter(|line| !line.starts_with('{')).collect();
+        assert_eq!(printed[0], "2.5\t2\t2024-01-01T00:00:00Z\tnil\tend", "{}", run.stdout);
+        assert_eq!(printed[1..4], ["9", "bob", "8"], "{}", run.stdout);
+        assert!(printed[4].contains("too many"), "{}", run.stdout);
+        assert_eq!(printed[5], "nil", "{}", run.stdout);
+    });
+}
+
+#[test]
+fn a_peer_is_held_to_the_sandbox_and_its_limits() {
+    peers("peer_limits", |address| {
+        for (program, expected) in [
+            ("shop:run('store(\"x\")')", "attempt to call a nil value"),
+            ("shop:run('io.open(\"/etc/passwd\")')", "attempt to call a nil value"),
+            ("shop:run('while true do end')", "ran past its limit of 1s"),
+            ("shop:run('orders:upgrade()')", "a query cannot use upgrade()"),
+            ("shop:run('orders:rows():write(\"x.csv\")')", "write"),
+            ("shop:run('return function() end')", "run: "),
+            (
+                "local n = 0; shop:run(function() n = n + 1 end)",
+                "assigns the local `n`",
+            ),
+            (
+                "local t = {}; shop:run(function() return t end)",
+                "the local `t` holds a table",
+            ),
+            (
+                "local f = print; shop:run(function() f() end)",
+                "the local `f` holds a function",
+            ),
+            ("shop:run(print)", "expected text, or a function written as"),
+            ("shop:run(5)", "expected a function or text, got integer"),
+        ] {
+            let run = peer(address, program);
+            assert!(
+                !run.success && run.stderr.contains(expected),
+                "{program}: {}",
+                run.stderr
+            );
+        }
+        // The server goes on after each.
+        assert_eq!(peer(address, "print(orders:get(1).qty)").stdout, "5\n");
+        for (url, options, expected) in [
+            (format!("hawk://{address}/shop"), "", "the token is not the server's"),
+            (
+                format!("hawk://{address}/shop"),
+                ", { token = 'secreT' }",
+                "the token is not the server's",
+            ),
+            (
+                format!("hawk://{address}/none"),
+                ", { token = 'secret' }",
+                "no store called \"none\"",
+            ),
+            (format!("hawk://{address}"), "", "names no store"),
+            ("hawk://127.0.0.1:1/shop".to_string(), "", "cannot connect"),
+            ("hawk://192.0.2.1:7070/shop".to_string(), "", "is not on this machine"),
+            (
+                "http://127.0.0.1:1/shop".to_string(),
+                "",
+                "is not an address such as hawk://",
+            ),
+            (
+                format!("hawk://{address}/shop"),
+                ", { timeout = 'x' }",
+                "not an interval",
+            ),
+        ] {
+            let error = failure(&[&format!("connect('{url}'{options})")], "");
+            assert!(error.contains(expected), "{url}: {error}");
+        }
+    });
+    let error = failure(&["serve('hawk://0.0.0.0:0')"], "");
+    assert!(error.contains("hawk:// is not encrypted"), "{error}");
+}
+
+/// Bytes that are not the protocol close a connection, and leave the server to the rest.
+#[test]
+fn a_server_of_peers_survives_what_is_not_a_peer() {
+    use std::io::Read;
+    use std::net::{Shutdown, TcpStream};
+    peers("peer_garbage", |address| {
+        let hello = |length: u32, rest: &[u8]| [&length.to_le_bytes()[..], rest].concat();
+        for bytes in [
+            b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+            hello(0, b""),
+            hello(6, &[1, 0, 0, 0, 0, 0]),
+            hello(6, &[99, 0, 0, 0, 0, 0]),
+            hello(7, &[3, 0, 0, 0, 0, 0, 1]),
+            hello(u32::MAX, &[1; 64]),
+            hello(40, &[1, 0, 0]),
+        ] {
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream.write_all(&bytes).unwrap();
+            stream.shutdown(Shutdown::Write).unwrap();
+            let mut answer = Vec::new();
+            let _ = stream.read_to_end(&mut answer);
+            assert!(answer.len() < 200, "{answer:?}");
+        }
+        assert_eq!(peer(address, "print(orders:get(1).qty)").stdout, "5\n");
+    });
 }
 
 #[test]

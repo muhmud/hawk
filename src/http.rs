@@ -48,7 +48,7 @@ const MOST_CONNECTIONS: usize = 1024;
 
 /// How long a client may take to send its headers, or the next part of its body, and
 /// how long the Lua thread waits for a client to take the next part of a response.
-const PATIENCE: Duration = Duration::from_secs(30);
+pub const PATIENCE: Duration = Duration::from_secs(30);
 
 /// The bytes counted in `HELD` for one request, given back when it is dropped.
 #[derive(Default)]
@@ -58,7 +58,7 @@ static HELD: AtomicUsize = AtomicUsize::new(0);
 
 impl Held {
     /// Counts `bytes` more, or fails if that would pass `HELD_MOST`.
-    fn take(&mut self, bytes: usize) -> Result<()> {
+    pub fn take(&mut self, bytes: usize) -> Result<()> {
         let held = HELD.fetch_add(bytes, Ordering::SeqCst) + bytes;
         self.0 += bytes;
         if held > HELD_MOST {
@@ -269,21 +269,30 @@ pub fn error_body(status: u16, message: &str, details: Option<&str>, hint: Optio
 }
 
 /// A response body that arrives over a channel from the Lua thread.
-struct Channel(mpsc::Receiver<Chunk>);
+struct Channel(mpsc::Receiver<Chunk>, Sending);
 
-/// The responses whose bodies are still being sent; see `wait_for_responses()`.
+/// The responses still being sent; see `wait_for_responses()`.
 static SENDING: AtomicUsize = AtomicUsize::new(0);
 
-impl Channel {
-    fn new(receiver: mpsc::Receiver<Chunk>) -> Channel {
+/// A response counted in `SENDING` until it is dropped.
+pub struct Sending(());
+
+impl Sending {
+    pub fn counted() -> Sending {
         SENDING.fetch_add(1, Ordering::SeqCst);
-        Channel(receiver)
+        Sending(())
     }
 }
 
-impl Drop for Channel {
+impl Drop for Sending {
     fn drop(&mut self) {
         SENDING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Channel {
+    fn new(receiver: mpsc::Receiver<Chunk>) -> Channel {
+        Channel(receiver, Sending::counted())
     }
 }
 
@@ -430,9 +439,29 @@ pub fn bound_to(address: &str) -> Result<String> {
 
 /// Listens on `address` for server `number`, and gives where it listens.
 pub fn listen(number: usize, address: &str) -> Result<SocketAddr> {
-    let host = bound_to(address)?;
+    accept_on(number, &bound_to(address)?, address, move |stream| async move {
+        let service = service_fn(move |request| answer(number, request));
+        let _ = http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(PATIENCE)
+            .serve_connection(TokioIo::new(stream), service)
+            .await;
+    })
+}
+
+/// Listens on `host` for server `number`, whose connections each run `serve` on a task of
+/// their own, and gives where it listens. `address` is what the program called it.
+pub fn accept_on<F>(
+    number: usize,
+    host: &str,
+    address: &str,
+    serve: impl Fn(tokio::net::TcpStream) -> F + Send + 'static,
+) -> Result<SocketAddr>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     server::events();
-    let listener = TcpListener::bind(&host).with_context(|| format!("cannot listen on {address}"))?;
+    let listener = TcpListener::bind(host).with_context(|| format!("cannot listen on {address}"))?;
     listener.set_nonblocking(true)?;
     let local = listener.local_addr()?;
     let runtime = server::runtime();
@@ -440,7 +469,7 @@ pub fn listen(number: usize, address: &str) -> Result<SocketAddr> {
         let _entered = runtime.enter();
         tokio::net::TcpListener::from_std(listener)?
     };
-    let accepting = runtime.spawn(accept(number, listener));
+    let accepting = runtime.spawn(accept(listener, serve));
     ACCEPTING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -557,8 +586,11 @@ fn connections() -> Arc<tokio::sync::Semaphore> {
         .clone()
 }
 
-/// Takes connections on `listener` for server `number`, each on a task of its own.
-async fn accept(number: usize, listener: tokio::net::TcpListener) {
+/// Takes connections on `listener`, and runs `serve` with each on a task of its own.
+async fn accept<F>(listener: tokio::net::TcpListener, serve: impl Fn(tokio::net::TcpStream) -> F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     loop {
         let Ok(permit) = connections().acquire_owned().await else {
             return;
@@ -569,13 +601,9 @@ async fn accept(number: usize, listener: tokio::net::TcpListener) {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             continue;
         };
+        let served = serve(stream);
         tokio::spawn(async move {
-            let service = service_fn(move |request| answer(number, request));
-            let _ = http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(PATIENCE)
-                .serve_connection(TokioIo::new(stream), service)
-                .await;
+            served.await;
             drop(permit);
         });
     }

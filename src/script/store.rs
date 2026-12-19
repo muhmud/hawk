@@ -24,8 +24,8 @@ use crate::store::plan::Choice;
 use crate::store::{self, Durability, Options, Put, Row, Store};
 use crate::value::Value as Field;
 
-struct LuaStore {
-    store: Rc<Store>,
+pub(super) struct LuaStore {
+    pub(super) store: Rc<Store>,
     /// The session whose streams read the store's tables.
     session: Rc<Session>,
     /// The views declared, by name; see `LuaView`.
@@ -746,12 +746,7 @@ impl UserData for LuaStore {
                 }
                 .map_err(failed("table"));
                 let table = dispatched(&this.store, declared)?;
-                let table = LuaTable {
-                    store: this.store.clone(),
-                    table,
-                    session: this.session.clone(),
-                    names: Default::default(),
-                };
+                let table = LuaTable::new(&this.store, table, &this.session);
                 let given = |rows: Table| -> mlua::Result<Vec<Row>> {
                     rows.sequence_values::<Value>().map(|row| table.row(row?, None)).collect()
                 };
@@ -1094,6 +1089,28 @@ impl Fitting<'_> {
 }
 
 impl LuaTable {
+    pub(super) fn new(store: &Rc<Store>, table: Rc<store::Table>, session: &Rc<Session>) -> LuaTable {
+        LuaTable {
+            store: store.clone(),
+            table,
+            session: session.clone(),
+            names: Default::default(),
+        }
+    }
+
+    /// The stored row whose key is `key` as `change` makes it, which has to keep its key.
+    pub(super) fn changed(&self, key: &[u8], change: impl FnOnce(&Row) -> mlua::Result<Row>) -> mlua::Result<Row> {
+        let name = &self.table.name;
+        let Some(stored) = self.store.get(&self.table, key).map_err(failed(name))? else {
+            return Err(mlua::Error::runtime(format!("{name}: no row has this key")));
+        };
+        let row = change(&stored)?;
+        match self.table.key(&row).map_err(failed(name))? == key {
+            true => Ok(row),
+            false => Err(mlua::Error::runtime(format!("{name}: update cannot change a key"))),
+        }
+    }
+
     /// `t:update(row)` or `t:update(filter, changes)`; see `add_methods()`.
     fn update(&self, lua: &Lua, row: Value, changes: Option<Value>) -> mlua::Result<Value> {
         if let Some(changes) = changes {
@@ -1102,19 +1119,7 @@ impl LuaTable {
                 .map(|count| Value::Integer(count as i64));
         }
         let key = self.key(row.clone())?;
-        let Some(stored) = self.store.get(&self.table, &key).map_err(failed(&self.table.name))? else {
-            return Err(mlua::Error::runtime(format!(
-                "{}: no row has this key",
-                self.table.name
-            )));
-        };
-        let row = self.row(row, Some(&stored))?;
-        if self.table.key(&row).map_err(failed(&self.table.name))? != key {
-            return Err(mlua::Error::runtime(format!(
-                "{}: update cannot change a key",
-                self.table.name
-            )));
-        }
+        let row = self.changed(&key, |stored| self.row(row, Some(stored)))?;
         self.put(lua, row, Put::Update)
     }
 
@@ -1291,7 +1296,11 @@ impl LuaTable {
                 Ok(count)
             });
         }
-        let rows = incoming(rows)?;
+        self.put_rows(incoming(rows)?, put)
+    }
+
+    /// `put_all()` of rows that are each an object.
+    pub(super) fn put_rows(&self, rows: Vec<Field<'static>>, put: Put) -> mlua::Result<usize> {
         let count = rows.len();
         self.atomically(|| {
             for row in rows {
@@ -1560,7 +1569,7 @@ impl LuaTable {
 }
 
 /// Whether `rows` is a stream or a list of rows, and not one row.
-fn many(rows: &Value) -> bool {
+pub(super) fn many(rows: &Value) -> bool {
     match rows {
         Value::UserData(data) => data.is::<Stream>(),
         Value::Table(table) => {
@@ -1664,6 +1673,9 @@ impl UserData for LuaTable {
         // `v1:upgrade()`: moves the rows of this version, the lowest declared, into the
         // next and drops it, and gives how many rows moved; see `Store::upgrade()`.
         methods.add_method("upgrade", |_, this, ()| {
+            if this.session.confined {
+                return Err(mlua::Error::runtime("upgrade: a query cannot use upgrade()"));
+            }
             let moved = this.store.upgrade(&this.table).map_err(failed(&this.table.name));
             dispatched(&this.store, moved)
         });

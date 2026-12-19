@@ -547,7 +547,7 @@ struct Tree {
 }
 
 /// How a write treats a row whose key the table has.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Put {
     /// Fails if the key is there.
     Insert,
@@ -3029,6 +3029,20 @@ impl Store {
     /// See `store` in the glossary.
     pub fn id(&self) -> u128 {
         self.id.get()
+    }
+
+    /// The table called `name` that the program has declared.
+    pub fn find(&self, name: &str) -> Option<Rc<Table>> {
+        self.tables.borrow().get(name).cloned()
+    }
+
+    /// Runs `body`, in which `dispatch()` does nothing, so that what the program does for
+    /// each commit waits for a call of it after.
+    pub fn undispatched<T>(&self, body: impl FnOnce() -> T) -> T {
+        let before = self.dispatching.replace(true);
+        let result = body();
+        self.dispatching.set(before);
+        result
     }
 
     /// The tables the program has declared, by name.

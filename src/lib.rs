@@ -44,6 +44,7 @@ pub mod text;
 pub mod toml;
 pub mod value;
 pub mod window;
+pub mod wire;
 pub mod xlsx;
 pub mod xml;
 pub mod yaml;

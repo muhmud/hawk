@@ -66,12 +66,7 @@ pub fn put(out: &mut Vec<u8>, value: &Value<'_>) {
             }
         }
         Value::Object(fields) => {
-            out.push(7);
-            varint(out, fields.len() as u64);
-            for (name, value) in fields.iter() {
-                text(out, name);
-                put(out, value);
-            }
+            object(out, fields.iter().map(|(name, value)| (name.as_str(), value)));
         }
         Value::Scalar(Scalar::Enum(..)) => {
             out.push(5);
@@ -82,6 +77,16 @@ pub fn put(out: &mut Vec<u8>, value: &Value<'_>) {
             text(out, scalar.kind().name());
             text(out, &value.text());
         }
+    }
+}
+
+/// Writes `fields` as `put()` writes an object of them.
+pub fn object<'f, 'v: 'f>(out: &mut Vec<u8>, fields: impl ExactSizeIterator<Item = (&'f str, &'f Value<'v>)>) {
+    out.push(7);
+    varint(out, fields.len() as u64);
+    for (name, value) in fields {
+        text(out, name);
+        put(out, value);
     }
 }
 

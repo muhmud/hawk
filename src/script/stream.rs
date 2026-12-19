@@ -191,19 +191,24 @@ impl Stream {
             held.push(row).map_err(failed)?;
         }
         held.finish().map_err(failed)?;
+        Ok(Stream::held(session, Layout::named(names), held))
+    }
+
+    /// The rows of `rows`, whose names `layout` gives.
+    pub fn held(session: &Rc<Session>, layout: Layout, rows: Blocks) -> Self {
         let parent = Source {
             format: Some(Format::Json),
             ..Default::default()
         };
-        Ok(Stream {
+        Stream {
             node: Rc::new(Node::Snapshot {
                 parent: Rc::new(Node::Source(parent)),
-                held: Rc::new(RefCell::new(Some(Held::new(Layout::named(names), held)))),
+                held: Rc::new(RefCell::new(Some(Held::new(layout, rows)))),
             }),
             session: session.clone(),
             matching: None,
             state: None,
-        })
+        }
     }
 
     /// The same rows as a stream of `session`, so that the steps a query adds to a
@@ -1002,10 +1007,12 @@ impl Stream {
                         "{caller}: every column needs a name, e.g. {{ total = |qty * price| }}"
                     )))
                 }
-                (Some(name), SelectExpr::Aggregate(function, _, None)) => return Err(Error::runtime(format!(
+                (Some(name), SelectExpr::Aggregate(function, _, None)) => {
+                    return Err(Error::runtime(format!(
                     "{caller}: {function} for \"{name}\" needs over() or window(); select is the step that groups rows",
                     function = function.name()
-                ))),
+                )))
+                }
                 _ => {}
             }
         }

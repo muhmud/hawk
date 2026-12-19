@@ -195,6 +195,7 @@ LUA_API int             (lua_isstring) (lua_State *L, int idx);
 LUA_API int             (lua_iscfunction) (lua_State *L, int idx);
 LUA_API int             (lua_isinteger) (lua_State *L, int idx);
 LUA_API void            (lua_lambdabody) (lua_State *L, int idx);
+LUA_API void            (lua_functiontext) (lua_State *L, int idx);
 LUA_API int             (lua_lambdaassigns) (lua_State *L, int idx);
 LUA_API int             (lua_foldedconstant) (lua_State *L, int idx, int n);
 LUA_API int             (lua_upvaluefixed) (lua_State *L, int idx, int n);

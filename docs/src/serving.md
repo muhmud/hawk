@@ -166,3 +166,53 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
   changed at the prompt, and tried again. A request that comes while an entry runs
   waits for it. The footer counts the requests answered and failed, and `.log`
   shows the last 1,000 lines logged. The REPL that reads lines does not serve.
+
+## Other hawks
+
+A store can be served to other hawks over a protocol of hawk's own, which is binary and
+keeps one connection open:
+
+```lua
+local shop = store "data/shop"
+local orders = shop:table("orders", schema({ ... }, { key = "id" }))
+serve("hawk://:7070", { token = env.TOKEN }):store("shop", shop)
+```
+
+Another hawk on the machine then uses the store as it does one of its own:
+
+```lua
+local shop   = connect("hawk://:7070/shop", { token = env.TOKEN })
+local orders = shop:table("orders")
+orders:get(5)
+orders:upsert { id = 5, customer = "ann", qty = 3 }
+
+local least = 5
+shop:run(function(who)
+  orders:update { id = 5, qty = least }
+  return orders:rows():where(|customer == who and qty >= least|)
+end, "ann")
+```
+
+- NOTE: the protocol is not encrypted yet, so both ends refuse an address that is not
+  this machine's own. Reach another machine through a tunnel, e.g.
+  `ssh -L 7070:localhost:7070 db`.
+- `server:store(name, shop, { timeout = "5s", memory = "64MB" })` offers a store, with
+  limits on each program a peer runs. Left out, they are 30 seconds and 256 MB. A peer
+  may read and write every table of rows that the program has declared.
+- `token`, if it is given, has to be the same on both sides.
+- `connect()` takes `timeout`, how long to wait for each reply, which is a minute if it
+  is left out. A request that times out may still run. A connection that breaks fails the
+  request that finds it so, and the next one connects again.
+- A remote table has `get`, `insert`, `upsert`, `update` and `delete` by key, with a row or
+  a key as a table of the store takes them. `insert` and `upsert` also take a list of rows
+  or a stream, which they write in one transaction.
+- `shop:run(function, ...)` runs the function on the server as one transaction, which is
+  undone if it fails, and gives what the function returns. A stream comes back whole.
+  - The function's text is sent with the values of the locals it reads. A local that
+    holds a remote table, as `orders` does above, is the table itself on the server.
+  - It cannot read a local that a function assigns, or that holds a table or a function.
+    Give those as arguments, where a table is copied. A global is not sent.
+  - It sees the store's tables by name, and otherwise what a model's query sees: no
+    files, network or process.
+- `shop:run("orders:get(...)", 5)` runs text, whose arguments are `...`.
+- A request or its reply is at most 64 MB.

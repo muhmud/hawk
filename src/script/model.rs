@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use mlua::{chunk::ChunkMode, HookTriggers, Lua, Table, Value, VmState};
+use mlua::{chunk::ChunkMode, Function, HookTriggers, Lua, Table, Value, VmState};
 
 use super::plan::Session;
 use super::stream::Stream;
@@ -28,7 +28,44 @@ use super::stream::Stream;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const MEMORY: usize = 256 << 20;
 
-/// The streams that `server:model()` serves, with the limits of its queries.
+/// How long Lua from a client may run and how much memory it may use.
+#[derive(Clone, Copy)]
+pub(super) struct Limits {
+    pub timeout: Duration,
+    /// The most memory Lua may use, beyond what it used before.
+    pub memory: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            timeout: TIMEOUT,
+            memory: MEMORY,
+        }
+    }
+}
+
+impl Limits {
+    /// Takes the option `key` of a model or a peer's store, and gives whether it is a
+    /// limit.
+    pub fn set(&mut self, key: &str, value: &Value) -> Result<bool, String> {
+        let bad = || format!("bad value for {key}: {}", value.to_string().unwrap_or_default());
+        match (key, value) {
+            ("timeout", Value::Integer(_) | Value::Number(_) | Value::String(_)) => {
+                let text = value.to_string().map_err(|_| bad())?;
+                self.timeout = crate::server::interval(&text).map_err(|error| format!("timeout: {error}"))?;
+            }
+            ("memory", Value::Integer(bytes)) if *bytes > 0 => self.memory = *bytes as usize,
+            ("memory", Value::String(text)) => {
+                self.memory = crate::size(&text.to_str().map_err(|_| bad())?)?;
+            }
+            ("timeout" | "memory", _) => return Err(bad()),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
 /// A page of a model's stream, and what `Content-Range` needs to describe it.
 pub(super) struct Paged {
     pub page: Stream,
@@ -38,14 +75,13 @@ pub(super) struct Paged {
     pub limit: Option<u64>,
 }
 
+/// The streams that `server:model()` serves, with the limits of its queries.
 pub(super) struct Model {
     /// Sorted by name.
     streams: Vec<(String, Stream)>,
     /// The most rows an answer has.
     limit: Option<u64>,
-    timeout: Duration,
-    /// The most memory Lua may use for a query, beyond what it used before.
-    memory: usize,
+    limits: Limits,
 }
 
 impl Model {
@@ -78,34 +114,20 @@ impl Model {
         let mut model = Model {
             streams: named,
             limit: None,
-            timeout: TIMEOUT,
-            memory: MEMORY,
+            limits: Limits::default(),
         };
         for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
             let (key, value) = pair?;
-            let bad = |value: &Value| {
-                failed(format!(
-                    "bad value for {key}: {}",
-                    value.to_string().unwrap_or_default()
-                ))
-            };
+            if model.limits.set(&key, &value).map_err(failed)? {
+                continue;
+            }
             match key.as_str() {
                 "limit" => match value {
                     Value::Integer(limit) if limit > 0 => model.limit = Some(limit as u64),
-                    value => return Err(bad(&value)),
-                },
-                "timeout" => {
-                    let text = match &value {
-                        Value::Integer(_) | Value::Number(_) | Value::String(_) => value.to_string()?,
-                        value => return Err(bad(value)),
-                    };
-                    model.timeout =
-                        crate::server::interval(&text).map_err(|error| failed(format!("timeout: {error}")))?;
-                }
-                "memory" => match &value {
-                    Value::Integer(bytes) if *bytes > 0 => model.memory = *bytes as usize,
-                    Value::String(text) => model.memory = crate::size(&text.to_str()?).map_err(failed)?,
-                    value => return Err(bad(value)),
+                    value => {
+                        let shown = value.to_string().unwrap_or_default();
+                        return Err(failed(format!("bad value for limit: {shown}")));
+                    }
                 },
                 key => {
                     return Err(failed(format!(
@@ -169,19 +191,36 @@ impl Model {
 
     /// Starts a query within the model's limits, which hold until the `Query` is
     /// dropped. `program` is the session of the program that made the model.
-    pub fn enter<'a>(&'a self, lua: &'a Lua, program: &Session) -> mlua::Result<Query<'a>> {
+    pub fn enter<'a>(&self, lua: &'a Lua, program: &Session) -> mlua::Result<Query<'a>> {
+        let mut query = Query::enter(lua, program, self.limits, |session| {
+            for (name, stream) in &self.streams {
+                session.env().set(name.as_str(), stream.rebound(session))?;
+            }
+            Ok(())
+        })?;
+        query.limit = self.limit;
+        Ok(query)
+    }
+}
+
+impl<'a> Query<'a> {
+    /// Starts a query within `limits`, in a sandbox that `fill` adds names to.
+    pub fn enter(
+        lua: &'a Lua,
+        program: &Session,
+        limits: Limits,
+        fill: impl FnOnce(&Rc<Session>) -> mlua::Result<()>,
+    ) -> mlua::Result<Query<'a>> {
         let session = Rc::new(Session::confined(lua.create_table()?, program.header));
         super::sandbox(lua, &session)?;
-        for (name, stream) in &self.streams {
-            session.env().set(name.as_str(), stream.rebound(&session))?;
-        }
+        fill(&session)?;
         let names = (
             lua.named_registry_value::<Value>(super::ENVIRONMENT)?,
             lua.named_registry_value::<Value>(super::row::GLOBALS)?,
         );
         lua.set_named_registry_value(super::ENVIRONMENT, session.env())?;
         lua.set_named_registry_value(super::row::GLOBALS, session.env())?;
-        let generation = watch(self.timeout);
+        let generation = watch(limits.timeout);
         lua.set_hook(
             HookTriggers::new().every_nth_instruction(10_000),
             |_, _| match crate::io::cancelled() {
@@ -189,9 +228,10 @@ impl Model {
                 false => Ok(VmState::Continue),
             },
         )?;
-        let memory = lua.set_memory_limit(lua.used_memory().saturating_add(self.memory))?;
+        let memory = lua.set_memory_limit(lua.used_memory().saturating_add(limits.memory))?;
         Ok(Query {
-            model: self,
+            limits,
+            limit: None,
             lua,
             session,
             names,
@@ -203,7 +243,9 @@ impl Model {
 
 /// A query being answered; see `Model::enter()`.
 pub(super) struct Query<'a> {
-    model: &'a Model,
+    limits: Limits,
+    /// The most rows that `run()` gives.
+    limit: Option<u64>,
     lua: &'a Lua,
     /// The session the query's streams belong to, whose `env` is its sandbox.
     pub session: Rc<Session>,
@@ -216,25 +258,27 @@ pub(super) struct Query<'a> {
 }
 
 impl Query<'_> {
+    /// The function that `text` is the body of, which sees the sandbox.
+    pub fn load(&self, text: &str) -> mlua::Result<Function> {
+        self.lua
+            .load(text)
+            .set_name("=query")
+            .set_mode(ChunkMode::Text)
+            .set_environment(self.session.env().clone())
+            .into_function()
+    }
+
     /// Runs `text`, a query, as an expression if it is one and otherwise as
     /// statements, and gives the first value it returns. A stream is cut to the
     /// model's `limit`.
     pub fn run(&self, text: &str) -> mlua::Result<Value> {
-        let load = |text: &str| {
-            self.lua
-                .load(text)
-                .set_name("=query")
-                .set_mode(ChunkMode::Text)
-                .set_environment(self.session.env().clone())
-                .into_function()
-        };
-        let function = load(&format!("return {text}")).or_else(|_| load(text))?;
+        let function = self.load(&format!("return {text}")).or_else(|_| self.load(text))?;
         let returned = function
             .call::<mlua::MultiValue>(())?
             .into_iter()
             .next()
             .unwrap_or(Value::Nil);
-        match (&returned, self.model.limit) {
+        match (&returned, self.limit) {
             (Value::UserData(data), Some(limit)) if data.is::<Stream>() => {
                 let stream = data.borrow::<Stream>()?.head(limit);
                 Ok(Value::UserData(self.lua.create_userdata(stream)?))
@@ -250,12 +294,12 @@ impl Query<'_> {
                 || cause.to_string() == "not enough memory"
         });
         if expired(self.generation) {
-            return format!("the query ran past its limit of {}", seconds(self.model.timeout));
+            return format!("the query ran past its limit of {}", seconds(self.limits.timeout));
         }
         if memory {
             return format!(
                 "the query used more than its {} of memory",
-                crate::page::bytes(self.model.memory)
+                crate::page::bytes(self.limits.memory)
             );
         }
         let text = error.root_cause().to_string();

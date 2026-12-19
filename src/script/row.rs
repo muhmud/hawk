@@ -722,6 +722,49 @@ fn upvalues(lua: &Lua, function: &Function) -> mlua::Result<Vec<Upvalue>> {
     Ok(upvalues)
 }
 
+/// A function as text, with what it needs to run in another hawk.
+pub(super) struct Portable {
+    /// E.g. `function(lo) return orders:get(lo) end`.
+    pub text: String,
+    /// The locals it reads from around it, by name.
+    pub captured: Vec<(String, mlua::Value)>,
+}
+
+/// `function` as it can be sent to another hawk, or why it cannot.
+pub(super) fn portable(lua: &Lua, function: &Function) -> mlua::Result<Portable> {
+    // SAFETY: the closure replaces the function on the stack with a string or nil, which
+    // can raise an error only for memory.
+    let text: Option<String> = unsafe {
+        lua.exec_raw(function, |state| {
+            lua_functiontext(state, -1);
+            mlua::ffi::lua_remove(state, -2);
+        })?
+    };
+    let Some(text) = text else {
+        return Err(mlua::Error::runtime(
+            "expected text, or a function written as function(...) ... end",
+        ));
+    };
+    let mut captured = compiled(lua, function)?;
+    for upvalue in upvalues(lua, function)? {
+        if upvalue.name == "_ENV" {
+            continue;
+        }
+        if !upvalue.fixed {
+            return Err(mlua::Error::runtime(format!(
+                "a function assigns the local `{0}`, which the server could not change here; return the value, or \
+                 give `{0}` as an argument",
+                upvalue.name
+            )));
+        }
+        captured.push((upvalue.name, upvalue.value));
+    }
+    Ok(Portable {
+        text: format!("function{text}"),
+        captured,
+    })
+}
+
 /// The constant that a local which holds `value` stands for, or what keeps its lambda in
 /// Lua.
 fn constant(value: &mlua::Value) -> Result<native::Expr, String> {
@@ -924,6 +967,8 @@ fn convert(
 unsafe extern "C-unwind" {
     // Pushes the text of a lambda's expression, or nil; see `vendor/README.md`.
     fn lua_lambdabody(state: *mut mlua::ffi::lua_State, idx: c_int);
+    // Pushes the text of a function from its parameters on, or nil.
+    fn lua_functiontext(state: *mut mlua::ffi::lua_State, idx: c_int);
     // Whether a lambda's body is assignments; see `vendor/README.md`.
     fn lua_lambdaassigns(state: *mut mlua::ffi::lua_State, idx: c_int) -> c_int;
     // Whether a function reads a compile-time constant; see `vendor/README.md`.

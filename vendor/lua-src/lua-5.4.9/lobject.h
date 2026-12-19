@@ -588,10 +588,13 @@ typedef struct Proto {
   LocVar *locvars;  /* information about local variables (debug information) */
   TString  *source;  /* used for debug information */
   TString  *body;  /* hawk: the text of the expression of a lambda, or NULL */
+  TString  *text;  /* hawk: the text of a function from its parameters to its
+                      'end', or NULL */
   lu_byte assigns;  /* hawk: whether the body of a lambda is assignments */
   int sizefolded;  /* hawk: size of 'folded' */
   TValue *folded;  /* hawk: the name, then the value, of each compile-time
-                      constant that the function reads */
+                      constant of the functions around it that the function, or
+                      one inside it, reads */
   GCObject *gclist;
 } Proto;
 

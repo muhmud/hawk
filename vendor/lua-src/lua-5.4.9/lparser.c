@@ -27,7 +27,6 @@
 #include "lstate.h"
 #include "lstring.h"
 #include "ltable.h"
-#include "lvm.h"  /* hawk */
 
 
 
@@ -435,6 +434,28 @@ static void marktobeclosed (FuncState *fs) {
 ** this upvalue into all intermediate functions. If it is a global, set
 ** 'var' as 'void' as a flag.
 */
+/* hawk: keeps in the function of 'fs' the name and the value of the compile-time
+   constant 'var', which is of a function around it, once for each name */
+static void keepconstant (FuncState *fs, TString *name, const expdesc *var) {
+  lua_State *L = fs->ls->L;
+  Proto *f = fs->f;
+  const TValue *k = &fs->ls->dyd->actvar.arr[var->u.info].k;
+  int n = f->sizefolded;
+  int i;
+  for (i = 0; i < n; i += 2) {
+    if (eqstr(tsvalue(&f->folded[i]), name)) return;
+  }
+  f->folded = cast(TValue *, luaM_saferealloc_(L, f->folded,
+                     cast_sizet(n) * sizeof(TValue),
+                     cast_sizet(n + 2) * sizeof(TValue)));
+  setsvalue(L, &f->folded[n], name);
+  setobj(L, &f->folded[n + 1], k);
+  f->sizefolded = n + 2;
+  luaC_objbarrier(L, f, name);
+  luaC_barrier(L, f, k);
+}
+
+
 static void singlevaraux (FuncState *fs, TString *n, expdesc *var, int base) {
   if (fs == NULL)  /* no more levels? */
     init_exp(var, VVOID, 0);  /* default is global */
@@ -450,8 +471,10 @@ static void singlevaraux (FuncState *fs, TString *n, expdesc *var, int base) {
         singlevaraux(fs->prev, n, var, 0);  /* try upper levels */
         if (var->k == VLOCAL || var->k == VUPVAL)  /* local or upvalue? */
           idx  = newupvalue(fs, n, var);  /* will be a new upvalue */
-        else  /* it is a global or a constant */
-          return;  /* don't need to do anything at this level */
+        else {  /* it is a global or a constant */
+          if (var->k == VCONST) keepconstant(fs, n, var);  /* hawk */
+          return;  /* don't need to do anything else at this level */
+        }
       }
       init_exp(var, VUPVAL, idx);  /* new or old upvalue */
     }
@@ -544,35 +567,10 @@ static int holdsfunc (LexState *ls, TString *name) {
 }
 
 
-/* hawk: keeps the name and the value of the compile-time constant 'var' in the
-   function that reads it, once for each */
-static void keepconstant (LexState *ls, TString *name, const expdesc *var) {
-  Proto *f = ls->fs->f;
-  const TValue *k = &ls->dyd->actvar.arr[var->u.info].k;
-  int n = f->sizefolded;
-  int i;
-  for (i = 0; i < n; i += 2) {
-    const TValue *known = &f->folded[i + 1];
-    if (tsvalue(&f->folded[i]) == name && rawtt(known) == rawtt(k) &&
-        luaV_rawequalobj(known, k))
-      return;
-  }
-  f->folded = cast(TValue *, luaM_saferealloc_(ls->L, f->folded,
-                     cast_sizet(n) * sizeof(TValue),
-                     cast_sizet(n + 2) * sizeof(TValue)));
-  setsvalue(ls->L, &f->folded[n], name);
-  setobj(ls->L, &f->folded[n + 1], k);
-  f->sizefolded = n + 2;
-  luaC_objbarrier(ls->L, f, name);
-  luaC_barrier(ls->L, f, k);
-}
-
-
 static void singlevar (LexState *ls, expdesc *var) {
   TString *varname = str_checkname(ls);
   FuncState *fs = ls->fs;
   singlevaraux(fs, varname, var, 1);
-  if (var->k == VCONST) keepconstant(ls, varname, var);  /* hawk */
   if (var->k == VVOID) {  /* global name? */
     expdesc key;
     singlevaraux(fs, ls->envn, var, 1);  /* get environment variable */
@@ -1150,11 +1148,14 @@ static void parlist (LexState *ls) {
 }
 
 
+static ptrdiff_t tokenend (LexState *ls);  /* hawk */
+
 static void body (LexState *ls, expdesc *e, int ismethod, int line) {
   /* body ->  '(' parlist ')' block END */
   FuncState new_fs;
   BlockCnt bl;
   int inbars = ls->inbars;
+  ptrdiff_t from = tokenend(ls), to;  /* hawk: after the '(' */
   ls->inbars = 0;  /* hawk */
   new_fs.f = addprototype(ls);
   new_fs.f->linedefined = line;
@@ -1169,6 +1170,12 @@ static void body (LexState *ls, expdesc *e, int ismethod, int line) {
   statlist(ls);
   new_fs.f->lastlinedefined = ls->linenumber;
   ls->inbars = inbars;
+  to = tokenend(ls);
+  if (ls->t.token == TK_END && !ismethod && from > 0 && to > from) {  /* hawk */
+    new_fs.f->text = luaS_newlstr(ls->L, ls->z->start + from - 1,
+                                  cast_sizet(to - from + 1));
+    luaC_objbarrier(ls->L, new_fs.f, new_fs.f->text);
+  }
   check_match(ls, TK_END, TK_FUNCTION, line);
   codeclosure(ls, e);
   close_func(ls);

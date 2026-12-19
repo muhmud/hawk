@@ -317,6 +317,23 @@ LUA_API void lua_lambdabody (lua_State *L, int idx) {
 }
 
 
+/* hawk: pushes the text of the function at 'idx' from its parameters to its
+   'end', e.g. '(a) return a end', or nil for a lambda, a method, a C function or
+   one whose text was not kept; see 'body' in lparser.c */
+LUA_API void lua_functiontext (lua_State *L, int idx) {
+  const TValue *o;
+  lua_lock(L);
+  o = index2value(L, idx);
+  if (ttisLclosure(o) && clLvalue(o)->p->text != NULL) {
+    setsvalue2s(L, L->top.p, clLvalue(o)->p->text);
+  }
+  else
+    setnilvalue(s2v(L->top.p));
+  api_incr_top(L);
+  lua_unlock(L);
+}
+
+
 /* hawk: whether the value at 'idx' is a lambda whose body is assignments, as
    '|qty = 2|' is; see 'lambda' in lparser.c */
 LUA_API int lua_lambdaassigns (lua_State *L, int idx) {
@@ -325,8 +342,8 @@ LUA_API int lua_lambdaassigns (lua_State *L, int idx) {
 }
 
 
-/* hawk: pushes the name and the value of the compile-time constant 'n' that the
-   function at 'idx' reads, such as 'x' after 'local x <const> = 5'. Its value is
+/* hawk: pushes the name and the value of the compile-time constant 'n' of those
+   that the function at 'idx', or one inside it, reads from around it, such as 'x' after 'local x <const> = 5'. Its value is
    part of the code, so it is not an upvalue. Returns 0, and pushes nothing, if
    there are fewer */
 LUA_API int lua_foldedconstant (lua_State *L, int idx, int n) {

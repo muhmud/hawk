@@ -47,11 +47,16 @@ a later Lua. Each change is marked `hawk:` in the source.
   `RowFunction::native()` of `src/script/row.rs` to work the expression out itself.
   The text is only kept when the reader gave the chunk in one piece, as
   `luaL_loadbuffer()` does and `luaL_loadfile()` does not.
+- **A function keeps its text** (the same files). `lua_functiontext()` pushes it from
+  the parameters to the `end`, e.g. `(a) return a end`, or nil for a lambda or a method.
+  `shop:run()` sends it to another hawk; see `src/script/peer.rs`. It is kept as a
+  lambda's is, when the reader gave the chunk in one piece.
 - **A function keeps the compile-time constants it reads** (`lparser.c`, `lobject.h`,
   `lfunc.c`, `lgc.c`, `lapi.c`). Lua puts the value of `x` in the code after
   `local x <const> = 5`, so `x` is not an upvalue of a lambda that reads it.
   `lua_foldedconstant()` gives each name and value to `RowFunction::native()`, which
-  would otherwise take `x` in the lambda's text for a column.
+  would otherwise take `x` in the lambda's text for a column. A function keeps those that
+  the functions inside it read from around it too, as it does their upvalues.
 - **An upvalue knows whether a closure may assign it** (`lcode.c`, `lparser.c`,
   `lobject.h`, `lfunc.c`, `lvm.c`, `lundump.c`, `lapi.c`). The parser marks an upvalue
   that a function assigns, in that function and in those around it, and `pushclosure()`

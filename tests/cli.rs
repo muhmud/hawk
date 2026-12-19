@@ -7467,21 +7467,138 @@ fn a_column_table_gives_its_rows_in_order_and_refuses_one_too_late() {
 }
 
 #[test]
-fn a_store_on_disk_keeps_no_column_tables_yet() {
-    let directory = dir("columns_on_disk");
-    let program = format!(
-        r#"local shop = store("{}")
-        shop:table("events", schema {{ ts = types.integer }}, {{ engine = "columns" }})"#,
-        directory.join("shop").display()
-    );
-    let run = hawk(&[&program], "");
-    assert!(!run.success);
+fn a_store_on_disk_keeps_its_column_tables() {
+    let directory = dir("columns_on_disk").join("shop");
+    let run = |program: &str| {
+        let program = format!(
+            r#"local shop = store("{}")
+            local event = schema {{ ts = types.integer, day = types.date, name = types.optional(types.text) }}
+            local function events() return shop:table("events", event, {{ engine = "columns", order = "ts" }}) end
+            {program}"#,
+            directory.display()
+        );
+        hawk(&[&program], "")
+    };
+    let ok = |program: &str| {
+        let run = run(program);
+        assert!(run.success, "{}", run.stderr);
+        run.stdout
+    };
+    let made = ok(r#"
+        local t = events()
+        local rows = {}
+        for i = 1, 70000 do rows[i] = { ts = i, day = date("2026-01-02"), name = i % 2 == 0 and "even" or nil } end
+        print(t:append(rows), #t)
+        t:append { ts = 70002, day = date("2026-01-03") }
+        t:append { ts = 70001, day = date("2026-01-03"), name = "late" }
+        print(pcall(function()
+          shop:transaction(function()
+            t:append { ts = 80000, day = date("2026-01-03") }
+            t:freeze()
+            error("no")
+          end)
+        end))
+        print(#t)
+        local changes = 0
+        shop:on_commit(function(tx) for _ in tx:changes() do changes = changes + 1 end end)
+        t:append { ts = 70003, day = date("2026-01-03") }
+        print(changes, #t)"#);
+    assert!(made.starts_with("70000\t70000\nfalse\t"), "{made}");
+    assert!(made.ends_with("\n70002\n0\t70003\n"), "{made}");
+    let read = r#"
+        local t = events()
+        print(#t)
+        t:rows():select { n = count(), s = sum("ts"), names = count("name"), d = max("day") }:write()
+        t:rows():where(|ts > 69999|):write()"#;
+    let expected = "70003\n{\"n\":70003,\"s\":2450245006,\"names\":35001,\"d\":\"2026-01-03\"}\n\
+        {\"ts\":70000,\"day\":\"2026-01-02\",\"name\":\"even\"}\n\
+        {\"ts\":70001,\"day\":\"2026-01-03\",\"name\":\"late\"}\n\
+        {\"ts\":70002,\"day\":\"2026-01-03\",\"name\":null}\n\
+        {\"ts\":70003,\"day\":\"2026-01-03\",\"name\":null}\n";
+    assert_eq!(ok(read), expected);
+    ok("shop:checkpoint()");
+    assert_eq!(ok(read), expected);
+    ok("local t = events() t:freeze() shop:checkpoint()");
+    assert_eq!(ok(read), expected);
+    let base = ok(&format!(
+        "events() print(shop:base('{}'))",
+        directory.with_extension("bases").display()
+    ));
+    assert!(base.ends_with(".base\n"), "{base}");
+    let refused = run("events():append { ts = 5, day = date('2026-01-01') }").stderr;
+    assert!(refused.contains("a row's ts of 5 is before"), "{refused}");
+    for (options, schema) in [
+        ("engine = 'columns'", "event"),
+        ("engine = 'columns', order = 'ts'", "schema { ts = types.integer }"),
+    ] {
+        let refused = run(&format!("shop:table('events', {schema}, {{ {options} }})")).stderr;
+        assert!(
+            refused.contains("the schema or order of a column table cannot change"),
+            "{refused}"
+        );
+    }
+    let refused = run("shop:table('events', schema({ id = types.integer }, { key = 'id' }))").stderr;
     assert!(
-        run.stderr
-            .contains("events: a store on disk keeps no column tables yet; store() in memory does"),
-        "{}",
-        run.stderr
+        refused.contains("the store holds a column table of this name"),
+        "{refused}"
     );
+    let refused = run("shop:table('rows', schema({ id = types.integer }, { key = 'id' })) print('made')");
+    assert_eq!(refused.stdout, "made\n");
+    let refused = run("shop:table('rows', event, { engine = 'columns' })").stderr;
+    assert!(
+        refused.contains("the store holds a table of rows of this name"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_mirror_keeps_a_copy_of_column_tables() {
+    let dir = dir("mirror_columns");
+    let declared = r#"
+        shop:table("orders", schema({ id = types.integer, qty = types.integer }, { key = "id" }))
+        shop:table("events", schema { ts = types.integer, name = types.text }, { engine = "columns", order = "ts" })"#;
+    let start = |name: &str, store: &str, address: &str| {
+        let program = format!("shop = {store}\n{declared}\nserve('hawk://{address}'):store('shop', shop)");
+        let running = Running::start(&dir, &format!("{name}.lua"), &program);
+        let line = running.line("serving hawk://");
+        let address = line.rsplit("hawk://").next().unwrap().to_string();
+        (running, address)
+    };
+    let append = |address: &str, from: usize, to: usize| {
+        let printed = asked(
+            address,
+            &format!(
+                "shop:run(function(from, to)
+                    local rows = {{}}
+                    for i = from, to do rows[#rows + 1] = {{ ts = i, name = 'n' .. i }} end
+                    events:append(rows)
+                end, {from}, {to})"
+            ),
+        );
+        assert_eq!(printed, "");
+    };
+    let total = "shop:run(function() return events:rows():select { n = count(), s = sum('ts') } end):write()";
+    let (primary, address) = start("data", "store('data', { keep = '1d' })", "127.0.0.1:0");
+    append(&address, 1, 70000);
+    append(&address, 70001, 70010);
+    let copied = format!("mirror('hawk://{address}/shop', 'copy', {{ name = 'copy' }})");
+    let (mirror, copy) = start("copy", &copied, "127.0.0.1:0");
+    until(&copy, total, "{\"n\":70010,\"s\":2450735055}");
+    append(&address, 70011, 70011);
+    until(&copy, total, "{\"n\":70011,\"s\":2450805066}");
+    assert_eq!(asked(&address, "shop:run(function() events:freeze() end)"), "");
+    append(&address, 70012, 70012);
+    until(&copy, total, "{\"n\":70012,\"s\":2450875078}");
+    let refused = asked(
+        &copy,
+        "shop:run(function() events:append { ts = 80000, name = 'x' } end)",
+    );
+    assert!(refused.contains("a mirror, which takes no writes"), "{refused}");
+    mirror.stop();
+    append(&address, 70013, 70013);
+    let (_mirror, copy) = start("copy", &copied, "127.0.0.1:0");
+    until(&copy, total, "{\"n\":70013,\"s\":2450945091}");
+    drop(primary);
 }
 
 #[test]

@@ -14,20 +14,29 @@
 //!   version  the frozen blocks and the delta as a read began, which appends do not
 //!            change
 //!
-//! NOTE: a column table lives only in a store in memory. Its rows are not logged, and a
-//! store on disk refuses one.
+//!   parts    in a store on disk, the table of rows `:columns:NAME`, which holds the delta, a
+//!            row for each append, and the head of each frozen block; see `Blocks::head()`.
+//!            Its row 0 holds the schema and the order. The numbers of later parts only grow
+//!   data     in a store on disk, the table of rows `:blocks:NAME`, which holds each column
+//!            of each frozen block as a row
+//!
+//! A store in memory holds neither, and logs no rows of a column table. On disk an append is a
+//! transaction that writes rows of both, so the log, checkpoints, bases and mirrors have them
+//! as they have all rows. An append that freezes writes the delta a second time, as blocks.
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Context, Result};
 
-use super::Row;
-use crate::blocks::{Blocks, BLOCK};
-use crate::record::Layout;
-use crate::record::Record;
-use crate::schema::{Kind, Schema};
+use super::codec::Reader;
+use super::{shape, Pages, Put, Row, Store, Table, Undo};
+use crate::blocks::{Blocks, Source, BLOCK};
+use crate::record::{Layout, Record};
+use crate::scalar::{Kind as ScalarKind, Scalar};
+use crate::schema::{Kind, Schema, Type};
 use crate::sort::{Direction, Sort, SortKey};
 use crate::stage::{Expr, Stage};
 use crate::value::Value;
@@ -41,6 +50,278 @@ pub struct Appended {
     version: RefCell<Version>,
     /// How many rows are held before they are moved into blocks, which is `BLOCK` but in tests.
     full: Cell<usize>,
+    /// Where a store on disk keeps its rows.
+    disk: RefCell<Option<Disk>>,
+}
+
+#[derive(Clone)]
+struct Disk {
+    /// See the glossary.
+    parts: Rc<Table>,
+    data: Rc<Table>,
+    /// The pages of `data` as they last were, from which the threads that read blocks take
+    /// columns.
+    pages: Arc<Mutex<Pages>>,
+    /// The number of the next part. None is used twice in a run, as a block that a failed
+    /// transaction took back may still be read.
+    next: Rc<Cell<i64>>,
+}
+
+impl Disk {
+    /// What gives the columns of the block whose part is `part`.
+    fn source(&self, part: i64) -> Source {
+        let (pages, name) = (self.pages.clone(), self.data.name.clone());
+        Arc::new(move |position| {
+            let mut key = Vec::new();
+            super::codec::key(&mut key, &Value::Int(part))?;
+            super::codec::key(&mut key, &Value::Int(position as i64))?;
+            let pages = pages.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            let lacks = || format!("{name}: there is no column {position} of block {part}");
+            let (_, slot) = pages.floor(&key).with_context(lacks)?;
+            let page = slot.page(&name)?;
+            let at = page.find(&key).ok().with_context(lacks)?;
+            let mut reader = Reader::new(page.entry(at));
+            reader.bytes()?;
+            ensure!(reader.varint()? == 3, "{name}: a row is damaged");
+            let (_, _, bytes) = (reader.borrowed()?, reader.borrowed()?, reader.borrowed()?);
+            match bytes {
+                Value::Scalar(Scalar::Bytes(bytes)) => Ok(bytes),
+                _ => bail!("{name}: a row holds no bytes"),
+            }
+        })
+    }
+
+    fn refresh(&self) {
+        *self.pages.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = self.data.tree.pages.borrow().clone();
+    }
+}
+
+/// The name of the table that holds the parts of the column table `name`; see the glossary.
+pub(super) fn parts_of(name: &str) -> String {
+    format!(":columns:{name}")
+}
+
+fn data_of(name: &str) -> String {
+    format!(":blocks:{name}")
+}
+
+/// The schemas of the tables of the parts and of the data.
+fn schemas() -> (Schema, Schema) {
+    let field = |name: &str, kind: Kind| (name.to_string(), Type::new(kind));
+    let parts = Schema {
+        fields: vec![
+            field("part", Kind::Integer),
+            field("frozen", Kind::Boolean),
+            field("packed", Kind::Scalar(ScalarKind::Bytes)),
+        ],
+        key: vec!["part".to_string()],
+        ..Schema::default()
+    };
+    let data = Schema {
+        fields: vec![
+            field("part", Kind::Integer),
+            field("position", Kind::Integer),
+            field("packed", Kind::Scalar(ScalarKind::Bytes)),
+        ],
+        key: vec!["part".to_string(), "position".to_string()],
+        ..Schema::default()
+    };
+    (parts, data)
+}
+
+fn bytes(bytes: Vec<u8>) -> Value<'static> {
+    Value::Scalar(Scalar::Bytes(bytes))
+}
+
+impl Store {
+    /// The column table `name`, whose rows fit `schema` and are ordered by the field
+    /// `order` names, if it does. On disk its rows are those stored.
+    pub fn columns(&self, name: &str, schema: Rc<Schema>, order: Option<&str>) -> Result<Rc<Appended>> {
+        if self.tables.borrow().contains_key(name) || self.columns.borrow().contains_key(name) {
+            bail!("{name}: the table is declared already");
+        }
+        if self.holds(name) {
+            bail!("{name}: the store holds a table of rows of this name");
+        }
+        // It is made first to check `order` before anything is stored.
+        let mut table = Appended::new(name, schema.clone(), order)?;
+        if self.files.as_ref().is_some_and(|files| !files.memory) {
+            let parts = self.part_tables(name)?;
+            let declared = shape::of(&schema);
+            match definition(&parts.parts)? {
+                Some((stored, by)) => {
+                    let same = shape::compare(&stored, &declared).is_empty();
+                    ensure!(
+                        same && by.as_deref() == order,
+                        "{name}: the schema or order of a column table cannot change, and the stored ones differ"
+                    );
+                    let names = shape::ordered(&stored, &schema);
+                    table = Appended::new(name, super::ordered(schema, &names), order)?;
+                }
+                None => {
+                    ensure!(
+                        !self.is_mirror(),
+                        "{name}: the primary has no column table of this name"
+                    );
+                    let text = serde_json::json!({ "schema": declared, "order": order }).to_string();
+                    let row = vec![Value::Int(0), Value::Bool(true), bytes(text.into_bytes())];
+                    self.put(&parts.parts, row.into(), Put::Insert)?;
+                }
+            }
+            *table.disk.borrow_mut() = Some(parts);
+            table.load(true)?;
+        }
+        let table = Rc::new(table);
+        self.columns.borrow_mut().insert(name.to_string(), table.clone());
+        Ok(table)
+    }
+
+    /// Declares the tables of rows that hold the column table `name`.
+    fn part_tables(&self, name: &str) -> Result<Disk> {
+        let (parts, data) = schemas();
+        let held = |name: String, schema: Schema| {
+            let declared = self.tables.borrow().get(&name).cloned();
+            match declared {
+                Some(table) => Ok(table),
+                None => self.declare(&name, Rc::new(schema), false),
+            }
+        };
+        Ok(Disk {
+            parts: held(parts_of(name), parts)?,
+            data: held(data_of(name), data)?,
+            pages: Arc::default(),
+            next: Rc::new(Cell::new(1)),
+        })
+    }
+
+    /// Makes the rows of `adding` its column table's, all or none.
+    pub fn append(&self, adding: Adding) -> Result<()> {
+        let table = adding.table().clone();
+        let freezes = adding.freezes();
+        self.change(&table, freezes, || adding.finish())
+    }
+
+    /// Moves the delta of `table` into blocks; see the glossary of `columns`.
+    pub fn freeze(&self, table: &Rc<Appended>) -> Result<()> {
+        self.change(table, true, || table.freeze())
+    }
+
+    /// Runs `body`, which appends to `table`, and freezes its delta only if `freezes` is set,
+    /// and stores what it did. Undoes it if either fails.
+    fn change(&self, table: &Rc<Appended>, freezes: bool, body: impl FnOnce() -> Result<()>) -> Result<()> {
+        let held = {
+            let version = table.version.borrow();
+            (version.frozen.len(), version.delta.len())
+        };
+        let before = table.before(freezes);
+        let disk = table.disk.borrow().clone();
+        let Some(disk) = disk else {
+            if let Err(error) = body() {
+                table.restore(before);
+                return Err(error);
+            }
+            if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
+                transaction.undo.push(Undo::Columns(table.clone(), before));
+            }
+            return Ok(());
+        };
+        self.writable()?;
+        self.transaction(|| {
+            let mut transaction = self.transaction.borrow_mut();
+            transaction
+                .as_mut()
+                .expect("the transaction is running")
+                .undo
+                .push(Undo::Columns(table.clone(), before));
+            drop(transaction);
+            body()?;
+            self.save_parts(table, &disk, held)
+        })
+    }
+
+    /// Stores what `table` has that it had not when it held `frozen` and `delta` entries.
+    fn save_parts(&self, table: &Appended, disk: &Disk, (frozen, delta): (usize, usize)) -> Result<()> {
+        let after = table.version();
+        let (mut frozen_parts, mut delta_parts) = (Vec::new(), Vec::new());
+        let put_part = |frozen: bool, packed: Vec<u8>| -> Result<i64> {
+            let part = disk.next.replace(disk.next.get() + 1);
+            let row = vec![Value::Int(part), Value::Bool(frozen), bytes(packed)];
+            self.put(&disk.parts, row.into(), Put::Insert)?;
+            Ok(part)
+        };
+        let fresh = &after.frozen[frozen..];
+        let mut added = &after.delta[..];
+        if fresh.is_empty() {
+            added = &after.delta[delta..];
+        } else {
+            for part in after.delta_parts.iter() {
+                let key = disk.parts.key_of(|_| Value::Int(*part))?;
+                self.delete(&disk.parts, key)?;
+            }
+            for blocks in fresh {
+                for place in 0..blocks.count() {
+                    let part = put_part(true, blocks.head(place)?)?;
+                    for position in 0..blocks.width(place) {
+                        let packed = bytes(blocks.packed_column(place, position)?);
+                        let row = vec![Value::Int(part), Value::Int(position as i64), packed];
+                        self.put(&disk.data, row.into(), Put::Insert)?;
+                    }
+                    blocks.read_from(place, disk.source(part));
+                    frozen_parts.push(part);
+                }
+            }
+        }
+        if !added.is_empty() {
+            let mut blocks = Blocks::default();
+            added.iter().try_for_each(|row| blocks.push(row))?;
+            blocks.finish()?;
+            for place in 0..blocks.count() {
+                let part = put_part(false, blocks.packed(place)?)?;
+                delta_parts.push(part);
+            }
+        }
+        let froze = !fresh.is_empty();
+        // A version held here would have the lists below copied.
+        drop(after);
+        disk.refresh();
+        let mut version = table.version.borrow_mut();
+        if froze {
+            version.delta_parts = Rc::default();
+        }
+        Rc::make_mut(&mut version.frozen_parts).extend(frozen_parts);
+        Rc::make_mut(&mut version.delta_parts).extend(delta_parts);
+        Ok(())
+    }
+
+    /// Has the column tables of a mirror hold what its tables of rows now do. With `all`,
+    /// nothing of what they held is kept.
+    pub(super) fn reload_columns(&self, all: bool) -> Result<()> {
+        for table in self.column_tables() {
+            let Some(disk) = table.disk.borrow().clone() else {
+                continue;
+            };
+            let retired = disk.parts.retired.get() || disk.data.retired.get();
+            if retired {
+                self.complete()?;
+                *table.disk.borrow_mut() = Some(self.part_tables(&table.name)?);
+            }
+            table.load(all || retired)?;
+        }
+        Ok(())
+    }
+}
+
+/// The schema and the order that row 0 of `parts` holds.
+fn definition(parts: &Table) -> Result<Option<(serde_json::Value, Option<String>)>> {
+    let Some(row) = parts.get(&parts.key_of(|_| Value::Int(0))?)? else {
+        return Ok(None);
+    };
+    let Value::Scalar(Scalar::Bytes(bytes)) = &row[2] else {
+        bail!("{}: the schema is damaged", parts.name);
+    };
+    let mut stored: serde_json::Value = serde_json::from_slice(bytes)?;
+    let order = stored["order"].as_str().map(str::to_string);
+    Ok(Some((stored["schema"].take(), order)))
 }
 
 /// Puts the rows it is given into blocks.
@@ -125,6 +406,12 @@ impl Adding {
         self.count
     }
 
+    /// Whether `finish()` will freeze the delta.
+    fn freezes(&self) -> bool {
+        let held = self.table.version.borrow().delta.len();
+        self.packed.is_some() || held + self.rows.len() >= self.table.full.get()
+    }
+
     /// Makes the rows the table's, after those that it has now.
     pub(super) fn finish(self) -> Result<()> {
         let Some(packed) = self.packed else {
@@ -144,6 +431,17 @@ pub struct Version {
     frozen: Rc<Vec<Rc<Blocks>>>,
     delta: Rc<Vec<Row>>,
     newest: Option<Value<'static>>,
+    /// The parts that hold the frozen blocks, and those that hold the delta, on disk.
+    frozen_parts: Rc<Vec<i64>>,
+    delta_parts: Rc<Vec<i64>>,
+}
+
+/// What puts a table back as it was before a change. A whole version keeps the delta shared,
+/// which has the next append copy it, so it is held only by a change that replaces the delta.
+pub(super) enum Before {
+    /// How many rows and parts the delta had.
+    Added(usize, usize),
+    Frozen(Version),
 }
 
 impl Version {
@@ -188,6 +486,7 @@ impl Appended {
             order,
             version: RefCell::default(),
             full: Cell::new(BLOCK),
+            disk: RefCell::default(),
         })
     }
 
@@ -196,9 +495,27 @@ impl Appended {
         self.version.borrow().clone()
     }
 
-    /// Puts back `version`, as a transaction that fails does.
-    pub(super) fn restore(&self, version: Version) {
-        *self.version.borrow_mut() = version;
+    /// What puts back the rows there are now, after a change that freezes the delta or does not.
+    fn before(&self, freezes: bool) -> Before {
+        let version = self.version.borrow();
+        match freezes {
+            true => Before::Frozen(version.clone()),
+            false => Before::Added(version.delta.len(), version.delta_parts.len()),
+        }
+    }
+
+    /// Puts back the rows of `before`, as a transaction that fails does.
+    ///
+    /// NOTE: the changes after `before` have to be undone first, the last one first.
+    pub(super) fn restore(&self, before: Before) {
+        let mut version = self.version.borrow_mut();
+        match before {
+            Before::Frozen(whole) => *version = whole,
+            Before::Added(rows, parts) => {
+                Rc::make_mut(&mut version.delta).truncate(rows);
+                Rc::make_mut(&mut version.delta_parts).truncate(parts);
+            }
+        }
     }
 
     /// Adds `rows`, which fit the schema, after those there are, and freezes the delta
@@ -212,6 +529,66 @@ impl Appended {
         if full {
             self.freeze()?;
         }
+        Ok(())
+    }
+
+    /// Takes the rows that the parts hold. Unless `all` is set, it reads only the parts after
+    /// those it has taken.
+    fn load(&self, all: bool) -> Result<()> {
+        let Some(disk) = self.disk.borrow().clone() else {
+            return Ok(());
+        };
+        let mut version = match all {
+            true => Version::default(),
+            false => self.version(),
+        };
+        let taken = version.frozen_parts.last().max(version.delta_parts.last()).copied();
+        let mut last = taken.unwrap_or(0);
+        let mut heads = Vec::new();
+        let mut delta = Blocks::default();
+        let mut delta_parts = Vec::new();
+        let from = disk.parts.key_of(|_| Value::Int(last + 1))?;
+        disk.parts.scan_from(&from, |_, values| {
+            let (Value::Int(part), Value::Bool(frozen), Value::Scalar(Scalar::Bytes(packed))) =
+                (&values[0], &values[1], &values[2])
+            else {
+                bail!("{}: a part is damaged", self.name);
+            };
+            last = *part;
+            match frozen {
+                true => heads.push((*part, packed.clone())),
+                false => {
+                    delta.push_packed(packed)?;
+                    delta_parts.push(*part);
+                }
+            }
+            Ok(true)
+        })?;
+        disk.refresh();
+        disk.next.set(disk.next.get().max(last + 1));
+        if !heads.is_empty() {
+            // The commit that froze these blocks removed the delta there was.
+            version.delta = Rc::default();
+            version.delta_parts = Rc::default();
+            let frozen = Rc::make_mut(&mut version.frozen);
+            for (part, head) in &heads {
+                let mut blocks = Blocks::default();
+                blocks.push_stored(head, disk.source(*part))?;
+                frozen.push(Rc::new(blocks));
+                Rc::make_mut(&mut version.frozen_parts).push(*part);
+            }
+            if let (Some(at), Some(blocks)) = (self.order, frozen.last()) {
+                version.newest = Some(blocks.last(at)?);
+            }
+        }
+        if !delta_parts.is_empty() {
+            Rc::make_mut(&mut version.delta_parts).extend(delta_parts);
+            let rows = Rc::make_mut(&mut version.delta);
+            delta.visit(0, usize::MAX, &mut |record| {
+                rows.push((0..record.len()).map(|at| record.get(at).owned()).collect());
+            });
+        }
+        *self.version.borrow_mut() = version;
         Ok(())
     }
 
@@ -304,7 +681,7 @@ impl Appended {
     }
 
     /// Moves the delta into blocks; see the glossary.
-    pub fn freeze(&self) -> Result<()> {
+    fn freeze(&self) -> Result<()> {
         let mut version = self.version.borrow_mut();
         if version.delta.is_empty() {
             return Ok(());
@@ -455,6 +832,105 @@ mod tests {
             }
             if let Some((version, expected)) = before {
                 prop_assert_eq!(read(&table, &version), expected);
+            }
+        }
+    }
+
+    /// A column table on disk opens with the rows of every append that succeeded and of no
+    /// other, through operations that fail, transactions that fail, checkpoints and crashes. An
+    /// append that failed as the disk did may be there whole after a crash.
+    #[test]
+    fn a_column_table_on_disk_keeps_what_it_took_through_failures_and_crashes() {
+        use crate::store::crash::{generator, runs};
+        use crate::store::disk::Sim;
+        use crate::store::{Durability, Options};
+        type Rows = Vec<Vec<Value<'static>>>;
+        let open = |sim: &Arc<Sim>, ordered: bool| -> Result<(Store, Rc<Appended>)> {
+            let disk = Arc::new(sim.clone());
+            let options = Options::new(Durability::Commit);
+            let store = Store::open_on(disk, Some(std::path::Path::new("/shop")), options)?;
+            let made = table(ordered, false);
+            let table = store.columns("t", made.schema.clone(), ordered.then_some("value"))?;
+            table.full.set(8);
+            Ok((store, table))
+        };
+        for seed in runs(60) {
+            let mut random = generator(seed);
+            let ordered = random(2) == 0;
+            let mut sim = Sim::new();
+            let (mut store, mut columns) = open(&sim, ordered).unwrap();
+            let sorted = |mut rows: Rows| {
+                if ordered {
+                    rows.sort_by(|a, b| crate::group::compare("t", &a[0], &b[0]).unwrap());
+                }
+                rows
+            };
+            let (mut expected, mut unsure, mut n, mut from): (Rows, Option<Rows>, _, _) = (Vec::new(), None, 0, 0);
+            for _ in 0..40 {
+                let mut rows = |random: &mut dyn FnMut(u64) -> u64| -> Rows {
+                    let count = [1, 2, 5, 20][random(4) as usize];
+                    let rows = (0..count).map(|_| {
+                        n += 1;
+                        vec![Value::Int(from + random(6) as i64), Value::Int(n)]
+                    });
+                    let rows = rows.collect();
+                    from += 6;
+                    rows
+                };
+                let append = |store: &Store, rows: &Rows| -> Result<()> {
+                    let mut adding = columns.adding();
+                    rows.iter().try_for_each(|row| adding.push(row.clone().into()))?;
+                    store.append(adding)
+                };
+                if random(8) == 0 {
+                    sim.fail_after(1 + random(5));
+                }
+                let mut then = expected.clone();
+                let outcome = match random(10) {
+                    0 => store.freeze(&columns),
+                    1 => store.checkpoint(),
+                    2 => {
+                        let (first, second) = (rows(&mut random), rows(&mut random));
+                        let failed: Result<()> = store.transaction(|| {
+                            append(&store, &first)?;
+                            append(&store, &second)?;
+                            bail!("the transaction fails")
+                        });
+                        assert!(failed.is_err());
+                        Ok(())
+                    }
+                    3 => {
+                        let (first, second) = (rows(&mut random), rows(&mut random));
+                        then.extend(first.iter().chain(&second).cloned());
+                        store.transaction(|| append(&store, &first).and_then(|()| append(&store, &second)))
+                    }
+                    _ => {
+                        let rows = rows(&mut random);
+                        then.extend(rows.iter().cloned());
+                        append(&store, &rows)
+                    }
+                };
+                let failed = outcome.is_err();
+                match outcome {
+                    Ok(()) => expected = then,
+                    Err(_) => unsure = Some(then),
+                }
+                sim.clear_failure();
+                assert_eq!(
+                    read(&columns, &columns.version()),
+                    sorted(expected.clone()),
+                    "seed {seed}"
+                );
+                if failed || random(6) == 0 {
+                    let crashed = sim.crashed(&mut random);
+                    sim = crashed;
+                    (store, columns) = open(&sim, ordered).unwrap_or_else(|error| panic!("seed {seed}: {error:#}"));
+                    let found = read(&columns, &columns.version());
+                    if let Some(unsure) = unsure.take().filter(|unsure| found == sorted(unsure.clone())) {
+                        expected = unsure;
+                    }
+                    assert_eq!(found, sorted(expected.clone()), "seed {seed}: after a crash");
+                }
             }
         }
     }

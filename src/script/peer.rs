@@ -291,7 +291,8 @@ impl Offered {
         reply: &mut Frames,
     ) -> Result<()> {
         let query = Query::enter(lua, session, self.limits, |session| {
-            for table in self.store.declared() {
+            let declared = self.store.declared().into_iter();
+            for table in declared.filter(|table| !crate::store::hidden(&table.name)) {
                 let name = table.name.clone();
                 session.env().set(name, LuaTable::new(&self.store, table, session))?;
             }

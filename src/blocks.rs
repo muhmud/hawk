@@ -11,6 +11,8 @@
 //!   dense      holding a value for each row that is not null, as `Slice` does. A
 //!              column with nulls finds a row's value by the nulls before it; see
 //!              `Column::place()`
+//!   source     what gives the bytes of a column of a block that a store holds on disk; see
+//!              `Blocks::push_stored()`
 //!   untyped    holding `Value::Text`, as a CSV field is. Such a column is held as
 //!              numbers only when each value prints back as the text it was, e.g.
 //!              `7` but not `007` or `+7`
@@ -42,6 +44,9 @@ mod spill;
 
 use cache::Cache;
 pub use cache::{held, set_budget, set_directory};
+
+/// Gives the bytes of the column at a position, as `Blocks::packed_column()` gave them.
+pub type Source = Arc<dyn Fn(usize) -> Result<Vec<u8>> + Send + Sync>;
 
 /// The most rows a block holds.
 pub const BLOCK: usize = 65_536;
@@ -661,6 +666,7 @@ impl Built {
             rows: self.rows,
             labels: self.labels,
             path: OnceLock::new(),
+            source: OnceLock::new(),
         });
         let columns = self.columns.into_iter().map(Arc::new).enumerate().collect();
         (stored, columns)
@@ -680,7 +686,8 @@ impl Built {
 
 /// A block of columns as the cache knows it. Its columns are in the cache, or in its
 /// file, or both. A column the cache does not hold is always in the file, as the cache
-/// writes the block's file before it lets the first of its columns go.
+/// writes the block's file before it lets the first of its columns go. A block with a source
+/// has its columns from that, and no file.
 pub struct Stored {
     id: u64,
     cache: &'static Cache,
@@ -693,6 +700,7 @@ pub struct Stored {
     kept: Vec<spill::Kept>,
     /// The block's file, once it is written.
     path: OnceLock<std::path::PathBuf>,
+    source: OnceLock<Source>,
 }
 
 impl Summary for Stored {
@@ -1193,6 +1201,18 @@ impl Columns {
             self.fail(error);
             Arc::new(Column::nulls(self.block.rows))
         };
+        if let Some(source) = self.block.source.get() {
+            let read =
+                source(position).and_then(|bytes| packed::read_column(&bytes, self.block.rows, &self.block.labels));
+            let column = match read {
+                Ok(column) => Arc::new(column),
+                Err(error) => return fail(error),
+            };
+            if let Err(error) = self.block.cache.insert(&self.block, vec![(position, column.clone())]) {
+                self.fail(error);
+            }
+            return column;
+        }
         let opened = self.opened.get_or_init(|| {
             let path = self
                 .block

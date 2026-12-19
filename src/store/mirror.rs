@@ -807,6 +807,7 @@ impl Store {
                 format!("the record of LSN {lsn} cannot be applied, so the mirror has to be copied again")
             })?;
         }
+        self.reload_columns(false)?;
         self.keep_up(true)
     }
 
@@ -971,7 +972,7 @@ impl Store {
                 }
             }
         }
-        Ok(())
+        self.reload_columns(true)
     }
 
     /// Promises to take no records of a term below `term`, and gives what the store has.

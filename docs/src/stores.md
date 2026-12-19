@@ -195,7 +195,9 @@ orders:rows():where |qty > 2|:write()
 - `shop:table("events", event, { engine = "columns", order = "ts" })` makes a column
   table, whose rows are appended and read in order. Its schema has no key or index.
   It holds its rows by column in blocks of 65,536, which reads take as batches, as
-  they take `snapshot()`'s. Only `store()` in memory keeps one for now.
+  they take `snapshot()`'s. A read from disk takes only the columns it needs, and skips
+  the blocks that a `where` on their values rules out. The schema and `order` of a table
+  on disk cannot change.
 
   - `t:append(rows)` adds a row, a list of rows or a stream's rows, all or none, and
     gives how many. In a `shop:transaction()`, they are taken back if it fails. A

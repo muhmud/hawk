@@ -477,6 +477,25 @@ impl Slot {
         self.held().place.as_ref().map(|(place, _)| *place)
     }
 
+    /// The page, of the tree called `tree`, read from the data file if the cache has let it go.
+    fn page(&self, tree: &str) -> Result<Arc<Page>> {
+        let place = {
+            let held = self.held();
+            if let Some(page) = &held.dirty {
+                return Ok(page.clone());
+            }
+            held.place.clone()
+        };
+        if let Some(page) = cache::page(self.id).and_then(|page| page.downcast::<Page>().ok()) {
+            return Ok(page);
+        }
+        let (place, file) = place.expect("a clean page has a place");
+        let payload = read(&*file, place)?;
+        let page = Arc::new(Page::parsed(payload).with_context(|| format!("{tree}: a page is damaged"))?);
+        cache::hold_page(self.id, page.clone() as Arc<dyn Any + Send + Sync>, page.bytes())?;
+        Ok(page)
+    }
+
     /// Takes `page`, which has changed.
     fn put(&self, page: Page) {
         self.held().dirty = Some(Arc::new(page));
@@ -623,11 +642,17 @@ impl Table {
     /// Calls `each` with the key and fields of every row in key order, as the table is
     /// when the call begins. Text is borrowed from the page.
     pub fn scan(&self, mut each: impl FnMut(&[u8], &[Value<'_>]) -> Result<bool>) -> Result<()> {
+        self.scan_from(&[], &mut each)
+    }
+
+    /// `scan()` from the first row whose key is `from` or after it.
+    fn scan_from(&self, from: &[u8], mut each: impl FnMut(&[u8], &[Value<'_>]) -> Result<bool>) -> Result<()> {
         let pages = self.tree.pages.borrow().clone();
-        for slot in pages.values() {
+        for (_, slot) in pages.from(from) {
             let page = self.tree.page(slot)?;
             let mut values = Vec::with_capacity(self.schema.fields.len());
-            for at in 0..page.len() {
+            let first = page.find(from).unwrap_or_else(|at| at);
+            for at in first..page.len() {
                 let key = self.values(page.entry(at), &mut values)?;
                 if !each(key, &values)? {
                     return Ok(());
@@ -1075,23 +1100,8 @@ impl Tree {
         Ok(())
     }
 
-    /// The page of `slot`, read from the data file if the cache has let it go.
     fn page(&self, slot: &Slot) -> Result<Arc<Page>> {
-        let place = {
-            let held = slot.held();
-            if let Some(page) = &held.dirty {
-                return Ok(page.clone());
-            }
-            held.place.clone()
-        };
-        if let Some(page) = cache::page(slot.id).and_then(|page| page.downcast::<Page>().ok()) {
-            return Ok(page);
-        }
-        let (place, file) = place.expect("a clean page has a place");
-        let payload = read(&*file, place)?;
-        let page = Arc::new(Page::parsed(payload).with_context(|| format!("{}: a page is damaged", self.name))?);
-        cache::hold_page(slot.id, page.clone() as Arc<dyn Any + Send + Sync>, page.bytes())?;
-        Ok(page)
+        slot.page(&self.name)
     }
 
     /// Puts `entry`, whose key is `key`, as `put` says, and gives the entry it
@@ -1551,7 +1561,7 @@ enum Undo {
     /// The entry with this key, or none.
     Row(Rc<Table>, Vec<u8>, Option<Vec<u8>>),
     /// The rows of a column table before an append.
-    Columns(Rc<columns::Appended>, columns::Version),
+    Columns(Rc<columns::Appended>, columns::Before),
     /// The transaction prepared with this id, or none.
     Prepared(prepared::Held, String, Option<Rc<prepared::Prepared>>),
 }
@@ -2121,6 +2131,9 @@ impl Store {
         };
         if bare.is_none() && self.tables.borrow().contains_key(name) || self.columns.borrow().contains_key(name) {
             bail!("{name}: the table is declared already");
+        }
+        if self.catalog.borrow().contains_key(&columns::parts_of(name)) {
+            bail!("{name}: the store holds a column table of this name");
         }
         let known = self.catalog.borrow().get(name).cloned();
         let stored: Option<serde_json::Value> = match &known {
@@ -3007,20 +3020,6 @@ impl Store {
         committed
     }
 
-    /// The column table `name`, whose rows fit `schema` and are ordered by the field
-    /// `order` names, if it does; see `columns`.
-    pub fn columns(&self, name: &str, schema: Rc<Schema>, order: Option<&str>) -> Result<Rc<columns::Appended>> {
-        if self.files.as_ref().is_some_and(|files| !files.memory) {
-            bail!("{name}: a store on disk keeps no column tables yet; store() in memory does");
-        }
-        if self.tables.borrow().contains_key(name) || self.columns.borrow().contains_key(name) {
-            bail!("{name}: the table is declared already");
-        }
-        let table = Rc::new(columns::Appended::new(name, schema, order)?);
-        self.columns.borrow_mut().insert(name.to_string(), table.clone());
-        Ok(table)
-    }
-
     /// The column table called `name`.
     pub fn column_table(&self, name: &str) -> Option<Rc<columns::Appended>> {
         self.columns.borrow().get(name).cloned()
@@ -3029,17 +3028,6 @@ impl Store {
     /// The column tables the program has declared, by name.
     pub fn column_tables(&self) -> Vec<Rc<columns::Appended>> {
         self.columns.borrow().values().cloned().collect()
-    }
-
-    /// Makes the rows of `adding` its column table's, all or none.
-    pub fn append(&self, adding: columns::Adding) -> Result<()> {
-        let table = adding.table().clone();
-        let before = table.version();
-        adding.finish()?;
-        if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
-            transaction.undo.push(Undo::Columns(table, before));
-        }
-        Ok(())
     }
 
     /// Logs the net effect of `ops` as one record, tagged `tag`, and checkpoints once
@@ -3865,8 +3853,8 @@ fn undo(undo: Vec<Undo>) {
         let _ = match undone {
             Undo::Row(table, key, Some(entry)) => table.put(key, entry, Put::Replay).map(|_| ()),
             Undo::Row(table, key, None) => table.remove(&key).map(|_| ()),
-            Undo::Columns(table, version) => {
-                table.restore(version);
+            Undo::Columns(table, before) => {
+                table.restore(before);
                 Ok(())
             }
             Undo::Prepared(held, id, was) => {

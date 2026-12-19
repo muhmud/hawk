@@ -9,7 +9,7 @@
 //!              is read from the file again, so only clean pages are held here; see
 //!              `crate::store`
 //!   evict      to let go of the least recently used entry, after writing its block's
-//!              file if the block has none yet
+//!              file if the block has none yet, and no source
 //!
 //! A column that is fetched from a file comes back here, so the columns that replays
 //! use stay in memory, whichever snapshot and block they are of.
@@ -187,8 +187,9 @@ impl Cache {
     /// Holds `columns` of `block`, and then evicts until the columns held fit the
     /// budget.
     ///
-    /// NOTE: a block whose file is not written must have every column held, as evicting
-    /// one of them writes the file from them. A new block gives all its columns at once.
+    /// NOTE: a block that has no source and whose file is not written must have every column
+    /// held, as evicting one of them writes the file from them. A new block gives all its
+    /// columns at once.
     pub(super) fn insert(&self, block: &Arc<Stored>, columns: Vec<(usize, Arc<Column>)>) -> Result<()> {
         let mut state = lock(&self.state);
         state.blocks.insert(block.id, Arc::downgrade(block));
@@ -220,7 +221,7 @@ impl Cache {
             };
             let (id, _) = key;
             if let Some(block) = state.blocks.get(&id).and_then(Weak::upgrade) {
-                if block.path.get().is_none() {
+                if block.path.get().is_none() && block.source.get().is_none() {
                     let columns: Vec<Arc<Column>> = (0..block.kept.len())
                         .map(|position| {
                             state

@@ -64,6 +64,97 @@ impl Blocks {
         Ok(out)
     }
 
+    /// What is needed to hold the block at `place` with its columns left in a store: its shape,
+    /// labels and what is known of its columns. The rows have to be of one shape.
+    pub fn head(&self, place: usize) -> Result<Vec<u8>> {
+        let Block::Columns(stored) = &self.blocks[place] else {
+            bail!("the rows of a block differ in shape");
+        };
+        let shape = &stored.shape;
+        ensure!(!shape.lined, "a block of lines is not stored");
+        let mut out = Vec::new();
+        codec::varint(&mut out, stored.rows as u64);
+        codec::varint(&mut out, shape.width as u64);
+        put_names(&mut out, shape.names.as_deref());
+        put_labels(&mut out, &stored.labels);
+        stored
+            .known
+            .iter()
+            .for_each(|known| put_known(&mut out, known.as_ref()));
+        Ok(out)
+    }
+
+    /// How many columns the block at `place` has.
+    pub fn width(&self, place: usize) -> usize {
+        match &self.blocks[place] {
+            Block::Columns(stored) => stored.shape.width,
+            Block::Rows(_) => 0,
+        }
+    }
+
+    /// The bytes of the column at `position` of the block at `place`, for a `Source`.
+    pub fn packed_column(&self, place: usize, position: usize) -> Result<Vec<u8>> {
+        let Block::Columns(stored) = &self.blocks[place] else {
+            bail!("the rows of a block differ in shape");
+        };
+        let columns = Columns::of(stored);
+        let mut out = Vec::new();
+        put_column(&mut out, columns.held(position).context("the block lacks the column")?);
+        match columns.failure() {
+            Some(error) => Err(error),
+            None => Ok(out),
+        }
+    }
+
+    /// The value of the last row in the column at `position`, or null if there is no row.
+    pub fn last(&self, position: usize) -> Result<Value<'static>> {
+        match self.blocks.last() {
+            None => Ok(Value::Null),
+            Some(Block::Columns(stored)) => {
+                let columns = Columns::of(stored);
+                let value = columns.get(position, stored.rows - 1).owned();
+                columns.failure().map_or(Ok(value), Err)
+            }
+            Some(Block::Rows(_)) => bail!("the rows of a block differ in shape"),
+        }
+    }
+
+    /// Has the block at `place` read the columns that memory lets go from `source`.
+    pub fn read_from(&self, place: usize, source: Source) {
+        if let Block::Columns(stored) = &self.blocks[place] {
+            let _ = stored.source.set(source);
+        }
+    }
+
+    /// Adds the block whose `head()` is `head`, and whose columns `source` gives.
+    pub fn push_stored(&mut self, head: &[u8], source: Source) -> Result<()> {
+        self.end_block()?;
+        let mut reader = Reader::new(head);
+        let reader = &mut reader;
+        let rows = reader.varint()? as usize;
+        ensure!((1..=BLOCK).contains(&rows), "a block has {rows} rows");
+        let width = reader.count()?;
+        let names = names(reader, width)?;
+        let labels = labels(reader)?;
+        let known = (0..width).map(|_| known(reader)).collect::<Result<_>>()?;
+        self.blocks.push(Block::Columns(Arc::new(Stored {
+            id: cache::number(),
+            cache: self.cache,
+            shape: Shape {
+                width,
+                names,
+                lined: false,
+            },
+            rows,
+            labels,
+            known,
+            kept: vec![spill::Kept::Empty; width],
+            path: OnceLock::new(),
+            source: OnceLock::from(source),
+        })));
+        Ok(())
+    }
+
     /// Adds the block that `packed()` gave as `bytes`.
     pub fn push_packed(&mut self, bytes: &[u8]) -> Result<()> {
         self.end_block()?;
@@ -215,6 +306,79 @@ fn put_column(out: &mut Vec<u8>, column: &Column) {
             put_numbers(out, ends, u32::to_le_bytes);
         }
     }
+}
+
+fn put_known(out: &mut Vec<u8>, known: Option<&Known>) {
+    let Some(Known { bounds, nulls }) = known else {
+        return out.push(0);
+    };
+    out.push(1 + *nulls as u8);
+    match bounds {
+        None => out.push(0),
+        Some(Bounds::Int(least, most)) => {
+            out.push(1);
+            [least, most]
+                .iter()
+                .for_each(|bound| out.extend_from_slice(&bound.to_le_bytes()));
+        }
+        Some(Bounds::Float(least, most)) => {
+            out.push(2);
+            [least, most]
+                .iter()
+                .for_each(|bound| out.extend_from_slice(&bound.to_le_bytes()));
+        }
+        Some(Bounds::Decimal(least, most, scale)) => {
+            out.push(3);
+            [least, most]
+                .iter()
+                .for_each(|bound| out.extend_from_slice(&bound.to_le_bytes()));
+            out.extend_from_slice(&scale.to_le_bytes());
+        }
+        Some(Bounds::Text(least, most)) => {
+            out.push(4);
+            for bound in [least, most] {
+                codec::varint(out, bound.len() as u64);
+                out.extend_from_slice(bound);
+            }
+        }
+    }
+}
+
+fn known(reader: &mut Reader<'_>) -> Result<Option<Known>> {
+    fn number<const N: usize>(reader: &mut Reader<'_>) -> Result<[u8; N]> {
+        Ok(reader.take(N)?.try_into()?)
+    }
+    let nulls = match reader.byte()? {
+        0 => return Ok(None),
+        nulls => nulls > 1,
+    };
+    let bounds = match reader.byte()? {
+        0 => None,
+        1 => Some(Bounds::Int(
+            i64::from_le_bytes(number(reader)?),
+            i64::from_le_bytes(number(reader)?),
+        )),
+        2 => Some(Bounds::Float(
+            f64::from_le_bytes(number(reader)?),
+            f64::from_le_bytes(number(reader)?),
+        )),
+        3 => Some(Bounds::Decimal(
+            i128::from_le_bytes(number(reader)?),
+            i128::from_le_bytes(number(reader)?),
+            i64::from_le_bytes(number(reader)?),
+        )),
+        4 => Some(Bounds::Text(reader.bytes()?.to_vec(), reader.bytes()?.to_vec())),
+        tag => bail!("no bounds have the tag {tag}"),
+    };
+    Ok(Some(Known { bounds, nulls }))
+}
+
+/// The column that `packed_column()` gave as `bytes`, of a block of `rows` rows.
+pub(super) fn read_column(bytes: &[u8], rows: usize, labels: &Labels) -> Result<Column> {
+    let mut reader = Reader::new(bytes);
+    let read = column(&mut reader, rows, labels)?;
+    ensure!(reader.rest().is_empty(), "a column has bytes after its end");
+    Ok(read)
 }
 
 /// Reads a column of a block of `rows` rows.
@@ -394,6 +558,44 @@ mod tests {
             assert_eq!(read.count(), blocks.count());
             assert_eq!(rows(&read), rows(&blocks));
         }
+    }
+
+    /// A block whose columns come from a source has the rows and the bounds it was stored with,
+    /// and reads only the columns asked for.
+    #[test]
+    fn a_stored_block_reads_its_columns_from_its_source() {
+        let blocks = &samples()[0];
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let columns: Vec<Vec<u8>> = (0..blocks.width(0))
+            .map(|position| blocks.packed_column(0, position).unwrap())
+            .collect();
+        let told = asked.clone();
+        let mut read = Blocks::default();
+        read.push_stored(
+            &blocks.head(0).unwrap(),
+            Arc::new(move |position| {
+                told.lock().unwrap().push(position);
+                Ok(columns[position].clone())
+            }),
+        )
+        .unwrap();
+        let (Block::Columns(was), Block::Columns(is)) = (&blocks.blocks[0], &read.blocks[0]) else {
+            panic!("the rows have one shape");
+        };
+        assert_eq!(is.known, was.known);
+        assert_eq!(read.len(), blocks.len());
+        assert_eq!(Columns::of(is).get(0, 7), Value::Int(-43));
+        assert_eq!(*asked.lock().unwrap(), [0]);
+        assert_eq!(rows(&read), rows(blocks));
+        let mut failing = Blocks::default();
+        let failure: Source = Arc::new(|_| bail!("the disk is gone"));
+        failing.push_stored(&blocks.head(0).unwrap(), failure).unwrap();
+        let columns = match &failing.blocks[0] {
+            Block::Columns(stored) => Columns::of(stored),
+            Block::Rows(_) => unreachable!(),
+        };
+        assert_eq!(columns.get(0, 7), Value::Null);
+        assert!(columns.failure().unwrap().to_string().contains("gone"));
     }
 
     /// Bytes cut short fail, and changed bytes fail or are some other block, whose every

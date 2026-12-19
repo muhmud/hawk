@@ -832,6 +832,7 @@ impl UserData for LuaStore {
                         table,
                         session: this.session.clone(),
                     };
+                    dispatched(&this.store, Ok(()))?;
                     return lua.create_userdata(columns).map(Value::UserData);
                 }
                 if order.is_some() {
@@ -1151,8 +1152,7 @@ impl LuaColumns {
             }
         }
         let count = adding.count();
-        self.store.append(adding).map_err(refused)?;
-        Ok(count)
+        dispatched(&self.store, self.store.append(adding).map(|()| count).map_err(refused))
     }
 }
 
@@ -1168,9 +1168,11 @@ impl UserData for LuaColumns {
         });
         // `t:freeze()`: holds the rows appended since the last freeze by column.
         methods.add_method("freeze", |_, this, ()| {
-            this.table
-                .freeze()
-                .map_err(|error| mlua::Error::runtime(format!("{error:#}")))
+            let frozen = this.store.freeze(&this.table);
+            dispatched(
+                &this.store,
+                frozen.map_err(|error| mlua::Error::runtime(format!("{error:#}"))),
+            )
         });
         methods.add_meta_method(mlua::MetaMethod::Len, |_, this, ()| Ok(this.table.version().len()));
     }

@@ -6,15 +6,15 @@ order={'lineitem':'l_shipdate','orders':'o_orderdate'}
 t=collections.OrderedDict()
 for r in csv.DictReader(open('tpch/columns.csv')): t.setdefault(r['table_name'],[]).append((r['column_name'],r['data_type']))
 h=lambda d:'types.integer' if d in('BIGINT','INTEGER') else 'types.date' if d=='DATE' else 'types.decimal { places = 2 }' if d.startswith('DEC') else 'types.text'
-out=['-- TPC-H in tables of columns, which are held in memory.','--','--   LOAD=DIRECTORY hawk -f tpch.lua','--','-- The directory has Parquet files of 500,000 rows, e.g. orders_2.parquet. Written by `mk.py`.','local shop = store()','local tables = {}']
+out=['-- TPC-H in tables of columns, held in memory, or in the store STORE if that is given. Tables','-- that have rows already are not loaded.','--','--   LOAD=DIRECTORY [STORE=DIRECTORY] hawk -f tpch.lua','--','-- The directory has Parquet files of 500,000 rows, e.g. orders_2.parquet. Written by `mk.py`.','local shop = store(env.STORE)','local tables = {}']
 for n,c in t.items():
     out.append(f'tables.{n} = shop:table("{n}", schema({{ '+', '.join(f'{a} = {h(d)}' for a,d in c)+f' }}), {{ engine = "columns", order = "{order.get(n,keys[n][0])}" }})')
-out.append('''-- In parts, as an append holds all its rows before it packs them. They are in the table's order.
+out.append('''-- How many files a table has, if more than one. They are in the table's order.
 for name, files in pairs { lineitem = 13, orders = 3, partsupp = 2 } do tables[name .. ""] = { tables[name], files } end
 for name, table in pairs(tables) do
   local files = 1
   if type(table) == "table" then table, files = table[1], table[2] end
-  for part = 0, files - 1 do table:append(source(env.LOAD .. "/" .. name .. "_" .. part .. ".parquet")) end
+  for part = 0, #table == 0 and files - 1 or -1 do table:append(source(env.LOAD .. "/" .. name .. "_" .. part .. ".parquet")) end
 end
 serve("postgres://127.0.0.1:17433"):store("tpch", shop, { timeout = "10m", memory = "2GB" })
 serve("hawk://127.0.0.1:17071"):store("tpch", shop, { timeout = "10m", memory = "2GB" })''')

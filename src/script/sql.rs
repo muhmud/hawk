@@ -793,6 +793,51 @@ impl Lowered {
     }
 }
 
+/// `input` without the rows for which `test`, which is resolved, is not true.
+fn filtered(mut input: Lowered, test: Expr) -> Lowered {
+    let names = |at: usize| input.place(at).name.clone();
+    // What hawk works out a column at a time goes first, and may find the rows
+    // by an index.
+    let (mut quick, mut slow, mut natives) = (Vec::new(), Vec::new(), Vec::new());
+    for part in test.conjuncts() {
+        let mut columns = Vec::new();
+        part.columns(&mut columns);
+        let plain = columns.iter().all(|at| !input.place(*at).name.contains('.'));
+        match part.native_test(&names).filter(|_| plain) {
+            Some(native) => {
+                natives.push(native);
+                quick.push(part);
+            }
+            None => slow.push(part),
+        }
+    }
+    let moved = |tests: Vec<Expr>| {
+        let test = Expr::joined(tests)?;
+        let test = test.moved(&|at| input.place(at).at);
+        Some(move |row: Row<'_>| Ok(test.truth(row.record)? == Some(true)))
+    };
+    let (quick, slow) = (moved(quick), moved(slow));
+    if let Some((_, tests)) = &mut input.ordered {
+        tests.extend(natives.iter().cloned());
+    }
+    let joined = natives
+        .into_iter()
+        .reduce(|all, native| native::Expr::Binary(native::Op::And, Box::new(all), Box::new(native)));
+    if let (Some(test), Some(native)) = (quick, joined) {
+        input.node = Rc::new(Node::Where {
+            parent: input.node,
+            test: Code::Rust(Rc::new(Closure::Exact(Box::new(test), native))),
+        });
+    }
+    if let Some(test) = slow {
+        input.node = Rc::new(Node::Where {
+            parent: input.node,
+            test: Code::Rust(Rc::new(Closure::Test(Box::new(test)))),
+        });
+    }
+    input
+}
+
 /// How a point reads: the table, the expression of each field of its key, the whole test,
 /// and what is done to its row.
 struct Point<'p> {
@@ -1376,48 +1421,7 @@ impl Running<'_> {
                 let test = self.resolved(test)?;
                 let mut wanted = needed.to_vec();
                 reads(&mut std::iter::once(&test), &mut wanted);
-                let mut input = self.lower(input, &wanted)?;
-                let names = |at: usize| input.place(at).name.clone();
-                // What hawk works out a column at a time goes first, and may find the rows
-                // by an index.
-                let (mut quick, mut slow, mut natives) = (Vec::new(), Vec::new(), Vec::new());
-                for part in test.conjuncts() {
-                    let mut columns = Vec::new();
-                    part.columns(&mut columns);
-                    let plain = columns.iter().all(|at| !input.place(*at).name.contains('.'));
-                    match part.native_test(&names).filter(|_| plain) {
-                        Some(native) => {
-                            natives.push(native);
-                            quick.push(part);
-                        }
-                        None => slow.push(part),
-                    }
-                }
-                let moved = |tests: Vec<Expr>| {
-                    let test = Expr::joined(tests)?;
-                    let test = test.moved(&|at| input.place(at).at);
-                    Some(move |row: Row<'_>| Ok(test.truth(row.record)? == Some(true)))
-                };
-                let (quick, slow) = (moved(quick), moved(slow));
-                if let Some((_, tests)) = &mut input.ordered {
-                    tests.extend(natives.iter().cloned());
-                }
-                let joined = natives
-                    .into_iter()
-                    .reduce(|all, native| native::Expr::Binary(native::Op::And, Box::new(all), Box::new(native)));
-                if let (Some(test), Some(native)) = (quick, joined) {
-                    input.node = Rc::new(Node::Where {
-                        parent: input.node,
-                        test: Code::Rust(Rc::new(Closure::Exact(Box::new(test), native))),
-                    });
-                }
-                if let Some(test) = slow {
-                    input.node = Rc::new(Node::Where {
-                        parent: input.node,
-                        test: Code::Rust(Rc::new(Closure::Test(Box::new(test)))),
-                    });
-                }
-                Ok(input)
+                Ok(filtered(self.lower(input, &wanted)?, test))
             }
             Plan::Project(input, columns) => {
                 let columns = columns
@@ -1485,11 +1489,12 @@ impl Running<'_> {
                     ordered: None,
                 };
                 let outer = matches!(kind, JoinKind::Left | JoinKind::Right | JoinKind::Full);
-                let test = rest.map(|rest| {
+                let test = rest.as_ref().filter(|_| outer).map(|rest| {
                     let rest = rest.moved(&|at| joined.place(at).at);
                     Rc::new(move |row: &dyn Record| Ok(rest.truth(row)? == Some(true))) as crate::pair::Rest
                 });
                 joined.node = Rc::new(Node::Join {
+                    by_column: true,
                     parent: left.node.clone(),
                     other: right.node.clone(),
                     kind: *kind,
@@ -1497,15 +1502,12 @@ impl Running<'_> {
                     right: on.iter().map(|(_, b)| right.expr(b)).collect(),
                     shared: Vec::new(),
                     suffix: String::new(),
-                    rest: test.clone().filter(|_| outer),
+                    rest: test,
                 });
-                if let Some(test) = test.filter(|_| !outer) {
-                    joined.node = Rc::new(Node::Where {
-                        parent: joined.node,
-                        test: Code::Rust(Rc::new(Closure::Test(Box::new(move |row: Row<'_>| test(row.record))))),
-                    });
-                }
-                Ok(joined)
+                Ok(match rest.filter(|_| !outer) {
+                    Some(rest) => filtered(joined, rest),
+                    None => joined,
+                })
             }
             Plan::Group {
                 input,

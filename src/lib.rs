@@ -15,6 +15,7 @@ pub mod group;
 pub mod http;
 pub mod interrupt;
 pub mod io;
+pub mod joined;
 pub mod json;
 pub mod keyed;
 pub mod listen;

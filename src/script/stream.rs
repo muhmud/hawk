@@ -862,6 +862,7 @@ impl Stream {
             }));
         }
         Ok(self.derive(Node::Join {
+            by_column: false,
             parent: self.node.clone(),
             other: other.node.clone(),
             kind,

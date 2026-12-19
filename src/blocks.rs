@@ -451,6 +451,15 @@ fn take(columns: &Columns, outcome: Outcome, whole: bool, stage: &mut dyn Stage)
         Outcome::Tally(tally) if stage.merge(&tally)? => Ok(()),
         Outcome::Written(written) => stage.write(written),
         Outcome::Chosen(chosen) => {
+            let Some((_, passed)) = chosen.first().copied() else {
+                return Ok(());
+            };
+            if whole && stage.batches() && chosen.iter().all(|(_, known)| *known == passed) {
+                let rows: Vec<u32> = chosen.iter().map(|(row, _)| *row).collect();
+                if stage.batch_passed(&*crate::stage::picked(columns, &rows), passed)? {
+                    return Ok(());
+                }
+            }
             for (row, passed) in chosen {
                 stage.push_passed(&columns.row(row as usize), passed)?;
                 if stage.done() {

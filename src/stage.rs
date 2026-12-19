@@ -56,6 +56,17 @@ pub trait Stage {
         Ok(false)
     }
 
+    /// Whether `batch()` may take a batch, so that a stage before it makes one only for a
+    /// stage that could.
+    fn batches(&self) -> bool {
+        false
+    }
+
+    /// `batch()` for rows that a reader found pass the first `passed` of `tests()`.
+    fn batch_passed(&mut self, batch: &dyn Batch, _passed: usize) -> Result<bool> {
+        self.batch(batch)
+    }
+
     /// What this stage and those after it do to each row, if a thread can do all of it
     /// and write the rows as the sink would; see `Compiled`. A stage that gives it takes
     /// such rows in `write()`.
@@ -471,6 +482,17 @@ impl Stage for Filter {
         match passed {
             0 => self.push(record),
             passed => self.next.push_passed(record, passed - 1),
+        }
+    }
+
+    fn batches(&self) -> bool {
+        self.native.is_some()
+    }
+
+    fn batch_passed(&mut self, batch: &dyn Batch, passed: usize) -> Result<bool> {
+        match passed {
+            0 => self.batch(batch),
+            passed => self.next.batch_passed(batch, passed - 1),
         }
     }
 
@@ -909,6 +931,41 @@ impl Stage for Select {
         self.next.done()
     }
 
+    /// Passes over a run by what the next stage says of it, if every column is one of the
+    /// input as it is. Working out any other could fail.
+    fn skips(&self, summary: &dyn Summary) -> bool {
+        let places = self.readers.iter().map(Reader::position).collect::<Option<Vec<_>>>();
+        match places.filter(|_| self.shape.is_none()) {
+            Some(places) => self.next.skips(&Moved { summary, places }),
+            None => false,
+        }
+    }
+
+    fn batches(&self) -> bool {
+        let known = |reader: &Reader| reader.position().is_some() || reader.native().is_some();
+        self.shape.is_none() && self.next.batches() && self.readers.iter().all(known)
+    }
+
+    /// Takes a batch that the next stage takes, when every column is one of the input or a
+    /// native expression that is sure of every row.
+    fn batch(&mut self, batch: &dyn Batch) -> Result<bool> {
+        if !self.batches() {
+            return Ok(false);
+        }
+        let mut columns = Vec::with_capacity(self.readers.len());
+        for reader in &self.readers {
+            columns.push(match (reader.position(), reader.native()) {
+                (Some(position), _) => Selected::Column(position),
+                (None, Some(native)) => match native::evaluate(native, batch, &self.layout)? {
+                    Some(evaluated) if evaluated.unsure.is_none() => Selected::Worked(evaluated),
+                    _ => return Ok(false),
+                },
+                (None, None) => return Ok(false),
+            });
+        }
+        self.next.batch(&Projected { batch, columns })
+    }
+
     /// NOTE: only the `where`s before a `select` are worked out on threads, and a
     /// `sort` after it, whose keys are of the columns it makes, is not.
     fn compiled(&self) -> Option<Compiled> {
@@ -922,6 +979,101 @@ impl Stage for Select {
 
     fn write(&mut self, written: Written) -> Result<()> {
         self.next.write(written)
+    }
+}
+
+/// A summary of the rows that a `Select` makes, from that of its input.
+struct Moved<'a> {
+    summary: &'a dyn Summary,
+    /// The position in the input of each column.
+    places: Vec<usize>,
+}
+
+impl Summary for Moved<'_> {
+    fn column(&self, position: usize) -> Option<Known> {
+        self.summary.column(*self.places.get(position)?)
+    }
+}
+
+/// A column of a `Projected`.
+enum Selected<'a> {
+    /// The column of the input at this position.
+    Column(usize),
+    /// The values of an expression, none of them unsure.
+    Worked(native::Evaluated<'a>),
+}
+
+/// The rows that a `Select` makes of a batch.
+struct Projected<'a> {
+    batch: &'a dyn Batch,
+    columns: Vec<Selected<'a>>,
+}
+
+impl Batch for Projected<'_> {
+    fn rows(&self) -> usize {
+        self.batch.rows()
+    }
+
+    fn column(&self, position: usize) -> Result<Slice<'_>> {
+        match &self.columns[position] {
+            Selected::Column(position) => self.batch.column(*position),
+            Selected::Worked(evaluated) if evaluated.nulls.is_none() => Ok(evaluated.vector.slice()),
+            Selected::Worked(evaluated) => Ok(Slice::Other(Box::new(|row| evaluated.value(row)))),
+        }
+    }
+
+    fn value(&self, position: usize, row: usize) -> Value<'_> {
+        match self.columns.get(position) {
+            Some(Selected::Column(position)) => self.batch.value(*position, row),
+            Some(Selected::Worked(evaluated)) => evaluated.value(row),
+            None => Value::Null,
+        }
+    }
+
+    fn is_null(&self, position: usize, row: usize) -> bool {
+        match &self.columns[position] {
+            Selected::Column(position) => self.batch.is_null(*position, row),
+            Selected::Worked(_) => self.value(position, row) == Value::Null,
+        }
+    }
+
+    fn nulls(&self, position: usize) -> Option<Bits> {
+        match &self.columns[position] {
+            Selected::Column(position) => self.batch.nulls(*position),
+            Selected::Worked(evaluated) => evaluated.nulls.clone(),
+        }
+    }
+
+    /// NOTE: the row of the input is visited, as that is what a batch moves the number of the
+    /// current row by.
+    fn push(&self, row: usize, stage: &mut dyn Stage) -> Result<()> {
+        self.visit(row, &mut |record| stage.push(record))
+    }
+
+    fn visit(&self, row: usize, f: &mut dyn FnMut(&dyn Record) -> Result<()>) -> Result<()> {
+        self.batch.visit(row, &mut |_| f(&ProjectedRow { of: self, row }))
+    }
+
+    fn codes(&self, position: usize) -> Option<Coded<'_>> {
+        match &self.columns[position] {
+            Selected::Column(position) => self.batch.codes(*position),
+            Selected::Worked(_) => None,
+        }
+    }
+}
+
+struct ProjectedRow<'a> {
+    of: &'a Projected<'a>,
+    row: usize,
+}
+
+impl Record for ProjectedRow<'_> {
+    fn len(&self) -> usize {
+        self.of.columns.len()
+    }
+
+    fn get(&self, position: usize) -> Value<'_> {
+        self.of.value(position, self.row)
     }
 }
 
@@ -1817,5 +1969,123 @@ impl Stage for Fanout {
     /// change the order in which their rows reach standard output.
     fn skips(&self, summary: &dyn Summary) -> bool {
         self.stages.iter().all(|stage| stage.skips(summary))
+    }
+}
+
+#[cfg(test)]
+pub mod testing {
+    use super::*;
+
+    /// Gathers its rows, and takes batches if `batches`. It fails on a batch whose parts do
+    /// not agree with its rows.
+    pub struct Gather {
+        pub rows: Rc<RefCell<Vec<Vec<Value<'static>>>>>,
+        pub batches: bool,
+        pub width: usize,
+    }
+
+    impl Gather {
+        pub fn new(batches: bool) -> Gather {
+            Gather {
+                rows: Rc::default(),
+                batches,
+                width: 0,
+            }
+        }
+
+        fn row(&self, record: &dyn Record) -> Vec<Value<'static>> {
+            (0..self.width).map(|at| record.get(at).infer().owned()).collect()
+        }
+    }
+
+    /// The values of each row of the column of `batch` at `position`, as `column()` has them.
+    fn sliced(batch: &dyn Batch, position: usize) -> Vec<Value<'static>> {
+        let decimal = |value: i128, scale: i64| {
+            Value::Scalar(crate::scalar::Scalar::Decimal(crate::decimal::Decimal::fit(
+                value, scale,
+            )))
+        };
+        let values: Vec<Value<'static>> = match batch.column(position).unwrap() {
+            Slice::Int64(values) => values.iter().map(|value| Value::Int(*value)).collect(),
+            Slice::Int32(values) => values.iter().map(|value| Value::Int((*value).into())).collect(),
+            Slice::Double(values) => values.iter().map(|value| Value::Float(*value)).collect(),
+            Slice::Decimal64(values, scale) => values.iter().map(|value| decimal((*value).into(), scale)).collect(),
+            Slice::Decimal32(values, scale) => values.iter().map(|value| decimal((*value).into(), scale)).collect(),
+            Slice::Decimal128(values, scale) => values.iter().map(|value| decimal(*value, scale)).collect(),
+            Slice::Other(value) => return (0..batch.rows()).map(|row| value(row).infer().owned()).collect(),
+        };
+        let mut values = values.into_iter();
+        let all = (0..batch.rows())
+            .map(|row| match batch.is_null(position, row) {
+                true => Value::Null,
+                false => values.next().expect("a value for each row that is not null"),
+            })
+            .collect();
+        assert_eq!(values.next(), None, "more values than rows that are not null");
+        all
+    }
+
+    impl Stage for Gather {
+        fn start(&mut self, layout: &Layout) -> Result<()> {
+            self.width = layout.columns().map_or(0, <[_]>::len);
+            Ok(())
+        }
+
+        fn push(&mut self, record: &dyn Record) -> Result<()> {
+            let row = self.row(record);
+            self.rows.borrow_mut().push(row);
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn batches(&self) -> bool {
+            self.batches
+        }
+
+        fn batch(&mut self, batch: &dyn Batch) -> Result<bool> {
+            if !self.batches {
+                return Ok(false);
+            }
+            let mut rows = Vec::new();
+            for row in 0..batch.rows() {
+                batch.visit(row, &mut |record| {
+                    rows.push(self.row(record));
+                    Ok(())
+                })?;
+            }
+            for position in 0..self.width {
+                let expected: Vec<Value<'static>> = rows.iter().map(|row| row[position].clone()).collect();
+                let each = |value: &dyn Fn(usize) -> Value<'static>| (0..batch.rows()).map(value).collect::<Vec<_>>();
+                assert_eq!(expected, each(&|row| batch.value(position, row).infer().owned()));
+                assert_eq!(expected, sliced(batch, position));
+                if let Some(nulls) = batch.nulls(position) {
+                    assert_eq!(
+                        expected,
+                        each(&|row| match nulls.get(row) {
+                            true => Value::Null,
+                            false => expected[row].clone(),
+                        })
+                    );
+                    assert_eq!(
+                        nulls.count(),
+                        expected.iter().filter(|value| **value == Value::Null).count()
+                    );
+                }
+                if let Some(coded) = batch.codes(position) {
+                    assert_eq!(
+                        expected,
+                        each(&|row| match coded.codes[row] {
+                            NULL_CODE => Value::Null,
+                            code => coded.word(coded.words[code as usize]).infer().owned(),
+                        })
+                    );
+                }
+            }
+            self.rows.borrow_mut().extend(rows);
+            Ok(true)
+        }
     }
 }

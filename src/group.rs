@@ -274,6 +274,10 @@ impl Stage for Group {
         pushed
     }
 
+    fn batches(&self) -> bool {
+        true
+    }
+
     fn batch(&mut self, batch: &dyn Batch) -> Result<bool> {
         self.take_batch(batch)
     }

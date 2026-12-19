@@ -12,6 +12,7 @@ use crate::blocks::Blocks;
 use crate::format::{self, Cursor, Format, Look, Source};
 use crate::group::{Distinct, Group, GroupColumn, GroupExpr, Kind as GroupKind, Pivot, Sets};
 use crate::io::{Input, Output};
+use crate::joined::{self, Joined};
 use crate::matching::Matcher;
 use crate::pair::{Combine, Join, JoinKind, Pair, Port, SetOp};
 use crate::record::{Layout, Record, Row};
@@ -54,7 +55,12 @@ pub enum Node {
         rows: Generator,
     },
     /// Joins the rows of `parent`, the left side, to those of `other`; see `pair::Join`.
+    ///
+    /// With `by_column` it runs as `joined::Joined`, if that takes its kind. The columns of
+    /// both sides are then the same for every row, no two have one name, and there are no
+    /// shared ones.
     Join {
+        by_column: bool,
         parent: Rc<Node>,
         other: Rc<Node>,
         kind: JoinKind,
@@ -729,6 +735,18 @@ impl Session {
                 }
             }
         }
+        let by_column = |consumer: &Consumer| match consumer {
+            Consumer::Node(node) => matches!(**node, Node::Join { by_column: true, .. }),
+            _ => false,
+        };
+        if consumers.values().flatten().any(by_column) {
+            // The side of a join that ends first drops rows of the other as they come, so
+            // the largest table is read last.
+            sources.sort_by_key(|source| match &**source {
+                Node::Appended { table, .. } => table.version().len(),
+                _ => 0,
+            });
+        }
         let mut pairs = HashMap::new();
         for source in sources {
             let mut stage = stage_after(&source, &self.cursor, &mut consumers, &mut pairs)?;
@@ -871,6 +889,14 @@ impl Stage for Root<'_> {
         self.stage.batch(batch)
     }
 
+    fn batches(&self) -> bool {
+        self.stage.batches()
+    }
+
+    fn batch_passed(&mut self, batch: &dyn crate::stage::Batch, passed: usize) -> Result<bool> {
+        self.stage.batch_passed(batch, passed)
+    }
+
     fn holds(&self) -> bool {
         self.stage.holds()
     }
@@ -958,21 +984,52 @@ impl Consumer {
     }
 }
 
-/// The `Pair` of each node that takes two streams, which both of its ports share.
-type Pairs = HashMap<*const Node, Rc<RefCell<Pair>>>;
+/// What takes both sides of a node that takes two streams.
+#[derive(Clone)]
+enum Both {
+    Pair(Rc<RefCell<Pair>>),
+    Joined(Rc<RefCell<Joined>>),
+}
 
-/// The `Pair` of `node`, built with the stages after it the first time it is asked for.
+impl Both {
+    /// The stage that takes a side, 0 for the left and 1 for the right.
+    fn port(&self, side: usize) -> Box<dyn Stage> {
+        match (self, side) {
+            (Both::Pair(pair), 0) => Box::new(Port::left(pair)),
+            (Both::Pair(pair), _) => Box::new(Port::right(pair)),
+            (Both::Joined(joined), side) => Box::new(joined::Port::new(joined, side)),
+        }
+    }
+}
+
+/// The `Both` of each node that takes two streams, which both of its ports share.
+type Pairs = HashMap<*const Node, Both>;
+
+/// The `Both` of `node`, built with the stages after it the first time it is asked for.
 fn pair_of(
     node: &Rc<Node>,
     cursor: &Rc<Cursor>,
     consumers: &mut HashMap<*const Node, Vec<Consumer>>,
     pairs: &mut Pairs,
-) -> Result<Rc<RefCell<Pair>>> {
+) -> Result<Both> {
     if let Some(pair) = pairs.get(&Rc::as_ptr(node)) {
         return Ok(pair.clone());
     }
     let next = stage_after(node, cursor, consumers, pairs)?;
     let combine: Box<dyn Combine> = match &**node {
+        Node::Join {
+            by_column: true,
+            kind,
+            left,
+            right,
+            rest,
+            ..
+        } if Joined::takes(*kind) => {
+            let on = [left, right].map(|side| side.iter().map(expr).collect());
+            let joined = Both::Joined(Rc::new(RefCell::new(Joined::new(*kind, on, rest.clone(), next))));
+            pairs.insert(Rc::as_ptr(node), joined.clone());
+            return Ok(joined);
+        }
         Node::Join {
             kind,
             left,
@@ -1002,7 +1059,7 @@ fn pair_of(
         )),
         _ => unreachable!("only a node that takes two streams has a pair"),
     };
-    let pair = Pair::new(combine, next);
+    let pair = Both::Pair(Pair::new(combine, next));
     pairs.insert(Rc::as_ptr(node), pair.clone());
     Ok(pair)
 }
@@ -1020,10 +1077,8 @@ fn stage_after(
         stages.push(match consumer {
             Consumer::Sink(output, format, header, look) => format.sink(&output, header, *look)?,
             Consumer::Split(split) => split,
-            Consumer::Right(child) => Box::new(Port::right(&pair_of(&child, cursor, consumers, pairs)?)),
-            Consumer::Node(child) if child.other().is_some() => {
-                Box::new(Port::left(&pair_of(&child, cursor, consumers, pairs)?))
-            }
+            Consumer::Right(child) => pair_of(&child, cursor, consumers, pairs)?.port(1),
+            Consumer::Node(child) if child.other().is_some() => pair_of(&child, cursor, consumers, pairs)?.port(0),
             Consumer::Node(child) => {
                 // A sort that only a `head` reads keeps no more rows than it passes on.
                 let limit = match (&*child, consumers.get(&Rc::as_ptr(&child)).map(Vec::as_slice)) {

@@ -98,5 +98,7 @@ driver raises what it does with PostgreSQL.
 
 - A query, an update or a delete that gives the whole key finds its row with no plan. Others
   use the key's order and the indexes as [stores](stores.md) do.
-- A join reads both its tables whole, less what the `where` leaves out of each.
+- A join reads its tables whole, less what the `where` leaves out of each, and column tables
+  from the smallest to the largest. Where the keys are whole numbers, an inner join drops a
+  row as it is read if the table before has no row to pair it with.
 - Statements with the same text are planned once.

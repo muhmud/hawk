@@ -48,7 +48,7 @@
 //! that swap an indexed value, so replay checks no unique index; see `Put::Replay`.
 //!
 //! NOTE: everything here runs on the program's thread, but for what `checkpoint` writes. A
-//! `Table` is not shared with other threads.
+//! `Table` is not shared with other threads, which read what `published` gives them.
 
 pub mod archive;
 pub mod base;
@@ -66,6 +66,7 @@ pub mod log;
 pub mod mirror;
 pub mod plan;
 pub mod prepared;
+pub mod published;
 pub mod remote;
 pub mod schedule;
 pub mod shape;
@@ -535,6 +536,9 @@ pub struct Table {
     upgraded: Cell<bool>,
     /// Whether a mirror took another table in its place; see `Store::retire()`.
     retired: Cell<bool>,
+    /// The schema that other threads are given, once it is asked for, if they can read the
+    /// table; see `published`.
+    plain: OnceCell<Option<Arc<published::Plain>>>,
 }
 
 /// An index of a table, whose entries hold no fields. An entry's key is the indexed
@@ -1699,8 +1703,9 @@ impl Store {
         }
     }
 
-    fn opened(disk: Arc<dyn Disk>, directory: Option<&Path>, options: Options) -> Result<Store> {
-        let mut store = Store {
+    /// A store with no files and no tables.
+    fn empty(options: Options) -> Store {
+        Store {
             files: None,
             sync: options.sync,
             options,
@@ -1739,7 +1744,11 @@ impl Store {
             serving: Cell::new(false),
             checkpointing: RefCell::default(),
             declaring: Cell::new(false),
-        };
+        }
+    }
+
+    fn opened(disk: Arc<dyn Disk>, directory: Option<&Path>, options: Options) -> Result<Store> {
+        let mut store = Store::empty(options);
         let Some(directory) = directory else {
             let directory = cache::directory().join(format!("hawk-store-{}-{}", std::process::id(), cache::number()));
             disk.create_dir_all(&directory)
@@ -2187,6 +2196,7 @@ impl Store {
             layout: Layout::named(fields.iter().cloned()),
             upgraded: Cell::new(false),
             retired: Cell::new(false),
+            plain: OnceCell::new(),
         });
         // What the store holds for the table is taken from it only once the table is
         // declared, so that a declaration that fails loses none of it.

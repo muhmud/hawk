@@ -56,6 +56,11 @@ impl<V> Index<V> {
         self.len
     }
 
+    /// Whether it and `other` are the same version, so that they hold the same.
+    pub fn same(&self, other: &Index<V>) -> bool {
+        Arc::ptr_eq(&self.root, &other.root)
+    }
+
     /// The entry with the greatest key at or before `key`.
     pub fn floor(&self, key: &[u8]) -> Option<(&Key, &V)> {
         let mut node = &*self.root;

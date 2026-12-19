@@ -10125,3 +10125,189 @@ fn a_mirror_is_promoted_and_the_others_and_the_old_primary_follow_it() {
     until(&c, COUNT, "{\"n\":52}");
     drop(c_running);
 }
+
+/// The stores of the tests of transactions: `shop`, which decides, and `bank`.
+const TWO_STORES: &str = r#"
+    local row = schema({ id = types.integer, v = types.integer }, { key = "id" })
+    shop, bank = store("shop"), store("bank")
+    orders, paid = shop:table("orders", row), bank:table("paid", row)
+    function held() return #bank:prepared(), paid:get(1) and paid:get(1).v, orders:get(1) and orders:get(1).v end
+"#;
+
+#[test]
+fn a_prepared_transaction_is_committed_by_its_id_in_a_later_run() {
+    let dir = dir("prepared");
+    let program = |text: &str| {
+        let path = file(&dir, "program.lua", &format!("{TWO_STORES}\n{text}"));
+        let run = Command::new(env!("CARGO_BIN_EXE_hawk"))
+            .args(["-f", &path])
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8(run.stdout).unwrap() + &String::from_utf8(run.stderr).unwrap()
+    };
+    let first = program(
+        r#"
+        print(bank:prepare("a", function(v) paid:insert { id = 1, v = v } return "done", paid:get(1).v end, 7))
+        print(held())
+        print(pcall(function() paid:upsert { id = 1, v = 8 } end))
+        print(pcall(function() bank:prepare("b", function() error("no") end) end))
+        print(bank:prepared()[1].id, bank:prepared()[1].changes)
+        "#,
+    );
+    assert!(first.starts_with("done\t7\n1\tnil\tnil\n"), "{first}");
+    assert!(
+        first.contains("held by the transaction prepared as \"a\"")
+            && first.contains("no\n")
+            && first.ends_with("a\t1\n"),
+        "{first}"
+    );
+    let second = program(r#"print(bank:commit("a"), bank:commit("a"), bank:rollback("a")) print(held())"#);
+    assert_eq!(second, "true\tfalse\tfalse\n0\t7\tnil\n");
+}
+
+#[test]
+fn a_transaction_of_two_stores_commits_in_both_or_in_neither() {
+    let dir = dir("transactions");
+    let program = |text: &str| {
+        let path = file(&dir, "program.lua", &format!("{TWO_STORES}\n{text}"));
+        let run = Command::new(env!("CARGO_BIN_EXE_hawk"))
+            .args(["-f", &path])
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8(run.stdout).unwrap() + &String::from_utf8(run.stderr).unwrap()
+    };
+    let printed = program(
+        r#"
+        tm = transactions(shop, { bank = bank })
+        local function both(v, after)
+          return tm:run(function(tx)
+            orders:upsert { id = 1, v = v }
+            local seen = tx:with("bank", function(v) paid:upsert { id = 1, v = v } return paid:get(1).v end, v)
+            if after then after(tx) end
+            return seen
+          end)
+        end
+        print(both(1), held())
+        print(pcall(both, 2, function() error("stop") end))
+        print(held())
+        print(pcall(both, 3, function(tx) pcall(function() tx:with("bank", function() error("refused") end) end) end))
+        print(held())
+        print(pcall(both, 4, function(tx) tx:with("nobody", function() end) end))
+        print(held())
+        print(#tm:pending(), shop:reader("r"):lsn())
+        shop:log():select { tables = join(table, " ") }
+        "#,
+    );
+    let lines: Vec<&str> = printed.lines().collect();
+    assert_eq!(lines[0], "1\t0\t1\t1", "{printed}");
+    for (failed, held) in [("stop", "0\t1\t1"), ("refused", "0\t1\t1"), ("nobody", "0\t1\t1")] {
+        assert!(printed.contains(failed), "{printed}");
+        assert!(printed.matches(held).count() >= 3, "{printed}");
+    }
+    // The bank goes after it was told to prepare, first before the decision and then after.
+    let lost = program(
+        r#"
+        local lost = {
+          prepare = function(_, ...) return bank:prepare(...) end,
+          commit = function() error("the bank is away") end,
+          rollback = function() error("the bank is away") end,
+          prepared = function() return {} end,
+        }
+        tm = transactions(shop, { bank = lost })
+        print(pcall(function()
+          tm:run(function(tx)
+            orders:upsert { id = 1, v = 5 }
+            tx:with("bank", function() paid:upsert { id = 1, v = 5 } end)
+            error("stop")
+          end)
+        end))
+        print(held())
+        tm:run(function(tx)
+          orders:upsert { id = 1, v = 6 }
+          tx:with("bank", function() paid:upsert { id = 2, v = 6 } end)
+        end)
+        print(held())
+        print(#tm:pending(), tm:pending()[1].participant)
+        "#,
+    );
+    assert!(lost.contains("1\t1\t1\n"), "{lost}");
+    assert!(lost.contains("2\t1\t6\n1\tbank\n"), "{lost}");
+    assert!(lost.contains("has yet to commit"), "{lost}");
+    let recovered = program(
+        r#"
+        tm = transactions(shop, { bank = bank })
+        print(held())
+        print(paid:get(2).v, #tm:pending())
+        local again = tm:recover()
+        print(again.committed, again.rolled_back, next(again.errors))
+        "#,
+    );
+    assert_eq!(recovered, "0\t1\t6\n6\t0\n0\t0\tnil\n");
+}
+
+#[test]
+fn a_transaction_takes_in_a_store_that_another_hawk_serves() {
+    let dir = dir("transactions_remote");
+    let bank = r#"
+        bank = store("bank", { keep = "1h" })
+        bank:table("paid", schema({ id = types.integer, v = types.integer }, { key = "id" }))
+        serve("hawk://ADDRESS"):store("bank", bank)
+    "#;
+    let running = Running::start(&dir, "bank.lua", &bank.replace("ADDRESS", "127.0.0.1:0"));
+    let line = running.line("serving hawk://");
+    let address = line.rsplit("hawk://").next().unwrap().to_string();
+    let shop = |text: &str| {
+        let program = format!(
+            r#"
+            local shop = store("shop")
+            local orders = shop:table("orders", schema({{ id = types.integer, v = types.integer }}, {{ key = "id" }}))
+            bank = connect("hawk://{address}/bank")
+            {text}
+            "#
+        );
+        let path = file(&dir, "shop.lua", &program);
+        let run = Command::new(env!("CARGO_BIN_EXE_hawk"))
+            .args(["-f", &path])
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8(run.stdout).unwrap() + &String::from_utf8(run.stderr).unwrap()
+    };
+    let printed = shop(
+        r#"
+        local tm = transactions(shop, { bank = bank })
+        local amount = 5
+        print(tm:run(function(tx)
+          orders:insert { id = 1, v = amount }
+          return tx:with("bank", function(id) return paid:insert({ id = id, v = amount }).v end, 1)
+        end))
+        print(bank:table("paid"):get(1).v, #bank:prepared())
+        print(pcall(function() transactions(shop, { bank = bank:pipelined() }) end))
+        print(pcall(function() bank:table(":transactions"):get("x") end))
+        bank:prepare("other:1", "paid:insert { id = 9, v = 9 }")
+        bank:prepare(string.rep("0", 32) .. "-1", "paid:insert { id = 8, v = 8 }")
+        "#,
+    );
+    assert!(printed.starts_with("5\n5\t0\n"), "{printed}");
+    assert!(
+        printed.contains("is pipelined") && printed.contains("no table called"),
+        "{printed}"
+    );
+    // The server is killed with transactions prepared, and has them when it is back.
+    drop(running);
+    let _running = Running::start(&dir, "bank.lua", &bank.replace("ADDRESS", &address));
+    _running.line("serving hawk://");
+    let printed = shop(
+        r#"
+        local tm = transactions(shop, { bank = bank })
+        print(#bank:prepared(), bank:prepared()[2].id, bank:commit("other:1"), bank:rollback(bank:prepared()[1].id))
+        print(bank:table("paid"):get(9).v, bank:table("paid"):get(8))
+        "#,
+    );
+    assert_eq!(printed, "2\tother:1\ttrue\ttrue\n9\tnil\n", "{printed}");
+}

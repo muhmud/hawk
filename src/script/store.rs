@@ -83,7 +83,7 @@ pub(super) fn failed(name: &str) -> impl Fn(anyhow::Error) -> mlua::Error + '_ {
 
 /// Gives `value` once `store` has given its queued commits to its listeners; see
 /// `Store::dispatch()`. Each method that writes ends with it.
-fn dispatched<T>(store: &Store, value: mlua::Result<T>) -> mlua::Result<T> {
+pub(super) fn dispatched<T>(store: &Store, value: mlua::Result<T>) -> mlua::Result<T> {
     let value = value?;
     store.dispatch().map_err(failed("on_commit"))?;
     Ok(value)
@@ -192,6 +192,29 @@ fn tx_to_lua(lua: &Lua, tx: &store::log::Tx) -> mlua::Result<Table> {
     })?;
     table.set("changes", each)?;
     Ok(table)
+}
+
+/// The store's prepared transactions, as `shop:prepared()` gives them.
+pub(super) fn prepared_values(store: &Store) -> Vec<Field<'static>> {
+    let described = |held: Rc<store::prepared::Prepared>| {
+        let tag = held.tag.clone().map_or(Field::Null, |tag| Field::Str(tag.into()));
+        let fields = vec![
+            ("id".to_string(), Field::Str(held.id.clone().into())),
+            ("at".to_string(), timestamp(held.at)),
+            ("tag".to_string(), tag),
+            ("changes".to_string(), Field::Int(held.ops.len() as i64)),
+        ];
+        Field::Object(fields.into())
+    };
+    store.prepared().into_iter().map(described).collect()
+}
+
+pub(super) fn prepared_list(lua: &Lua, prepared: Vec<Field<'static>>) -> mlua::Result<Table> {
+    let list = lua.create_table()?;
+    for held in prepared {
+        list.push(super::row::to_lua(lua, held)?)?;
+    }
+    Ok(list)
 }
 
 /// The field for the commit time `at`; see `time` in `store::log`.
@@ -791,6 +814,9 @@ impl UserData for LuaStore {
                 if columns && (reference.is_some() || seed.is_some()) {
                     return Err(mlua::Error::runtime("table: rows and seed are for a table of rows"));
                 }
+                if store::hidden(&name) {
+                    return Err(mlua::Error::runtime("table: a name that starts with \":\" is hawk's"));
+                }
                 let stored = match version {
                     1 => name.clone(),
                     version => format!("{name}@{version}"),
@@ -930,6 +956,39 @@ impl UserData for LuaStore {
                 (Err(error), None) => Err(failed("transaction")(error)),
             };
             dispatched(&this.store, result)
+        });
+        // `shop:prepare(id, fn, ...)`: calls `fn` with what follows it, as a transaction that
+        // is not seen until `shop:commit(id)`, and gives what it gives; see
+        // `store::prepared`. `shop:rollback(id)` drops it. Those two give whether there was
+        // one.
+        methods.add_method(
+            "prepare",
+            |_, this, (id, body, rest): (String, Function, MultiValue)| {
+                let raised = RefCell::new(None);
+                let result = this.store.prepare(&id, || {
+                    body.call::<MultiValue>(rest).map_err(|error| {
+                        *raised.borrow_mut() = Some(error);
+                        anyhow::anyhow!("the transaction failed")
+                    })
+                });
+                match (result, raised.into_inner()) {
+                    (Ok(values), _) => Ok(values),
+                    (Err(_), Some(error)) => Err(error),
+                    (Err(error), None) => Err(failed("prepare")(error)),
+                }
+            },
+        );
+        methods.add_method("commit", |_, this, id: String| {
+            let committed = this.store.commit_prepared(&id).map_err(failed("commit"));
+            dispatched(&this.store, committed)
+        });
+        methods.add_method("rollback", |_, this, id: String| {
+            this.store.rollback_prepared(&id).map_err(failed("rollback"))
+        });
+        // `shop:prepared()`: a list of the transactions that are prepared, each with its `id`,
+        // the time `at` which it was, its `tag` and how many rows it writes as `changes`.
+        methods.add_method("prepared", |lua, this, ()| {
+            prepared_list(lua, prepared_values(&this.store))
         });
         // `shop:log { from = 1042, to = "2026-12-17T10:00Z", tables = { "orders" } }`:
         // the changes the log holds from `from` to `to`, both included, each an LSN or a

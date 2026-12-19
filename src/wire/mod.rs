@@ -48,7 +48,7 @@ use crate::store::Put;
 use crate::value::Value;
 
 /// What a connection's first payload starts with: the protocol and its version.
-const MAGIC: &str = "hawk/5";
+const MAGIC: &str = "hawk/6";
 
 /// The most bytes of a frame after its length.
 const LARGEST_FRAME: usize = 64 << 20;
@@ -93,7 +93,9 @@ enum Kind {
     Kept,
     Promise,
     Promote,
-    Values = 16,
+    Settle,
+    Prepared,
+    Values = 32,
     Columns,
     Rows,
     Failed,
@@ -105,7 +107,7 @@ impl Kind {
         use Kind::*;
         [
             Hello, Run, Get, Put, Delete, Cancel, More, Follow, Handled, Reader, Mirror, Kept, Promise, Promote,
-            Values, Columns, Rows, Failed, Log,
+            Settle, Prepared, Values, Columns, Rows, Failed, Log,
         ]
         .into_iter()
         .find(|kind| *kind as u8 == byte)
@@ -293,15 +295,20 @@ pub enum Request {
         /// Whether the server compresses rows.
         compress: bool,
     },
+    /// Replies with what the program returns. With `prepare`, what it writes is prepared by
+    /// that id; see `store::prepared`.
     Run {
         program: Program,
         params: Vec<Param>,
+        prepare: Option<String>,
     },
+    /// Commits the transaction prepared as `id`, or rolls it back. Replies with whether there
+    /// was one.
+    Settle { id: String, commit: bool },
+    /// Replies with the transactions that are prepared, each an object.
+    Prepared,
     /// Replies with the row whose key is `key`, or null.
-    Get {
-        table: String,
-        key: Value<'static>,
-    },
+    Get { table: String, key: Value<'static> },
     /// Writes `rows`. Replies with the row as stored if it is `one`, and otherwise with
     /// how many there were.
     Put {
@@ -319,30 +326,16 @@ pub enum Request {
     },
     /// Replies with the position of the reader `name`, or null, after moving it to `seek`
     /// if that is given.
-    Reader {
-        name: String,
-        seek: Option<u64>,
-    },
+    Reader { name: String, seek: Option<u64> },
     /// Replies with a feed for the mirror `name`, which has `claim`.
-    Mirror {
-        name: String,
-        claim: Claim,
-    },
+    Mirror { name: String, claim: Claim },
     /// Replies with what the store is and has, after it promises `term` if that is given;
     /// see `mirror::Peer`.
-    Promise {
-        term: Option<u64>,
-    },
+    Promise { term: Option<u64> },
     /// Promotes the mirror, whose fellow mirrors are at `others`. Replies with its term.
-    Promote {
-        others: Vec<String>,
-        force: bool,
-    },
+    Promote { others: Vec<String>, force: bool },
     /// Replies with whether there was a row to delete.
-    Delete {
-        table: String,
-        key: Value<'static>,
-    },
+    Delete { table: String, key: Value<'static> },
 }
 
 impl Request {
@@ -373,6 +366,8 @@ impl Request {
             Request::Mirror { .. } => Kind::Mirror,
             Request::Promise { .. } => Kind::Promise,
             Request::Promote { .. } => Kind::Promote,
+            Request::Settle { .. } => Kind::Settle,
+            Request::Prepared => Kind::Prepared,
         };
         let mut out = Vec::new();
         let start = begin(&mut out, kind, id);
@@ -383,7 +378,12 @@ impl Request {
                 codec::text(&mut out, store);
                 out.push(*compress as u8);
             }
-            Request::Run { program, params } => {
+            Request::Run {
+                program,
+                params,
+                prepare,
+            } => {
+                codec::text(&mut out, prepare.as_deref().unwrap_or(""));
                 match program {
                     Program::Text(text) => {
                         out.push(0);
@@ -416,6 +416,11 @@ impl Request {
                 claim.put(&mut out);
             }
             Request::Promise { term } => put_lsn(&mut out, *term),
+            Request::Settle { id, commit } => {
+                codec::text(&mut out, id);
+                out.push(*commit as u8);
+            }
+            Request::Prepared => {}
             Request::Promote { others, force } => {
                 out.push(*force as u8);
                 codec::varint(&mut out, others.len() as u64);
@@ -464,6 +469,7 @@ impl Request {
                 }
             }
             Kind::Run => {
+                let prepare = Some(reader.text()?.to_string()).filter(|id| !id.is_empty());
                 let program = match reader.byte()? {
                     0 => Program::Text(texts.read(reader)?),
                     1 => {
@@ -478,7 +484,11 @@ impl Request {
                 let params = (0..reader.count()?)
                     .map(|_| Param::read(reader))
                     .collect::<Result<_>>()?;
-                Request::Run { program, params }
+                Request::Run {
+                    program,
+                    params,
+                    prepare,
+                }
             }
             Kind::Follow => Request::Follow {
                 reader: reader.text()?.to_string(),
@@ -502,6 +512,11 @@ impl Request {
                     .map(|_| Ok(reader.text()?.to_string()))
                     .collect::<Result<_>>()?,
             },
+            Kind::Settle => Request::Settle {
+                id: reader.text()?.to_string(),
+                commit: reader.byte()? != 0,
+            },
+            Kind::Prepared => Request::Prepared,
             Kind::Get => Request::Get {
                 table: reader.text()?.to_string(),
                 key: reader.value()?,
@@ -704,10 +719,16 @@ mod tests {
             Request::Run {
                 program: Program::Text("orders:get(...)".into()),
                 params: vec![Param::Value(Value::Float(1.5)), Param::Table("orders".to_string())],
+                prepare: Some("a-1".to_string()),
             },
             Request::Run {
                 program: Program::Function("function() end".into(), vec![("shop".to_string(), Param::Store)]),
                 params: Vec::new(),
+                prepare: None,
+            },
+            Request::Settle {
+                id: "a-1".to_string(),
+                commit: true,
             },
             Request::Get {
                 table: "orders".to_string(),
@@ -774,6 +795,7 @@ mod tests {
             let request = Request::Run {
                 program: Program::Text(text.into()),
                 params: Vec::new(),
+                prepare: None,
             };
             let bytes = request.frame(1, &mut sending).unwrap();
             let read = Request::read(&Frame::read(&bytes[4..]).unwrap(), &mut reading).unwrap();

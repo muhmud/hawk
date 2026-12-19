@@ -175,6 +175,7 @@ impl Source {
         Request::Run {
             program: Program::Function(text.into(), held),
             params: Vec::new(),
+            prepare: None,
         }
     }
 

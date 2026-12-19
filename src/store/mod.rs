@@ -61,6 +61,7 @@ pub mod feed;
 pub mod log;
 pub mod mirror;
 pub mod plan;
+pub mod prepared;
 pub mod remote;
 pub mod schedule;
 pub mod shape;
@@ -105,7 +106,7 @@ fn dirty_limit() -> usize {
 }
 
 /// What a manifest starts with: `HAWKST` and the version of the store's files.
-const MAGIC: &[u8; 8] = b"HAWKST07";
+const MAGIC: &[u8; 8] = b"HAWKST08";
 
 /// How far behind the last commit's time the clock may be before a commit warns; see
 /// `Store::commit()`.
@@ -152,13 +153,19 @@ pub enum Position {
     Time(i64),
 }
 
+/// Whether the table `name` is one that hawk keeps for itself, which readers of the log and
+/// peers are not shown.
+pub fn hidden(name: &str) -> bool {
+    name.starts_with(':')
+}
+
 /// The time now; see `time` in `log`.
 pub fn now() -> i64 {
     jiff::Timestamp::now().as_microsecond()
 }
 
-/// An id for a new store, which no other store is likely to have.
-fn new_id() -> u128 {
+/// A random id, e.g. for a new store, which nothing else is likely to have.
+pub fn new_id() -> u128 {
     use std::hash::{BuildHasher, Hasher};
     let half = || {
         let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
@@ -1563,8 +1570,11 @@ enum Undo {
     Row(Rc<Table>, Vec<u8>, Option<Vec<u8>>),
     /// The rows of a column table before an append.
     Columns(Rc<columns::Appended>, columns::Version),
+    /// The transaction prepared with this id, or none.
+    Prepared(prepared::Held, String, Option<Rc<prepared::Prepared>>),
 }
 
+#[derive(Default)]
 struct Transaction {
     /// The changes to rows, each with the entry it replaced in `undo`.
     ops: Vec<Op>,
@@ -1634,6 +1644,7 @@ pub struct Store {
     /// The records a mirror has logged and not applied.
     unapplied: RefCell<mirror::Unapplied>,
     bare: RefCell<BTreeSet<String>>,
+    prepared: prepared::Held,
     /// Whether the program answers others; see `Store::serves()`.
     serving: Cell<bool>,
 }
@@ -1741,6 +1752,7 @@ impl Store {
             undone: RefCell::default(),
             unapplied: RefCell::default(),
             bare: RefCell::default(),
+            prepared: Rc::default(),
             serving: Cell::new(false),
         };
         let Some(directory) = directory else {
@@ -1815,6 +1827,7 @@ impl Store {
             *store.catalog.borrow_mut() = manifested.catalog;
             *store.readers.borrow_mut() = manifested.readers;
             *store.terms.borrow_mut() = manifested.terms;
+            *store.prepared.borrow_mut() = manifested.prepared;
         }
         if options.read_only && !disk.exists(&directory.join(&data)) {
             bail!("{}: {data} is gone, as a compaction replaced it", directory.display());
@@ -1976,6 +1989,15 @@ impl Store {
             }
             Op::Reader { name, lsn, .. } => {
                 self.readers.borrow_mut().insert(name, lsn);
+                return Ok(());
+            }
+            Op::Prepare(prepared) => {
+                let mut held = self.prepared.borrow_mut();
+                held.insert(prepared.id.clone(), Rc::new(*prepared));
+                return Ok(());
+            }
+            Op::Ended { id } => {
+                self.prepared.borrow_mut().remove(&id);
                 return Ok(());
             }
             Op::Row { .. } | Op::Remove { .. } => unreachable!("a record read from the log holds no `Row` or `Remove`"),
@@ -2263,6 +2285,9 @@ impl Store {
                 .as_ref()
                 .is_none_or(|known| known.fields != fields || known.key != key || known.shape != shape);
         if changed {
+            if let Some(known) = &known {
+                self.unheld(known.id)?;
+            }
             let now = Known {
                 id,
                 fields,
@@ -2989,6 +3014,7 @@ impl Store {
     /// `Confirm` says, it takes `undo` and keeps it until they have.
     fn commit(&self, ops: Vec<Op>, undo: &mut Vec<Undo>, tag: Option<String>, confirm: Option<usize>) -> Result<()> {
         let mut ops = net(ops, undo, self.options.log.keep.is_some())?;
+        self.held(&ops)?;
         // The tables dropped leave the catalog once the record is logged and given to
         // the listeners, which name their deletes by it, and before a checkpoint.
         let dropped: Vec<u64> = ops
@@ -3662,6 +3688,10 @@ impl Store {
         self.bare.borrow().contains(&table.name)
     }
 
+    pub fn in_transaction(&self) -> bool {
+        self.transaction.borrow().is_some()
+    }
+
     /// Whether the store holds the table `name`, declared or not.
     pub fn holds(&self, name: &str) -> bool {
         self.catalog.borrow().contains_key(name)
@@ -3980,6 +4010,9 @@ impl Store {
             codec::varint(&mut out, *term);
             codec::varint(&mut out, *first);
         }
+        let prepared = self.prepared.borrow();
+        codec::varint(&mut out, prepared.len() as u64);
+        prepared.values().for_each(|held| log::prepared_of(&mut out, held));
         let framed = log::frame(&out);
         let temporary = files.directory.join("manifest.tmp");
         let file = files.disk.open(&temporary)?;
@@ -4016,6 +4049,13 @@ fn undo(undo: Vec<Undo>) {
             Undo::Row(table, key, None) => table.remove(&key).map(|_| ()),
             Undo::Columns(table, version) => {
                 table.restore(version);
+                Ok(())
+            }
+            Undo::Prepared(held, id, was) => {
+                match was {
+                    Some(was) => held.borrow_mut().insert(id, was),
+                    None => held.borrow_mut().remove(&id),
+                };
                 Ok(())
             }
         };
@@ -4130,13 +4170,19 @@ fn ordered(schema: Rc<Schema>, names: &[String]) -> Rc<Schema> {
 fn net(ops: Vec<Op>, undo: &[Undo], before: bool) -> Result<Vec<Op>> {
     let mut replaced = undo.iter().filter_map(|undone| match undone {
         Undo::Row(table, _, old) => Some((table, old)),
-        Undo::Columns(..) => None,
+        Undo::Columns(..) | Undo::Prepared(..) => None,
     });
     let mut order = Vec::with_capacity(ops.len());
     let mut at: HashMap<(u64, Vec<u8>), usize> = HashMap::new();
     for op in ops {
         let (id, key) = match &op {
-            Op::Table { .. } | Op::Drop { .. } | Op::Put { .. } | Op::Delete { .. } | Op::Reader { .. } => {
+            Op::Table { .. }
+            | Op::Drop { .. }
+            | Op::Put { .. }
+            | Op::Delete { .. }
+            | Op::Reader { .. }
+            | Op::Prepare(_)
+            | Op::Ended { .. } => {
                 order.push((None, op));
                 continue;
             }
@@ -4267,6 +4313,7 @@ struct Manifested {
     readers: BTreeMap<String, u64>,
     /// See `terms` in `mirror`.
     terms: Vec<(u64, u64)>,
+    prepared: BTreeMap<String, Rc<prepared::Prepared>>,
 }
 
 fn manifested(bytes: &[u8]) -> Result<Manifested> {
@@ -4329,6 +4376,9 @@ fn manifested(bytes: &[u8]) -> Result<Manifested> {
     let terms = (0..reader.count()?)
         .map(|_| Ok((reader.varint()?, reader.varint()?)))
         .collect::<Result<_>>()?;
+    let prepared = (0..reader.count()?)
+        .map(|_| log::read_prepared(&mut reader).map(|held| (held.id.clone(), Rc::new(held))))
+        .collect::<Result<_>>()?;
     Ok(Manifested {
         lsn,
         id,
@@ -4338,6 +4388,7 @@ fn manifested(bytes: &[u8]) -> Result<Manifested> {
         catalog,
         readers,
         terms,
+        prepared,
     })
 }
 
@@ -4626,7 +4677,7 @@ mod tests {
                             format!("{:?} delete {key:?} from {before:?}", record.tag)
                         }
                         Op::Table { table, .. } => format!("table {}", table.name),
-                        Op::Row { .. } | Op::Remove { .. } | Op::Reader { .. } | Op::Drop { .. } => unreachable!(),
+                        _ => unreachable!(),
                     });
                 }
             }

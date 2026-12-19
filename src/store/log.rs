@@ -64,6 +64,7 @@ use anyhow::{bail, Context, Result};
 use super::codec::{self, Reader};
 use super::disk::{Disk, Handle};
 use super::feed::{self, Tail};
+use super::prepared::Prepared;
 use crate::value::Value;
 
 /// A change to a table or to one of its rows.
@@ -104,6 +105,11 @@ pub enum Op {
     /// The reader `name` has handled the records up to `lsn`. With `own`, the record
     /// is one its handler made; see `reader` in the glossary.
     Reader { name: String, lsn: u64, own: bool },
+    /// A transaction that has run, whose rows are put once it is committed; see `prepared`.
+    Prepare(Box<Prepared>),
+    /// The transaction prepared as `id` is committed, by the rows of the same record, or
+    /// rolled back.
+    Ended { id: String },
 }
 
 /// What a change replaced; see `before` in the glossary.
@@ -243,7 +249,9 @@ impl Tx {
         for op in record.ops {
             let (id, kind, key, before, after) = match op {
                 Op::Table { id, table } => {
-                    tx.changes.push(Change::table(&tx, id, &table, catalog));
+                    if !super::hidden(&table.name) {
+                        tx.changes.push(Change::table(&tx, id, &table, catalog));
+                    }
                     catalog.retain(|_, entry| entry.name != table.name);
                     catalog.insert(id, table);
                     continue;
@@ -260,6 +268,7 @@ impl Tx {
                     }
                     continue;
                 }
+                Op::Prepare(_) | Op::Ended { .. } => continue,
                 Op::Put { id, values, before } => (id, None, None, before, Some(values)),
                 Op::Row { table, row, before } => (table.id, None, None, before, Some(row.to_vec())),
                 Op::Delete { id, key, before } => (id, Some(Kind::Delete), Some(key), before, None),
@@ -272,6 +281,9 @@ impl Tx {
             let entry = catalog
                 .get(&id)
                 .ok_or_else(|| anyhow::anyhow!("no record names the table {id}"))?;
+            if super::hidden(&entry.name) {
+                continue;
+            }
             let named = |values: Vec<Value<'static>>| -> Vec<(String, Value<'static>)> {
                 entry.fields.iter().cloned().zip(values).collect()
             };
@@ -629,7 +641,7 @@ const END: &[u8; 8] = b"HLOGEND\0";
 const FRAME: usize = 1 << 20;
 
 /// The version of the format of segments, which a reader checks.
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 5;
 
 /// The bytes the open segment grows by; see `reserve()`.
 const RESERVED: u64 = 4 << 20;
@@ -1490,46 +1502,71 @@ fn encoded(record: &Record) -> Vec<u8> {
     codec::varint(&mut payload, record.term);
     codec::varint(&mut payload, record.lsn - record.confirmed);
     codec::text(&mut payload, record.tag.as_deref().unwrap_or(""));
-    codec::varint(&mut payload, record.ops.len() as u64);
-    for op in &record.ops {
+    ops_of(&mut payload, &record.ops);
+    payload
+}
+
+pub(super) fn ops_of(out: &mut Vec<u8>, ops: &[Op]) {
+    codec::varint(out, ops.len() as u64);
+    for op in ops {
         match op {
             Op::Put { id, values, before } => {
-                payload.push(1);
-                codec::varint(&mut payload, *id);
-                values_of(&mut payload, values);
-                before_of(&mut payload, before);
+                out.push(1);
+                codec::varint(out, *id);
+                values_of(out, values);
+                before_of(out, before);
             }
             Op::Row { table, row, before } => {
-                payload.push(1);
-                codec::varint(&mut payload, table.id);
-                values_of(&mut payload, row);
-                before_of(&mut payload, before);
+                out.push(1);
+                codec::varint(out, table.id);
+                values_of(out, row);
+                before_of(out, before);
             }
             Op::Delete { id, key, before } => {
-                payload.push(2);
-                codec::varint(&mut payload, *id);
-                values_of(&mut payload, key);
-                before_of(&mut payload, before);
+                out.push(2);
+                codec::varint(out, *id);
+                values_of(out, key);
+                before_of(out, before);
             }
             Op::Table { id, table } => {
-                payload.push(3);
-                codec::varint(&mut payload, *id);
-                entry_of(&mut payload, table);
+                out.push(3);
+                codec::varint(out, *id);
+                entry_of(out, table);
             }
             Op::Remove { .. } => unreachable!("a commit logs a `Remove` as a `Delete`"),
             Op::Drop { id } => {
-                payload.push(5);
-                codec::varint(&mut payload, *id);
+                out.push(5);
+                codec::varint(out, *id);
             }
             Op::Reader { name, lsn, own } => {
-                payload.push(4);
-                codec::text(&mut payload, name);
-                codec::varint(&mut payload, *lsn);
-                payload.push(*own as u8);
+                out.push(4);
+                codec::text(out, name);
+                codec::varint(out, *lsn);
+                out.push(*own as u8);
+            }
+            Op::Prepare(prepared) => {
+                out.push(6);
+                prepared_of(out, prepared);
+            }
+            Op::Ended { id } => {
+                out.push(7);
+                codec::text(out, id);
             }
         }
     }
-    payload
+}
+
+pub(super) fn prepared_of(out: &mut Vec<u8>, prepared: &Prepared) {
+    codec::text(out, &prepared.id);
+    out.extend_from_slice(&prepared.at.to_le_bytes());
+    codec::text(out, prepared.tag.as_deref().unwrap_or(""));
+    ops_of(out, &prepared.ops);
+}
+
+pub(super) fn read_prepared(reader: &mut Reader<'_>) -> Result<Prepared> {
+    let (id, at) = (reader.text()?.to_string(), reader.u64()? as i64);
+    let tag = Some(reader.text()?.to_string()).filter(|tag| !tag.is_empty());
+    Ok(Prepared::new(id, at, tag, read_ops(reader)?))
 }
 
 /// Writes the count of `values`, then each.
@@ -1572,6 +1609,17 @@ pub fn decoded(payload: &[u8]) -> Result<Record> {
     let term = reader.varint()?;
     let confirmed = lsn.saturating_sub(reader.varint()?);
     let tag = Some(reader.text()?.to_string()).filter(|tag| !tag.is_empty());
+    Ok(Record {
+        lsn,
+        at,
+        term,
+        confirmed,
+        tag,
+        ops: read_ops(&mut reader)?,
+    })
+}
+
+fn read_ops(reader: &mut Reader<'_>) -> Result<Vec<Op>> {
     let count = reader.count()?;
     let mut ops = Vec::with_capacity(count);
     for _ in 0..count {
@@ -1584,34 +1632,36 @@ pub fn decoded(payload: &[u8]) -> Result<Record> {
             });
             continue;
         }
+        if tag == 6 {
+            ops.push(Op::Prepare(Box::new(read_prepared(reader)?)));
+            continue;
+        }
+        if tag == 7 {
+            let id = reader.text()?.to_string();
+            ops.push(Op::Ended { id });
+            continue;
+        }
         let id = reader.varint()?;
         ops.push(match tag {
             1 => Op::Put {
                 id,
-                values: read_values(&mut reader)?,
-                before: read_before(&mut reader)?,
+                values: read_values(reader)?,
+                before: read_before(reader)?,
             },
             2 => Op::Delete {
                 id,
-                key: read_values(&mut reader)?,
-                before: read_before(&mut reader)?,
+                key: read_values(reader)?,
+                before: read_before(reader)?,
             },
             3 => Op::Table {
                 id,
-                table: read_entry(&mut reader)?,
+                table: read_entry(reader)?,
             },
             5 => Op::Drop { id },
             tag => bail!("no change has the tag {tag}"),
         });
     }
-    Ok(Record {
-        lsn,
-        at,
-        term,
-        confirmed,
-        tag,
-        ops,
-    })
+    Ok(ops)
 }
 
 #[cfg(test)]

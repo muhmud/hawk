@@ -44,7 +44,6 @@ use super::disk::{Disk, Handle};
 use super::feed::{self, Encoded};
 use super::log::{self, Log, Op, Record};
 use super::{entry, manifested, shape, undo, Durability, Kept, Put, Store, Table, Undo};
-use crate::value::Value;
 
 /// The bits of a term that count a primary's undos, and those above them that tell apart
 /// two mirrors that are promoted without knowing of each other.
@@ -849,7 +848,7 @@ impl Store {
         Ok(())
     }
 
-    fn of_id(&self, id: u64) -> Option<Rc<Table>> {
+    pub(super) fn of_id(&self, id: u64) -> Option<Rc<Table>> {
         self.tables.borrow().values().find(|table| table.id == id).cloned()
     }
 
@@ -926,6 +925,7 @@ impl Store {
         self.time.set(manifest.time);
         *self.terms.borrow_mut() = manifest.terms;
         *self.readers.borrow_mut() = manifest.readers;
+        *self.prepared.borrow_mut() = manifest.prepared;
         *self.kept.borrow_mut() = manifest.kept;
         self.pending.borrow_mut().clear();
         self.unapplied.borrow_mut().clear();
@@ -1102,31 +1102,11 @@ pub const OLDER: &str = "the store is of an older term than one this mirror has 
 
 /// Applies `op`, a row put or deleted on the primary, to `table`.
 fn put_back(table: &Rc<Table>, op: Op) -> Result<()> {
-    match op {
-        Op::Put { values, .. } => {
-            ensure!(
-                values.len() == table.schema.fields.len(),
-                "a row of {} has {} values",
-                table.name,
-                values.len()
-            );
-            let key = table.key(&values)?;
-            table.put(key.clone(), entry(&key, &values), Put::Replay)?;
-        }
-        Op::Delete { key, .. } => {
-            let names = &table.schema.key;
-            let key = table.key_of(|at| {
-                let name = &table.schema.fields[at].0;
-                let place = names.iter().position(|key| key == name);
-                place
-                    .and_then(|place| key.get(place))
-                    .map_or(Value::Null, Value::borrowed)
-            })?;
-            table.remove(&key)?;
-        }
-        _ => unreachable!("only a row is put back"),
+    let (key, row) = table.changed_by(&op)?.expect("the change is of the table");
+    match row {
+        Some(row) => table.put(key.clone(), entry(&key, &row), Put::Replay).map(|_| ()),
+        None => table.remove(&key).map(|_| ()),
     }
-    Ok(())
 }
 
 /// A base as a mirror writes it, in the directory `incoming` of its store's, where it can

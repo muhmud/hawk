@@ -33,6 +33,7 @@ pub(super) mod serve;
 mod store;
 mod stream;
 mod text;
+mod transactions;
 mod typed;
 mod values;
 
@@ -652,6 +653,7 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stre
     store::define(lua, env, session)?;
     peer::define(lua, env, session)?;
     mirror::define(lua, env, session)?;
+    transactions::define(lua, env)?;
     lua.set_named_registry_value(FUNCTIONS, functions(lua, env)?)
 }
 

@@ -21,7 +21,9 @@ use super::model::{Limits, Query};
 use super::plan::Session;
 use super::remote::{plain, RemoteStream};
 use super::row::{from_lua, portable, to_lua};
-use super::store::{failed, handler, incoming, many, own_reader, LuaStore, LuaTable, MIRRORS_NO_READER};
+use super::store::{
+    failed, handler, incoming, many, own_reader, prepared_list, prepared_values, LuaStore, LuaTable, MIRRORS_NO_READER,
+};
 use super::stream::Stream;
 use crate::blocks::Blocks;
 use crate::record::{Layout, Row};
@@ -123,7 +125,7 @@ impl Offered {
     }
 
     fn table(&self, name: &str, session: &Rc<Session>) -> mlua::Result<LuaTable> {
-        match self.store.find(name) {
+        match self.store.find(name).filter(|_| !crate::store::hidden(name)) {
             Some(table) => Ok(LuaTable::new(&self.store, table, session)),
             None => Err(mlua::Error::runtime(format!(
                 "the store has no table called \"{name}\""
@@ -222,7 +224,19 @@ impl Offered {
                 let term = mirror::promote(&self.store, &others, token, force)?;
                 reply.values(&[Field::Int(term as i64)])
             }
-            Request::Run { program, params } => self.run(lua, session, program, params, cancel, reply),
+            Request::Run {
+                program,
+                params,
+                prepare,
+            } => self.run(lua, session, program, params, prepare, cancel, reply),
+            Request::Settle { id, commit } => {
+                let found = match commit {
+                    true => self.store.commit_prepared(&id)?,
+                    false => self.store.rollback_prepared(&id)?,
+                };
+                reply.values(&[Field::Bool(found)])
+            }
+            Request::Prepared => reply.values(&prepared_values(&self.store)),
         })
     }
 
@@ -247,14 +261,17 @@ impl Offered {
         Ok(function)
     }
 
-    /// Runs `program` as one transaction, and writes what it returns. A stream is run
-    /// before the transaction ends, so it sees what the program wrote.
+    /// Runs `program` as one transaction, which is prepared as `prepare` if that is given,
+    /// and writes what it returns. A stream is run before the transaction ends, so it sees
+    /// what the program wrote.
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
         lua: &Lua,
         session: &Rc<Session>,
         program: Program,
         params: Vec<Param>,
+        prepare: Option<String>,
         cancel: &Cancel,
         reply: &mut Frames,
     ) -> Result<()> {
@@ -281,7 +298,7 @@ impl Offered {
                 })
                 .collect()
         };
-        let outcome = self.store.transaction(|| {
+        let body = || {
             let function = match program {
                 Program::Text(text) => self.compiled(&query, text.to_string())?,
                 Program::Function(text, captured) => {
@@ -307,7 +324,11 @@ impl Offered {
                     reply.values(&values)
                 }
             }
-        });
+        };
+        let outcome = match prepare {
+            Some(id) => self.store.prepare(&id, body),
+            None => self.store.transaction(body),
+        };
         outcome.map_err(|error| match crate::schema::invalid(&error) {
             Some(invalid) => anyhow::anyhow!("{invalid}"),
             None => anyhow::anyhow!("{}", query.explained(&error)),
@@ -353,11 +374,13 @@ struct OfferedStore(Rc<Store>, Rc<Session>);
 
 impl UserData for OfferedStore {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("table", |_, this, name: String| match this.0.find(&name) {
-            Some(table) => Ok(LuaTable::new(&this.0, table, &this.1)),
-            None => Err(mlua::Error::runtime(format!(
-                "table: the store has no table called \"{name}\""
-            ))),
+        methods.add_method("table", |_, this, name: String| {
+            match this.0.find(&name).filter(|_| !crate::store::hidden(&name)) {
+                Some(table) => Ok(LuaTable::new(&this.0, table, &this.1)),
+                None => Err(mlua::Error::runtime(format!(
+                    "table: the store has no table called \"{name}\""
+                ))),
+            }
         });
     }
 }
@@ -400,6 +423,11 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
 /// What `connect()` gives: the server's store.
 struct Remote {
     connection: Connection,
+}
+
+/// Whether `object` is a remote store that is pipelined, or none if it is no remote store.
+pub(super) fn pipelined(object: &AnyUserData) -> Option<bool> {
+    object.borrow::<Remote>().ok().map(|remote| remote.connection.pipelined)
 }
 
 /// `remote:table(name)`: the server's table of that name.
@@ -539,22 +567,32 @@ impl Drop for Pending {
 }
 
 impl Remote {
-    /// `remote:run(program, ...)`.
-    fn run(&self, lua: &Lua, program: Value, arguments: Variadic<Value>) -> mlua::Result<MultiValue> {
+    /// `remote:run(program, ...)`, or with `prepare`, `remote:prepare(id, program, ...)`.
+    fn run(
+        &self,
+        lua: &Lua,
+        prepare: Option<String>,
+        program: Value,
+        arguments: Variadic<Value>,
+    ) -> mlua::Result<MultiValue> {
+        let method = if prepare.is_some() { "prepare" } else { "run" };
+        if prepare.as_deref() == Some("") {
+            return Err(mlua::Error::runtime("prepare: a prepared transaction needs an id"));
+        }
         let program = match program {
             Value::String(text) => Program::Text((&*text.to_str()?).into()),
             Value::Function(function) => {
                 let portable = portable(lua, &function)
-                    .map_err(|error| mlua::Error::runtime(format!("run: {}", plain(&error))))?;
+                    .map_err(|error| mlua::Error::runtime(format!("{method}: {}", plain(&error))))?;
                 let captured = self
                     .connection
                     .captured(portable.captured)
-                    .map_err(|error| mlua::Error::runtime(format!("run: {}", plain(&error))))?;
+                    .map_err(|error| mlua::Error::runtime(format!("{method}: {}", plain(&error))))?;
                 Program::Function(portable.text.into(), captured)
             }
             other => {
                 return Err(mlua::Error::runtime(format!(
-                    "run: expected a function or text, got {}",
+                    "{method}: expected a function or text, got {}",
                     other.type_name()
                 )))
             }
@@ -565,10 +603,15 @@ impl Remote {
             .map(|(at, value)| {
                 self.connection
                     .param(&format!("argument {}", at + 1), value)
-                    .map_err(|error| mlua::Error::runtime(format!("run: {}", plain(&error))))
+                    .map_err(|error| mlua::Error::runtime(format!("{method}: {}", plain(&error))))
             })
             .collect::<mlua::Result<_>>()?;
-        self.connection.send(lua, "run", &Request::Run { program, params })
+        let request = Request::Run {
+            program,
+            params,
+            prepare,
+        };
+        self.connection.send(lua, method, &request)
     }
 }
 
@@ -588,7 +631,28 @@ impl UserData for Remote {
         // reads are sent with it, and it sees the store's tables by name. Text runs as a
         // program, with the arguments as `...`.
         methods.add_method("run", |lua, this, (program, arguments): (Value, Variadic<Value>)| {
-            this.run(lua, program, arguments)
+            this.run(lua, None, program, arguments)
+        });
+        // `remote:prepare(id, fn, ...)`: as `run()`, but what the function writes is not seen
+        // until `remote:commit(id)`. These and `remote:rollback(id)` and `remote:prepared()`
+        // do on the server what those of a store do.
+        methods.add_method(
+            "prepare",
+            |lua, this, (id, program, arguments): (String, Value, Variadic<Value>)| {
+                this.run(lua, Some(id), program, arguments)
+            },
+        );
+        for (method, commit) in [("commit", true), ("rollback", false)] {
+            methods.add_method(method, move |lua, this, id: String| {
+                this.connection.send(lua, method, &Request::Settle { id, commit })
+            });
+        }
+        methods.add_method("prepared", |lua, this, ()| {
+            let reply = this.connection.client.borrow_mut().send(&Request::Prepared);
+            match reply.map_err(failed("prepared"))? {
+                client::Reply::Values(values) => prepared_list(lua, values),
+                client::Reply::Rows(..) => Err(mlua::Error::runtime("prepared: the server gave a stream")),
+            }
         });
         // `remote:pipelined()`: the store over the same connection, whose methods and
         // those of its tables each give a `Pending` without waiting for the server.

@@ -24,6 +24,7 @@
 - [Schemas](schemas.md)
 - [Stores](stores.md)
 - [Mirrors](mirrors.md)
+- [Transactions across stores](transactions.md)
 
 # Project
 

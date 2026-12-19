@@ -15,6 +15,7 @@ use anyhow::{anyhow, bail, Result};
 
 use crate::bits::Bits;
 use crate::decimal::Decimal;
+use crate::ints::Ints;
 use crate::matching::{expand, Expanding, Matcher};
 use crate::native;
 use crate::partial::{Of, Partial, Tallied, Tally};
@@ -152,6 +153,9 @@ pub struct Group {
     /// The place in `groups` of each key that a tally has given, found by its parts
     /// without making its values; see `merge()`.
     tallied: hashbrown::HashMap<Box<[Part]>, usize, foldhash::fast::FixedState>,
+    /// The keys of whole numbers that batches have had, and the place in `groups` of each,
+    /// which finds a group without making the values of its key; see `placed()`.
+    wholes: Option<(Ints, Vec<usize>)>,
     next: Box<dyn Stage>,
 }
 
@@ -181,6 +185,7 @@ impl Group {
             keys: Vec::new(),
             groups: Vec::new(),
             tallied: Default::default(),
+            wholes: None,
             next,
         }
     }
@@ -570,12 +575,12 @@ impl Group {
                 places.push(found[slot]);
             }
         }
-        let mut key = Vec::with_capacity(keys.len());
-        for row in (0..rows).filter(|_| !keys.is_empty() && coded.is_none()) {
-            key.clear();
-            key.extend(keys.iter().map(|position| batch.value(*position, row)));
-            places.push(self.place(0, &key));
+        if !keys.is_empty() && coded.is_none() {
+            places = self.placed(batch, &keys)?;
         }
+        // With many more groups than rows, going through the groups for each batch costs
+        // more than going through the rows does.
+        let few = self.groups.len() / 4 <= rows;
         for (aggregate, (slice, position)) in slices.into_iter().zip(&columns).enumerate() {
             let held = match &slice {
                 Some(Slice::Int64(values) | Slice::Decimal64(values, _)) => values.len(),
@@ -587,6 +592,7 @@ impl Group {
                 self.groups[places[0]].accumulators[aggregate],
                 Accumulator::Sum(_) | Accumulator::Total(_)
             );
+            let averages = matches!(self.groups[places[0]].accumulators[aggregate], Accumulator::Avg { .. });
             let bounds = matches!(
                 self.groups[places[0]].accumulators[aggregate],
                 Accumulator::Min(_) | Accumulator::Max(_)
@@ -594,7 +600,7 @@ impl Group {
             // A sum of whole numbers takes the run of each group at once, unless one
             // could pass 64 bits on the way, and then takes its values row by row.
             let runs = match &slice {
-                Some(Slice::Int64(values)) if sums && held == rows => {
+                Some(Slice::Int64(values)) if sums && few && held == rows => {
                     let runs = group_sums(&places, values, self.groups.len(), None);
                     let fit = self
                         .groups
@@ -621,6 +627,12 @@ impl Group {
                 continue;
             }
             // Every row has a value, so a count is a count of rows.
+            if !few && (slice.is_none() || (counts && held == rows)) {
+                for place in &places {
+                    self.groups[*place].accumulators[aggregate].take(1, None)?;
+                }
+                continue;
+            }
             if slice.is_none() || (counts && held == rows) {
                 let tally = group_counts(&places, self.groups.len(), None);
                 for (members, count) in self.groups.iter_mut().zip(tally) {
@@ -638,7 +650,7 @@ impl Group {
                         }
                     }
                 }
-                Some(Slice::Int64(ref values) | Slice::Decimal64(ref values, _)) if bounds && held == rows => {
+                Some(Slice::Int64(ref values) | Slice::Decimal64(ref values, _)) if bounds && few && held == rows => {
                     let least = matches!(self.groups[places[0]].accumulators[aggregate], Accumulator::Min(_));
                     let tally = group_bounds(&places, values, self.groups.len(), None, least);
                     let scale = match slice {
@@ -654,6 +666,18 @@ impl Group {
                             }
                         };
                         members.accumulators[aggregate].step(Some(value))?;
+                    }
+                }
+                Some(Slice::Decimal64(values, scale))
+                    if (sums && !few || averages) && held == rows && u8::try_from(scale).is_ok() =>
+                {
+                    let scale = scale as u8;
+                    for (place, value) in places.iter().zip(values.iter()) {
+                        let accumulator = &mut self.groups[*place].accumulators[aggregate];
+                        match averages {
+                            true => accumulator.average_decimal((*value).into(), scale)?,
+                            false => accumulator.add_decimal((*value).into(), scale)?,
+                        }
                     }
                 }
                 Some(Slice::Decimal64(values, scale)) if sums && held == rows => {
@@ -683,6 +707,57 @@ impl Group {
             }
         }
         Ok(true)
+    }
+
+    /// The place in `groups` of the group of each row of `batch`, by the key columns at
+    /// `keys`. A group is made as its first row is met.
+    fn placed(&mut self, batch: &dyn Batch, keys: &[usize]) -> Result<Vec<usize>> {
+        let rows = batch.rows();
+        // Each column as whole numbers that are equal only for equal values: the values, or
+        // the codes of text, which say nothing of another batch's.
+        let mut columns = Vec::with_capacity(keys.len());
+        let mut lasting = true;
+        for position in keys {
+            let coded = batch.codes(*position);
+            columns.push(match (&coded, batch.column(*position)?) {
+                (Some(coded), _) => {
+                    lasting = false;
+                    Cow::Owned(coded.codes.iter().map(|code| i64::from(*code)).collect())
+                }
+                (None, Slice::Int64(values)) if values.len() == rows => values,
+                (None, Slice::Int32(values)) if values.len() == rows => {
+                    Cow::Owned(values.iter().map(|value| i64::from(*value)).collect::<Vec<i64>>())
+                }
+                _ => break,
+            });
+        }
+        let mut places = Vec::with_capacity(rows);
+        let mut values = Vec::with_capacity(keys.len());
+        let mut place = |group: &mut Group, row: usize| {
+            values.clear();
+            values.extend(keys.iter().map(|position| batch.value(*position, row)));
+            group.place(0, &values)
+        };
+        if columns.len() < keys.len() {
+            places.extend((0..rows).map(|row| place(self, row)));
+            return Ok(places);
+        }
+        let fresh = || (Ints::new(keys.len()), Vec::new());
+        let held = self.wholes.take().filter(|_| lasting);
+        let (mut ints, mut found) = held.unwrap_or_else(fresh);
+        let mut key = vec![0; keys.len()];
+        for row in 0..rows {
+            key.iter_mut()
+                .zip(&columns)
+                .for_each(|(key, values)| *key = values[row]);
+            let number = ints.number(&key) as usize;
+            if number == found.len() {
+                found.push(place(self, row));
+            }
+            places.push(found[number]);
+        }
+        self.wholes = lasting.then_some((ints, found));
+        Ok(places)
     }
 
     fn finish_groups(&mut self) -> Result<()> {
@@ -1431,6 +1506,26 @@ impl Accumulator {
         Ok(())
     }
 
+    /// Takes in a decimal of `scale` for an average, given as a mantissa, as `step()` would.
+    fn average_decimal(&mut self, value: i128, scale: u8) -> Result<()> {
+        if let Accumulator::Avg {
+            exact: Some(Value::Scalar(Scalar::Decimal(total))),
+            count,
+            ..
+        } = self
+        {
+            if let Decimal::Small(held) = *total {
+                if held.scale() == scale {
+                    *total = Decimal::fit(i128::from(held.mantissa()) + value, i64::from(scale));
+                    *count += 1;
+                    return Ok(());
+                }
+            }
+        }
+        let value = Decimal::fit(value, i64::from(scale));
+        self.step(Some(Value::Scalar(Scalar::Decimal(value))))
+    }
+
     /// Whether this is a sum of whole numbers that can take in `total` exactly, as
     /// `step()` would take its values one by one.
     pub fn fits(&self, total: i128) -> bool {
@@ -1662,6 +1757,37 @@ impl Stage for Distinct {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stage::testing::{give, rows, Gather, Given};
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(3000))]
+
+        /// A grouping gives the same from batches as from each row, and fails on the same.
+        #[test]
+        fn a_grouping_gives_the_same_from_batches(rows in rows(), keys in 0usize..3) {
+            let gathered = |given: Given| {
+                let gather = Gather::new(false);
+                let found = gather.rows.clone();
+                let column = |name: String, expr| GroupColumn { name: Some(name), expr };
+                let of = |kind: Kind| GroupExpr::Aggregate(kind, Some(Expr::Position(2)));
+                let columns = (0..keys)
+                    .map(|key| column(format!("k{key}"), GroupExpr::Key(Expr::Position(key))))
+                    .chain([column("n".into(), GroupExpr::Aggregate(Kind::Count, None))])
+                    .chain(
+                        [Kind::Count, Kind::Sum, Kind::Avg, Kind::Min, Kind::Max]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(at, kind)| column(format!("a{at}"), of(kind))),
+                    );
+                let group = Group::new(columns.collect(), Sets::All, Box::new(gather));
+                let given = give(&rows, ["a", "b", "c"], given, Box::new(group));
+                let rows = found.borrow().clone();
+                given.ok().map(|()| rows)
+            };
+            prop_assert_eq!(gathered(Given::Pushed), gathered(Given::Batched));
+        }
+    }
 
     #[test]
     fn whole_numbers_and_floats_order_exactly() {

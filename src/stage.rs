@@ -1975,6 +1975,88 @@ impl Stage for Fanout {
 #[cfg(test)]
 pub mod testing {
     use super::*;
+    use crate::decimal::Decimal;
+    use crate::scalar::Scalar;
+    use proptest::prelude::*;
+
+    pub type Rows = Vec<Vec<Value<'static>>>;
+
+    /// How `give()` gives rows to a stage.
+    #[derive(Clone, Copy, Debug)]
+    pub enum Given {
+        Pushed,
+        Batched,
+        /// In batches that a `Select` makes.
+        Selected,
+    }
+
+    fn value() -> impl Strategy<Value = Value<'static>> {
+        let decimal = |mantissa: i64, scale| Value::Scalar(Scalar::Decimal(Decimal::fit(mantissa.into(), scale)));
+        prop_oneof![
+            8 => (0i64..12).prop_map(Value::Int),
+            1 => prop_oneof![Just(i64::MIN), Just(i64::MAX)].prop_map(Value::Int),
+            1 => Just(Value::Null),
+            1 => (0i64..120).prop_map(move |mantissa| decimal(mantissa, 1)),
+            1 => (0i64..4).prop_map(|value| Value::Float(value as f64 / 2.0)),
+            1 => "[ab]{0,2}".prop_map(|text| Value::Str(text.into())),
+            1 => (0i64..12).prop_map(|value| Value::Text(value.to_string().into())),
+            1 => (1i8..4).prop_map(|day| Value::Scalar(Scalar::Date(jiff::civil::date(2026, 1, day)))),
+        ]
+    }
+
+    /// A column of rows, most of which have values of one kind.
+    fn column(rows: usize) -> impl Strategy<Value = Vec<Value<'static>>> {
+        let of = move |one: BoxedStrategy<Value<'static>>| {
+            proptest::collection::vec(prop_oneof![6 => one, 1 => Just(Value::Null)], rows).boxed()
+        };
+        prop_oneof![
+            4 => of((0i64..12).prop_map(Value::Int).boxed()),
+            2 => of(prop_oneof![Just(3i64), Just(i64::MIN), Just(i64::MAX), Just(1 << 40)].prop_map(Value::Int).boxed()),
+            2 => of("[ab]{0,2}".prop_map(|text| Value::Str(text.into())).boxed()),
+            1 => of((0i64..50).prop_map(|value| Value::Scalar(Scalar::Decimal(Decimal::fit(value.into(), 1)))).boxed()),
+            1 => of((1i8..4).prop_map(|day| Value::Scalar(Scalar::Date(jiff::civil::date(2026, 1, day)))).boxed()),
+            1 => Just(vec![Value::Null; rows]),
+            2 => proptest::collection::vec(value(), rows),
+        ]
+    }
+
+    /// Up to 40 rows of 3 columns.
+    pub fn rows() -> impl Strategy<Value = Rows> {
+        (0usize..40).prop_flat_map(|rows| {
+            proptest::collection::vec(column(rows), 3).prop_map(move |columns| {
+                (0..rows)
+                    .map(|row| columns.iter().map(|column| column[row].clone()).collect())
+                    .collect()
+            })
+        })
+    }
+
+    /// Gives `rows`, whose columns are called `names`, to `port`.
+    pub fn give(rows: &Rows, names: [&str; 3], given: Given, mut port: Box<dyn Stage>) -> Result<()> {
+        let layout = Layout::named(names);
+        if let Given::Selected = given {
+            let plain = |name: &str| Column {
+                name: None,
+                expr: Expr::Name(name.into()),
+            };
+            port = Box::new(Select::new(names.map(plain).into(), port));
+        }
+        port.start(&layout)?;
+        if let Given::Pushed = given {
+            rows.iter().try_for_each(|row| port.push(row))?;
+        } else {
+            // Two blocks, so that the second has other bounds and other words. It is small, so
+            // that a grouping may have many more groups than it has rows.
+            let (first, second) = rows.split_at(rows.len() * 9 / 10);
+            for half in [first, second] {
+                let mut block = Blocks::default();
+                half.iter().for_each(|row| block.push(row).unwrap());
+                block.finish().unwrap();
+                block.replay_on(&mut *port, &layout, 1)?;
+            }
+        }
+        port.finish()
+    }
 
     /// Gathers its rows, and takes batches if `batches`. It fails on a batch whose parts do
     /// not agree with its rows.

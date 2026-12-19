@@ -15,7 +15,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
 
 use anyhow::{ensure, Context, Result};
@@ -24,14 +23,15 @@ use jiff::civil::Date;
 use crate::blocks::BLOCK;
 use crate::decimal::Decimal;
 use crate::group::Keys;
+use crate::ints::Ints;
 use crate::pair::{JoinKind, Rest};
 use crate::record::{Layout, Record, Row};
 use crate::scalar::Scalar;
-use crate::stage::{picked, Batch, Bounds, Coded, Expr, Known, Reader, Slice, Stage, Summary, NULL_CODE};
+use crate::stage::{self, picked, Batch, Bounds, Coded, Expr, Reader, Slice, Stage, Summary, NULL_CODE};
 use crate::value::Value;
 
 /// In place of a number of a key, or of a row of a side.
-const NONE: u32 = u32::MAX;
+const NONE: u32 = Ints::NONE;
 
 /// The most rows of a side that is numbered early. The keys of a larger one are better
 /// looked up in those of the other, which may be fewer.
@@ -318,55 +318,40 @@ fn dense<T: Copy + Default>(
     }
 }
 
-/// The numbers of keys that are whole numbers.
-struct Ints {
-    /// How many columns a key has.
-    width: usize,
-    /// The keys in the order of their numbers, one after the other.
-    keys: Vec<i64>,
-    count: usize,
-    lookup: Lookup,
+/// The numbers of the keys of a side, which are whole numbers.
+struct Known {
+    ints: Ints,
     /// The least and greatest value of each column, if there is a key.
     bounds: Vec<(i64, i64)>,
 }
 
-enum Lookup {
-    /// The number of each key from the least to the greatest, of keys of one column that are
-    /// close together.
-    Near(i64, Vec<u32>),
-    Hashed(hashbrown::HashTable<u32>),
-}
-
-impl Ints {
+impl Known {
     /// Numbers the keys of `rows` rows, whose columns `columns` are, and gives that of each.
-    fn of(columns: &[&Column], rows: usize) -> Option<(Ints, Vec<u32>)> {
+    /// It gives `None` if a value is not a whole number nor null.
+    fn of(columns: &[&Column], rows: usize) -> Option<(Known, Vec<u32>)> {
         let values = columns.iter().map(|column| column.ints()).collect::<Option<Vec<_>>>()?;
-        let mut ints = Ints {
-            width: columns.len(),
-            keys: Vec::new(),
-            count: 0,
-            lookup: Lookup::Hashed(hashbrown::HashTable::new()),
+        let mut known = Known {
+            ints: Ints::new(columns.len()),
             bounds: Vec::new(),
         };
         if columns.iter().any(|column| matches!(column.values, Values::Empty)) {
-            return Some((ints, vec![NONE; rows]));
+            return Some((known, vec![NONE; rows]));
         }
         let whole = |row: usize| !columns.iter().any(|column| column.is_null(row));
         for row in (0..rows).filter(|row| whole(*row)) {
-            match ints.bounds.is_empty() {
-                true => ints.bounds = values.iter().map(|values| (values[row], values[row])).collect(),
+            match known.bounds.is_empty() {
+                true => known.bounds = values.iter().map(|values| (values[row], values[row])).collect(),
                 false => {
-                    for ((least, most), values) in ints.bounds.iter_mut().zip(&values) {
+                    for ((least, most), values) in known.bounds.iter_mut().zip(&values) {
                         *least = (*least).min(values[row]);
                         *most = (*most).max(values[row]);
                     }
                 }
             }
         }
-        if let [(least, most)] = ints.bounds[..] {
-            let range = most.abs_diff(least);
-            if range < 4 * rows as u64 + 1024 {
-                ints.lookup = Lookup::Near(least, vec![NONE; range as usize + 1]);
+        if let [(least, most)] = known.bounds[..] {
+            if most.abs_diff(least) < 4 * rows as u64 + 1024 {
+                known.ints = Ints::between(least, most);
             }
         }
         let mut key = vec![0; columns.len()];
@@ -374,63 +359,19 @@ impl Ints {
             .map(|row| match whole(row) {
                 true => {
                     key.iter_mut().zip(&values).for_each(|(key, values)| *key = values[row]);
-                    ints.number(&key)
+                    known.ints.number(&key)
                 }
                 false => NONE,
             })
             .collect();
-        Some((ints, numbers))
-    }
-
-    fn number(&mut self, key: &[i64]) -> u32 {
-        let next = self.count as u32;
-        let (keys, width) = (&self.keys, self.width);
-        let held = |number: u32| &keys[number as usize * width..][..width];
-        let found = match &mut self.lookup {
-            Lookup::Near(least, numbers) => {
-                let slot = &mut numbers[key[0].abs_diff(*least) as usize];
-                if *slot == NONE {
-                    *slot = next;
-                }
-                *slot
-            }
-            Lookup::Hashed(table) => {
-                let entry = table.entry(
-                    hashed(key),
-                    |number| held(*number) == key,
-                    |number| hashed(held(*number)),
-                );
-                *entry.or_insert(next).get()
-            }
-        };
-        if found == next {
-            self.keys.extend_from_slice(key);
-            self.count += 1;
-        }
-        found
-    }
-
-    fn find(&self, key: &[i64]) -> u32 {
-        match &self.lookup {
-            Lookup::Near(least, numbers) => match key[0].checked_sub(*least).map(usize::try_from) {
-                Some(Ok(at)) => numbers.get(at).copied().unwrap_or(NONE),
-                _ => NONE,
-            },
-            Lookup::Hashed(table) => {
-                let held = |number: &u32| &self.keys[*number as usize * self.width..][..self.width];
-                table
-                    .find(hashed(key), |number| held(number) == key)
-                    .copied()
-                    .unwrap_or(NONE)
-            }
-        }
+        Some((known, numbers))
     }
 
     /// The number of each of `rows` keys whose columns `columns` are, or `None` if one is not
     /// of whole numbers.
     fn find_all(&self, columns: &[&Column], rows: usize) -> Option<Vec<u32>> {
         let values = columns.iter().map(|column| column.ints()).collect::<Option<Vec<_>>>()?;
-        if self.count == 0 || columns.iter().any(|column| matches!(column.values, Values::Empty)) {
+        if self.ints.is_empty() || columns.iter().any(|column| matches!(column.values, Values::Empty)) {
             return Some(vec![NONE; rows]);
         }
         let mut key = vec![0; columns.len()];
@@ -440,7 +381,7 @@ impl Ints {
                     true => NONE,
                     false => {
                         key.iter_mut().zip(&values).for_each(|(key, values)| *key = values[row]);
-                        self.find(&key)
+                        self.ints.find(&key)
                     }
                 })
                 .collect(),
@@ -450,25 +391,19 @@ impl Ints {
     /// Whether no row of a run that `summary` describes has one of the keys, whose columns are
     /// at `places`.
     fn excludes(&self, places: &[usize], summary: &dyn Summary) -> bool {
-        self.count == 0
+        self.ints.is_empty()
             || places
                 .iter()
                 .zip(&self.bounds)
                 .any(|(place, (least, most))| match summary.column(*place) {
-                    Some(Known { bounds: None, .. }) => true,
-                    Some(Known {
+                    Some(stage::Known { bounds: None, .. }) => true,
+                    Some(stage::Known {
                         bounds: Some(Bounds::Int(low, high)),
                         ..
                     }) => high < *least || low > *most,
                     _ => false,
                 })
     }
-}
-
-fn hashed(key: &[i64]) -> u64 {
-    let mut hasher = foldhash::fast::FixedState::default().build_hasher();
-    key.iter().for_each(|value| hasher.write_i64(*value));
-    hasher.finish()
 }
 
 /// Where a column of a side's key is.
@@ -555,7 +490,7 @@ pub struct Joined {
     sides: [Side; 2],
     next: Box<dyn Stage>,
     /// The keys of the side that ended first, if they were numbered early.
-    early: Option<Ints>,
+    early: Option<Known>,
     most_early: usize,
 }
 
@@ -656,7 +591,7 @@ impl Joined {
             }
             let number = match null || other {
                 true => NONE,
-                false => early.find(&key),
+                false => early.ints.find(&key),
             };
             if other && !null {
                 held.numbers = None;
@@ -682,7 +617,7 @@ impl Joined {
 
     /// Whether no row of a side that comes now can have a pair, nor is kept without.
     fn done(&self, side: usize) -> bool {
-        let none = self.early.as_ref().is_some_and(|early| early.count == 0);
+        let none = self.early.as_ref().is_some_and(|early| early.ints.is_empty());
         none && self.sides[side].numbers.is_some() && !self.keeps(side)
     }
 
@@ -694,10 +629,10 @@ impl Joined {
         }
         let held = &mut self.sides[side];
         if held.rows <= self.most_early && held.places().is_some() {
-            if let Some((ints, numbers)) = Ints::of(&held.keys(), held.rows) {
+            if let Some((known, numbers)) = Known::of(&held.keys(), held.rows) {
                 held.numbers = Some(numbers);
                 self.sides[1 - side].numbers = Some(Vec::new());
-                self.early = Some(ints);
+                self.early = Some(known);
             }
         }
         false
@@ -715,15 +650,15 @@ impl Joined {
         let [left, right] = &mut self.sides;
         if let (Some(early), Some(_), Some(_)) = (&self.early, &left.numbers, &right.numbers) {
             let taken = |side: &mut Side| side.numbers.take().unwrap_or_default();
-            return ([taken(left), taken(right)], early.count);
+            return ([taken(left), taken(right)], early.ints.len());
         }
         // The fewer keys are numbered, and the others looked up among them.
         let turned = left.rows < right.rows;
         let (fewer, more) = if turned { (left, right) } else { (right, left) };
-        if let Some((ints, numbers)) = Ints::of(&fewer.keys(), fewer.rows) {
-            if let Some(found) = ints.find_all(&more.keys(), more.rows) {
+        if let Some((known, numbers)) = Known::of(&fewer.keys(), fewer.rows) {
+            if let Some(found) = known.find_all(&more.keys(), more.rows) {
                 let both = if turned { [numbers, found] } else { [found, numbers] };
-                return (both, ints.count);
+                return (both, known.ints.len());
             }
         }
         let mut known = Keys::default();
@@ -1008,91 +943,14 @@ impl Record for Joint<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blocks::Blocks;
     use crate::native;
     use crate::pair::{self, Join, Pair};
-    use crate::stage::testing::Gather;
-    use crate::stage::{self, Select};
+    use crate::stage::testing::{give, rows, Gather, Given};
+    use crate::stage::Select;
     use proptest::prelude::*;
-
-    type Values = Vec<Vec<Value<'static>>>;
-
-    /// How the rows of a side are given to a join.
-    #[derive(Clone, Copy, Debug)]
-    enum Given {
-        Pushed,
-        Batched,
-        /// In batches that a `Select` makes.
-        Selected,
-    }
-
-    fn value() -> impl Strategy<Value = Value<'static>> {
-        let decimal = |mantissa: i64, scale| Value::Scalar(Scalar::Decimal(Decimal::fit(mantissa.into(), scale)));
-        prop_oneof![
-            8 => (0i64..12).prop_map(Value::Int),
-            1 => prop_oneof![Just(i64::MIN), Just(i64::MAX)].prop_map(Value::Int),
-            1 => Just(Value::Null),
-            1 => (0i64..120).prop_map(move |mantissa| decimal(mantissa, 1)),
-            1 => (0i64..4).prop_map(|value| Value::Float(value as f64 / 2.0)),
-            1 => "[ab]{0,2}".prop_map(|text| Value::Str(text.into())),
-            1 => (0i64..12).prop_map(|value| Value::Text(value.to_string().into())),
-            1 => (1i8..4).prop_map(|day| Value::Scalar(Scalar::Date(jiff::civil::date(2026, 1, day)))),
-        ]
-    }
-
-    /// A column of rows, most of which have values of one kind.
-    fn column(rows: usize) -> impl Strategy<Value = Vec<Value<'static>>> {
-        let of = move |one: BoxedStrategy<Value<'static>>| {
-            proptest::collection::vec(prop_oneof![6 => one, 1 => Just(Value::Null)], rows).boxed()
-        };
-        prop_oneof![
-            4 => of((0i64..12).prop_map(Value::Int).boxed()),
-            2 => of(prop_oneof![Just(3i64), Just(i64::MIN), Just(i64::MAX), Just(1 << 40)].prop_map(Value::Int).boxed()),
-            2 => of("[ab]{0,2}".prop_map(|text| Value::Str(text.into())).boxed()),
-            1 => of((0i64..50).prop_map(|value| Value::Scalar(Scalar::Decimal(Decimal::fit(value.into(), 1)))).boxed()),
-            1 => of((1i8..4).prop_map(|day| Value::Scalar(Scalar::Date(jiff::civil::date(2026, 1, day)))).boxed()),
-            1 => Just(vec![Value::Null; rows]),
-            2 => proptest::collection::vec(value(), rows),
-        ]
-    }
-
-    fn side() -> impl Strategy<Value = Values> {
-        (0usize..40).prop_flat_map(|rows| {
-            proptest::collection::vec(column(rows), 3).prop_map(move |columns| {
-                (0..rows)
-                    .map(|row| columns.iter().map(|column| column[row].clone()).collect())
-                    .collect()
-            })
-        })
-    }
 
     fn given() -> impl Strategy<Value = Given> {
         prop_oneof![Just(Given::Pushed), Just(Given::Batched), Just(Given::Selected)]
-    }
-
-    fn give(rows: &Values, names: [&str; 3], given: Given, mut port: Box<dyn Stage>) {
-        let layout = Layout::named(names);
-        if let Given::Selected = given {
-            let plain = |name: &str| stage::Column {
-                name: None,
-                expr: Expr::Name(name.into()),
-            };
-            port = Box::new(Select::new(names.map(plain).into(), port));
-        }
-        port.start(&layout).unwrap();
-        if let Given::Pushed = given {
-            rows.iter().for_each(|row| port.push(row).unwrap());
-        } else {
-            // Two blocks, so that the second has other bounds and other words.
-            let (first, second) = rows.split_at(rows.len() / 2);
-            for half in [first, second] {
-                let mut block = Blocks::default();
-                half.iter().for_each(|row| block.push(row).unwrap());
-                block.finish().unwrap();
-                block.replay_on(&mut *port, &layout, 1).unwrap();
-            }
-        }
-        port.finish().unwrap();
     }
 
     proptest! {
@@ -1102,7 +960,7 @@ mod tests {
         /// side ends first.
         #[test]
         fn a_join_by_column_gives_what_a_join_by_row_gives(
-            sides in [side(), side()],
+            sides in [rows(), rows()],
             kind in prop_oneof![Just(JoinKind::Inner), Just(JoinKind::Left), Just(JoinKind::Right), Just(JoinKind::Full)],
             keys in 1usize..3,
             worked in any::<bool>(),
@@ -1130,7 +988,7 @@ mod tests {
             let pair = Pair::new(Box::new(join), next);
             for side in order {
                 let port = if side == 0 { pair::Port::left(&pair) } else { pair::Port::right(&pair) };
-                give(&sides[side], names[side], Given::Pushed, Box::new(port));
+                give(&sides[side], names[side], Given::Pushed, Box::new(port)).unwrap();
             }
 
             let gather = Gather::new(batches);
@@ -1139,7 +997,7 @@ mod tests {
             joined.most_early = if early { usize::MAX } else { 0 };
             let joined = Rc::new(RefCell::new(joined));
             for side in order {
-                give(&sides[side], names[side], givens[side], Box::new(Port::new(&joined, side)));
+                give(&sides[side], names[side], givens[side], Box::new(Port::new(&joined, side))).unwrap();
             }
             prop_assert_eq!(&*found.borrow(), &*expected.borrow());
         }
@@ -1147,7 +1005,7 @@ mod tests {
         /// A `Select` of columns and of native expressions gives the same from a batch as
         /// from each row.
         #[test]
-        fn a_select_gives_the_same_from_a_batch(rows in side()) {
+        fn a_select_gives_the_same_from_a_batch(rows in rows()) {
             let gathered = |given: Given| {
                 let gather = Gather::new(true);
                 let found = gather.rows.clone();
@@ -1161,7 +1019,7 @@ mod tests {
                     stage::Column { name: Some("n".into()), expr: Expr::Native(sum, Box::new(|_| Ok(Value::Str("unsure".into())))) },
                     stage::Column { name: None, expr: Expr::Name("a".into()) },
                 ];
-                give(&rows, ["a", "b", "c"], given, Box::new(Select::new(columns, Box::new(gather))));
+                give(&rows, ["a", "b", "c"], given, Box::new(Select::new(columns, Box::new(gather)))).unwrap();
                 let rows = found.borrow().clone();
                 rows
             };

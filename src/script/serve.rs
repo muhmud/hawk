@@ -1060,7 +1060,7 @@ impl Written {
 }
 
 /// The format of a request body of `content_type`, if it says.
-fn read_as(content_type: Option<&str>) -> Option<Format> {
+pub(super) fn read_as(content_type: Option<&str>) -> Option<Format> {
     let media = content_type?.split(';').next()?.trim().to_ascii_lowercase();
     Some(match media.as_str() {
         "application/json" | "application/x-ndjson" | "application/ndjson" | "application/jsonl" => Format::Json,
@@ -2052,26 +2052,7 @@ fn handle(
     req.set(
         "rows",
         lua.create_function(move |lua, (_, options): (Value, Option<Table>)| {
-            let input = Input::Bytes("the request body".to_string(), body.clone());
-            let schema = match &options {
-                Some(options) => options.get::<Option<mlua::AnyUserData>>("schema")?,
-                None => None,
-            };
-            let Some(schema) = schema else {
-                return Stream::read(&reader, input, options, format);
-            };
-            let schema = super::schema::schema_of(&schema)
-                .ok_or_else(|| mlua::Error::runtime("rows: schema is a schema, e.g. req:rows { schema = order }"))?;
-            let rest = lua.create_table()?;
-            for pair in options.iter().flat_map(|options| options.pairs::<Value, Value>()) {
-                let (key, value) = pair?;
-                if key.as_string().is_none_or(|key| key.as_bytes() != b"schema") {
-                    rest.set(key, value)?;
-                }
-            }
-            let rows = Stream::read(&reader, input, Some(rest), format)?.conform(schema);
-            checked(&reader, &rows)?;
-            Ok(rows)
+            rows_of(lua, &reader, "the request body", &body, options, format)
         })?,
     )?;
     let returned = handler.call::<MultiValue>(req)?;
@@ -2079,18 +2060,80 @@ fn handle(
     reply(session, request, returned, 200, Vec::new())
 }
 
-/// Reads `rows`, a request body conformed to a schema, to the end, so that a body
-/// that does not fit fails before the handler writes any of it.
+/// `req:rows(options)` and that of a response: the rows of `body`, called `name` in errors. It
+/// takes the options of `source()` and `schema`, and reads it in `format` unless they say
+/// another.
+pub(super) fn rows_of(
+    lua: &Lua,
+    session: &Rc<Session>,
+    name: &str,
+    body: &Arc<[u8]>,
+    options: Option<Table>,
+    format: Option<Format>,
+) -> mlua::Result<Stream> {
+    let input = Input::Bytes(name.to_string(), body.clone());
+    let schema = match &options {
+        Some(options) => options.get::<Option<mlua::AnyUserData>>("schema")?,
+        None => None,
+    };
+    let Some(schema) = schema else {
+        return Stream::read(session, input, options, format);
+    };
+    let schema = super::schema::schema_of(&schema)
+        .ok_or_else(|| mlua::Error::runtime("rows: schema is a schema, e.g. req:rows { schema = order }"))?;
+    let rest = lua.create_table()?;
+    for pair in options.iter().flat_map(|options| options.pairs::<Value, Value>()) {
+        let (key, value) = pair?;
+        if key.as_string().is_none_or(|key| key.as_bytes() != b"schema") {
+            rest.set(key, value)?;
+        }
+    }
+    let rows = Stream::read(session, input, Some(rest), format)?.conform(schema);
+    checked(session, &rows)?;
+    Ok(rows)
+}
+
+/// Writes the rows of `stream` to `output`, in the format that `content_type` names or as a
+/// JSON array, and gives the type of what it wrote.
+pub(super) fn written_as(
+    session: &Rc<Session>,
+    stream: &Stream,
+    content_type: Option<&str>,
+    output: Arc<std::sync::Mutex<Vec<u8>>>,
+) -> mlua::Result<&'static str> {
+    let chosen = Written::accepted(content_type).ok_or_else(|| {
+        mlua::Error::runtime(
+            "rows are sent as JSON, NDJSON, CSV, TSV or Parquet, which the content-type header chooses",
+        )
+    })?;
+    run_apart(
+        session,
+        stream,
+        crate::io::Shared(output),
+        chosen.format(),
+        chosen.look(true),
+    )?;
+    Ok(chosen.content_type())
+}
+
+/// Reads `rows`, a body conformed to a schema, to the end, so that a body that does not fit
+/// fails before any of it is used.
 fn checked(session: &Rc<Session>, rows: &Stream) -> mlua::Result<()> {
-    let check = Rc::new(Session::new(session.env().clone(), session.header, None));
     let nowhere = crate::io::Shared(Arc::new(std::sync::Mutex::new(std::io::sink())));
-    check.write(
-        rows.rebound(&check).node(),
-        Output::Writer(nowhere),
-        Some(Format::Json),
-        Look::default(),
-    );
-    check.execute().map_err(|error| match crate::schema::invalid(&error) {
+    run_apart(session, rows, nowhere, Format::Json, Look::default())
+}
+
+/// Writes `rows` to `output` now, and none of the outputs that the program has registered.
+fn run_apart(
+    session: &Rc<Session>,
+    rows: &Stream,
+    output: crate::io::Shared,
+    format: Format,
+    look: Look,
+) -> mlua::Result<()> {
+    let apart = Rc::new(Session::new(session.env().clone(), session.header, None));
+    apart.write(rows.rebound(&apart).node(), Output::Writer(output), Some(format), look);
+    apart.execute().map_err(|error| match crate::schema::invalid(&error) {
         Some(invalid) => mlua::Error::external(crate::schema::Invalid(invalid.0.clone())),
         None => mlua::Error::runtime(format!("{error:#}")),
     })

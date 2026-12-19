@@ -3440,7 +3440,7 @@ fn a_peer_is_held_to_the_sandbox_and_its_limits() {
             ("hawk://127.0.0.1:1/shop".to_string(), "", "cannot connect"),
             ("hawk://192.0.2.1:7070/shop".to_string(), "", "is not on this machine"),
             (
-                "http://127.0.0.1:1/shop".to_string(),
+                "ftp://127.0.0.1:1/shop".to_string(),
                 "",
                 "is not an address such as hawk://",
             ),
@@ -10751,4 +10751,119 @@ fn a_sql_server_admits_those_with_its_token_to_its_stores() {
     );
     assert!(run.success, "{}", run.stderr);
     assert_eq!(run.stdout, "2\n{\"n\":58,\"day\":\"2024-02-28\"}\n");
+}
+
+/// A hawk that serves the HTTP routes of `program`, and its address.
+fn http_server(test: &str, program: &str) -> (Running, String) {
+    let running = Running::start(&dir(test), "serve.lua", program);
+    let line = running.line("serving http://");
+    (running, line.rsplit("http://").next().unwrap().to_string())
+}
+
+#[test]
+fn an_http_client_pulls_rows_in_and_sends_them() {
+    let (_server, address) = http_server(
+        "http_client",
+        r#"
+        local api = serve "http://127.0.0.1:0"
+        api:get("/v1/orders", function(req)
+          local page = req.query.page or 1
+          local next = page < 3 and { link = ("</v1/orders?page=%d>; rel=\"next\""):format(page + 1) } or {}
+          return response { headers = next, body = from { { id = page * 10, who = req.headers.authorization } } }
+        end)
+        api:get("/v1/seen", function(req) return { q = req.query.q, x = req.headers["x-key"], path = req.path } end)
+        api:post("/v1/orders", function(req)
+          return response { status = 201, headers = { ["x-type"] = req.headers["content-type"] },
+            body = req:rows():select { n = count(), t = sum("qty") } }
+        end)
+        api:delete("/v1/orders/{id}", function(req) end)
+        api:post("/v1/old", function() return response { status = 303, headers = { location = "seen?q=moved" } } end)
+        "#,
+    );
+    let run = |program: &str| {
+        let program = format!(
+            "api = connect('http://{address}/v1/', {{ token = 'T', headers = {{ ['X-Key'] = 'k' }} }})\n{program}"
+        );
+        hawk(&[&program], "")
+    };
+    let good = run(r#"
+        local page = api:get("orders")
+        while page do
+          page:rows():write("/dev/stdout", { format = "csv" })
+          print(page.status, page.ok, page.headers["content-type"])
+          page = page.links.next and api:get(page.links.next)
+        end
+        print(json.encode(json.decode(api:get("/seen", { query = { q = "a b&c" }, headers = { ["x-key"] = "mine" } }).body)))
+        local function post(options)
+          local res = api:post("orders", options)
+          print(res.status, res.headers["x-type"], (res.body:gsub("%s", "")))
+        end
+        post { body = { { qty = 2 }, { qty = 3 } } }
+        post { body = from { { qty = 4 } }, headers = { ["content-type"] = "text/csv" } }
+        print(api:delete("orders/5").status)
+        print(api:post("old", { body = "x" }).body)
+        local missing = api:get("nothing")
+        print(missing.status, missing.ok, pcall(missing.rows, missing))
+        "#);
+    assert!(good.success, "{}", good.stderr);
+    for part in [
+        "200\ttrue\tapplication/json",
+        r#""path":"/v1/seen""#,
+        r#""q":"a b&c""#,
+        r#""x":"mine""#,
+        "201\tapplication/json\t[{\"n\":2,\"t\":5}]",
+        "201\ttext/csv\t[{\"n\":1,\"t\":4}]",
+        "\n204\n",
+        r#""q":"moved""#,
+        "404\tfalse\tfalse",
+        "404 Not Found",
+    ] {
+        assert!(good.stdout.contains(part), "{part}: {}", good.stdout);
+    }
+    assert_eq!(good.stdout.matches(",Bearer T\n").count(), 3, "{}", good.stdout);
+    for (program, expected) in [
+        ("api:get('http://127.0.0.1:1/x')", "connect() to it"),
+        ("api:get('x', { boddy = 1 })", "not \"boddy\""),
+        ("api:post('x', { body = 5 })", "a body is text, a table or a stream"),
+        ("connect('http://ann:secret@h/')", "give a user, a token"),
+        ("connect('http://127.0.0.1:1'):get('/')", "refused"),
+    ] {
+        let run = run(program);
+        assert!(
+            !run.success && run.stderr.contains(expected),
+            "{program}: {}",
+            run.stderr
+        );
+    }
+}
+
+/// A token is for the address it was given with, and not for where that redirects to.
+#[test]
+fn an_http_client_keeps_its_headers_from_other_origins() {
+    let (_other, other) = http_server(
+        "http_redirected",
+        r#"serve("http://127.0.0.1:0"):get("/", function(req) return { a = req.headers.authorization or "none", k = req.headers["x-key"] or "none" } end)"#,
+    );
+    let (_server, address) = http_server(
+        "http_redirects",
+        &format!(
+            r#"
+            local api = serve("http://127.0.0.1:0")
+            api:get("/away", function() return response {{ status = 302, headers = {{ location = "http://{other}/" }} }} end)
+            api:get("/round", function() return response {{ status = 302, headers = {{ location = "/round" }} }} end)
+            api:get("/slow", function() local t = os.clock(); while os.clock() - t < 1 do end end)
+            "#
+        ),
+    );
+    let program = format!(
+        "api = connect('http://{address}', {{ token = 'T', headers = {{ ['x-key'] = 'k' }} }})
+        print(api:get('/away').body)
+        print(pcall(api.get, api, '/round'))
+        print(pcall(api.get, api, '/slow', {{ timeout = '50ms' }}))"
+    );
+    let run = hawk(&[&program], "");
+    assert!(run.success, "{}", run.stderr);
+    assert!(run.stdout.contains(r#"{"a":"none","k":"none"}"#), "{}", run.stdout);
+    assert!(run.stdout.contains("more than 10 redirects"), "{}", run.stdout);
+    assert!(run.stdout.contains("no response in 50ms"), "{}", run.stdout);
 }

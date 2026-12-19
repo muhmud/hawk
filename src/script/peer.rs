@@ -392,6 +392,9 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
     env.set(
         "connect",
         lua.create_function(move |lua, (url, options): (String, Option<Table>)| {
+            if super::client::takes(&url) {
+                return super::client::connected(lua, &session, &url, options);
+            }
             if crate::database::takes(&url) {
                 let database = LuaDatabase::connect(&session, &url, options)?;
                 return lua.create_userdata(database);

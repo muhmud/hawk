@@ -16,7 +16,7 @@ const SIGNATURES: &[(&str, &str)] = &[
     ("from", "{ { column = value, ... }, ... }"),
     (
         "connect",
-        "(\"hawk://:7070/store\", { token =, timeout =, compress = })",
+        "(\"hawk://:7070/store\" or \"https://host/path\", { token =, timeout =, headers =, compress = })",
     ),
     ("run", "(function(...) ... end, ...)"),
     ("pipelined", "()"),

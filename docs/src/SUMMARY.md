@@ -20,6 +20,7 @@
 # Tools
 
 - [The REPL](repl.md)
+- [Requests over HTTP](requests.md)
 - [Serving](serving.md)
 - [Serving SQL](sql.md)
 - [Schemas](schemas.md)

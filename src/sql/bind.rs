@@ -3669,6 +3669,10 @@ fn joined_from(units: Vec<(Plan, usize)>, tests: Vec<Expr>, start: usize, end: u
             Some((plan, at, width))
         })
         .collect();
+    // A sub paired by more than one value costs more than a join does, so it is tested once
+    // the joins have left out what they do.
+    let alone = units.len() < 2;
+    let late = |test: &Expr| !alone && test.any(&|part| matches!(part, Expr::Sub(_, parts) if parts.len() > 1));
     // Each test that reads one unit is made before that is joined.
     let reads = |test: &Expr| {
         let mut columns = Vec::new();
@@ -3679,7 +3683,7 @@ fn joined_from(units: Vec<(Plan, usize)>, tests: Vec<Expr>, start: usize, end: u
         let (at, width) = (unit.1, unit.2);
         let mut own = Vec::new();
         for test in &mut tests {
-            let within = test.as_ref().is_some_and(|test| {
+            let within = test.as_ref().filter(|test| !late(test)).is_some_and(|test| {
                 let columns = reads(test);
                 !columns.is_empty() && columns.iter().all(|column| (at..at + width).contains(column))
             });
@@ -3753,7 +3757,7 @@ fn joined_from(units: Vec<(Plan, usize)>, tests: Vec<Expr>, start: usize, end: u
         for test in &mut tests {
             if test
                 .as_ref()
-                .is_some_and(|test| reads(test).iter().all(|column| placed.contains(column)))
+                .is_some_and(|test| !late(test) && reads(test).iter().all(|column| placed.contains(column)))
             {
                 now.extend(test.take());
             }

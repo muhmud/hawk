@@ -171,8 +171,8 @@ impl std::fmt::Debug for Known {
 /// What the parts of a bound expression stand for in one run.
 pub struct Context {
     pub params: Vec<Value<'static>>,
-    /// What each sub that has run found.
-    pub found: Vec<Rc<Found>>,
+    /// What each sub found, once it has run.
+    pub found: Vec<std::cell::OnceCell<Rc<Found>>>,
 }
 
 pub fn null() -> Expr {
@@ -351,7 +351,10 @@ impl Expr {
                 )?))
             }
             Expr::Sub(number, parts) => Expr::Found(
-                context.found[*number].clone(),
+                context.found[*number]
+                    .get()
+                    .expect("a sub runs before what reads it is resolved")
+                    .clone(),
                 parts.iter().map(|part| part.resolved(context)).collect::<Result<_>>()?,
             ),
             _ => self.mapped(&mut |part| part.resolved(context))?,

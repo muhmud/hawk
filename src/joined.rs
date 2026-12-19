@@ -480,8 +480,8 @@ impl Side {
     }
 }
 
-/// See the top of the file. It takes inner, left, right and full joins, and sides whose
-/// columns are the same for every row.
+/// See the top of the file. It takes every kind of join but a cross join, and sides
+/// whose columns are the same for every row. `rest` is a test for any kind.
 pub struct Joined {
     kind: JoinKind,
     /// The key of each side, until the side starts.
@@ -511,13 +511,13 @@ impl Joined {
     pub fn takes(kind: JoinKind) -> bool {
         matches!(
             kind,
-            JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
+            JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full | JoinKind::Semi | JoinKind::Anti
         )
     }
 
     fn keeps(&self, side: usize) -> bool {
         match self.kind {
-            JoinKind::Left => side == 0,
+            JoinKind::Left | JoinKind::Anti => side == 0,
             JoinKind::Right => side == 1,
             JoinKind::Full => true,
             _ => false,
@@ -638,11 +638,19 @@ impl Joined {
         false
     }
 
-    /// The layout of the rows put out: the left side's columns, then the right's.
+    /// How many of the sides have their columns put out.
+    fn shown(&self) -> usize {
+        match self.kind {
+            JoinKind::Semi | JoinKind::Anti => 1,
+            _ => 2,
+        }
+    }
+
+    /// The layout of the rows put out: the left side's columns, then the right's if they are
+    /// `shown()`.
     fn layout(&self) -> Layout {
         let columns = |side: &Side| side.layout.columns().unwrap_or_default().to_vec();
-        let [left, right] = &self.sides;
-        Layout::new(columns(left).into_iter().chain(columns(right)).collect())
+        Layout::new(self.sides[..self.shown()].iter().flat_map(columns).collect())
     }
 
     /// The number of each row's key on either side, and how many numbers there are.
@@ -699,7 +707,7 @@ impl Joined {
         let (keeps_left, keeps_right) = (self.keeps(0), self.keeps(1));
         let mut paired = vec![false; if keeps_right { rights.len() } else { 0 }];
         let mut out = Pairs {
-            sides: &self.sides,
+            sides: &self.sides[..self.shown()],
             rows: [Vec::new(), Vec::new()],
         };
         let next = &mut *self.next;
@@ -725,6 +733,16 @@ impl Joined {
                 alone = false;
                 if keeps_right {
                     paired[*right as usize] = true;
+                }
+                match self.kind {
+                    JoinKind::Anti => break,
+                    JoinKind::Semi => {
+                        if !out.add(left as u32, NONE, next)? {
+                            return Ok(());
+                        }
+                        break;
+                    }
+                    _ => {}
                 }
                 if !out.add(left as u32, *right, next)? {
                     return Ok(());
@@ -800,7 +818,8 @@ impl Stage for Port {
 
 /// Pairs of rows as a batch, which reads a column of either side when it is asked for.
 struct Pairs<'a> {
-    sides: &'a [Side; 2],
+    /// The sides whose columns are put out.
+    sides: &'a [Side],
     /// The row of each side in each pair, or `NONE` for a row that has no pair.
     rows: [Vec<u32>; 2],
 }
@@ -917,13 +936,13 @@ impl Batch for Pairs<'_> {
 
 /// A pair as a row: the left's values, then the right's.
 struct Joint<'a> {
-    sides: &'a [Side; 2],
+    sides: &'a [Side],
     rows: [u32; 2],
 }
 
 impl Record for Joint<'_> {
     fn len(&self) -> usize {
-        self.sides[0].columns.len() + self.sides[1].columns.len()
+        self.sides.iter().map(|side| side.columns.len()).sum()
     }
 
     fn get(&self, position: usize) -> Value<'_> {
@@ -933,7 +952,10 @@ impl Record for Joint<'_> {
         } else {
             (1, position - width)
         };
-        match (self.rows[side], self.sides[side].columns.get(at)) {
+        match (
+            self.rows[side],
+            self.sides.get(side).and_then(|side| side.columns.get(at)),
+        ) {
             (NONE, _) | (_, None) => Value::Null,
             (row, Some(column)) => column.value(row as usize),
         }
@@ -1000,6 +1022,47 @@ mod tests {
                 give(&sides[side], names[side], givens[side], Box::new(Port::new(&joined, side))).unwrap();
             }
             prop_assert_eq!(&*found.borrow(), &*expected.borrow());
+        }
+
+        /// A semi join gives the left rows that have a pair, and an anti join the others.
+        #[test]
+        fn a_semi_join_by_column_gives_the_rows_with_a_pair(
+            sides in [rows(), rows()],
+            anti in any::<bool>(),
+            keys in 1usize..3,
+            tested in any::<bool>(),
+            givens in [given(), given()],
+            right_first in any::<bool>(),
+            early in any::<bool>(),
+            batches in any::<bool>(),
+        ) {
+            let same = |left: &[Value<'static>], right: &[Value<'static>]| {
+                let mut known = Keys::default();
+                let null = left.iter().chain(right).any(|value| *value == Value::Null);
+                !null && known.number(left) == (0, true) && known.number(right) == (0, false)
+            };
+            let passes = |left: &Value<'_>, right: &Value<'_>| !tested || left.borrowed().infer() != right.borrowed().infer();
+            let pairs = |left: &Vec<Value<'static>>| {
+                sides[1].iter().any(|right| same(&left[..keys], &right[..keys]) && passes(&left[2], &right[2]))
+            };
+            let expected: Vec<Vec<Value<'static>>> = sides[0]
+                .iter()
+                .filter(|left| pairs(left) != anti)
+                .map(|left| left.iter().map(|value| value.borrowed().infer().owned()).collect())
+                .collect();
+            let gather = Gather::new(batches);
+            let found = gather.rows.clone();
+            let on = || (0..keys).map(Expr::Position).collect();
+            let rest = tested.then(|| Rc::new(|row: &dyn Record| Ok(row.get(2).infer() != row.get(5).infer())) as Rest);
+            let kind = if anti { JoinKind::Anti } else { JoinKind::Semi };
+            let mut joined = Joined::new(kind, [on(), on()], rest, Box::new(gather));
+            joined.most_early = if early { usize::MAX } else { 0 };
+            let joined = Rc::new(RefCell::new(joined));
+            for side in if right_first { [1, 0] } else { [0, 1] } {
+                let names = [["a", "b", "c"], ["d", "e", "f"]][side];
+                give(&sides[side], names, givens[side], Box::new(Port::new(&joined, side))).unwrap();
+            }
+            prop_assert_eq!(&*found.borrow(), &expected);
         }
 
         /// A `Select` of columns and of native expressions gives the same from a batch as

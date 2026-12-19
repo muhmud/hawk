@@ -101,4 +101,5 @@ driver raises what it does with PostgreSQL.
 - A join reads its tables whole, less what the `where` leaves out of each, and column tables
   from the smallest to the largest. Where the keys are whole numbers, an inner join drops a
   row as it is read if the table before has no row to pair it with.
+- `exists` and `in (select ...)` over column tables are joins too, and so is `not exists`.
 - Statements with the same text are planned once.

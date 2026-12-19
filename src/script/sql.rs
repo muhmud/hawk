@@ -604,12 +604,13 @@ impl Offered {
         if reply.cancel.cancelled() {
             return Err(fail("57014", CANCELLED));
         }
-        let mut running = Running {
+        let running = Running {
             offered: self,
             session,
+            subs: &statement.subs,
             context: Context {
                 params,
-                found: Vec::new(),
+                found: statement.subs.iter().map(|_| Default::default()).collect(),
             },
             names: Cell::new(0),
             watched: Box::new(|| {
@@ -621,9 +622,9 @@ impl Offered {
                 }
             }),
         };
-        for sub in &statement.subs {
-            let found = running.found(sub)?;
-            running.context.found.push(Rc::new(found));
+        // The subs of a write see nothing that it writes.
+        if statement.writes() {
+            (0..statement.subs.len()).try_for_each(|number| running.run_sub(number))?;
         }
         *wrote |= statement.writes();
         let written = |count, rows: Option<Vec<_>>| Outcome {
@@ -734,6 +735,7 @@ fn shape(statement: &Statement, results: &[bool]) -> Result<Shape> {
 struct Running<'r> {
     offered: &'r Offered,
     session: &'r Rc<Session>,
+    subs: &'r [Sub],
     context: Context,
     /// How many names `fresh()` gave.
     names: Cell<usize>,
@@ -838,6 +840,38 @@ fn filtered(mut input: Lowered, test: Expr) -> Lowered {
     input
 }
 
+/// A test of a sub as a join of the rows tested with those of the sub.
+struct Pairing<'t> {
+    /// `Semi` or `Anti`.
+    kind: JoinKind,
+    /// The place of the sub in the statement.
+    sub: usize,
+    /// What the rows tested are paired by. For `in` the value comes last.
+    keys: &'t [Expr],
+    /// The columns that `rest` of `SubKind::Exists` reads besides those of the sub.
+    more: &'t [Expr],
+}
+
+/// Whether the rows of `plan` may come in the order of a table's key, which ends a read early
+/// for a `limit` and which a join would not keep.
+fn keyed(plan: &Plan) -> bool {
+    match plan {
+        Plan::Table(_) => true,
+        Plan::Filter(input, _) | Plan::Project(input, _) => keyed(input),
+        _ => false,
+    }
+}
+
+/// Whether `plan` reads all its rows before it gives one.
+fn gathers(plan: &Plan) -> bool {
+    match plan {
+        Plan::Filter(input, _) | Plan::Project(input, _) => gathers(input),
+        Plan::Join { left, right, .. } => gathers(left) || gathers(right),
+        Plan::Table(_) | Plan::Columns(_) | Plan::Rows(..) | Plan::Values(_) | Plan::Series(_) => false,
+        _ => true,
+    }
+}
+
 /// How a point reads: the table, the expression of each field of its key, the whole test,
 /// and what is done to its row.
 struct Point<'p> {
@@ -909,8 +943,26 @@ impl Running<'_> {
         &self.offered.store
     }
 
+    /// `expr` for this run, once the subs in it have run.
     fn resolved(&self, expr: &Expr) -> Result<Expr> {
+        let numbers = RefCell::new(Vec::new());
+        expr.any(&|part| {
+            if let Expr::Sub(number, _) = part {
+                numbers.borrow_mut().push(*number);
+            }
+            false
+        });
+        numbers.take().into_iter().try_for_each(|number| self.run_sub(number))?;
         expr.resolved(&self.context)
+    }
+
+    /// Runs a sub, unless it has run.
+    fn run_sub(&self, number: usize) -> Result<()> {
+        if self.context.found[number].get().is_none() {
+            let found = self.found(&self.subs[number])?;
+            let _ = self.context.found[number].set(Rc::new(found));
+        }
+        Ok(())
     }
 
     fn all_resolved(&self, exprs: &[Expr]) -> Result<Vec<Expr>> {
@@ -1418,10 +1470,23 @@ impl Running<'_> {
             }
             Plan::Series(parts) => Ok(self.source(1, self.series(parts)?)),
             Plan::Filter(input, test) => {
-                let test = self.resolved(test)?;
+                let (paired, tests): (Vec<_>, Vec<_>) = test
+                    .clone()
+                    .conjuncts()
+                    .into_iter()
+                    .partition(|test| !keyed(input) && self.pairing(test).is_some());
+                let test = Expr::joined(tests).map(|test| self.resolved(&test)).transpose()?;
                 let mut wanted = needed.to_vec();
-                reads(&mut std::iter::once(&test), &mut wanted);
-                Ok(filtered(self.lower(input, &wanted)?, test))
+                reads(&mut test.iter().chain(&paired), &mut wanted);
+                let mut input = self.lower(input, &wanted)?;
+                if let Some(test) = test {
+                    input = filtered(input, test);
+                }
+                for test in &paired {
+                    let pairing = self.pairing(test).expect("it was one above");
+                    input = self.paired(input, &wanted, &pairing)?;
+                }
+                Ok(input)
             }
             Plan::Project(input, columns) => {
                 let columns = columns
@@ -1747,6 +1812,91 @@ impl Running<'_> {
                 })
             }
         }
+    }
+
+    /// The join that gives the rows for which `test` is true, if it is a sub that one can
+    /// answer. With no keys a sub has one answer for every row, and `not in` may be null.
+    fn pairing<'t>(&self, test: &'t Expr) -> Option<Pairing<'t>> {
+        let (kind, test) = match test {
+            Expr::Not(test) => (JoinKind::Anti, &**test),
+            test => (JoinKind::Semi, test),
+        };
+        let Expr::Sub(number, parts) = test else {
+            return None;
+        };
+        match &self.subs[*number].kind {
+            SubKind::Exists { keys, .. } if *keys > 0 => {
+                let plain = parts[*keys..].iter().all(|part| matches!(part, Expr::Column(_)));
+                plain.then_some(Pairing {
+                    kind,
+                    sub: *number,
+                    keys: &parts[..*keys],
+                    more: &parts[*keys..],
+                })
+            }
+            SubKind::In if kind == JoinKind::Semi => Some(Pairing {
+                kind,
+                sub: *number,
+                keys: parts,
+                more: &[],
+            }),
+            _ => None,
+        }
+    }
+
+    /// The rows of `input` that `pairing` gives, with the columns that are `wanted`.
+    fn paired(&self, input: Lowered, wanted: &[bool], pairing: &Pairing<'_>) -> Result<Lowered> {
+        let sub = &self.subs[pairing.sub];
+        let columns = |wanted: &[bool]| -> Vec<Option<Expr>> {
+            let column = |(at, wanted): (usize, &bool)| wanted.then_some(Expr::Column(at));
+            wanted.iter().enumerate().map(column).collect()
+        };
+        let left = self.selected(input, &columns(wanted), None);
+        let all = vec![true; sub.plan.width()];
+        // A sub that gathers its rows may give few, which then leave out most of the input as
+        // it is read, so it runs first.
+        let right = match gathers(&sub.plan) {
+            true => {
+                let rows = Rc::new(self.gathered(&sub.plan)?);
+                self.lower(&Plan::Rows(rows, sub.plan.width()), &all)?
+            }
+            false => self.selected(self.lower(&sub.plan, &all)?, &columns(&all), None),
+        };
+        let keys = pairing.keys.len();
+        let (key, rest) = match &sub.kind {
+            // The value comes before the keys in the plan, and after them in the test.
+            SubKind::In => ((1..keys).chain([0]).collect(), None),
+            SubKind::Exists { rest, .. } => ((0..keys).collect::<Vec<_>>(), rest.as_ref()),
+            SubKind::Scalar { .. } => unreachable!("`pairing()` gives none"),
+        };
+        let width = left.places.iter().flatten().count().max(1);
+        let extras = sub.plan.width() - keys;
+        let rest = rest.map(|rest| -> Result<crate::pair::Rest> {
+            let rest = self.resolved(rest)?.moved(&|at| match at.checked_sub(extras) {
+                None => width + right.place(keys + at).at,
+                Some(more) => match &pairing.more[more] {
+                    Expr::Column(at) => left.place(*at).at,
+                    _ => unreachable!("`pairing()` takes only columns"),
+                },
+            });
+            Ok(Rc::new(move |row: &dyn Record| Ok(rest.truth(row)? == Some(true))))
+        });
+        let node = Rc::new(Node::Join {
+            by_column: true,
+            parent: left.node.clone(),
+            other: right.node.clone(),
+            kind: pairing.kind,
+            left: self
+                .all_resolved(pairing.keys)?
+                .iter()
+                .map(|key| left.expr(key))
+                .collect(),
+            right: key.iter().map(|at| right.expr(&Expr::Column(*at))).collect(),
+            shared: Vec::new(),
+            suffix: String::new(),
+            rest: rest.transpose()?,
+        });
+        Ok(Lowered { node, ..left })
     }
 
     /// `input` with a row of `columns`, which are resolved, in place of each of its rows.

@@ -10582,9 +10582,8 @@ impl Postgres {
 
 /// A server of the tables of `tests/sql/rows.sql`, and a client of it.
 fn sql_server(test: &str) -> (Running, String, Postgres) {
-    let running = Running::start(
-        &dir(test),
-        "serve.lua",
+    sql_server_of(
+        test,
         r#"
         local shop = store()
         shop:table("customers", schema({ id = types.integer, name = types.text, city = types.optional(types.text),
@@ -10595,9 +10594,15 @@ fn sql_server(test: &str) -> (Running, String, Postgres) {
             { key = "id", index = { "customer", "status" } }))
         shop:table("stock", schema({ warehouse = types.integer, item = types.integer,
             qty = types.optional(types.integer), price = types.decimal }, { key = { "warehouse", "item" } }))
-        serve("postgres://127.0.0.1:0", { token = "secret" }):store("shop", shop, { timeout = "20s" })
         "#,
-    );
+    )
+}
+
+/// A server of the store `shop` that `tables` makes, with the rows of `tests/sql/rows.sql`, and
+/// a client of it.
+fn sql_server_of(test: &str, tables: &str) -> (Running, String, Postgres) {
+    let serve = r#"serve("postgres://127.0.0.1:0", { token = "secret" }):store("shop", shop, { timeout = "20s" })"#;
+    let running = Running::start(&dir(test), "serve.lua", &format!("{tables}\n{serve}"));
     let line = running.line("serving postgres://");
     let address = line.rsplit("postgres://").next().unwrap().to_string();
     let (mut client, answers) = Postgres::connect(&address, "shop", "secret");
@@ -10614,6 +10619,35 @@ fn sql_server(test: &str) -> (Running, String, Postgres) {
 #[test]
 fn sql_is_answered_as_postgresql_answers_it() {
     let (_running, _, mut client) = sql_server("sql_answers");
+    postgresql_agrees(&mut client, &[]);
+}
+
+/// Column tables answer as tables of rows do. Their joins and their tests of subqueries run as
+/// `joined::Joined`.
+#[test]
+fn sql_over_column_tables_is_answered_as_postgresql_answers_it() {
+    let (_running, _, mut client) = sql_server_of(
+        "sql_column_answers",
+        r#"
+        local shop = store()
+        local columns = { engine = "columns" }
+        shop:table("customers", schema { id = types.integer, name = types.text, city = types.optional(types.text),
+            joined = types.date }, columns)
+        shop:table("orders", schema { id = types.integer, customer = types.integer, day = types.date,
+            at = types.datetime, status = types.enum { "new", "paid", "sent" }, total = types.number,
+            discount = types.optional(types.number), items = types.integer }, columns)
+        shop:table("stock", schema { warehouse = types.integer, item = types.integer,
+            qty = types.optional(types.integer), price = types.decimal }, columns)
+        "#,
+    );
+    // It reads a column that only a key decides, and column tables have no key.
+    let keyed = "select c.name, count(o.id) from customers c left join orders o on o.customer = c.id group by c.id order by c.id";
+    assert_eq!(client.query(keyed), ["! 42803"]);
+    postgresql_agrees(&mut client, &[keyed]);
+}
+
+/// Asks the queries of `tests/sql/answers.txt` but for those in `except`.
+fn postgresql_agrees(client: &mut Postgres, except: &[&str]) {
     // Two numbers may differ in their last digits, as the parts of a sum may be added in
     // another order.
     let same = |a: &str, b: &str| {
@@ -10630,6 +10664,9 @@ fn sql_is_answered_as_postgresql_answers_it() {
     for query in include_str!("sql/answers.txt").split("\n> ").skip(1) {
         let mut lines = query.lines();
         let sql = lines.next().unwrap();
+        if except.contains(&sql) {
+            continue;
+        }
         let expected: Vec<&str> = lines.collect();
         let mut answers = client.query(sql);
         answers.retain(|line| [": ", "= ", "! "].iter().any(|start| line.starts_with(start)));

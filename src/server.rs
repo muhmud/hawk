@@ -34,6 +34,8 @@ pub enum Event {
     Mirrored(Box<wire::mirror::Mirrored>),
     /// A commit that was waiting is confirmed by enough mirrors.
     Confirmed,
+    /// A sync that `readers::begin_sync()` began has ended.
+    Synced,
     /// The timer of this number is due.
     Tick(usize),
     /// Ctrl-C or SIGTERM: take no more requests and end.

@@ -132,16 +132,15 @@ impl Replying {
     fn send_early(&mut self) -> io::Result<()> {
         if self.head.is_some() {
             crate::store::mirror::settle().map_err(|error| io::Error::other(format!("{error:#}")))?;
+            crate::readers::synced()?;
         }
         self.send()
     }
 
-    /// Sends the head, if it is not yet sent, and then the bytes gathered. The commits
-    /// of stores are synced before the head; see `store::log`.
+    /// Sends the head, if it is not yet sent, and then the bytes gathered.
+    ///
+    /// NOTE: the commits that the response may show must be synced before; see `store::log`.
     fn send(&mut self) -> io::Result<()> {
-        if self.head.is_some() {
-            crate::readers::synced()?;
-        }
         if let Some(head) = self.head.take() {
             let mut headers = std::mem::take(&mut self.headers);
             for (name, value) in std::mem::take(&mut self.always) {
@@ -225,8 +224,8 @@ impl Reply {
         crate::io::Shared(self.0.clone())
     }
 
-    /// Sends what is left and ends the response. Gives its status and the bytes of its
-    /// body.
+    /// Sends what is left and ends the response, whose commits must be synced. Gives its
+    /// status and the bytes of its body.
     pub fn finish(&self) -> (u16, usize) {
         let mut replying = self.lock();
         let _ = replying.send();

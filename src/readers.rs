@@ -21,7 +21,7 @@ use std::time::Duration;
 use crate::sql::connection::lock;
 use crate::sql::server::{Batch, Ending};
 use crate::store::published::Published;
-use crate::store::Store;
+use crate::store::{log, Store};
 use crate::wire::line::Line;
 use crate::wire::server::Peer;
 use crate::wire::Request;
@@ -149,9 +149,9 @@ impl Shown {
         refused.0.contains(text)
     }
 
-    /// Publishes `store` as it is now, or leaves it stale if it was not read and `always` is
-    /// false. Gives whether it is stale.
-    fn publish(&self, store: &Store, always: bool) -> bool {
+    /// What is to be published of `store` as it is now, which is none to leave it stale if it
+    /// was not read and `always` is false. Gives nothing if that is what was last published.
+    fn next(&self, store: &Store, always: bool) -> Option<Next> {
         let last = self.published();
         let mut published = store.publish(last.as_ref());
         let same = match (&last, &published) {
@@ -160,15 +160,27 @@ impl Shown {
             _ => false,
         };
         if same {
-            return false;
+            return None;
         }
         let stale = !self.read.swap(false, Ordering::SeqCst) && !always && published.is_some();
         if stale {
             published = None;
         }
-        *self.published.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = published;
-        stale
+        Some(Next { published, stale })
     }
+
+    fn publish(&self, next: Next) {
+        *self.published.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = next.published;
+        if next.stale {
+            STALE.set(true);
+        }
+    }
+}
+
+/// What is to be published of a store.
+struct Next {
+    published: Option<Arc<Published>>,
+    stale: bool,
 }
 
 /// A store that the program's thread publishes, with the number of the server it is shown by.
@@ -177,6 +189,8 @@ type Publishing = (usize, Rc<Store>, Arc<Shown>);
 thread_local! {
     static PUBLISHED: RefCell<Vec<Publishing>> = const { RefCell::new(Vec::new()) };
     static STALE: Cell<bool> = const { Cell::new(false) };
+    /// What `begin_sync()` left to publish.
+    static NEXT: RefCell<Vec<(Arc<Shown>, Next)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Syncs the logs, then publishes the stores that are shown, or leaves them stale.
@@ -199,14 +213,36 @@ pub fn refresh() -> std::io::Result<()> {
 }
 
 fn publish(always: bool) -> std::io::Result<()> {
-    crate::store::log::sync_pending()?;
+    log::sync_pending()?;
+    // What a sync left to publish is older.
+    NEXT.take();
+    take(always).into_iter().for_each(|(shown, next)| shown.publish(next));
+    Ok(())
+}
+
+/// What is to be published of each store that is shown.
+fn take(always: bool) -> Vec<(Arc<Shown>, Next)> {
     PUBLISHED.with_borrow(|stores| {
-        for (_, store, shown) in stores {
-            if shown.publish(store, always) {
-                STALE.set(true);
-            }
-        }
-    });
+        let next = |(_, store, shown): &Publishing| Some((shown.clone(), shown.next(store, always)?));
+        stores.iter().filter_map(next).collect()
+    })
+}
+
+/// Begins to sync the logs, as `log::begin_sync()` does, and leaves the stores as they are now
+/// to be published by `end_sync()`.
+pub fn begin_sync(then: impl FnOnce() + Send + 'static) -> Option<Arc<log::Syncing>> {
+    let syncing = log::begin_sync(then)?;
+    NEXT.set(take(false));
+    Some(syncing)
+}
+
+/// Waits until `syncing` has ended, publishes what it has synced, and gives how it went.
+///
+/// NOTE: a commit made since `begin_sync()` is not published, so no client may be told of it.
+pub fn end_sync(syncing: &log::Syncing) -> std::io::Result<()> {
+    let next = NEXT.take();
+    log::end_sync(syncing)?;
+    next.into_iter().for_each(|(shown, next)| shown.publish(next));
     Ok(())
 }
 

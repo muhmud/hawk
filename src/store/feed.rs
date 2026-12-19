@@ -132,6 +132,12 @@ impl Tail {
         self.progressed(&state, |progress| progress.synced = lsn.max(progress.synced));
     }
 
+    /// The LSN up to which the log is on disk.
+    #[cfg(test)]
+    pub fn on_disk(&self) -> u64 {
+        self.progress.borrow().synced
+    }
+
     fn progressed(&self, state: &State, change: impl FnOnce(&mut Progress)) {
         self.progress.send_if_modified(|progress| {
             let before = *progress;

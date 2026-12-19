@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
+use crate::store::log::Syncing;
 use crate::store::mirror::{self, Seen};
 use crate::store::Store;
 use crate::wire::follow::{Control, Feed, Followed, Outcome, State, What};
@@ -1132,14 +1133,23 @@ impl Handled {
     }
 }
 
-/// The replies that are not finished. They are finished together once no request waits, so
-/// that one sync covers their commits; see `store::log`. One that shows commits which
-/// mirrors have yet to confirm waits longer, until they are confirmed or undone; see
-/// `store::mirror`.
+/// A reply that waits, and the commits it shows which mirrors have yet to confirm.
+type Held = (Handled, Vec<Seen>);
+
+/// The replies that are not finished. Once no request waits, or they have been held for
+/// `LONGEST_HELD`, a sync begins that covers the commits of all of them, and they are finished
+/// as it ends; see `store::log`. Those handled meanwhile wait for it too, as they may show the
+/// same commits, and then for the next. One that shows commits which mirrors have yet to
+/// confirm waits longer, until they are confirmed or undone; see `store::mirror`.
 #[derive(Default)]
 struct Waiting {
-    held: Vec<(Handled, Vec<Seen>)>,
-    parked: Vec<(Handled, Vec<Seen>)>,
+    held: Vec<Held>,
+    /// When the first of those held was.
+    since: Option<Instant>,
+    /// The sync that has begun, and the replies that it covers.
+    syncing: Option<(Arc<Syncing>, Vec<Held>)>,
+    /// Those whose commits are on disk here, and are yet to be confirmed.
+    parked: Vec<Held>,
 }
 
 impl Waiting {
@@ -1151,6 +1161,7 @@ impl Waiting {
         } else {
             Vec::new()
         };
+        self.since.get_or_insert_with(Instant::now);
         self.held.push((handled, seen));
     }
 
@@ -1162,18 +1173,75 @@ impl Waiting {
         until.map_or(Duration::from_secs(1), |until| until.min(Duration::from_secs(1)))
     }
 
-    /// Finishes the replies held, but for those that have to be parked.
+    /// Whether a sync for the replies held may begin.
+    fn ready(&self) -> bool {
+        !self.held.is_empty() && self.syncing.is_none()
+    }
+
+    /// Whether a sync should begin before more events are handled.
+    fn due(&self) -> bool {
+        match self.syncing {
+            Some(_) => self.held.len() >= MOST_WAITING,
+            None => {
+                let long = |since: Instant| since.elapsed() >= LONGEST_HELD;
+                self.held.len() >= MOST_HELD || self.since.is_some_and(long)
+            }
+        }
+    }
+
+    /// Whether the sync that has begun has ended.
+    fn ended(&self) -> bool {
+        self.syncing.as_ref().is_some_and(|(syncing, _)| syncing.ended())
+    }
+
+    fn take_held(&mut self) -> Vec<Held> {
+        self.since = None;
+        std::mem::take(&mut self.held)
+    }
+
+    /// Begins a sync for the replies held, once the one before has ended, or finishes them if
+    /// nothing is to be synced.
+    fn sync(&mut self, serving: &Shared) {
+        self.synced(serving);
+        let events = server::events();
+        let began = readers::begin_sync(move || {
+            let _ = events.send(Event::Synced);
+        });
+        let held = self.take_held();
+        match began {
+            Some(syncing) => self.syncing = Some((syncing, held)),
+            None => self.finish(held, serving, &synced()),
+        }
+    }
+
+    /// Waits for the sync that has begun, if any, and finishes the replies that it covers.
+    fn synced(&mut self, serving: &Shared) {
+        let Some((syncing, mut covered)) = self.syncing.take() else {
+            return;
+        };
+        let synced = readers::end_sync(&syncing).map_err(|error| error.to_string());
+        if synced.is_err() {
+            // They may show the commits that it failed to sync.
+            covered.append(&mut self.take_held());
+        }
+        self.finish(covered, serving, &synced);
+    }
+
+    /// Finishes every reply held, but for those that have to be parked.
     fn conclude(&mut self, serving: &Shared) {
-        let held = std::mem::take(&mut self.held);
-        // NOTE: a sync says once that it failed, so every reply is given what it said. Mirrors
-        // get a commit once it is on disk.
-        let synced = synced();
-        if let Err(error) = &synced {
+        self.synced(serving);
+        let held = self.take_held();
+        self.finish(held, serving, &synced());
+    }
+
+    /// Finishes `held`, whose sync went as `synced` says, but for those that have to be parked.
+    fn finish(&mut self, held: Vec<Held>, serving: &Shared, synced: &Synced) {
+        if let Err(error) = synced {
             note(serving, Note::Failed(format!("hawk: cannot sync a store: {error}")));
         }
         for (handled, seen) in held {
-            match seen.is_empty() {
-                true => handled.conclude(serving, &synced),
+            match seen.is_empty() || synced.is_err() {
+                true => handled.conclude(serving, synced),
                 false => self.parked.push((handled, seen)),
             }
         }
@@ -1195,7 +1263,7 @@ impl Waiting {
             if let Some(seen) = refused {
                 handled.undone(seen.error()).conclude(serving, &synced());
             } else if seen.iter().all(|seen| seen.outcome() == mirror::Outcome::Confirmed) {
-                handled.conclude(serving, &synced());
+                handled.conclude(serving, &Ok(()));
             } else {
                 self.parked.push((handled, seen));
             }
@@ -1324,7 +1392,7 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
             readers::open(false);
             readers::busy()
         };
-        let event = match (stopping, waiting.held.is_empty()) {
+        let event = match (stopping, !waiting.ready()) {
             (true, _) => match events.try_recv() {
                 Ok(event) => event,
                 Err(_) if busy => {
@@ -1336,12 +1404,12 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
             (false, false) => match events.try_recv() {
                 Ok(event) => event,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    waiting.conclude(&serving);
+                    waiting.sync(&serving);
                     continue;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             },
-            (false, true) if readers::stale() => match events.recv_timeout(QUIET) {
+            (false, true) if readers::stale() && waiting.syncing.is_none() => match events.recv_timeout(QUIET) {
                 Ok(event) => event,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if let Err(error) = readers::refresh() {
@@ -1397,6 +1465,8 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
                 told.store(false, Ordering::SeqCst);
                 waiting.settle(&serving);
             }
+            // It wakes the loop, which looks after each event whether the sync has ended.
+            Event::Synced => {}
             Event::Position(at) => position(&serving, at),
             Event::Followed(from) => {
                 let number = from.number;
@@ -1407,8 +1477,11 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
             Event::Tick(number) => tick(session, &serving, number),
             Event::Stop => stopping = true,
         }
-        if waiting.held.len() >= MOST_HELD {
-            waiting.conclude(&serving);
+        if waiting.ended() {
+            waiting.synced(&serving);
+        }
+        if waiting.due() {
+            waiting.sync(&serving);
         }
         if mirror::deadline().is_some_and(|deadline| deadline <= Instant::now()) {
             waiting.settle(&serving);
@@ -1600,7 +1673,7 @@ pub(super) fn between(lua: &Lua, session: &Rc<Session>, event: Event) {
                 handled.conclude(&serving, &synced());
             }
         }
-        Event::Confirmed => {}
+        Event::Confirmed | Event::Synced => {}
         Event::Position(at) => position(&serving, at),
         Event::Followed(from) => followed(session, &serving, *from),
         Event::Tick(number) => tick(session, &serving, number),
@@ -1611,8 +1684,16 @@ pub(super) fn between(lua: &Lua, session: &Rc<Session>, event: Event) {
 /// The address of the server that `mcp()` makes, which no `serve()` address can be.
 const STDIO: &str = "stdio";
 
-/// The most replies held for one sync; see `run()`.
+/// The replies held at which a sync for them begins though more requests wait; see `run()`.
 const MOST_HELD: usize = 64;
+
+/// How long replies are held, while more requests wait, before a sync for them begins. The
+/// requests are handled while it goes on. A longer time puts more commits in each sync, and a
+/// shorter one has the disk and this thread work at once for more of the time.
+const LONGEST_HELD: Duration = Duration::from_millis(1);
+
+/// The most replies held while a sync for others goes on.
+const MOST_WAITING: usize = 1024;
 
 /// Whether an MCP endpoint takes a request from `origin`: none, as a client that is not
 /// a browser sends, a page on this machine, or one that `cors` allows. This keeps a web

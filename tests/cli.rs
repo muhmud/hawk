@@ -10867,3 +10867,27 @@ fn an_http_client_keeps_its_headers_from_other_origins() {
     assert!(run.stdout.contains("more than 10 redirects"), "{}", run.stdout);
     assert!(run.stdout.contains("no response in 50ms"), "{}", run.stdout);
 }
+
+#[test]
+fn a_peers_function_reads_the_tables_in_columns() {
+    let server = Running::start(
+        &dir("peer_columns"),
+        "serve.lua",
+        r#"
+        local shop = store()
+        local events = shop:table("events", schema({ ts = types.integer, n = types.integer }, {}), { engine = "columns", order = "ts" })
+        events:append { { ts = 1, n = 2 }, { ts = 2, n = 5 } }
+        serve("hawk://127.0.0.1:0"):store("shop", shop)
+        "#,
+    );
+    let line = server.line("serving hawk://");
+    let address = line.rsplit("hawk://").next().unwrap();
+    let program = format!(
+        "shop = connect('hawk://{address}/shop')
+        shop:run(function() events:append {{ {{ ts = 3, n = 1 }} }} end)
+        shop:run(function() return events:rows():where(|ts > 1|):select {{ n = sum('n') }} end):write()"
+    );
+    let run = hawk(&[&program], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "{\"n\":6}\n");
+}

@@ -200,7 +200,8 @@ end, "ann")
   `ssh -L 7070:localhost:7070 db`.
 - `server:store(name, shop, { timeout = "5s", memory = "64MB" })` offers a store, with
   limits on each program a peer runs. Left out, they are 30 seconds and 256 MB. A peer
-  may read and write every table of rows that the program has declared.
+  may read and write every table of rows that the program has declared. A function that
+  `shop:run()` runs sees its tables in columns too.
 - `token`, if it is given, has to be the same on both sides.
 - `connect()` takes `timeout`, how long to wait for each reply, or for more of one that has
   begun, which is a minute if it is left out. A request that times out is cancelled, unless it had already run. A

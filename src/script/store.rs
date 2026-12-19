@@ -1101,13 +1101,21 @@ impl UserData for LuaStore {
 
 /// A column table of a store, as `shop:table(name, schema, { engine = "columns" })`
 /// gives it.
-struct LuaColumns {
+pub(super) struct LuaColumns {
     store: Rc<Store>,
     table: Rc<store::columns::Appended>,
     session: Rc<Session>,
 }
 
 impl LuaColumns {
+    pub fn new(store: &Rc<Store>, table: Rc<store::columns::Appended>, session: &Rc<Session>) -> LuaColumns {
+        LuaColumns {
+            store: store.clone(),
+            table,
+            session: session.clone(),
+        }
+    }
+
     fn fitting(&self) -> Fitting<'_> {
         Fitting {
             name: &self.table.name,

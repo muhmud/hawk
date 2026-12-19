@@ -23,7 +23,8 @@ use super::plan::Session;
 use super::remote::{plain, RemoteStream};
 use super::row::{from_lua, portable, to_lua};
 use super::store::{
-    failed, handler, incoming, many, own_reader, prepared_list, prepared_values, LuaStore, LuaTable, MIRRORS_NO_READER,
+    failed, handler, incoming, many, own_reader, prepared_list, prepared_values, LuaColumns, LuaStore, LuaTable,
+    MIRRORS_NO_READER,
 };
 use super::stream::Stream;
 use crate::blocks::Blocks;
@@ -280,6 +281,10 @@ impl Offered {
             for table in self.store.declared() {
                 let name = table.name.clone();
                 session.env().set(name, LuaTable::new(&self.store, table, session))?;
+            }
+            for table in self.store.column_tables() {
+                let name = table.name.clone();
+                session.env().set(name, LuaColumns::new(&self.store, table, session))?;
             }
             Ok(())
         })?;

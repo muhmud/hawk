@@ -9,8 +9,15 @@
 //!   reply     the frames that answer a request, with its id, the last marked `LAST`:
 //!             `Values`, `Failed`, or `Columns` and then `Rows`
 //!   captured  a local that a function sent to be run reads, by name
+//!   texts     the programs' texts that both ends of a connection hold, so that each is
+//!             sent once; see `Texts`
+//!   cancel    a frame with no payload and no reply, whose id is that of the request to
+//!             stop. That request still has its own reply
 //!
 //! Values are in the form of `codec::put()`.
+//!
+//! A peer may send requests before the replies to others come. The server runs those of
+//! one connection in the order they were sent, and one that fails does not stop the next.
 //!
 //! NOTE: the server runs a request whole, as one transaction, on the thread that runs
 //! Lua. Nothing on that thread waits for a peer.
@@ -18,7 +25,9 @@
 pub mod client;
 pub mod server;
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, ensure, Result};
 
@@ -36,6 +45,15 @@ const LARGEST_FRAME: usize = 64 << 20;
 /// The bytes of a frame between its length and its payload.
 const HEAD: usize = 6;
 
+/// The most requests of one connection that the server holds. It reads the next frame
+/// once the reply to one is sent, so a peer has one fewer in flight, and its cancels are
+/// always read.
+const MOST_WAITING: usize = 64;
+
+/// The most texts in `Texts`, and the most bytes of one it holds.
+const MOST_TEXTS: usize = 128;
+const LARGEST_TEXT: usize = 16 << 10;
+
 /// The flag of the last frame of a reply.
 const LAST: u8 = 1;
 
@@ -47,6 +65,7 @@ enum Kind {
     Get,
     Put,
     Delete,
+    Cancel,
     Values = 16,
     Columns,
     Rows,
@@ -56,7 +75,7 @@ enum Kind {
 impl Kind {
     fn of(byte: u8) -> Result<Kind> {
         use Kind::*;
-        [Hello, Run, Get, Put, Delete, Values, Columns, Rows, Failed]
+        [Hello, Run, Get, Put, Delete, Cancel, Values, Columns, Rows, Failed]
             .into_iter()
             .find(|kind| *kind as u8 == byte)
             .ok_or_else(|| anyhow!("no frame has the kind {byte}"))
@@ -141,14 +160,95 @@ impl Param {
     }
 }
 
+/// The texts of programs that a connection has sent. Each end has its own, and adds a
+/// text as its frame is sent or read, so both always hold the same ones at the same
+/// places. Once there are `MOST_TEXTS`, the next takes the place of the oldest.
+///
+/// NOTE: an end that misses a frame with a text would take a later place for another
+/// program, so the connection has to end there.
+#[derive(Default)]
+struct Texts {
+    held: Vec<Arc<str>>,
+    /// Where the next text goes once all the places are taken.
+    oldest: usize,
+    places: HashMap<Arc<str>, usize>,
+}
+
+impl Texts {
+    /// Whether sending `text` adds it.
+    fn adds(&self, text: &str) -> bool {
+        text.len() <= LARGEST_TEXT && !self.places.contains_key(text)
+    }
+
+    fn add(&mut self, text: Arc<str>) {
+        let place = match self.held.len() < MOST_TEXTS {
+            true => {
+                self.held.push(text.clone());
+                self.held.len() - 1
+            }
+            false => {
+                let place = self.oldest;
+                self.oldest = (place + 1) % MOST_TEXTS;
+                let replaced = std::mem::replace(&mut self.held[place], text.clone());
+                self.places.remove(&replaced);
+                place
+            }
+        };
+        self.places.insert(text, place);
+    }
+
+    /// Writes `text`, or its place if it is held. `add()` follows once the frame is
+    /// whole, if `adds()` says so.
+    fn put(&self, out: &mut Vec<u8>, text: &str) {
+        match self.places.get(text) {
+            Some(place) => {
+                out.push(2);
+                codec::varint(out, *place as u64);
+            }
+            None => {
+                out.push(self.adds(text) as u8);
+                codec::text(out, text);
+            }
+        }
+    }
+
+    fn read(&mut self, reader: &mut Reader<'_>) -> Result<Arc<str>> {
+        match reader.byte()? {
+            0 => Ok(reader.text()?.into()),
+            1 => {
+                let text: Arc<str> = reader.text()?.into();
+                ensure!(self.adds(&text), "a text to hold is too large, or is held");
+                self.add(text.clone());
+                Ok(text)
+            }
+            2 => {
+                let place = reader.varint()? as usize;
+                self.held
+                    .get(place)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("no text is held at {place}"))
+            }
+            tag => bail!("no text has the tag {tag}"),
+        }
+    }
+}
+
 /// A program for the server to run.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Program {
     /// An expression or statements, which see the parameters as `...`.
-    Text(String),
+    Text(Arc<str>),
     /// A Lua function, e.g. `function(lo) return orders:get(lo) end`, with the locals it
     /// captured.
-    Function(String, Vec<(String, Param)>),
+    Function(Arc<str>, Vec<(String, Param)>),
+}
+
+impl Program {
+    fn text(&self) -> &Arc<str> {
+        match self {
+            Program::Text(text) | Program::Function(text, _) => text,
+        }
+    }
 }
 
 /// What a peer asks for. `table` is the name of a table of the store.
@@ -185,8 +285,9 @@ pub enum Request {
 }
 
 impl Request {
-    /// The frame of the request, numbered `id`.
-    fn frame(&self, id: u32) -> Result<Vec<u8>> {
+    /// The frame of the request, numbered `id`, for the connection whose texts are
+    /// `texts`. The connection must then send it.
+    fn frame(&self, id: u32, texts: &mut Texts) -> Result<Vec<u8>> {
         let kind = match self {
             Request::Hello { .. } => Kind::Hello,
             Request::Run { .. } => Kind::Run,
@@ -206,11 +307,11 @@ impl Request {
                 match program {
                     Program::Text(text) => {
                         out.push(0);
-                        codec::text(&mut out, text);
+                        texts.put(&mut out, text);
                     }
                     Program::Function(text, captured) => {
                         out.push(1);
-                        codec::text(&mut out, text);
+                        texts.put(&mut out, text);
                         codec::varint(&mut out, captured.len() as u64);
                         for (name, value) in captured {
                             codec::text(&mut out, name);
@@ -239,10 +340,15 @@ impl Request {
             }
         }
         end(&mut out, start, true)?;
+        if let Request::Run { program, .. } = self {
+            if texts.adds(program.text()) {
+                texts.add(program.text().clone());
+            }
+        }
         Ok(out)
     }
 
-    fn read(frame: &Frame<'_>) -> Result<Request> {
+    fn read(frame: &Frame<'_>, texts: &mut Texts) -> Result<Request> {
         let mut reader = Reader::new(frame.payload);
         let reader = &mut reader;
         let request = match frame.kind {
@@ -259,9 +365,9 @@ impl Request {
             }
             Kind::Run => {
                 let program = match reader.byte()? {
-                    0 => Program::Text(reader.text()?.to_string()),
+                    0 => Program::Text(texts.read(reader)?),
                     1 => {
-                        let text = reader.text()?.to_string();
+                        let text = texts.read(reader)?;
                         let captured = (0..reader.count()?)
                             .map(|_| Ok((reader.text()?.to_string(), Param::read(reader)?)))
                             .collect::<Result<_>>()?;
@@ -298,6 +404,14 @@ impl Request {
         ensure!(reader.rest().is_empty(), "a request has bytes after its end");
         Ok(request)
     }
+}
+
+/// The frame that cancels the request numbered `id`.
+fn cancel(id: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let start = begin(&mut out, Kind::Cancel, id);
+    end(&mut out, start, true).expect("a cancel is short");
+    out
 }
 
 /// Writes the payload of `Columns`, from which `read_layout()` makes the layout again.
@@ -381,11 +495,11 @@ mod tests {
                 store: "shop".to_string(),
             },
             Request::Run {
-                program: Program::Text("orders:get(...)".to_string()),
+                program: Program::Text("orders:get(...)".into()),
                 params: vec![Param::Value(Value::Float(1.5)), Param::Table("orders".to_string())],
             },
             Request::Run {
-                program: Program::Function("function() end".to_string(), vec![("shop".to_string(), Param::Store)]),
+                program: Program::Function("function() end".into(), vec![("shop".to_string(), Param::Store)]),
                 params: Vec::new(),
             },
             Request::Get {
@@ -414,14 +528,14 @@ mod tests {
     #[test]
     fn a_request_is_read_as_it_was_written() {
         for (id, request) in requests().into_iter().enumerate() {
-            let bytes = request.frame(id as u32).unwrap();
+            let bytes = request.frame(id as u32, &mut Texts::default()).unwrap();
             assert_eq!(
                 u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize,
                 bytes.len() - 4
             );
             let frame = Frame::read(&bytes[4..]).unwrap();
             assert_eq!((frame.id, frame.last), (id as u32, true));
-            assert_eq!(Request::read(&frame).unwrap(), request);
+            assert_eq!(Request::read(&frame, &mut Texts::default()).unwrap(), request);
         }
     }
 
@@ -429,19 +543,46 @@ mod tests {
     #[test]
     fn damaged_requests_are_refused() {
         for request in requests() {
-            let bytes = request.frame(1).unwrap().split_off(4);
+            let bytes = request.frame(1, &mut Texts::default()).unwrap().split_off(4);
             for cut in 0..bytes.len() {
-                let read = Frame::read(&bytes[..cut]).and_then(|frame| Request::read(&frame));
+                let read = Frame::read(&bytes[..cut]).and_then(|frame| Request::read(&frame, &mut Texts::default()));
                 assert!(read.is_err(), "{request:?} cut at {cut}");
             }
             for at in 0..bytes.len() {
                 for byte in [0, 1, 7, 0x7f, 0xff] {
                     let mut changed = bytes.clone();
                     changed[at] = byte;
-                    let _ = Frame::read(&changed).and_then(|frame| Request::read(&frame));
+                    let _ = Frame::read(&changed).and_then(|frame| Request::read(&frame, &mut Texts::default()));
                 }
             }
         }
+    }
+
+    /// Both ends go on agreeing on each program past the number of texts they hold, and
+    /// a text that is held is not sent again.
+    #[test]
+    fn a_text_is_sent_once() {
+        let (mut sending, mut reading) = (Texts::default(), Texts::default());
+        let mut sent = |text: &str| {
+            let request = Request::Run {
+                program: Program::Text(text.into()),
+                params: Vec::new(),
+            };
+            let bytes = request.frame(1, &mut sending).unwrap();
+            let read = Request::read(&Frame::read(&bytes[4..]).unwrap(), &mut reading).unwrap();
+            assert_eq!(read, request);
+            bytes.len()
+        };
+        let long = |n: usize| format!("{n}{}", " ".repeat(100));
+        for round in 0..3 {
+            for n in 0..MOST_TEXTS + 50 {
+                assert!(sent(&long(n)) > 100, "{round} {n}");
+                assert!(sent(&long(n)) < 20);
+                assert!(sent(&long(n.saturating_sub(MOST_TEXTS - 1))) < 20);
+            }
+        }
+        let large = "x".repeat(LARGEST_TEXT + 1);
+        assert!(sent(&large) > LARGEST_TEXT && sent(&large) > LARGEST_TEXT);
     }
 
     #[test]

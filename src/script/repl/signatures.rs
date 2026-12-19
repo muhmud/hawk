@@ -16,6 +16,7 @@ const SIGNATURES: &[(&str, &str)] = &[
     ("from", "{ { column = value, ... }, ... }"),
     ("connect", "(\"hawk://:7070/store\", { token =, timeout = })"),
     ("run", "(function(...) ... end, ...)"),
+    ("pipelined", "()"),
     // Methods of a stream.
     ("select", "{ column, name = expression, matching \"regex\", ... }"),
     ("where", "(condition, { name = aggregate:over(column) })"),

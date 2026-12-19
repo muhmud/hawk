@@ -201,8 +201,8 @@ end, "ann")
   may read and write every table of rows that the program has declared.
 - `token`, if it is given, has to be the same on both sides.
 - `connect()` takes `timeout`, how long to wait for each reply, which is a minute if it
-  is left out. A request that times out may still run. A connection that breaks fails the
-  request that finds it so, and the next one connects again.
+  is left out. A request that times out is cancelled, unless it had already run. A
+  connection that breaks fails the requests sent on it, and the next one connects again.
 - A remote table has `get`, `insert`, `upsert`, `update` and `delete` by key, with a row or
   a key as a table of the store takes them. `insert` and `upsert` also take a list of rows
   or a stream, which they write in one transaction.
@@ -215,4 +215,27 @@ end, "ann")
   - It sees the store's tables by name, and otherwise what a model's query sees: no
     files, network or process.
 - `shop:run("orders:get(...)", 5)` runs text, whose arguments are `...`.
+- The text of a program is sent once for each connection and compiled once by the server,
+  so pass what changes as an argument or a local, and not in the text.
+- `shop:pipelined()` is the store over the same connection, with methods that do not wait:
+
+  ```lua
+  local later = shop:pipelined()
+  local rows  = later:table("orders")
+  for _, row in ipairs(changed) do rows:update(row) end
+  later:wait()                        -- fails if any of them did
+
+  local first, second = rows:get(1), rows:get(2)
+  print(first:wait().qty, second:wait().qty)
+  ```
+
+  - Each method gives a reply to come, whose `wait()` gives what the method would have
+    given, or fails as it would. `cancel()` asks the server to stop the request.
+  - `later:wait()` waits for them all, and fails with the first failure that no other
+    `wait()` gave.
+  - The server runs them in the order they are sent, each as its own transaction. One that
+    fails does not stop the next.
+  - At most 63 are sent ahead of their replies. The next waits for one to come.
+  - NOTE: replies are read while something waits. The server drops a peer that leaves
+    large replies unread for 30 seconds.
 - A request or its reply is at most 64 MB.

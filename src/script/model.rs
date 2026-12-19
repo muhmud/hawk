@@ -257,7 +257,16 @@ pub(super) struct Query<'a> {
     generation: u64,
 }
 
+/// What a client is told of a request that it cancelled.
+pub(super) const CANCELLED: &str = "the request was cancelled";
+
 impl Query<'_> {
+    /// A function for any thread that cancels the query, and does nothing once it ends.
+    pub fn canceller(&self) -> impl FnOnce() + Send + 'static {
+        let generation = self.generation;
+        move || stop(generation, Stopped::Cancelled)
+    }
+
     /// The function that `text` is the body of, which sees the sandbox.
     pub fn load(&self, text: &str) -> mlua::Result<Function> {
         self.lua
@@ -293,8 +302,12 @@ impl Query<'_> {
             matches!(cause.downcast_ref::<mlua::Error>(), Some(mlua::Error::MemoryError(_)))
                 || cause.to_string() == "not enough memory"
         });
-        if expired(self.generation) {
-            return format!("the query ran past its limit of {}", seconds(self.limits.timeout));
+        match stopped(self.generation) {
+            Some(Stopped::Expired) => {
+                return format!("the query ran past its limit of {}", seconds(self.limits.timeout))
+            }
+            Some(Stopped::Cancelled) => return CANCELLED.to_string(),
+            None => {}
         }
         if memory {
             return format!(
@@ -320,29 +333,43 @@ impl Drop for Query<'_> {
     }
 }
 
-/// The number of the query being watched, and whether its time ran out. A query
+/// The number of the query being watched, and why it was stopped, if it was. A query
 /// is cancelled through `crate::io::cancel()`, which reading loops and the Lua hook
 /// check.
-static WATCHED: Mutex<(u64, bool)> = Mutex::new((0, false));
+static WATCHED: Mutex<(u64, Option<Stopped>)> = Mutex::new((0, None));
+
+/// Why a query was stopped.
+#[derive(Clone, Copy, PartialEq)]
+enum Stopped {
+    /// It ran past its `timeout`.
+    Expired,
+    /// The client that sent it asked.
+    Cancelled,
+}
 
 /// Cancels the query that starts now once `timeout` passes, unless `unwatch()` is
 /// called first. Gives the number of the query.
 pub(super) fn watch(timeout: Duration) -> u64 {
     let generation = {
         let mut watched = WATCHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *watched = (watched.0 + 1, false);
+        *watched = (watched.0 + 1, None);
         crate::io::cancel(false);
         watched.0
     };
     crate::server::runtime().spawn(async move {
         tokio::time::sleep(timeout).await;
-        let mut watched = WATCHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if watched.0 == generation {
-            watched.1 = true;
-            crate::io::cancel(true);
-        }
+        stop(generation, Stopped::Expired);
     });
     generation
+}
+
+/// Stops the query numbered `generation` if it is still being answered.
+fn stop(generation: u64, why: Stopped) {
+    let mut watched = WATCHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if watched.0 == generation && watched.1.is_none() {
+        watched.1 = Some(why);
+        crate::io::cancel(true);
+    }
 }
 
 /// Ends the watch of the query being answered, so that its timer does nothing.
@@ -354,8 +381,12 @@ pub(super) fn unwatch() {
 
 /// Whether the query numbered `generation` ran out of time.
 pub(super) fn expired(generation: u64) -> bool {
+    stopped(generation) == Some(Stopped::Expired)
+}
+
+fn stopped(generation: u64) -> Option<Stopped> {
     let watched = WATCHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    watched.1 && watched.0 == generation
+    watched.1.filter(|_| watched.0 == generation)
 }
 
 /// `duration` as a limit is written, e.g. `30s` or `1.5s`.

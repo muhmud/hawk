@@ -3014,6 +3014,131 @@ fn a_peer_is_held_to_the_sandbox_and_its_limits() {
     assert!(error.contains("hawk:// is not encrypted"), "{error}");
 }
 
+/// Requests that wait for no reply run in the order they are sent. One that fails leaves
+/// the rest to run, and its failure is given once.
+#[test]
+fn a_peer_sends_requests_without_waiting() {
+    peers("peer_pipelined", |address| {
+        let run = peer(
+            address,
+            r#"
+            local shop, orders = shop, orders
+            local later = shop:pipelined()
+            local sent = later:table("orders")
+            for id = 100, 299 do sent:insert { id = id, customer = "many", qty = 0 } end
+            for _ = 1, 3 do
+                for id = 100, 299 do
+                    later:run(function(id) orders:update { id = id, qty = orders:get(id).qty + 1 } end, id)
+                end
+            end
+            local count = later:run(function()
+                return orders:rows():where(|customer == "many"|):select { n = count(), qty = sum("qty") }
+            end)
+            local one, none = sent:get(1), sent:get(77)
+            later:wait()
+            print(one:wait().customer, none:wait(), one:wait().customer)
+            count:wait():write()
+            local bad, good = sent:insert { id = 1, customer = "ann" }, sent:delete(2)
+            local _, failed = pcall(function() bad:wait() end)
+            print((tostring(failed):gsub("\nstack.*", "")))
+            print(good:wait())
+            later:wait()
+            sent:insert { id = 1, customer = "ann" }
+            sent:update { id = 3, qty = 10 }
+            for _ = 1, 2 do print((pcall(function() later:wait() end))) end
+            print(orders:get(3).qty)
+            "#,
+        );
+        assert!(run.success, "{}", run.stderr);
+        assert!(run.stdout.contains("{\"n\":200,\"qty\":600}"), "{}", run.stdout);
+        let printed: Vec<&str> = run.stdout.lines().filter(|line| !line.starts_with('{')).collect();
+        assert_eq!(printed[0], "ann\tnil\tann", "{}", run.stdout);
+        assert!(
+            printed[1].contains("insert: orders: a row has this key"),
+            "{}",
+            run.stdout
+        );
+        assert_eq!(printed[2..], ["true", "false", "true", "10"], "{}", run.stdout);
+    });
+}
+
+/// A cancelled request stops if it runs, and does not start if it waits for another.
+#[test]
+fn a_peer_cancels_a_request() {
+    peers("peer_cancel", |address| {
+        let run = peer(
+            address,
+            r#"
+            local later = shop:pipelined()
+            local running = later:run("while true do end")
+            local waiting = later:table("orders"):delete(1)
+            waiting:cancel()
+            running:cancel()
+            for _, pending in ipairs { running, waiting } do
+                local _, failed = pcall(function() pending:wait() end)
+                print(failed)
+            end
+            print(orders:get(1).customer)
+            local done = later:table("orders"):get(1)
+            later:wait()
+            done:cancel()
+            print(done:wait().customer)
+            "#,
+        );
+        assert!(run.success, "{}", run.stderr);
+        assert_eq!(
+            run.stdout.matches("the request was cancelled").count(),
+            2,
+            "{}",
+            run.stdout
+        );
+        let given: Vec<&str> = run.stdout.lines().filter(|line| *line == "ann").collect();
+        assert_eq!(given.len(), 2, "{}", run.stdout);
+        // Such a message is shown whole where nothing catches it.
+        let run = peer(
+            address,
+            "local sent = shop:pipelined():run('while true do end'); sent:cancel(); sent:wait()",
+        );
+        assert!(run.stderr.contains("run: the request was cancelled"), "{}", run.stderr);
+        // A request that is not answered in time is cancelled, so it holds nothing up.
+        let program = format!(
+            "local shop = connect('hawk://{address}/shop', {{ token = 'secret', timeout = '200ms' }})
+            local _, failed = pcall(function() shop:run('while true do end') end)
+            print(failed)
+            print(shop:run('1 + 1'))"
+        );
+        let run = peer(address, &program);
+        assert!(run.success, "{}", run.stderr);
+        assert!(run.stdout.contains("did not reply within 0.2s"), "{}", run.stdout);
+        assert_eq!(run.stdout.lines().last(), Some("2"), "{}", run.stdout);
+    });
+}
+
+/// Programs share what their sandbox is made from, and the programs compiled before,
+/// and none sees what another changed.
+#[test]
+fn a_peers_program_changes_nothing_for_the_next() {
+    peers("peer_apart", |address| {
+        let run = peer(
+            address,
+            r#"
+            shop:run("string.upper = nil; sum = nil; json.encode = 5; left = 1; orders = nil")
+            local probe = "return string.upper('a'), type(sum), json.encode { 1 }, left, orders:get(1).qty"
+            print(shop:run(probe))
+            shop:run("n = (n or 0) + 1; return n")
+            print(shop:run("n = (n or 0) + 1; return n"))
+            local total = 0
+            for round = 1, 2 do
+                for n = 1, 200 do total = total + shop:run("... + " .. n, round) end
+            end
+            print(total)
+            "#,
+        );
+        assert!(run.success, "{}", run.stderr);
+        assert_eq!(run.stdout, "A\tfunction\t[1]\tnil\t5\n1\n40800\n");
+    });
+}
+
 /// Bytes that are not the protocol close a connection, and leave the server to the rest.
 #[test]
 fn a_server_of_peers_survives_what_is_not_a_peer() {
@@ -3029,6 +3154,7 @@ fn a_server_of_peers_survives_what_is_not_a_peer() {
             hello(7, &[3, 0, 0, 0, 0, 0, 1]),
             hello(u32::MAX, &[1; 64]),
             hello(40, &[1, 0, 0]),
+            hello(6, &[6, 0, 0, 0, 0, 0]),
         ] {
             let mut stream = TcpStream::connect(address).unwrap();
             stream.write_all(&bytes).unwrap();

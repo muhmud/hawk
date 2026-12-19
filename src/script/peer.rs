@@ -4,6 +4,7 @@
 //! Glossary:
 //!   offered  a store that a server lets peers use, with the limits of their programs
 //!   remote   a store or a table of the server, as its peer sees it
+//!   pending  what a method of a pipelined remote gives at once: a reply still to come
 //!
 //! NOTE: a program from a peer runs in the sandbox of a model's query, whose names here
 //! are the store's tables; see `model::Query`.
@@ -25,7 +26,7 @@ use crate::record::{Layout, Row};
 use crate::store::{Put, Store};
 use crate::value::Value as Field;
 use crate::wire::client::{self, Client};
-use crate::wire::server::{Frames, Token};
+use crate::wire::server::{Cancel, Frames, Token};
 use crate::wire::{Param, Program, Request};
 
 /// A server of hawk's own protocol.
@@ -64,7 +65,12 @@ pub(super) fn token(function: &str, options: Option<Table>) -> mlua::Result<Opti
 pub(super) struct Offered {
     pub store: Rc<Store>,
     limits: Limits,
+    /// The programs run before, by their source, with the bytes of those sources.
+    compiled: RefCell<(HashMap<String, Function>, usize)>,
 }
+
+/// The bytes of source at which the compiled programs of a store are all dropped.
+const MOST_COMPILED: usize = 1 << 20;
 
 impl Offered {
     /// `server:store(name, store, { timeout, memory })`.
@@ -85,7 +91,11 @@ impl Offered {
                 )));
             }
         }
-        Ok(Offered { store, limits })
+        Ok(Offered {
+            store,
+            limits,
+            compiled: RefCell::default(),
+        })
     }
 
     fn table(&self, name: &str, session: &Rc<Session>) -> mlua::Result<LuaTable> {
@@ -98,8 +108,15 @@ impl Offered {
     }
 
     /// Runs `request` and writes its reply. What the store does for each commit is left
-    /// to a call of `Store::dispatch()`.
-    pub fn answer(&self, lua: &Lua, session: &Rc<Session>, request: Request, reply: &mut Frames) -> Result<()> {
+    /// to a call of `Store::dispatch()`. Only a program stops once `cancel` says so.
+    pub fn answer(
+        &self,
+        lua: &Lua,
+        session: &Rc<Session>,
+        request: Request,
+        cancel: &Cancel,
+        reply: &mut Frames,
+    ) -> Result<()> {
         self.store.undispatched(|| match request {
             Request::Hello { .. } => reply.values(&[]),
             Request::Get { table, key } => {
@@ -138,8 +155,29 @@ impl Offered {
                     .map_err(failed(&table.table.name))?;
                 reply.values(&[Field::Bool(deleted)])
             }
-            Request::Run { program, params } => self.run(lua, session, program, params, reply),
+            Request::Run { program, params } => self.run(lua, session, program, params, cancel, reply),
         })
+    }
+
+    /// `source` compiled for `query`, as an expression if it is one and otherwise as
+    /// statements.
+    fn compiled(&self, query: &Query, source: String) -> mlua::Result<Function> {
+        if let Some(function) = self.compiled.borrow().0.get(&source) {
+            function.set_environment(query.session.env().clone())?;
+            return Ok(function.clone());
+        }
+        let function = query
+            .load(&format!("return {source}"))
+            .or_else(|_| query.load(&source))?;
+        let mut compiled = self.compiled.borrow_mut();
+        let (programs, bytes) = &mut *compiled;
+        *bytes += source.len();
+        if *bytes > MOST_COMPILED {
+            programs.clear();
+            *bytes = source.len();
+        }
+        programs.insert(source, function.clone());
+        Ok(function)
     }
 
     /// Runs `program` as one transaction, and writes what it returns. A stream is run
@@ -150,6 +188,7 @@ impl Offered {
         session: &Rc<Session>,
         program: Program,
         params: Vec<Param>,
+        cancel: &Cancel,
         reply: &mut Frames,
     ) -> Result<()> {
         let query = Query::enter(lua, session, self.limits, |session| {
@@ -159,6 +198,7 @@ impl Offered {
             }
             Ok(())
         })?;
+        cancel.stops(query.canceller());
         let given = |params: Vec<Param>| -> mlua::Result<MultiValue> {
             params
                 .into_iter()
@@ -176,15 +216,14 @@ impl Offered {
         };
         let outcome = self.store.transaction(|| {
             let function = match program {
-                Program::Text(text) => query.load(&format!("return {text}")).or_else(|_| query.load(&text))?,
+                Program::Text(text) => self.compiled(&query, text.to_string())?,
                 Program::Function(text, captured) => {
                     let (names, values): (Vec<String>, Vec<Param>) = captured.into_iter().unzip();
                     let locals = match names.is_empty() {
                         true => String::new(),
                         false => format!("local {} = ... ", names.join(", ")),
                     };
-                    query
-                        .load(&format!("{locals}return {text}"))?
+                    self.compiled(&query, format!("{locals}return {text}"))?
                         .call::<Function>(given(values)?)?
                 }
             };
@@ -271,8 +310,11 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
             let token = token("connect", Some(rest))?.unwrap_or_default();
             let client = Client::connect(&url, &token, timeout).map_err(&failed)?;
             Ok(Remote {
-                client: Rc::new(RefCell::new(client)),
-                session: session.clone(),
+                connection: Connection {
+                    client: Rc::new(RefCell::new(client)),
+                    session: session.clone(),
+                    pipelined: false,
+                },
             })
         })?,
     )
@@ -280,22 +322,93 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
 
 /// What `connect()` gives: the server's store.
 struct Remote {
-    client: Rc<RefCell<Client>>,
-    session: Rc<Session>,
+    connection: Connection,
 }
 
 /// `remote:table(name)`: the server's table of that name.
 struct RemoteTable {
-    client: Rc<RefCell<Client>>,
+    connection: Connection,
     name: String,
 }
 
-/// Sends `request` for the method called `method`, and gives what the server replies.
-fn send(client: &RefCell<Client>, method: &str, request: &Request) -> mlua::Result<client::Reply> {
-    client
-        .borrow_mut()
-        .send(request)
-        .map_err(|error| mlua::Error::runtime(format!("{method}: {error:#}")))
+#[derive(Clone)]
+struct Connection {
+    client: Rc<RefCell<Client>>,
+    session: Rc<Session>,
+    /// Whether a method gives a `Pending` in place of waiting for its reply.
+    pipelined: bool,
+}
+
+impl Connection {
+    /// Sends `request` for the method called `method`, and gives what the server
+    /// replies, or a `Pending`.
+    fn send(&self, lua: &Lua, method: &'static str, request: &Request) -> mlua::Result<MultiValue> {
+        let ticket = self.client.borrow_mut().start(request).map_err(failed(method))?;
+        match self.pipelined {
+            true => {
+                let pending = lua.create_userdata(Pending {
+                    connection: self.clone(),
+                    method,
+                    ticket,
+                    outcome: RefCell::new(None),
+                })?;
+                Ok(MultiValue::from_iter([Value::UserData(pending)]))
+            }
+            false => self.finish(lua, method, ticket),
+        }
+    }
+
+    fn finish(&self, lua: &Lua, method: &str, ticket: u32) -> mlua::Result<MultiValue> {
+        let reply = self.client.borrow_mut().finish(ticket).map_err(failed(method))?;
+        match reply {
+            client::Reply::Values(values) => values.into_iter().map(|value| to_lua(lua, value)).collect(),
+            client::Reply::Rows(layout, rows) => {
+                let stream = lua.create_userdata(Stream::held(&self.session, layout, rows))?;
+                Ok(MultiValue::from_iter([Value::UserData(stream)]))
+            }
+        }
+    }
+}
+
+/// The reply to come to a request of a pipelined remote.
+struct Pending {
+    connection: Connection,
+    method: &'static str,
+    ticket: u32,
+    /// What `wait()` gave, and gives again.
+    outcome: RefCell<Option<mlua::Result<MultiValue>>>,
+}
+
+impl UserData for Pending {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        // `pending:wait()`: what the method would have given, or its failure.
+        methods.add_method("wait", |lua, this, ()| {
+            if let Some(outcome) = &*this.outcome.borrow() {
+                return outcome.clone();
+            }
+            let outcome = this.connection.finish(lua, this.method, this.ticket);
+            *this.outcome.borrow_mut() = Some(outcome.clone());
+            outcome
+        });
+        // `pending:cancel()`: asks the server to stop the request. `wait()` then fails,
+        // or gives the reply if the request had run.
+        methods.add_method("cancel", |_, this, ()| {
+            this.connection.client.borrow_mut().cancel(this.ticket);
+            Ok(())
+        });
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if self.outcome.borrow().is_none() {
+            // Lua may collect it in the middle of a call that uses the client. Its reply
+            // is then kept until the connection is dropped.
+            if let Ok(mut client) = self.connection.client.try_borrow_mut() {
+                client.forget(self.ticket);
+            }
+        }
+    }
 }
 
 impl Remote {
@@ -303,12 +416,12 @@ impl Remote {
     fn param(&self, name: &str, value: Value) -> mlua::Result<Param> {
         if let Value::UserData(data) = &value {
             if let Ok(table) = data.borrow::<RemoteTable>() {
-                if Rc::ptr_eq(&table.client, &self.client) {
+                if Rc::ptr_eq(&table.connection.client, &self.connection.client) {
                     return Ok(Param::Table(table.name.clone()));
                 }
             }
             if let Ok(remote) = data.borrow::<Remote>() {
-                if Rc::ptr_eq(&remote.client, &self.client) {
+                if Rc::ptr_eq(&remote.connection.client, &self.connection.client) {
                     return Ok(Param::Store);
                 }
             }
@@ -324,7 +437,7 @@ impl Remote {
     /// `remote:run(program, ...)`.
     fn run(&self, lua: &Lua, program: Value, arguments: Variadic<Value>) -> mlua::Result<MultiValue> {
         let program = match program {
-            Value::String(text) => Program::Text(text.to_str()?.to_string()),
+            Value::String(text) => Program::Text((&*text.to_str()?).into()),
             Value::Function(function) => {
                 let portable =
                     portable(lua, &function).map_err(|error| mlua::Error::runtime(format!("run: {error}")))?;
@@ -338,7 +451,7 @@ impl Remote {
                     let value = self.param(&format!("the local `{name}`"), value)?;
                     Ok((name, value))
                 });
-                Program::Function(portable.text, captured.collect::<mlua::Result<_>>()?)
+                Program::Function(portable.text.into(), captured.collect::<mlua::Result<_>>()?)
             }
             other => {
                 return Err(mlua::Error::runtime(format!(
@@ -352,13 +465,7 @@ impl Remote {
             .enumerate()
             .map(|(at, value)| self.param(&format!("argument {}", at + 1), value))
             .collect::<mlua::Result<_>>()?;
-        match send(&self.client, "run", &Request::Run { program, params })? {
-            client::Reply::Values(values) => values.into_iter().map(|value| to_lua(lua, value)).collect(),
-            client::Reply::Rows(layout, rows) => {
-                let stream = lua.create_userdata(Stream::held(&self.session, layout, rows))?;
-                Ok(MultiValue::from_iter([Value::UserData(stream)]))
-            }
-        }
+        self.connection.send(lua, "run", &Request::Run { program, params })
     }
 }
 
@@ -368,7 +475,7 @@ impl UserData for Remote {
         // used.
         methods.add_method("table", |_, this, name: String| {
             Ok(RemoteTable {
-                client: this.client.clone(),
+                connection: this.connection.clone(),
                 name,
             })
         });
@@ -380,22 +487,30 @@ impl UserData for Remote {
         methods.add_method("run", |lua, this, (program, arguments): (Value, Variadic<Value>)| {
             this.run(lua, program, arguments)
         });
+        // `remote:pipelined()`: the store over the same connection, whose methods and
+        // those of its tables each give a `Pending` without waiting for the server.
+        methods.add_method("pipelined", |_, this, ()| {
+            Ok(Remote {
+                connection: Connection {
+                    pipelined: true,
+                    ..this.connection.clone()
+                },
+            })
+        });
+        // `remote:wait()`: waits for every reply still to come, and fails with the first
+        // failure since it was last called that no `pending:wait()` gave.
+        methods.add_method("wait", |_, this, ()| {
+            let settled = this.connection.client.borrow_mut().settle();
+            settled.map_err(failed("wait"))
+        });
         methods.add_meta_method(mlua::MetaMethod::ToString, |_, this, ()| {
-            Ok(this.client.borrow().url().to_string())
+            Ok(this.connection.client.borrow().url().to_string())
         });
     }
 }
 
 impl RemoteTable {
-    /// Sends `request` for `method`, whose reply is one value.
-    fn send(&self, lua: &Lua, method: &str, request: Request) -> mlua::Result<Value> {
-        match send(&self.client, method, &request)? {
-            client::Reply::Values(values) => to_lua(lua, values.into_iter().next().unwrap_or(Field::Null)),
-            client::Reply::Rows(..) => Err(mlua::Error::runtime(format!("{method}: the server sent rows"))),
-        }
-    }
-
-    fn put(&self, lua: &Lua, method: &str, rows: Value, put: Put) -> mlua::Result<Value> {
+    fn put(&self, lua: &Lua, method: &'static str, rows: Value, put: Put) -> mlua::Result<MultiValue> {
         let one = !many(&rows);
         let rows = match one {
             true => {
@@ -405,7 +520,8 @@ impl RemoteTable {
             false => incoming(rows)?,
         };
         let table = self.name.clone();
-        self.send(lua, method, Request::Put { table, put, one, rows })
+        self.connection
+            .send(lua, method, &Request::Put { table, put, one, rows })
     }
 
     fn key(&self, method: &str, key: Value) -> mlua::Result<Field<'static>> {
@@ -424,7 +540,7 @@ impl UserData for RemoteTable {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("get", |lua, this, key: Value| {
             let (table, key) = (this.name.clone(), this.key("get", key)?);
-            this.send(lua, "get", Request::Get { table, key })
+            this.connection.send(lua, "get", &Request::Get { table, key })
         });
         methods.add_method("insert", |lua, this, rows: Value| {
             this.put(lua, "insert", rows, Put::Insert)
@@ -446,7 +562,7 @@ impl UserData for RemoteTable {
         });
         methods.add_method("delete", |lua, this, key: Value| {
             let (table, key) = (this.name.clone(), this.key("delete", key)?);
-            this.send(lua, "delete", Request::Delete { table, key })
+            this.connection.send(lua, "delete", &Request::Delete { table, key })
         });
         methods.add_meta_method(mlua::MetaMethod::ToString, |_, this, ()| {
             Ok(format!("table {}", this.name))

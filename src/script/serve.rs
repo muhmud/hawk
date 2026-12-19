@@ -990,7 +990,10 @@ fn peer(lua: &Lua, session: &Rc<Session>, serving: &Shared, peer: crate::wire::s
         let error = anyhow::anyhow!("the server has no store called \"{}\"", peer.store);
         return Handled::Peer(reply, Err(error));
     };
-    let outcome = offered.answer(lua, session, peer.request, &mut reply.frames);
+    if peer.cancel.cancelled() {
+        return Handled::Peer(reply, Err(anyhow::anyhow!(super::model::CANCELLED)));
+    }
+    let outcome = offered.answer(lua, session, peer.request, &peer.cancel, &mut reply.frames);
     if let Err(error) = offered.store.dispatch() {
         note(serving, Note::Failed(format!("hawk: on_commit: {error:#}")));
     }

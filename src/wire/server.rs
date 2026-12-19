@@ -5,6 +5,7 @@
 //! NOTE: the Lua thread writes a reply whole to memory, which `MOST_REPLY` and
 //! `http::Held` bound, so a slow peer never holds it up.
 
+use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 
@@ -16,16 +17,12 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
-use super::{begin, end, Frame, Kind, Request, HEAD, LARGEST_FRAME};
+use super::{begin, end, Frame, Kind, Request, Texts, HEAD, LARGEST_FRAME, MOST_WAITING};
 use crate::http::{Held, Sending, PATIENCE};
 use crate::record::{Layout, Row};
 use crate::server::{self, Event};
 use crate::store::codec;
 use crate::value::Value;
-
-/// The most requests of one connection that wait for their replies to be sent. The next
-/// is read once one is.
-const MOST_WAITING: usize = 64;
 
 /// The most bytes of a frame before the peer has shown the token.
 const LARGEST_HELLO: usize = 4 << 10;
@@ -47,8 +44,38 @@ pub struct Peer {
     pub store: Arc<str>,
     pub request: Request,
     pub reply: Reply,
+    pub cancel: Arc<Cancel>,
     /// The bytes of the request, until it is dropped.
     _held: Held,
+}
+
+/// Whether the peer has cancelled a request, and what stops the request while it runs.
+#[derive(Default)]
+pub struct Cancel(Mutex<(bool, Option<Stop>)>);
+
+type Stop = Box<dyn FnOnce() + Send>;
+
+impl Cancel {
+    fn cancel(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.0 = true;
+        if let Some(stop) = state.1.take() {
+            stop();
+        }
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).0
+    }
+
+    /// Has `stop` called when the peer cancels the request, or now if it has.
+    pub fn stops(&self, stop: impl FnOnce() + Send + 'static) {
+        let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match state.0 {
+            true => stop(),
+            false => state.1 = Some(Box::new(stop)),
+        }
+    }
 }
 
 /// The answer to a request, kept until `send()`.
@@ -217,6 +244,9 @@ async fn serve(number: usize, token: Token, stream: TcpStream) -> Result<()> {
     tokio::spawn(write(writer, written));
     let waiting = Arc::new(Semaphore::new(MOST_WAITING));
     let mut store: Option<Arc<str>> = None;
+    let mut texts = Texts::default();
+    // Those of the requests that may still run, by id. The rest are dropped as it grows.
+    let mut cancels: HashMap<u32, Arc<Cancel>> = HashMap::new();
     loop {
         let waited = waiting.clone().acquire_owned().await?;
         let length = match &store {
@@ -227,12 +257,21 @@ async fn serve(number: usize, token: Token, stream: TcpStream) -> Result<()> {
         ensure!((HEAD..=most).contains(&length), "a frame has a bad length");
         let mut head = [0; HEAD];
         timeout(PATIENCE, reader.read_exact(&mut head)).await??;
-        let reply = Reply::new(u32::from_le_bytes(head[1..5].try_into()?), &out, waited);
+        let id = u32::from_le_bytes(head[1..5].try_into()?);
+        if length == HEAD && head[0] == Kind::Cancel as u8 && store.is_some() {
+            if let Some(cancel) = cancels.remove(&id) {
+                cancel.cancel();
+            }
+            continue;
+        }
+        let reply = Reply::new(id, &out, waited);
         let mut held = Held::default();
         if held.take(length).is_err() {
             drop(held);
             pass_over(&mut reader, length - HEAD).await?;
             reply.refuse("the server is busy");
+            // It may have a text that the peer takes to be held.
+            ensure!(head[0] != Kind::Run as u8, "a program was not read");
             continue;
         }
         let mut bytes = vec![0; length];
@@ -243,7 +282,7 @@ async fn serve(number: usize, token: Token, stream: TcpStream) -> Result<()> {
             ensure!(read > 0, "a frame ends early");
             filled += read;
         }
-        let request = match Frame::read(&bytes).and_then(|frame| Request::read(&frame)) {
+        let request = match Frame::read(&bytes).and_then(|frame| Request::read(&frame, &mut texts)) {
             Ok(request) => request,
             Err(error) => {
                 reply.refuse(&error.to_string());
@@ -271,11 +310,17 @@ async fn serve(number: usize, token: Token, stream: TcpStream) -> Result<()> {
             reply.refuse("the server is stopping");
             continue;
         }
+        if cancels.len() >= 2 * MOST_WAITING {
+            cancels.retain(|_, cancel| Arc::strong_count(cancel) > 1);
+        }
+        let cancel = Arc::new(Cancel::default());
+        cancels.insert(id, cancel.clone());
         server::events().send(Event::Peer(Peer {
             server: number,
             store: opened,
             request,
             reply,
+            cancel,
             _held: held,
         }))?;
     }

@@ -16,7 +16,7 @@
 //! `timeout` bounds how long.
 
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use mlua::{chunk::ChunkMode, Function, HookTriggers, Lua, Table, Value, VmState};
@@ -263,8 +263,8 @@ pub(super) const CANCELLED: &str = "the request was cancelled";
 impl Query<'_> {
     /// A function for any thread that cancels the query, and does nothing once it ends.
     pub fn canceller(&self) -> impl FnOnce() + Send + 'static {
-        let generation = self.generation;
-        move || stop(generation, Stopped::Cancelled)
+        let stop = stops(self.generation);
+        move || stop(Stopped::Cancelled)
     }
 
     /// The function that `text` is the body of, which sees the sandbox.
@@ -333,18 +333,30 @@ impl Drop for Query<'_> {
     }
 }
 
-/// The number of the query being watched, and why it was stopped, if it was. A query
-/// is cancelled through `crate::io::cancel()`, which reading loops and the Lua hook
-/// check.
-static WATCHED: Mutex<(u64, Option<Stopped>)> = Mutex::new((0, None));
+/// What a thread watches, one query at a time. A query is cancelled through the
+/// `crate::io::Stopper` that its thread obeys, which reading loops and the Lua hook check.
+#[derive(Default)]
+struct Watching {
+    /// The number of the query being watched, and why it was stopped, if it was.
+    query: Mutex<(u64, Option<Stopped>)>,
+    /// What ends that query once its time is up.
+    timer: Mutex<Option<tokio::task::AbortHandle>>,
+}
 
-/// What ends the query being watched once its time is up.
-static TIMER: Mutex<Option<tokio::task::AbortHandle>> = Mutex::new(None);
+thread_local! {
+    static WATCHING: Arc<Watching> = Arc::default();
+}
 
-fn timer(next: Option<tokio::task::AbortHandle>) {
-    let mut timer = TIMER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(before) = std::mem::replace(&mut *timer, next) {
-        before.abort();
+impl Watching {
+    fn query(&self) -> MutexGuard<'_, (u64, Option<Stopped>)> {
+        self.query.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn timer(&self, next: Option<tokio::task::AbortHandle>) {
+        let mut timer = self.timer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(before) = std::mem::replace(&mut *timer, next) {
+            before.abort();
+        }
     }
 }
 
@@ -360,17 +372,19 @@ enum Stopped {
 /// Cancels the query that starts now once `timeout` passes, unless `unwatch()` is
 /// called first. Gives the number of the query.
 pub(super) fn watch(timeout: Duration) -> u64 {
+    let watching = WATCHING.with(Arc::clone);
     let generation = {
-        let mut watched = WATCHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *watched = (watched.0 + 1, None);
+        let mut query = watching.query();
+        *query = (query.0 + 1, None);
         crate::io::cancel(false);
-        watched.0
+        query.0
     };
+    let stop = stops(generation);
     let expiry = crate::server::runtime().spawn(async move {
         tokio::time::sleep(timeout).await;
-        stop(generation, Stopped::Expired);
+        stop(Stopped::Expired);
     });
-    timer(Some(expiry.abort_handle()));
+    watching.timer(Some(expiry.abort_handle()));
     generation
 }
 
@@ -391,8 +405,8 @@ impl Watch {
 
     /// A function for any thread that cancels the work.
     pub fn canceller(&self) -> impl FnOnce() + Send + 'static {
-        let generation = self.generation;
-        move || stop(generation, Stopped::Cancelled)
+        let stop = stops(self.generation);
+        move || stop(Stopped::Cancelled)
     }
 
     /// What a client is told if the work was stopped.
@@ -410,20 +424,25 @@ impl Drop for Watch {
     }
 }
 
-/// Stops the query numbered `generation` if it is still being answered.
-fn stop(generation: u64, why: Stopped) {
-    let mut watched = WATCHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if watched.0 == generation && watched.1.is_none() {
-        watched.1 = Some(why);
-        crate::io::cancel(true);
+/// What stops this thread's query numbered `generation`, from any thread, if it is still
+/// being answered.
+fn stops(generation: u64) -> impl Fn(Stopped) + Send + 'static {
+    let (watching, stopper) = (WATCHING.with(Arc::clone), crate::io::Stopper::obeyed());
+    move |why| {
+        let mut query = watching.query();
+        if query.0 == generation && query.1.is_none() {
+            query.1 = Some(why);
+            stopper.stop(true);
+        }
     }
 }
 
 /// Ends the watch of the query being answered, so that its timer does nothing.
 pub(super) fn unwatch() {
-    timer(None);
-    let mut watched = WATCHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    watched.0 += 1;
+    let watching = WATCHING.with(Arc::clone);
+    watching.timer(None);
+    let mut query = watching.query();
+    query.0 += 1;
     crate::io::cancel(false);
 }
 
@@ -433,8 +452,9 @@ pub(super) fn expired(generation: u64) -> bool {
 }
 
 fn stopped(generation: u64) -> Option<Stopped> {
-    let watched = WATCHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    watched.1.filter(|_| watched.0 == generation)
+    let watching = WATCHING.with(Arc::clone);
+    let query = watching.query();
+    query.1.filter(|_| query.0 == generation)
 }
 
 /// `duration` as a limit is written, e.g. `30s` or `1.5s`.
@@ -459,6 +479,28 @@ fn identifier(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_one_thread_stops_its_workers_and_no_other_thread() {
+        let cancelled = |stopped: bool| {
+            std::thread::spawn(move || {
+                crate::io::Stopper::default().obey();
+                let watch = Watch::new(std::time::Duration::from_secs(60));
+                if stopped {
+                    let cancel = watch.canceller();
+                    std::thread::spawn(cancel).join().unwrap();
+                }
+                let workers = crate::sort::spread(vec![(), ()], |()| crate::io::cancelled());
+                (crate::io::cancelled(), workers, watch.stopped())
+            })
+        };
+        let (one, other) = (cancelled(true), cancelled(false));
+        assert_eq!(
+            one.join().unwrap(),
+            (true, vec![true, true], Some(CANCELLED.to_string()))
+        );
+        assert_eq!(other.join().unwrap(), (false, vec![false, false], None));
+    }
 
     /// Once a query is answered, nothing holds its session, its sandbox or what the
     /// query made, so a server's memory stays flat however many queries it answers.

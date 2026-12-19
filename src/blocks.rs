@@ -317,18 +317,22 @@ impl Blocks {
             let (results, finished) = mpsc::channel::<(usize, Columns, Outcome)>();
             for _ in 0..threads {
                 let (taken, results, work) = (taken.clone(), results.clone(), &work);
-                scope.spawn(move || loop {
-                    let job = taken.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).recv();
-                    let Ok((number, stored)) = job else {
-                        return;
-                    };
-                    let columns = Columns::of(&stored);
-                    // NOTE: a thread that panicked would leave the replay waiting for its
-                    // block, so a panic leaves the block to the stages.
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.outcome(&columns)))
-                        .unwrap_or(Outcome::All);
-                    if results.send((number, columns, outcome)).is_err() {
-                        return;
+                let stopper = crate::io::Stopper::obeyed();
+                scope.spawn(move || {
+                    stopper.obey();
+                    loop {
+                        let job = taken.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).recv();
+                        let Ok((number, stored)) = job else {
+                            return;
+                        };
+                        let columns = Columns::of(&stored);
+                        // NOTE: a thread that panicked would leave the replay waiting for its
+                        // block, so a panic leaves the block to the stages.
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.outcome(&columns)))
+                            .unwrap_or(Outcome::All);
+                        if results.send((number, columns, outcome)).is_err() {
+                            return;
+                        }
                     }
                 });
             }

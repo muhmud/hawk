@@ -1403,7 +1403,9 @@ impl Ahead {
         let groups = plan.groups;
         for _ in 0..threads {
             let (shared, send, plan) = (shared.clone(), send.clone(), plan.clone());
+            let stopper = crate::io::Stopper::obeyed();
             scope.spawn(move || {
+                stopper.obey();
                 let Ok(reader) = File::open(path)
                     .map_err(drop)
                     .and_then(|file| SerializedFileReader::new(file).map_err(drop))

@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::de::IgnoredAny;
@@ -583,18 +583,46 @@ pub enum Shown {
 /// The most bytes of text an entry shows. The rest is dropped, and a line says so.
 const SHOWN_TEXT: usize = 16 << 20;
 
-/// Set while an entry is to stop, as Ctrl-C asks in the full-screen REPL. Sinks, the
-/// reading loops and a hook in Lua check it, and fail with `CANCELLED`.
-static CANCEL: AtomicBool = AtomicBool::new(false);
+/// Whether the work of some threads is to stop, as Ctrl-C asks in the full-screen REPL.
+/// Sinks, the reading loops and a hook in Lua check it, and fail with `CANCELLED`.
+///
+/// Every thread obeys one that they share, but for those that `obey()` another.
+/// NOTE: a thread that does part of another's work has to obey what that one does.
+#[derive(Clone, Default)]
+pub struct Stopper(Arc<AtomicBool>);
+
+static SHARED: LazyLock<Stopper> = LazyLock::new(Stopper::default);
+
+thread_local! {
+    static OBEYED: RefCell<Stopper> = RefCell::new(SHARED.clone());
+}
+
+impl Stopper {
+    /// The one that this thread obeys.
+    pub fn obeyed() -> Stopper {
+        OBEYED.with_borrow(Stopper::clone)
+    }
+
+    /// Has this thread obey it.
+    pub fn obey(self) {
+        OBEYED.set(self);
+    }
+
+    /// Stops the work, or lets the next begin. Any thread may call it.
+    pub fn stop(&self, stop: bool) {
+        self.0.store(stop, Ordering::Relaxed);
+    }
+}
 
 pub const CANCELLED: &str = "cancelled";
 
+/// `Stopper::stop()` for the work of this thread.
 pub fn cancel(cancel: bool) {
-    CANCEL.store(cancel, Ordering::Relaxed);
+    OBEYED.with_borrow(|stopper| stopper.stop(cancel));
 }
 
 pub fn cancelled() -> bool {
-    CANCEL.load(Ordering::Relaxed)
+    OBEYED.with_borrow(|stopper| stopper.0.load(Ordering::Relaxed))
 }
 
 /// Fails with `CANCELLED` if the entry is to stop, looking only once every

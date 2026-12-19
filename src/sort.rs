@@ -223,8 +223,16 @@ pub fn spread<T: Send, R: Send>(tasks: Vec<T>, work: impl Fn(T) -> R + Sync) -> 
         return tasks.into_iter().map(work).collect();
     }
     let work = &work;
+    let stopper = crate::io::Stopper::obeyed();
     std::thread::scope(|scope| {
-        let running: Vec<_> = tasks.into_iter().map(|task| scope.spawn(move || work(task))).collect();
+        let start = |task| {
+            let stopper = stopper.clone();
+            scope.spawn(move || {
+                stopper.obey();
+                work(task)
+            })
+        };
+        let running: Vec<_> = tasks.into_iter().map(start).collect();
         running
             .into_iter()
             .map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))

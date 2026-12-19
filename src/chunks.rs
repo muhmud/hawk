@@ -331,31 +331,35 @@ pub fn read<F: Format>(
         let (results, finished) = mpsc::channel::<Parsed<F::Rows>>();
         for _ in 0..threads {
             let (taken, results) = (taken.clone(), results.clone());
-            scope.spawn(move || loop {
-                let job = taken.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).recv();
-                let Ok((number, bytes)) = job else {
-                    return;
-                };
-                // NOTE: a thread that panicked would leave the reading thread waiting for
-                // its chunk, so a panic reads the chunk again.
-                let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| format.parse(&bytes)));
-                let (mut rows, mut outcome) = parsed.unwrap_or_else(|_| (F::Rows::default(), Outcome::Again));
-                if holds && matches!(outcome, Outcome::All) {
-                    if let Ok(blocks) = Blocks::of(&rows) {
-                        outcome = Outcome::Held(blocks);
-                        rows.release();
+            let stopper = crate::io::Stopper::obeyed();
+            scope.spawn(move || {
+                stopper.obey();
+                loop {
+                    let job = taken.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).recv();
+                    let Ok((number, bytes)) = job else {
+                        return;
+                    };
+                    // NOTE: a thread that panicked would leave the reading thread waiting for
+                    // its chunk, so a panic reads the chunk again.
+                    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| format.parse(&bytes)));
+                    let (mut rows, mut outcome) = parsed.unwrap_or_else(|_| (F::Rows::default(), Outcome::Again));
+                    if holds && matches!(outcome, Outcome::All) {
+                        if let Ok(blocks) = Blocks::of(&rows) {
+                            outcome = Outcome::Held(blocks);
+                            rows.release();
+                        }
                     }
-                }
-                if results
-                    .send(Parsed {
-                        number,
-                        bytes,
-                        rows,
-                        outcome,
-                    })
-                    .is_err()
-                {
-                    return;
+                    if results
+                        .send(Parsed {
+                            number,
+                            bytes,
+                            rows,
+                            outcome,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
             });
         }

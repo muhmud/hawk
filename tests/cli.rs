@@ -10736,7 +10736,7 @@ fn a_peer_gets_rows_while_the_program_is_busy() {
         .unwrap()
         .to_string();
     let peer = |program: &str| {
-        let shop = format!("local shop = connect('hawk://{address}/shop'); local t = shop:table('t')\n{program}");
+        let shop = format!("local shop_url = 'hawk://{address}/shop'; local shop = connect(shop_url); local t = shop:table('t')\n{program}");
         let run = hawk(&[&shop], "");
         assert!(run.success, "{}", run.stderr);
         run.stdout
@@ -10753,6 +10753,19 @@ fn a_peer_gets_rows_while_the_program_is_busy() {
             assert(after:wait().n == n, "a get misses an earlier write")
             assert(t:get(1).n == n, "a get misses a write that was answered")
         end
+        -- Whether this program writes depends on the row, so a reader may have to give it up.
+        local odd = "local r = t:get(1) if r.n % 2 == 1 then t:update { id = 1, n = r.n + 1 } end return t:get(1).n"
+        local read = "return t:get(1).n"
+        for n = 301, 400 do
+            sent:update { id = 1, n = n }
+            local before, made = later:run(read), later:run(odd .. " -- " .. n)
+            local after, got = later:run(read), sent:get(1)
+            local even = n + n % 2
+            assert(before:wait() == n, "a program misses an earlier write")
+            assert(made:wait() == even, "a program is run wrongly")
+            assert(after:wait() == even and got:wait().n == even, "a later read misses a program's write")
+        end
+        t:update { id = 1, n = 300 }
         print(pcall(function() return shop:table("none"):get(1) end))
         print((pcall(function() return t:get("x") end)))
         "#,
@@ -10769,7 +10782,19 @@ fn a_peer_gets_rows_while_the_program_is_busy() {
         peer("for _ = 1, 100 do assert(t:get(1).n == 300) end print(t:get(2))"),
         "nil\n"
     );
-    assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
+    let summed = peer("for _ = 1, 100 do shop:run([[t:rows():select { n = sum('n') }]]):write() end");
+    assert_eq!(summed, "{\"n\":300}\n".repeat(100));
+    // A program that is cancelled stops, and no other does.
+    let stopped = peer(
+        r#"
+        local sent = shop:pipelined():run("while true do end")
+        assert(connect(shop_url):run("return t:get(1).n") == 300)
+        sent:cancel()
+        print(pcall(function() sent:wait() end))
+        "#,
+    );
+    assert!(stopped.contains("the request was cancelled"), "{stopped}");
+    assert!(start.elapsed() < Duration::from_millis(2000), "{:?}", start.elapsed());
     let mut answer = String::new();
     busy.read_to_string(&mut answer).unwrap();
     assert!(answer.contains("done"), "{answer}");

@@ -82,6 +82,18 @@ pub(super) struct Offered {
     feeds: RefCell<HashMap<String, Arc<Cancel>>>,
 }
 
+/// Why a program failed that was stopped, or went past a limit, on whichever thread it ran.
+#[derive(Debug)]
+pub(super) struct Limited(String);
+
+impl std::fmt::Display for Limited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Limited {}
+
 /// The bytes of source at which the compiled programs of a store are all dropped.
 const MOST_COMPILED: usize = 1 << 20;
 
@@ -105,12 +117,19 @@ impl Offered {
             }
         }
         Ok(Offered {
-            store,
             mirroring,
+            ..Offered::of(store, limits)
+        })
+    }
+
+    pub fn of(store: Rc<Store>, limits: Limits) -> Offered {
+        Offered {
+            store,
+            mirroring: None,
             limits,
             compiled: RefCell::default(),
             feeds: RefCell::default(),
-        })
+        }
     }
 
     /// Moves the reader `name` to `lsn`, which its follower has handled, or without one,
@@ -331,6 +350,9 @@ impl Offered {
         };
         outcome.map_err(|error| match crate::schema::invalid(&error) {
             Some(invalid) => anyhow::anyhow!("{invalid}"),
+            None if query.over(&error) || error.chain().any(|cause| cause.is::<Limited>()) => {
+                anyhow::anyhow!(Limited(query.explained(&error)))
+            }
             None => anyhow::anyhow!("{}", query.explained(&error)),
         })
     }
@@ -391,11 +413,12 @@ fn rows(stream: &Stream, most: usize, reply: &mut Frames) -> Result<()> {
         blocks.push(row.record)?;
         count += 1;
         // A look costs as much as adding a row does.
-        ensure!(
-            !count.is_multiple_of(16) || blocks.bytes() <= most,
-            "the result is larger than the {} that the server lets a program use",
-            crate::page::bytes(most)
-        );
+        if count.is_multiple_of(16) && blocks.bytes() > most {
+            return Err(anyhow::anyhow!(Limited(format!(
+                "the result is larger than the {} that the server lets a program use",
+                crate::page::bytes(most)
+            ))));
+        }
         Ok(())
     })))?;
     let (layout, mut blocks) = held.take();

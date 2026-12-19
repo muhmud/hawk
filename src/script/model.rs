@@ -296,12 +296,15 @@ impl Query<'_> {
         }
     }
 
+    /// Whether `error`, which the query failed with, is that it was stopped or used too much
+    /// memory.
+    pub fn over(&self, error: &anyhow::Error) -> bool {
+        stopped(self.generation).is_some() || memory(error)
+    }
+
     /// What a client is told about `error`, which the query or its rows failed with.
     pub fn explained(&self, error: &anyhow::Error) -> String {
-        let memory = error.chain().any(|cause| {
-            matches!(cause.downcast_ref::<mlua::Error>(), Some(mlua::Error::MemoryError(_)))
-                || cause.to_string() == "not enough memory"
-        });
+        let memory = memory(error);
         match stopped(self.generation) {
             Some(Stopped::Expired) => {
                 return format!("the query ran past its limit of {}", seconds(self.limits.timeout))
@@ -318,6 +321,13 @@ impl Query<'_> {
         let text = error.root_cause().to_string();
         text.lines().next().unwrap_or_default().to_string()
     }
+}
+
+fn memory(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(cause.downcast_ref::<mlua::Error>(), Some(mlua::Error::MemoryError(_)))
+            || cause.to_string() == "not enough memory"
+    })
 }
 
 impl Drop for Query<'_> {

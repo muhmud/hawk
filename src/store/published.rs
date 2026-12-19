@@ -28,6 +28,8 @@ pub struct Published {
     lsn: u64,
     /// The tables, by name.
     tables: Vec<Arc<Shared>>,
+    /// Whether it has every table that the program declared.
+    whole: bool,
 }
 
 /// A table of a `Published`.
@@ -210,13 +212,17 @@ impl Store {
                 }))
             })
             .collect();
+        let whole = shared.len() == tables.len() && self.columns.borrow().is_empty();
         let unchanged = last.filter(|last| {
-            last.tables.len() == shared.len() && last.tables.iter().zip(&shared).all(|(a, b)| Arc::ptr_eq(a, b))
+            last.whole == whole
+                && last.tables.len() == shared.len()
+                && last.tables.iter().zip(&shared).all(|(a, b)| Arc::ptr_eq(a, b))
         });
         Some(unchanged.cloned().unwrap_or_else(|| {
             Arc::new(Published {
                 lsn: self.lsn.get(),
                 tables: shared,
+                whole,
             })
         }))
     }
@@ -226,6 +232,11 @@ impl Published {
     /// The last commit it holds.
     pub fn lsn(&self) -> u64 {
         self.lsn
+    }
+
+    /// Whether it has every table that the program declared.
+    pub fn whole(&self) -> bool {
+        self.whole
     }
 
     /// Whether it holds the table `name`.
@@ -291,8 +302,10 @@ pub struct Reading {
 
 impl Default for Reading {
     fn default() -> Reading {
+        let store = Store::empty(Options::new(Durability::None));
+        store.refusing.set(Some(false));
         Reading {
-            store: Rc::new(Store::empty(Options::new(Durability::None))),
+            store: Rc::new(store),
             made: Vec::new(),
         }
     }

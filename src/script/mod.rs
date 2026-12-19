@@ -383,6 +383,14 @@ pub(super) fn pure(lua: &Lua, env: &Table) -> mlua::Result<()> {
     values::define(lua, env)
 }
 
+/// The Lua of a thread that runs queries alone; see `reading`.
+fn reader() -> Lua {
+    let lua = Lua::new();
+    lua.gc_set_mode(mlua::prelude::LuaGcMode::Generational(Default::default()));
+    forgive_nil(&lua).expect("a new Lua has its metatables");
+    lua
+}
+
 /// Gives the env of `session`, a query's, the names a query sees besides the model's
 /// streams: `from()` and `at` of its own, `pure()`, and Lua's functions that have no
 /// effect. All but the first two are made once, and the env takes each when it is first

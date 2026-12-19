@@ -7,12 +7,12 @@
 //!            published at once only if it was read since the time before, as a write has to
 //!            copy each page that is published. A stale store is read on the program's
 //!            thread, until the next read or a quiet moment has it published
-//!   job      a batch of SQL, or a peer's request for a row
-//!   refused  a batch that a reader cannot answer, e.g. one that writes or that reads the
-//!            catalog. It goes on to the program's thread, which answers every batch
+//!   job      a batch of SQL, or a peer's request for a row or to run a program
+//!   refused  a batch or a program that a reader cannot answer, e.g. one that writes or a batch
+//!            that reads the catalog. It goes on to the program's thread, which answers all
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -22,6 +22,7 @@ use crate::sql::connection::lock;
 use crate::sql::server::{Batch, Ending};
 use crate::store::published::Published;
 use crate::store::Store;
+use crate::wire::line::Line;
 use crate::wire::server::Peer;
 use crate::wire::Request;
 
@@ -37,7 +38,13 @@ pub struct Shown {
     published: Mutex<Option<Arc<Published>>>,
     /// Whether a client has read it since it was last published.
     read: AtomicBool,
+    /// The texts of the programs that were refused, which go to the program's thread at once,
+    /// and their bytes.
+    refused: Mutex<(HashSet<Arc<str>>, usize)>,
 }
+
+/// The bytes of text at which the programs of `Shown::refused` are all forgotten.
+const MOST_REFUSED: usize = 1 << 20;
 
 /// See the glossary.
 pub enum Job {
@@ -45,6 +52,18 @@ pub enum Job {
     /// A `Request::Get` of a table that `Published` has. The version is the one that there
     /// was when the request came, so the answer shows no write that the peer sent after it.
     Get(Arc<Published>, Box<Peer>),
+    /// A `Request::Run`, with the version as for `Get`. The line is told once it has run.
+    Run(Arc<Published>, Box<Peer>, Arc<Line>),
+}
+
+/// What `offer_peer()` did with a request.
+pub enum Taken {
+    /// It is a program, which may be refused.
+    Program,
+    /// It only reads.
+    Read,
+    /// It is not for the readers.
+    No(Box<Peer>),
 }
 
 #[derive(Default)]
@@ -53,6 +72,8 @@ struct Readers {
     /// By the number of the server, then by the name that clients connect to.
     shown: Option<HashMap<usize, HashMap<String, Arc<Shown>>>>,
     waiting: VecDeque<(Arc<Shown>, Job)>,
+    /// How many jobs wait or are being done.
+    jobs: usize,
     /// What wakes each reader that has nothing to do. The last to finish is woken first, as
     /// the processor still has what it used in its cache.
     idle: Vec<Arc<Condvar>>,
@@ -62,6 +83,7 @@ static READERS: Mutex<Readers> = Mutex::new(Readers {
     open: false,
     shown: None,
     waiting: VecDeque::new(),
+    jobs: 0,
     idle: Vec::new(),
 });
 
@@ -76,6 +98,7 @@ impl Readers {
 /// Queues `job` and wakes a reader.
 fn give(mut readers: MutexGuard<'static, Readers>, shown: Arc<Shown>, job: Job) {
     readers.waiting.push_back((shown, job));
+    readers.jobs += 1;
     let wake = readers.idle.pop();
     drop(readers);
     if let Some(wake) = wake {
@@ -97,6 +120,7 @@ impl Shown {
             memory,
             published: Mutex::new(None),
             read: AtomicBool::new(false),
+            refused: Mutex::default(),
         })
     }
 
@@ -106,6 +130,23 @@ impl Shown {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Has the program `text` go to the program's thread from now on.
+    pub fn refuse(&self, text: &Arc<str>) {
+        let mut refused = self.refused.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (texts, bytes) = &mut *refused;
+        *bytes += text.len();
+        if *bytes > MOST_REFUSED {
+            texts.clear();
+            *bytes = text.len();
+        }
+        texts.insert(text.clone());
+    }
+
+    fn refuses(&self, text: &str) -> bool {
+        let refused = self.refused.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        refused.0.contains(text)
     }
 
     /// Publishes `store` as it is now, or leaves it stale if it was not read and `always` is
@@ -222,34 +263,55 @@ pub fn offer(mut batch: Batch) -> Option<Batch> {
     None
 }
 
-/// Gives `peer` to the readers, or back if it is not for them. Answers the hello of a peer
-/// whose store is shown, as `offer()` does.
-pub fn offer_peer(mut peer: Peer) -> Option<Peer> {
-    let table = match &peer.request {
-        Request::Hello { .. } => None,
-        Request::Get { table, .. } => Some(table),
-        _ => return Some(peer),
-    };
+/// Gives `peer`, a request of `line`, to the readers, if it is for them. Answers the hello of
+/// a peer whose store is shown, as `offer()` does.
+pub fn offer_peer(mut peer: Box<Peer>, line: &Arc<Line>) -> Taken {
+    if !matches!(
+        peer.request,
+        Request::Hello { .. } | Request::Get { .. } | Request::Run { prepare: None, .. }
+    ) {
+        return Taken::No(peer);
+    }
     let readers = readers();
     let Some(shown) = readers.shown(peer.server, &peer.store) else {
-        return Some(peer);
+        return Taken::No(peer);
     };
-    let Some(table) = table else {
+    if let Request::Hello { .. } = peer.request {
         drop(readers);
         if let Err(error) = peer.reply.frames.values(&[]) {
             peer.reply.frames.fail(&error.to_string());
         }
         peer.reply.send();
-        return None;
-    };
-    shown.read.store(true, Ordering::SeqCst);
-    match shown.published().filter(|published| published.has(table)) {
-        Some(published) => {
-            give(readers, shown, Job::Get(published, Box::new(peer)));
-            None
-        }
-        None => Some(peer),
+        return Taken::Read;
     }
+    if matches!(&peer.request, Request::Run { program, .. } if shown.refuses(program.text())) {
+        return Taken::No(peer);
+    }
+    shown.read.store(true, Ordering::SeqCst);
+    let Some(published) = shown.published() else {
+        return Taken::No(peer);
+    };
+    match &peer.request {
+        Request::Get { table, .. } if published.has(table) => {
+            give(readers, shown, Job::Get(published, peer));
+            Taken::Read
+        }
+        Request::Run { .. } if published.whole() => {
+            give(readers, shown, Job::Run(published, peer, line.clone()));
+            Taken::Program
+        }
+        _ => Taken::No(peer),
+    }
+}
+
+/// Says that a job is done, and sent on if it was refused.
+pub fn done() {
+    readers().jobs -= 1;
+}
+
+/// Whether a job may still be refused.
+pub fn busy() -> bool {
+    readers().jobs > 0
 }
 
 /// The next job for the reader that `wake` wakes, which waits until there is one.

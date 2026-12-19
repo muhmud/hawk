@@ -20,13 +20,13 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+use super::line::Line;
 use super::{
     begin, end, follow, pack, Frame, Kind, Request, Texts, BUSY, COUNTED, HEAD, LARGEST_FRAME, LAST, MOST_WAITING,
     PIECE, STOPPING, WHOLE, WINDOW,
 };
 use crate::blocks::Blocks;
 use crate::http::{Held, Sending, PATIENCE};
-use crate::readers;
 use crate::record::Layout;
 use crate::server::{self, Event};
 use crate::store::codec;
@@ -97,8 +97,8 @@ impl Cancel {
 pub struct Reply {
     pub frames: Frames,
     pub cancel: Arc<Cancel>,
-    /// Held by the replies that the Lua thread has yet to send; see `read()`.
-    _lua: Option<Arc<()>>,
+    /// Set while the Lua thread has the request; see `line`.
+    pub lua: Option<Arc<()>>,
     out: UnboundedSender<Sent>,
     waiting: OwnedSemaphorePermit,
     sending: Sending,
@@ -129,7 +129,7 @@ impl Reply {
                 joined: None,
             },
             cancel: Arc::default(),
-            _lua: None,
+            lua: None,
             out: out.clone(),
             waiting,
             sending: Sending::counted(),
@@ -252,6 +252,12 @@ impl Frames {
         }
     }
 
+    /// Drops what is written.
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.rows = None;
+    }
+
     /// Answers with `message` in place of anything written before.
     pub fn fail(&mut self, message: &str) {
         self.rows = None;
@@ -300,7 +306,8 @@ async fn serve(number: usize, token: Token, stream: TcpStream) -> Result<()> {
     let (reader, writer) = stream.into_split();
     let window = Arc::new(Semaphore::new(WINDOW));
     let mut following = None;
-    let served = read(number, token, reader, writer, &window, &mut following).await;
+    let line = Arc::new(Line::default());
+    let served = read(number, token, reader, writer, &window, &line, &mut following).await;
     if let Some((store, reader)) = following {
         let position = Position {
             server: number,
@@ -308,7 +315,7 @@ async fn serve(number: usize, token: Token, stream: TcpStream) -> Result<()> {
             reader,
             lsn: None,
         };
-        let _ = server::events().send(Event::Position(position));
+        let _ = line.add(Event::Position(position));
     }
     // Rows that wait for the window have no one to go to.
     window.close();
@@ -323,6 +330,7 @@ async fn read(
     reader: OwnedReadHalf,
     writer: OwnedWriteHalf,
     window: &Arc<Semaphore>,
+    line: &Arc<Line>,
     following: &mut Option<(Arc<str>, String)>,
 ) -> Result<()> {
     let mut reader = BufReader::with_capacity(BATCH, reader);
@@ -335,8 +343,6 @@ async fn read(
     let mut mirroring: Option<Arc<OnceLock<Joined>>> = None;
     // Those of the requests that may still run, by id. The rest are dropped as it grows.
     let mut cancels: HashMap<u32, Arc<Cancel>> = HashMap::new();
-    // Only this holds it once the Lua thread has sent the reply to every request it was given.
-    let mut lua = Arc::new(());
     loop {
         let waited = waiting.clone().acquire_owned().await?;
         let length = match &store {
@@ -366,7 +372,7 @@ async fn read(
         if length == HEAD + 8 && head[0] == Kind::Handled as u8 {
             let lsn = timeout(PATIENCE, reader.read_u64_le()).await??;
             let (store, reader) = following.clone().context("the peer follows nothing")?;
-            server::events().send(Event::Position(Position {
+            line.add(Event::Position(Position {
                 server: number,
                 store,
                 reader,
@@ -463,16 +469,7 @@ async fn read(
             reply,
             _held: held,
         };
-        // NOTE: a reader may answer before the Lua thread does, so it is given nothing that
-        // was sent after a request which the Lua thread still has.
-        let peer = match Arc::get_mut(&mut lua) {
-            Some(_) => readers::offer_peer(peer),
-            None => Some(peer),
-        };
-        if let Some(mut peer) = peer {
-            peer.reply._lua = Some(lua.clone());
-            server::events().send(Event::Peer(Box::new(peer)))?;
-        }
+        line.add(Event::Peer(Box::new(peer)))?;
     }
 }
 

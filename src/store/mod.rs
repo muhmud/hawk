@@ -1627,6 +1627,9 @@ pub struct Store {
     unapplied: RefCell<mirror::Unapplied>,
     bare: RefCell<BTreeSet<String>>,
     prepared: prepared::Held,
+    /// Set for the store of a `published::Reading`, which takes no writes and has no log:
+    /// whether it was asked for either.
+    refusing: Cell<Option<bool>>,
     /// Whether the program answers others; see `Store::serves()`.
     serving: Cell<bool>,
     /// The checkpoint that runs.
@@ -1741,6 +1744,7 @@ impl Store {
             unapplied: RefCell::default(),
             bare: RefCell::default(),
             prepared: Rc::default(),
+            refusing: Cell::new(None),
             serving: Cell::new(false),
             checkpointing: RefCell::default(),
             declaring: Cell::new(false),
@@ -2953,8 +2957,26 @@ impl Store {
         }
     }
 
+    /// Fails for the store of a `published::Reading`, which only the program's own store can
+    /// stand in for.
+    fn own(&self) -> Result<()> {
+        if self.refusing.get().is_some() {
+            self.refusing.set(Some(true));
+            bail!("only the program's thread can do this");
+        }
+        Ok(())
+    }
+
+    /// Whether `own()` has failed since this was last called.
+    pub fn refused(&self) -> bool {
+        let refused = self.refusing.get() == Some(true);
+        self.refusing.set(self.refusing.get().map(|_| false));
+        refused
+    }
+
     /// Fails if the store is open read-only, before a write changes a table.
     fn writable(&self) -> Result<()> {
+        self.own()?;
         match &self.files {
             Some(files) if files.read_only => bail!("{}: the store is open read-only", files.directory.display()),
             _ => self.stands(),
@@ -3343,6 +3365,7 @@ impl Store {
         position: Position,
         each: &mut dyn FnMut(Vec<Value<'static>>) -> Result<bool>,
     ) -> Result<()> {
+        self.own()?;
         let target = match position {
             Position::Lsn(lsn) => lsn,
             Position::Time(_) => self.bounds(None, Some(position))?.2,

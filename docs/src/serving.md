@@ -150,8 +150,10 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
   left out. `every()` gives a timer, and `timer:stop()` ends it.
 - Outputs that a handler or timer registers with `write()` run when it ends.
 - Handlers and timers run one at a time, on the thread that runs the program, so a
-  slow one holds up the rest. [SQL](sql.md) that only reads goes on meanwhile, and so does
-  `get()` from [other hawks](#other-hawks), for the tables that SQL reads so.
+  slow one holds up the rest. [SQL](sql.md) that only reads goes on meanwhile, for the tables
+  named there, and so do `get()` and the programs of [other hawks](#other-hawks):
+  - A program does where every table of the store is one that SQL reads so.
+  - A program that turns out to write, or that fails, is run again on the program's thread.
 - A server keeps one client from holding up the others:
   - A request body is read whole, up to 64 MB. Larger is 413.
   - The bodies being read or waiting for a handler are held to 256 MB in all; a

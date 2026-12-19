@@ -32,6 +32,7 @@
 
 pub mod client;
 pub mod follow;
+pub mod line;
 pub mod mirror;
 pub mod server;
 
@@ -278,7 +279,7 @@ pub enum Program {
 }
 
 impl Program {
-    fn text(&self) -> &Arc<str> {
+    pub fn text(&self) -> &Arc<str> {
         match self {
             Program::Text(text) | Program::Function(text, _) => text,
         }

@@ -1318,9 +1318,19 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
     readers::synced()?;
     readers::open(true);
     loop {
+        // NOTE: `busy()` is asked first, as a reader that refuses a job sends it here before it
+        // is done.
+        let busy = stopping && {
+            readers::open(false);
+            readers::busy()
+        };
         let event = match (stopping, waiting.held.is_empty()) {
             (true, _) => match events.try_recv() {
                 Ok(event) => event,
+                Err(_) if busy => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
                 Err(_) => break,
             },
             (false, false) => match events.try_recv() {

@@ -25,6 +25,14 @@ PGPASSWORD=$TOKEN psql -h 127.0.0.1 -U ann shop \
 - NOTE: the protocol is not encrypted yet and sends the password as it is, so `serve()`
   refuses an address that is not this machine's own. Reach another machine through a tunnel,
   e.g. `ssh -L 5432:localhost:5432 db`.
+- Statements that only read run on threads of their own, one for each core, so they go on
+  while a handler is busy. Each sees every commit that a client was told of before it was
+  sent. Writes run one at a time, on the thread that runs the program. So do these reads:
+  - those of `pg_catalog` and `information_schema`;
+  - those of a table in columns, or of one whose schema has versions, or a function inside a
+    list or an object;
+  - those of a mirror, or of a store with `confirm`;
+  - sometimes the first after a write, where none came for a while before it.
 - The program declares tables and indexes, in their schemas. SQL cannot: `create`, `alter` and
   `drop` are refused.
 - A store can be served over HTTP, as `hawk://` and as `postgres://` by one program, with a

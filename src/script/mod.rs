@@ -27,6 +27,7 @@ mod mirror;
 mod model;
 mod peer;
 pub mod plan;
+mod reading;
 mod remote;
 pub mod repl;
 mod row;

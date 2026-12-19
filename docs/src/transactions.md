@@ -31,7 +31,8 @@ end)
   write to one of them fails at once.
 - NOTE: what a part only read is not held. A transaction that decides by a row it does not write
   has to write that row too.
-- NOTE: the program waits for each participant, and a server answers nobody else meanwhile. The
+- NOTE: the program waits for each participant, and a server answers nobody else meanwhile, but
+  for [SQL](sql.md) that only reads. The
   `timeout` of `connect()` bounds each wait. Two servers whose transactions use each other may
   wait for that long.
 - Use `mirrors = { confirm = 1 }` or more on each store that has mirrors. Without it, a

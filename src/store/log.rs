@@ -1019,10 +1019,8 @@ impl Log {
         sync: bool,
         catalog: &dyn Fn() -> Catalog,
     ) -> Result<()> {
-        let open = self.open.as_ref();
-        let failed = open.is_some_and(|open| open.shared.failed.load(Ordering::SeqCst));
         anyhow::ensure!(
-            !failed && !self.failed.load(Ordering::SeqCst),
+            !self.failed(),
             "the store's log failed a write or a sync, so it takes no more commits until the store is opened again"
         );
         let full = self.open.as_ref().is_some_and(|open| {
@@ -1288,6 +1286,12 @@ impl Log {
             }
         }
         Ok(())
+    }
+
+    /// Whether the log has failed; see the glossary.
+    pub fn failed(&self) -> bool {
+        let open = self.open.as_ref();
+        open.is_some_and(|open| open.shared.failed.load(Ordering::SeqCst)) || self.failed.load(Ordering::SeqCst)
     }
 
     /// Has the log take no more records until it is opened again.

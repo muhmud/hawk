@@ -1,5 +1,5 @@
 //! `serve("postgres://:5432"):store("shop", shop)`: runs the SQL of clients on the nodes
-//! of `plan`, and keeps the state of their connections. `sql::bind` gives the plans, and
+//! of `plan`, on the program's thread or on one of `reading`. `sql::bind` gives the plans, and
 //! `sql::server` is the network side.
 //!
 //! Glossary:
@@ -39,7 +39,9 @@ use crate::record::{Record, Row};
 use crate::scalar::Op;
 use crate::sql::bind::{self, Action, Conflict, Plan, Relation, Statement, Sub, SubKind, Tables};
 use crate::sql::catalog::{self, Described};
+use crate::sql::connection::{lock, Block, Connection, Portal, Rows, Text};
 use crate::sql::expr::{self, Compare, Context, Expr, Found, Known, Numbers};
+use crate::sql::readers::Shown;
 use crate::sql::server::{Batch, Ending, Mark, Message, Reply, Shape};
 use crate::sql::{self, fail, value, SqlError, Type, OUT_OF_RANGE, SYNTAX, UNSUPPORTED};
 use crate::store::plan::{Choice, Plan as Way};
@@ -53,7 +55,6 @@ pub(super) struct Serving {
     pub token: Token,
     /// The stores it offers, by the name of the database that clients connect to.
     pub stores: HashMap<String, Rc<Offered>>,
-    connections: HashMap<u64, Rc<RefCell<Connection>>>,
 }
 
 impl Serving {
@@ -61,18 +62,7 @@ impl Serving {
         Serving {
             token: Arc::new(Mutex::new(token)),
             stores: HashMap::new(),
-            connections: HashMap::new(),
         }
-    }
-
-    /// The connection that `batch` is from.
-    pub fn connection(&mut self, batch: &Batch) -> Rc<RefCell<Connection>> {
-        self.connections.entry(batch.connection).or_default().clone()
-    }
-
-    /// Drops what is kept for a connection that has gone.
-    pub fn forget(&mut self, connection: u64) {
-        self.connections.remove(&connection);
     }
 }
 
@@ -81,76 +71,23 @@ pub(super) struct Offered {
     name: String,
     pub store: Rc<Store>,
     limits: Limits,
+    /// The store as the threads that read have it.
+    pub shown: Arc<Shown>,
     /// The statements bound before, by their text and the types of their parameters, with
     /// the bytes of those texts.
     bound: RefCell<(Cache, usize)>,
 }
 
-type Cache = HashMap<(String, Vec<u32>), Rc<Bound>>;
+type Cache = HashMap<Arc<Text>, Rc<Bound>>;
 
 /// The bytes of text at which the bound statements of a store are all dropped.
 const MOST_BOUND: usize = 1 << 20;
 
 /// The statements of a text.
 struct Bound {
-    sql: String,
-    types: Vec<u32>,
     statements: Vec<Statement>,
     /// The tables they read, by which `Offered::fresh()` tells whether they still fit.
     tables: Vec<(String, Option<Rc<store::Table>>)>,
-}
-
-/// What a connection keeps between its batches.
-#[derive(Default)]
-pub(super) struct Connection {
-    statements: HashMap<String, Rc<Bound>>,
-    portals: HashMap<String, Portal>,
-    block: Block,
-    /// Set by a failure, until the batch that ends with a sync.
-    skipping: bool,
-}
-
-#[derive(Clone, Copy, Default, PartialEq)]
-enum Block {
-    #[default]
-    None,
-    Open,
-    Failed,
-}
-
-struct Portal {
-    bound: Rc<Bound>,
-    params: Vec<Value<'static>>,
-    shape: Shape,
-    /// Its rows once it has run, and how many were sent.
-    ran: Option<(Rows, usize)>,
-}
-
-/// The rows of an answer.
-enum Rows {
-    Few(Vec<Vec<Value<'static>>>),
-    Many(Arc<Blocks>),
-}
-
-impl Rows {
-    fn len(&self) -> usize {
-        match self {
-            Rows::Few(rows) => rows.len(),
-            Rows::Many(rows) => rows.len(),
-        }
-    }
-
-    fn write(&self, reply: &mut Reply, start: usize, count: usize, shape: &Shape) -> Result<()> {
-        match self {
-            Rows::Few(rows) => rows[start..start + count]
-                .iter()
-                .try_for_each(|row| reply.row(row, shape)),
-            Rows::Many(rows) => {
-                reply.rows(rows, start, count, shape);
-                Ok(())
-            }
-        }
-    }
 }
 
 /// What a statement did: the rows it answers with, and the rows it wrote.
@@ -163,7 +100,7 @@ struct Outcome {
 pub(super) struct Answer {
     reply: Reply,
     start: Mark,
-    connection: Rc<RefCell<Connection>>,
+    connection: Arc<Mutex<Connection>>,
     ending: Ending,
 }
 
@@ -172,7 +109,7 @@ impl Answer {
     pub fn undone(mut self, error: &anyhow::Error) -> Answer {
         self.reply.cut(self.start);
         self.reply.fail("40000", &super::message(error));
-        let mut connection = self.connection.borrow_mut();
+        let mut connection = lock(&self.connection);
         if connection.block == Block::Open {
             connection.block = Block::Failed;
         }
@@ -186,16 +123,6 @@ impl Answer {
 
     pub fn send(self) {
         self.reply.send();
-    }
-}
-
-impl Connection {
-    fn status(&self) -> u8 {
-        match self.block {
-            Block::None => b'I',
-            Block::Open => b'T',
-            Block::Failed => b'E',
-        }
     }
 }
 
@@ -299,11 +226,11 @@ enum Step {
     Statement(Rc<Bound>, usize),
 }
 
-/// Answers a hello, whose store is `offered`.
-pub(super) fn greet(offered: Option<&Rc<Offered>>, mut batch: Batch) {
+/// Answers a hello, or a batch for a store that is not `offered`.
+pub(super) fn greet(offered: bool, mut batch: Batch) {
     match offered {
-        Some(_) => batch.reply.ready(b'I'),
-        None => {
+        true => batch.reply.ready(b'I'),
+        false => {
             let message = format!("database \"{}\" does not exist", batch.database);
             batch.reply.fail("3D000", &message);
         }
@@ -330,11 +257,45 @@ impl Offered {
                 )));
             }
         }
-        Ok(Offered {
+        Ok(Offered::of(name, store, limits))
+    }
+
+    pub fn of(name: &str, store: Rc<Store>, limits: Limits) -> Offered {
+        Offered {
             name: name.to_string(),
+            shown: Shown::new(name, limits.timeout, limits.memory),
             store,
             limits,
             bound: RefCell::default(),
+        }
+    }
+
+    /// Whether a thread that has only some of the store's tables, and may not write, can
+    /// answer `batch`. One that does not bind here may still bind on the program's thread,
+    /// which has every table.
+    pub fn reads(&self, batch: &Batch) -> bool {
+        let fits = |text: &Arc<Text>| {
+            self.bound(text).is_ok_and(|bound| {
+                let mut statements = bound.statements.iter();
+                statements.all(|statement| !statement.writes() && !statement.fleeting)
+            })
+        };
+        let connection = lock(&batch.connection);
+        let mut made: HashMap<&str, bool> = HashMap::new();
+        batch.messages.iter().all(|message| match message {
+            Message::Query(sql) => fits(&Text::new(sql, &[])),
+            Message::Parse { name, sql, types } => {
+                let fits = fits(&Text::new(sql, types));
+                made.insert(name, fits);
+                fits
+            }
+            Message::Bind { statement: name, .. } | Message::DescribeStatement(name) => {
+                made.contains_key(&**name) || connection.statements.get(name).is_none_or(fits)
+            }
+            Message::Execute(name, _) | Message::DescribePortal(name) => {
+                connection.portals.get(name).is_none_or(|portal| fits(&portal.text))
+            }
+            Message::CloseStatement(_) | Message::ClosePortal(_) => true,
         })
     }
 
@@ -351,48 +312,46 @@ impl Offered {
             })
     }
 
-    /// The statements of `sql`, whose parameters have the types numbered `types`.
-    fn bound(&self, sql: &str, types: &[u32]) -> Result<Rc<Bound>> {
-        let key = (sql.to_string(), types.to_vec());
-        if let Some(bound) = self.bound.borrow().0.get(&key) {
+    /// The statements of `text`.
+    fn bound(&self, text: &Arc<Text>) -> Result<Rc<Bound>> {
+        if let Some(bound) = self.bound.borrow().0.get(text) {
             if self.fresh(bound) {
                 return Ok(bound.clone());
             }
         }
-        let parsed = Parser::parse_sql(&PostgreSqlDialect {}, sql)
+        let parsed = Parser::parse_sql(&PostgreSqlDialect {}, &text.sql)
             .map_err(|error| fail(SYNTAX, error.to_string().replace("sql parser error: ", "")))?;
         let tables = Offering {
             offered: self,
             used: RefCell::default(),
             described: OnceCell::new(),
         };
-        let kinds: Vec<Type> = types.iter().map(|oid| Type::of_oid(*oid)).collect();
+        let kinds: Vec<Type> = text.types.iter().map(|oid| Type::of_oid(*oid)).collect();
         let statements = parsed
             .iter()
             .map(|statement| bind::bind(statement, &kinds, &tables))
             .collect::<Result<Vec<_>>>()?;
         let bound = Rc::new(Bound {
-            sql: key.0.clone(),
-            types: key.1.clone(),
             statements,
             tables: tables.used.into_inner(),
         });
         if !bound.statements.iter().any(|statement| statement.fleeting) {
             let mut cache = self.bound.borrow_mut();
             let (known, bytes) = &mut *cache;
-            *bytes += sql.len();
+            *bytes += text.sql.len();
             if *bytes > MOST_BOUND {
                 known.clear();
-                *bytes = sql.len();
+                *bytes = text.sql.len();
             }
-            known.insert(key, bound.clone());
+            known.insert(text.clone(), bound.clone());
         }
         Ok(bound)
     }
 
     /// Answers `batch`, each part of which is a transaction.
-    pub fn answer(&self, session: &Rc<Session>, connection: Rc<RefCell<Connection>>, batch: Batch) -> Answer {
+    pub fn answer(&self, session: &Rc<Session>, batch: Batch) -> Answer {
         let Batch {
+            connection,
             messages,
             ending,
             mut reply,
@@ -402,7 +361,7 @@ impl Offered {
         let watch = RefCell::new(None);
         let mut steps: VecDeque<Step> = messages.into_iter().map(Step::Message).collect();
         {
-            let mut state = connection.borrow_mut();
+            let mut state = lock(&connection);
             if state.skipping {
                 steps.clear();
             }
@@ -484,7 +443,7 @@ impl Offered {
         let no_statement = |name: &str| fail("26000", format!("prepared statement \"{name}\" does not exist"));
         match step {
             Step::Message(Message::Query(sql)) => {
-                let bound = self.bound(&sql, &[])?;
+                let bound = self.bound(&Text::new(&sql, &[]))?;
                 if bound.statements.is_empty() {
                     reply.empty();
                 }
@@ -508,7 +467,8 @@ impl Offered {
                 return Ok(completed(state, &statement.action, outcome.count.max(count), reply));
             }
             Step::Message(Message::Parse { name, sql, types }) => {
-                let bound = self.bound(&sql, &types)?;
+                let text = Text::new(&sql, &types);
+                let bound = self.bound(&text)?;
                 if bound.statements.len() > 1 {
                     return Err(fail(
                         SYNTAX,
@@ -518,7 +478,7 @@ impl Offered {
                 if !name.is_empty() && state.statements.contains_key(&name) {
                     return Err(fail("42P05", format!("prepared statement \"{name}\" already exists")));
                 }
-                state.statements.insert(name, bound);
+                state.statements.insert(name, text);
                 reply.parsed();
             }
             Step::Message(Message::Bind {
@@ -528,14 +488,12 @@ impl Offered {
                 values,
                 results,
             }) => {
-                let known = state
+                let text = state
                     .statements
-                    .get_mut(&statement)
+                    .get(&statement)
+                    .cloned()
                     .ok_or_else(|| no_statement(&statement))?;
-                if !self.fresh(known) {
-                    *known = self.bound(&known.sql, &known.types)?;
-                }
-                let bound = known.clone();
+                let bound = self.bound(&text)?;
                 let (mut params, mut kinds) = (Vec::new(), &[][..]);
                 let mut formats: Shape = Arc::new([]);
                 if let Some(statement) = bound.statements.first() {
@@ -558,7 +516,7 @@ impl Offered {
                     });
                 }
                 let made = Portal {
-                    bound,
+                    text,
                     params,
                     shape: formats,
                     ran: None,
@@ -567,7 +525,7 @@ impl Offered {
                 reply.bound();
             }
             Step::Message(Message::DescribeStatement(name)) => {
-                let bound = state.statements.get(&name).ok_or_else(|| no_statement(&name))?;
+                let bound = self.bound(state.statements.get(&name).ok_or_else(|| no_statement(&name))?)?;
                 let statement = bound.statements.first();
                 reply.parameters(statement.map_or(&[], |statement| &statement.params));
                 match statement.filter(|statement| statement.rows()) {
@@ -577,19 +535,27 @@ impl Offered {
             }
             Step::Message(Message::DescribePortal(name)) => {
                 let portal = state.portals.get(&name).ok_or_else(|| no_portal(&name))?;
-                match portal.bound.statements.first().filter(|statement| statement.rows()) {
+                match self
+                    .bound(&portal.text)?
+                    .statements
+                    .first()
+                    .filter(|statement| statement.rows())
+                {
                     Some(statement) => reply.columns(&statement.fields, &portal.shape),
                     None => reply.no_rows(),
                 }
             }
             Step::Message(Message::Execute(name, most)) => {
                 let mut portal = state.portals.remove(&name).ok_or_else(|| no_portal(&name))?;
-                let bound = portal.bound.clone();
+                let bound = self.bound(&portal.text)?;
                 let Some(statement) = bound.statements.first() else {
                     reply.empty();
                     state.portals.insert(name, portal);
                     return Ok(Flow::Next);
                 };
+                if statement.fields.len() != portal.shape.len() {
+                    return Err(fail(UNSUPPORTED, "a table of the statement changed since it was bound"));
+                }
                 allowed(state, &statement.action)?;
                 let mut count = 0;
                 if portal.ran.is_none() {

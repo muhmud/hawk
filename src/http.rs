@@ -140,7 +140,7 @@ impl Replying {
     /// of stores are synced before the head; see `store::log`.
     fn send(&mut self) -> io::Result<()> {
         if self.head.is_some() {
-            crate::store::log::sync_pending()?;
+            crate::sql::readers::synced()?;
         }
         if let Some(head) = self.head.take() {
             let mut headers = std::mem::take(&mut self.headers);

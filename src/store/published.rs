@@ -172,13 +172,17 @@ impl PlainType {
 impl Store {
     /// The tables as they are now, or `last` if nothing was committed since it. Gives none
     /// for a store whose newest rows may not be shown yet or at all: a mirror, or one whose
-    /// commits wait for mirrors.
+    /// commits wait for mirrors. Gives `last` in a transaction, and once the log has failed,
+    /// as the rows may then be undone or lost.
     ///
     /// NOTE: what it gives is shown to clients, so the log is synced before this is called.
-    /// It is not called in a transaction.
     pub fn publish(&self, last: Option<&Arc<Published>>) -> Option<Arc<Published>> {
         if self.is_mirror() || self.options.confirm.count > 0 {
             return None;
+        }
+        let log = self.files.as_ref().and_then(|files| files.log.as_ref());
+        if self.transaction.borrow().is_some() || log.is_some_and(|log| log.borrow().failed()) {
+            return last.cloned();
         }
         let tables = self.tables.borrow();
         let shared: Vec<Arc<Shared>> = tables
@@ -474,6 +478,30 @@ mod tests {
             })
         };
         assert_eq!((rows(&mut reading, &second), rows(&mut reading, &first)), (1, 0));
+    }
+
+    #[test]
+    fn rows_that_may_be_undone_or_lost_are_not_published() {
+        let store = Store::open_on(
+            Arc::new(disk::Sim::new()),
+            Some(Path::new("/s")),
+            Options::new(Durability::None),
+        );
+        let store = store.unwrap();
+        let t = store.table("t", schema(Vec::new())).unwrap();
+        let first = store.publish(None).unwrap();
+        store
+            .transaction(|| {
+                store.put(&t, row(1, 1), Put::Insert)?;
+                assert!(Arc::ptr_eq(&first, &store.publish(Some(&first)).unwrap()));
+                Ok(())
+            })
+            .unwrap();
+        let second = store.publish(Some(&first)).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        store.put(&t, row(2, 2), Put::Insert).unwrap();
+        store.log_for_test().borrow().fail();
+        assert!(Arc::ptr_eq(&second, &store.publish(Some(&second)).unwrap()));
     }
 
     #[test]

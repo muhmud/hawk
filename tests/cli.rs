@@ -10701,6 +10701,95 @@ fn sql_writes_are_transactions() {
     assert_eq!(other.query(counted)[1], "= 61");
 }
 
+/// Statements that only read are answered while the program's thread is busy, and show what
+/// clients were told is written, whichever thread wrote it.
+#[test]
+fn sql_reads_do_not_wait_for_the_program() {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+    let running = Running::start(
+        &dir("sql_readers"),
+        "serve.lua",
+        r#"
+        local shop = store()
+        local t = shop:table("t", schema({ id = types.integer, n = types.integer }, { key = "id" }))
+        t:insert { id = 1, n = 10 }
+        local api = serve "http://127.0.0.1:0"
+        api:get("/busy", function()
+          local until_ = os.time() + 4
+          while os.time() < until_ do end
+          return "done"
+        end)
+        api:get("/add", function() t:insert { id = 2, n = 20 } return "done" end)
+        serve("postgres://127.0.0.1:0", { token = "secret" }):store("shop", shop, { timeout = "1s" })
+        "#,
+    );
+    let http = running
+        .line("serving http://")
+        .rsplit("http://")
+        .next()
+        .unwrap()
+        .to_string();
+    let sql = running
+        .line("serving postgres://")
+        .rsplit("postgres://")
+        .next()
+        .unwrap()
+        .to_string();
+    let request = |path: &str| {
+        let mut stream = std::net::TcpStream::connect(&http).unwrap();
+        write!(stream, "GET {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").unwrap();
+        stream
+    };
+    let done = |mut stream: std::net::TcpStream| {
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.contains("done"), "{answer}");
+    };
+    let total = "select sum(n) from t";
+    let (mut client, mut other) = (connect_to(&sql), connect_to(&sql));
+    assert_eq!(client.query(total)[1], "= 10");
+    done(request("/add"));
+    assert_eq!(client.query(total)[1], "= 30");
+    for n in 3..40 {
+        assert_eq!(client.query(&format!("insert into t values ({n}, 1)")), ["INSERT 0 1"]);
+        assert_eq!(other.query(total)[1], format!("= {}", 30 + n - 2));
+    }
+    // The program's thread answers this, as the readers have no catalog.
+    assert_eq!(
+        client.query("select count(*) from pg_class where relname = 't'")[1],
+        "= 1"
+    );
+
+    // Writes that no one reads after are published once the program has a quiet moment.
+    for n in 40..43 {
+        assert_eq!(client.query(&format!("insert into t values ({n}, 1)")), ["INSERT 0 1"]);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let busy = request("/busy");
+    std::thread::sleep(Duration::from_millis(500));
+    let start = Instant::now();
+    // One that runs too long is stopped by itself.
+    let long = std::thread::spawn({
+        let mut client = connect_to(&sql);
+        move || client.query("select count(*) from generate_series(1, 100000000000)")
+    });
+    while !long.is_finished() {
+        assert_eq!(other.query(total)[1], "= 70");
+    }
+    assert_eq!(long.join().unwrap(), ["! 57014"]);
+    assert!(start.elapsed() < Duration::from_millis(2500), "{:?}", start.elapsed());
+    // A write waits for the program, and is then seen.
+    assert_eq!(client.query("update t set n = 11 where id = 1"), ["UPDATE 1"]);
+    assert!(start.elapsed() > Duration::from_millis(2000), "{:?}", start.elapsed());
+    assert_eq!(other.query(total)[1], "= 71");
+    done(busy);
+}
+
+fn connect_to(address: &str) -> Postgres {
+    Postgres::connect(address, "shop", "secret").0
+}
+
 #[test]
 fn the_extended_protocol_runs_batches_of_statements() {
     let (_running, _, mut client) = sql_server("sql_extended");

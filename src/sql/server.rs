@@ -1,7 +1,7 @@
 //! The network side of a hawk that serves stores over PostgreSQL's protocol. A task for
-//! each connection reads its messages, sends each batch of them to the thread that runs
-//! Lua as `server::Event::Sql`, and writes the reply that thread makes. The Lua side is
-//! `script::sql`.
+//! each connection reads its messages, sends each batch of them to a thread that answers it,
+//! and writes the reply that thread makes. The thread is one of `readers`, or the one that
+//! runs Lua, which takes it as `server::Event::Sql`. The answers are `script::sql`'s.
 //!
 //! Glossary:
 //!   batch     the messages up to a query, a sync or a flush; see `sql`
@@ -27,7 +27,8 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use super::bind::Field;
-use super::{value, Type};
+use super::connection::Connection;
+use super::{readers, value, Type};
 use crate::blocks::Blocks;
 use crate::http::{Held, Sending, PATIENCE};
 use crate::record::Record;
@@ -123,16 +124,13 @@ pub enum Ending {
     Query,
     Sync,
     Flush,
-    /// The connection has gone, with no messages.
-    Gone,
 }
 
-/// A batch for the Lua thread.
+/// A batch for a thread that answers it.
 pub struct Batch {
     /// The number of the server the client is connected to.
     pub server: usize,
-    /// The number of the connection.
-    pub connection: u64,
+    pub connection: Arc<Mutex<Connection>>,
     /// The store that the client asked for.
     pub database: Arc<str>,
     pub messages: Vec<Message>,
@@ -420,9 +418,10 @@ async fn serve(number: usize, token: Token, stream: TcpStream) -> Result<()> {
         }
     }
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    let connection = NEXT.fetch_add(1, Ordering::Relaxed);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let connection: Arc<Mutex<Connection>> = Arc::default();
     let secret = std::hash::RandomState::new().build_hasher().finish() as u32;
-    let listed = Listed((connection as u32, secret));
+    let listed = Listed((id as u32, secret));
     let current = Arc::new(Mutex::new(None));
     running().insert(listed.0, current.clone());
     let name = |key: &str| settings.get(key).filter(|name| !name.is_empty()).cloned();
@@ -437,7 +436,7 @@ async fn serve(number: usize, token: Token, stream: TcpStream) -> Result<()> {
         *current.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cancel.clone());
         let batch = Batch {
             server: number,
-            connection,
+            connection: connection.clone(),
             database: database.clone(),
             messages,
             ending,
@@ -449,7 +448,9 @@ async fn serve(number: usize, token: Token, stream: TcpStream) -> Result<()> {
             },
             _held: held,
         };
-        let _ = server::events().send(Event::Sql(Box::new(batch)));
+        if let Some(batch) = readers::offer(batch) {
+            let _ = server::events().send(Event::Sql(Box::new(batch)));
+        }
         receiver
     };
     message(&mut out, b'R', |out| out.extend_from_slice(&0u32.to_be_bytes()));
@@ -492,7 +493,6 @@ async fn serve(number: usize, token: Token, stream: TcpStream) -> Result<()> {
         }
     };
     let outcome: Result<()> = served.await;
-    drop(ask(Vec::new(), Ending::Gone, Held::default()));
     outcome
 }
 

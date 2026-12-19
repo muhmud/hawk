@@ -39,6 +39,7 @@ use crate::format::{Format, Look};
 use crate::http::{self, Reply};
 use crate::io::{Input, Output};
 use crate::server::{self, Event};
+use crate::sql::readers;
 
 /// What the program serves: kept as the Lua state's app data.
 #[derive(Default)]
@@ -396,6 +397,8 @@ impl UserData for Databases {
                 let serving = serving(lua);
                 let mut serving = serving.borrow_mut();
                 if let Some(databases) = serving.databases.get_mut(&number) {
+                    super::reading::start();
+                    readers::show(number, offered.store.clone(), offered.shown.clone());
                     databases.stores.insert(name, Rc::new(offered));
                 }
                 Ok(this)
@@ -410,6 +413,7 @@ impl UserData for Databases {
             let mut serving = serving.borrow_mut();
             serving.addresses[number] = None;
             if let Some(databases) = serving.databases.get_mut(&number) {
+                readers::hide(number);
                 databases.stores.clear();
             }
             Ok(())
@@ -1082,17 +1086,25 @@ enum Handled {
     Mirrored(Rc<Store>, std::sync::mpsc::Sender<Kept>),
 }
 
+/// What `readers::synced()` gave, for each of the replies that one sync covers.
+type Synced = std::result::Result<(), String>;
+
+fn synced() -> Synced {
+    readers::synced().map_err(|error| error.to_string())
+}
+
 impl Handled {
     fn failed(&self) -> bool {
         matches!(self, Handled::Http(_, Err(_)) | Handled::Peer(_, Err(_)))
     }
 
-    fn conclude(self, serving: &Shared) {
+    /// Finishes the reply. `synced` is how the sync of what it may show went.
+    fn conclude(self, serving: &Shared, synced: &Synced) {
+        let synced = synced.clone().map_err(|error| anyhow::anyhow!(error));
         match self {
-            Handled::Http(request, outcome) => conclude(serving, request, outcome),
+            Handled::Http(request, outcome) => conclude(serving, request, outcome.and(synced)),
             Handled::Peer(mut reply, outcome) => {
-                let synced = outcome.and_then(|()| Ok(crate::store::log::sync_pending()?));
-                if let Err(error) = synced {
+                if let Err(error) = outcome.and(synced) {
                     // The peer's own Lua error says that it is one.
                     let message = super::message(&error);
                     reply
@@ -1101,12 +1113,12 @@ impl Handled {
                 }
                 reply.send();
             }
-            Handled::Sql(answer) => match crate::store::log::sync_pending() {
+            Handled::Sql(answer) => match synced {
                 Ok(()) => answer.send(),
-                Err(error) => answer.undone(&error.into()).send(),
+                Err(error) => answer.undone(&error).send(),
             },
             Handled::Mirrored(store, done) => {
-                let kept = match crate::store::log::sync_pending() {
+                let kept = match synced {
                     Ok(()) => Ok((store.logged(), store.lsn())),
                     Err(error) => Err(format!("cannot sync the mirror: {error}")),
                 };
@@ -1159,15 +1171,15 @@ impl Waiting {
     /// Finishes the replies held, but for those that have to be parked.
     fn conclude(&mut self, serving: &Shared) {
         let held = std::mem::take(&mut self.held);
-        if held.iter().any(|(_, seen)| !seen.is_empty()) {
-            // Mirrors get a commit once it is on disk, and their replies need no sync.
-            if let Err(error) = crate::store::log::sync_pending() {
-                note(serving, Note::Failed(format!("hawk: cannot sync a store: {error}")));
-            }
+        // NOTE: a sync says once that it failed, so every reply is given what it said. Mirrors
+        // get a commit once it is on disk.
+        let synced = synced();
+        if let Err(error) = &synced {
+            note(serving, Note::Failed(format!("hawk: cannot sync a store: {error}")));
         }
         for (handled, seen) in held {
             match seen.is_empty() {
-                true => handled.conclude(serving),
+                true => handled.conclude(serving, &synced),
                 false => self.parked.push((handled, seen)),
             }
         }
@@ -1187,9 +1199,9 @@ impl Waiting {
                 mirror::Outcome::Confirmed => false,
             });
             if let Some(seen) = refused {
-                handled.undone(seen.error()).conclude(serving);
+                handled.undone(seen.error()).conclude(serving, &synced());
             } else if seen.iter().all(|seen| seen.outcome() == mirror::Outcome::Confirmed) {
-                handled.conclude(serving);
+                handled.conclude(serving, &synced());
             } else {
                 self.parked.push((handled, seen));
             }
@@ -1269,24 +1281,32 @@ fn peer(lua: &Lua, session: &Rc<Session>, serving: &Shared, peer: crate::wire::s
 /// has had it.
 fn batch(session: &Rc<Session>, serving: &Shared, batch: crate::sql::server::Batch) -> Option<Handled> {
     use crate::sql::server::Ending;
-    let mut serves = serving.borrow_mut();
-    let databases = serves.databases.get_mut(&batch.server)?;
-    let offered = databases.stores.get(&*batch.database).cloned();
-    if matches!(batch.ending, Ending::Hello | Ending::Gone) || offered.is_none() {
-        match batch.ending {
-            Ending::Gone => databases.forget(batch.connection),
-            _ => super::sql::greet(offered.as_ref(), batch),
-        }
-        return None;
-    }
-    let (offered, connection) = (offered?, databases.connection(&batch));
+    let serves = serving.borrow();
+    let offered = serves
+        .databases
+        .get(&batch.server)?
+        .stores
+        .get(&*batch.database)
+        .cloned();
     drop(serves);
-    let answer = offered.answer(session, connection, batch);
+    let Some(offered) = offered.filter(|_| batch.ending != Ending::Hello) else {
+        let known = serving.borrow().databases[&batch.server]
+            .stores
+            .contains_key(&*batch.database);
+        super::sql::greet(known, batch);
+        return None;
+    };
+    let answer = offered.answer(session, batch);
     if let Err(error) = offered.store.dispatch() {
         note(serving, Note::Failed(format!("hawk: on_commit: {error:#}")));
     }
     Some(Handled::Sql(answer))
 }
+
+/// How long no event comes before the stores that are stale are published; see
+/// `sql::readers`. It is longer than clients take to send their next requests after a group
+/// of replies, e.g. over 1 ms for 32 clients, so that a load of writes copies no pages.
+const QUIET: Duration = Duration::from_millis(10);
 
 /// Answers the events of the servers and timers the program made, if any, until a
 /// stop. Gives whether there were any.
@@ -1301,6 +1321,8 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
     let told = Arc::new(AtomicBool::new(false));
     confirmable(&told);
     crate::store::log::defer(true);
+    readers::synced()?;
+    readers::open(true);
     loop {
         let event = match (stopping, waiting.held.is_empty()) {
             (true, _) => match events.try_recv() {
@@ -1315,6 +1337,16 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             },
+            (false, true) if readers::stale() => match events.recv_timeout(QUIET) {
+                Ok(event) => event,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if let Err(error) = readers::refresh() {
+                        note(&serving, Note::Failed(format!("hawk: cannot sync a store: {error}")));
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            },
             (false, true) => match events.recv_timeout(waiting.idle_for()) {
                 Ok(event) => event,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -1326,7 +1358,7 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
                         note(&serving, Note::Failed(format!("hawk: schedule: {error:#}")));
                     }
                     session.forget();
-                    if let Err(error) = crate::store::log::sync_pending() {
+                    if let Err(error) = readers::synced() {
                         note(
                             &serving,
                             Note::Failed(format!("hawk: schedule: cannot sync a store: {error}")),
@@ -1384,10 +1416,11 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
         let _ = mirror::settle();
     }
     waiting.settle(&serving);
-    let synced = crate::store::log::sync_pending();
+    let last = readers::synced();
+    readers::open(false);
     crate::store::log::defer(false);
     http::wait_for_responses();
-    synced?;
+    last?;
     match failed {
         Some(error) => Err(anyhow::anyhow!(error)),
         None => Ok(true),
@@ -1479,7 +1512,7 @@ fn followed(session: &Rc<Session>, serving: &Shared, followed: Followed) {
         handled.append(&mut left);
         std::mem::swap(&mut handled, &mut left);
     }
-    if let Err(error) = crate::store::log::sync_pending() {
+    if let Err(error) = readers::synced() {
         // The store takes no more commits, so no later try can succeed.
         control.fail(format!("cannot sync a store: {error}"));
         return note(
@@ -1527,7 +1560,7 @@ fn tick(session: &Rc<Session>, serving: &Shared, number: usize) {
     }
     session.forget();
     pending.store(false, Ordering::SeqCst);
-    if let Err(error) = crate::store::log::sync_pending() {
+    if let Err(error) = readers::synced() {
         note(
             serving,
             Note::Failed(format!("hawk: every: cannot sync a store: {error}")),
@@ -1542,9 +1575,9 @@ pub(super) fn between(lua: &Lua, session: &Rc<Session>, event: Event) {
     // The commits of an entry may still wait, and are confirmed or undone with this event's.
     confirmable(&Arc::default());
     let settled = |handled: Handled| match mirror::settle() {
-        _ if handled.failed() => handled.conclude(&serving),
-        Ok(()) => handled.conclude(&serving),
-        Err(error) => handled.undone(error).conclude(&serving),
+        _ if handled.failed() => handled.conclude(&serving, &synced()),
+        Ok(()) => handled.conclude(&serving, &synced()),
+        Err(error) => handled.undone(error).conclude(&serving, &synced()),
     };
     match event {
         Event::Request(request) => {
@@ -1552,7 +1585,7 @@ pub(super) fn between(lua: &Lua, session: &Rc<Session>, event: Event) {
             settled(Handled::Http(request, outcome));
         }
         Event::Peer(request) if request.request.shows() => settled(peer(lua, session, &serving, *request)),
-        Event::Peer(request) => peer(lua, session, &serving, *request).conclude(&serving),
+        Event::Peer(request) => peer(lua, session, &serving, *request).conclude(&serving, &synced()),
         Event::Sql(from) => {
             if let Some(handled) = batch(session, &serving, *from) {
                 settled(handled);
@@ -1560,7 +1593,7 @@ pub(super) fn between(lua: &Lua, session: &Rc<Session>, event: Event) {
         }
         Event::Mirrored(from) => {
             if let Some(handled) = mirrored(&serving, *from) {
-                handled.conclude(&serving);
+                handled.conclude(&serving, &synced());
             }
         }
         Event::Confirmed => {}

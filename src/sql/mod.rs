@@ -21,8 +21,10 @@
 
 pub mod bind;
 pub mod catalog;
+pub mod connection;
 pub mod expr;
 pub mod function;
+pub mod readers;
 pub mod server;
 pub mod value;
 

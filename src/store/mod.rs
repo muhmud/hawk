@@ -16,7 +16,8 @@
 //!               checkpoint writes it; a clean one is held by the run's cache, which
 //!               may let it go, as it can be read again; see `crate::blocks::cache`
 //!   version     the index of a table as a read began, which writes do not change. A
-//!               write copies whatever a version still holds
+//!               write copies whatever a version still holds of what it changes; see
+//!               `index`
 //!   checkpoint  writing the dirty pages at the end of the data file, then a new
 //!               manifest that names every page, swapped in by a rename, and then
 //!               removing the log's segments that `log::Settings` no longer keeps. It is
@@ -60,6 +61,7 @@ pub mod disk;
 #[cfg(test)]
 mod failover;
 pub mod feed;
+mod index;
 pub mod log;
 pub mod mirror;
 pub mod plan;
@@ -72,7 +74,6 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -81,6 +82,7 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use self::codec::Reader;
 use self::disk::{Disk, Handle, Real};
+use self::index::{Index, Key};
 use self::log::{Before, Log, Op, Record};
 use crate::bits::Bits;
 use crate::blocks::cache;
@@ -458,7 +460,7 @@ impl Drop for Slot {
     }
 }
 
-type Pages = BTreeMap<Vec<u8>, Rc<Slot>>;
+type Pages = Index<Rc<Slot>>;
 
 /// The files of a store, which its tables read pages from. A store in memory has a
 /// data file in a directory of its own under `--temp-dir`, removed when it is dropped,
@@ -561,8 +563,8 @@ impl std::error::Error for Taken {}
 struct Tree {
     /// What its errors name, e.g. `orders` or `orders: the index on customer`.
     name: String,
-    /// The pages by their first key. A read clones the `Rc`; see the glossary.
-    pages: RefCell<Rc<Pages>>,
+    /// The pages by their first key. A read clones it; see `version` in the glossary.
+    pages: RefCell<Pages>,
     files: Option<Rc<Files>>,
 }
 
@@ -638,12 +640,8 @@ impl Table {
         self.reading.set(self.reading.get() + 1);
         let _reading = Reading(&self.reading);
         let pages = self.tree.pages.borrow().clone();
-        let start = pages
-            .range::<[u8], _>((Bound::Unbounded, Bound::Included(lower)))
-            .next_back()
-            .map_or(Bound::Unbounded, |(first, _)| Bound::Included(first.as_slice()));
-        for (first, slot) in pages.range::<[u8], _>((start, Bound::Unbounded)) {
-            if upper.is_some_and(|upper| first.as_slice() >= upper) {
+        for (first, slot) in pages.from(lower) {
+            if upper.is_some_and(|upper| **first >= *upper) {
                 break;
             }
             let page = self.tree.page(slot)?;
@@ -1007,7 +1005,7 @@ impl Tree {
     fn new(name: String, files: Option<Rc<Files>>) -> Tree {
         Tree {
             name,
-            pages: RefCell::new(Rc::default()),
+            pages: RefCell::default(),
             files,
         }
     }
@@ -1020,17 +1018,14 @@ impl Tree {
                 place: Cell::new(Some(*place)),
                 dirty: RefCell::new(None),
             });
-            (first.clone(), slot)
+            (first.as_slice().into(), slot)
         });
-        *self.pages.borrow_mut() = Rc::new(slots.collect());
+        *self.pages.borrow_mut() = slots.collect();
     }
 
     /// The page and place of the entry with `key` in `pages`, a version of the tree.
     fn find(&self, pages: &Pages, key: &[u8]) -> Result<Option<(Arc<Page>, usize)>> {
-        let Some((_, slot)) = pages
-            .range::<[u8], _>((Bound::Unbounded, Bound::Included(key)))
-            .next_back()
-        else {
+        let Some((_, slot)) = pages.floor(key) else {
             return Ok(None);
         };
         let page = self.page(slot)?;
@@ -1045,24 +1040,19 @@ impl Tree {
         if upper.is_some_and(|upper| upper <= lower) {
             return (0, total);
         }
-        let end = upper.map_or(Bound::Unbounded, Bound::Excluded);
         // The page that `lower` falls in, and those that start after it.
-        let after = pages.range::<[u8], _>((Bound::Excluded(lower), end)).count();
+        let after = pages
+            .from(lower)
+            .skip_while(|(first, _)| ***first <= *lower)
+            .take_while(|(first, _)| upper.is_none_or(|upper| ***first < *upper))
+            .count();
         ((after + 1).min(total), total)
     }
 
     /// Calls `each` with the key of each entry of `pages`, a version of the tree, from
     /// the first at or after `from`, in key order, until it gives false.
     fn keys_from(&self, pages: &Pages, from: &[u8], mut each: impl FnMut(&[u8]) -> Result<bool>) -> Result<()> {
-        let first = pages
-            .range::<[u8], _>((Bound::Unbounded, Bound::Included(from)))
-            .next_back()
-            .map(|(first, _)| first.clone());
-        let slots = match &first {
-            Some(first) => pages.range::<[u8], _>((Bound::Included(first.as_slice()), Bound::Unbounded)),
-            None => pages.range::<[u8], _>(..),
-        };
-        for (_, slot) in slots {
+        for (_, slot) in pages.from(from) {
             let page = self.page(slot)?;
             let (Ok(start) | Err(start)) = page.find(from);
             for at in start..page.len() {
@@ -1094,15 +1084,12 @@ impl Tree {
     /// replaced.
     fn put(&self, key: Vec<u8>, entry: Vec<u8>, put: Put) -> Result<Option<Vec<u8>>> {
         let mut pages = self.pages.borrow_mut();
-        let index = Rc::make_mut(&mut pages);
+        let index = &mut *pages;
         // A key at or past the first of the last page, as appends are, needs one
         // comparison here and no search.
-        let placed = match index.last_key_value() {
-            Some((first, slot)) if key.as_slice() >= first.as_slice() => Some((first, slot)),
-            _ => index
-                .range::<[u8], _>((Bound::Unbounded, Bound::Included(key.as_slice())))
-                .next_back()
-                .or_else(|| index.iter().next()),
+        let placed = match index.last() {
+            Some((first, slot)) if *key >= **first => Some((first, slot)),
+            _ => index.floor(&key).or_else(|| index.first()),
         };
         let (first, slot) = match placed {
             Some((first, slot)) => (first.clone(), slot.clone()),
@@ -1112,7 +1099,7 @@ impl Tree {
                 }
                 let mut page = Page::default();
                 page.insert(0, &entry);
-                index.insert(key, Slot::dirty(page));
+                index.insert(key.into(), Slot::dirty(page));
                 return Ok(None);
             }
         };
@@ -1131,7 +1118,7 @@ impl Tree {
             }
         };
         let split = page.split();
-        let starts = page.key(0).to_vec();
+        let starts: Key = page.key(0).into();
         if starts == first {
             *slot.dirty.borrow_mut() = Some(Arc::new(page));
         } else {
@@ -1140,7 +1127,7 @@ impl Tree {
             index.insert(starts, slot);
         }
         if let Some(page) = split {
-            index.insert(page.key(0).to_vec(), Slot::dirty(page));
+            index.insert(page.key(0).into(), Slot::dirty(page));
         }
         Ok(old)
     }
@@ -1149,24 +1136,17 @@ impl Tree {
     /// time, and gives the key and entry of each row there was.
     fn remove_sorted(&self, keys: &[Vec<u8>]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut pages = self.pages.borrow_mut();
-        let index = Rc::make_mut(&mut pages);
+        let index = &mut *pages;
         let mut removed = Vec::new();
         let mut keys = keys;
         while let Some(key) = keys.first() {
-            let Some((first, slot)) = index
-                .range::<[u8], _>((Bound::Unbounded, Bound::Included(key.as_slice())))
-                .next_back()
-                .map(|(first, slot)| (first.clone(), slot.clone()))
-            else {
+            let Some((first, slot)) = index.floor(key).map(|(first, slot)| (first.clone(), slot.clone())) else {
                 keys = &keys[1..];
                 continue;
             };
             // The keys that this page holds, if any: those before the next page's first.
-            let taken = match index
-                .range::<[u8], _>((Bound::Excluded(first.as_slice()), Bound::Unbounded))
-                .next()
-            {
-                Some((next, _)) => keys.partition_point(|key| key < next),
+            let taken = match index.after(&first) {
+                Some((next, _)) => keys.partition_point(|key| **key < **next),
                 None => keys.len(),
             };
             let (mine, rest) = keys.split_at(taken.max(1));
@@ -1177,9 +1157,9 @@ impl Tree {
                 0 => {
                     index.remove(&first);
                 }
-                _ if page.key(0) == first.as_slice() => *slot.dirty.borrow_mut() = Some(Arc::new(page)),
+                _ if *page.key(0) == *first => *slot.dirty.borrow_mut() = Some(Arc::new(page)),
                 _ => {
-                    let starts = page.key(0).to_vec();
+                    let starts = page.key(0).into();
                     index.remove(&first);
                     *slot.dirty.borrow_mut() = Some(Arc::new(page));
                     index.insert(starts, slot);
@@ -1194,22 +1174,15 @@ impl Tree {
     /// first key that has no row, if one has none, which stops it.
     fn replace_sorted(&self, entries: &[(Vec<u8>, Vec<u8>)]) -> Result<Replaced> {
         let mut pages = self.pages.borrow_mut();
-        let index = Rc::make_mut(&mut pages);
+        let index = &mut *pages;
         let mut replaced = Vec::with_capacity(entries.len());
         let mut entries = entries;
         while let Some((key, _)) = entries.first() {
-            let Some((first, slot)) = index
-                .range::<[u8], _>((Bound::Unbounded, Bound::Included(key.as_slice())))
-                .next_back()
-                .map(|(first, slot)| (first.clone(), slot.clone()))
-            else {
+            let Some((first, slot)) = index.floor(key).map(|(first, slot)| (first.clone(), slot.clone())) else {
                 return Ok((replaced, Some(key.clone())));
             };
-            let taken = match index
-                .range::<[u8], _>((Bound::Excluded(first.as_slice()), Bound::Unbounded))
-                .next()
-            {
-                Some((next, _)) => entries.partition_point(|(key, _)| key < next),
+            let taken = match index.after(&first) {
+                Some((next, _)) => entries.partition_point(|(key, _)| **key < **next),
                 None => entries.len(),
             };
             let (mine, rest) = entries.split_at(taken.max(1));
@@ -1219,7 +1192,7 @@ impl Tree {
             let mut pieces = page.pieces().into_iter();
             *slot.dirty.borrow_mut() = Some(Arc::new(pieces.next().expect("a page has a piece")));
             for piece in pieces {
-                index.insert(piece.key(0).to_vec(), Slot::dirty(piece));
+                index.insert(piece.key(0).into(), Slot::dirty(piece));
             }
             match old {
                 Ok(old) => replaced.extend(old),
@@ -1232,12 +1205,8 @@ impl Tree {
     /// Removes the row whose key is `key`, and gives its entry.
     fn remove(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let mut pages = self.pages.borrow_mut();
-        let index = Rc::make_mut(&mut pages);
-        let Some((first, slot)) = index
-            .range::<[u8], _>((Bound::Unbounded, Bound::Included(key)))
-            .next_back()
-            .map(|(first, slot)| (first.clone(), slot.clone()))
-        else {
+        let index = &mut *pages;
+        let Some((first, slot)) = index.floor(key).map(|(first, slot)| (first.clone(), slot.clone())) else {
             return Ok(None);
         };
         let Ok(at) = self.page(&slot)?.find(key) else {
@@ -1249,9 +1218,9 @@ impl Tree {
             0 => {
                 index.remove(&first);
             }
-            _ if page.key(0) == first.as_slice() => *slot.dirty.borrow_mut() = Some(Arc::new(page)),
+            _ if *page.key(0) == *first => *slot.dirty.borrow_mut() = Some(Arc::new(page)),
             _ => {
-                let starts = page.key(0).to_vec();
+                let starts = page.key(0).into();
                 index.remove(&first);
                 *slot.dirty.borrow_mut() = Some(Arc::new(page));
                 index.insert(starts, slot);
@@ -1262,12 +1231,14 @@ impl Tree {
 
     /// The page of `slot`, which starts at `first`, taken to be changed, and the slot
     /// to give it back to. `slot` is the index's, cloned once, so a slot that a version
-    /// holds too has more than two owners: it is replaced by a new one, so that the
-    /// version keeps its page. A page that a reader holds is copied.
+    /// holds too has more than two owners once `Index::own()` has copied its path: it is
+    /// replaced by a new one, so that the version keeps its page. A page that a reader
+    /// holds is copied.
     ///
     /// NOTE: the slot holds no page until the caller gives it back, so a caller fails
     /// before it calls this, not after.
-    fn writable(&self, index: &mut Pages, first: &[u8], slot: Rc<Slot>) -> Result<(Page, Rc<Slot>)> {
+    fn writable(&self, index: &mut Pages, first: &Key, slot: Rc<Slot>) -> Result<(Page, Rc<Slot>)> {
+        index.own(first);
         if Rc::strong_count(&slot) > 2 {
             let page = (*self.page(&slot)?).clone();
             let fresh = Rc::new(Slot {
@@ -1275,7 +1246,7 @@ impl Tree {
                 place: Cell::new(None),
                 dirty: RefCell::new(None),
             });
-            index.insert(first.to_vec(), fresh.clone());
+            index.insert(first.clone(), fresh.clone());
             return Ok((page, fresh));
         }
         let taken = slot.dirty.borrow_mut().take();
@@ -2444,10 +2415,10 @@ impl Store {
             .pages
             .borrow()
             .iter()
-            .map(|(first, slot)| (first.clone(), slot.place.get().expect("a stored page has a place")))
+            .map(|(first, slot)| (first.to_vec(), slot.place.get().expect("a stored page has a place")))
             .collect();
         let rows = self.stored_rows(&pages, fields)?;
-        *table.tree.pages.borrow_mut() = Rc::default();
+        *table.tree.pages.borrow_mut() = Pages::default();
         for row in rows {
             let row = self.filled(table, &row)?;
             let key = table.key(&row)?;

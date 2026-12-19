@@ -75,6 +75,25 @@ pub enum Pattern {
     Regex,
 }
 
+/// The numbers of a column or an expression that hawk's native arithmetic works on as SQL does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Numbers {
+    Floats,
+    Decimals,
+}
+
+impl Numbers {
+    /// Those of the values of a schema's field.
+    pub fn of(kind: &crate::schema::Kind) -> Option<Numbers> {
+        use crate::schema::Kind;
+        match kind {
+            Kind::Number => Some(Numbers::Floats),
+            Kind::Scalar(crate::scalar::Kind::Decimal) => Some(Numbers::Decimals),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Expr {
     /// The column of the input at this position.
@@ -283,10 +302,33 @@ impl Expr {
     }
 
     /// The tests that `and` joins in the expression, e.g. `a` and `b or c` of
-    /// `a and (b or c)`.
+    /// `a and (b or c)`, and of `(a and b) or (a and c)`.
     pub fn conjuncts(self) -> Vec<Expr> {
         match self {
             Expr::And(parts) => parts.into_iter().flat_map(Expr::conjuncts).collect(),
+            Expr::Or(parts) => {
+                let mut branches: Vec<Vec<Expr>> = parts.into_iter().map(Expr::conjuncts).collect();
+                let text = |test: &Expr| format!("{test:?}");
+                let written: Vec<Vec<String>> = branches
+                    .iter()
+                    .map(|branch| branch.iter().map(text).collect())
+                    .collect();
+                let mut shared = Vec::new();
+                for test in branches.first().cloned().unwrap_or_default() {
+                    let wanted = text(&test);
+                    if written.iter().all(|branch| branch.contains(&wanted)) {
+                        branches
+                            .iter_mut()
+                            .for_each(|branch| branch.retain(|test| text(test) != wanted));
+                        shared.push(test);
+                    }
+                }
+                // A branch with nothing else is true where the shared tests are.
+                if !branches.iter().any(Vec::is_empty) {
+                    shared.push(Expr::Or(branches.into_iter().filter_map(Expr::joined).collect()));
+                }
+                shared
+            }
             other => vec![other],
         }
     }
@@ -542,23 +584,44 @@ impl Expr {
         }
     }
 
-    /// `native()` for a value that is not a test. Float arithmetic alone is, as whole
-    /// numbers fail in SQL where they overflow and hawk's wrap.
-    pub fn native_value(&self, names: &dyn Fn(usize) -> String, float: &dyn Fn(usize) -> bool) -> Option<native::Expr> {
+    /// `native()` for a value that is not a test, with the numbers it gives. Arithmetic on
+    /// floats and on decimals is native, as whole numbers fail in SQL where they overflow and
+    /// hawk's wrap. `numbers` says which a column has, if it has either.
+    pub fn native_value(
+        &self,
+        names: &dyn Fn(usize) -> String,
+        numbers: &dyn Fn(usize) -> Option<Numbers>,
+    ) -> Option<(native::Expr, Numbers)> {
         match self {
-            Expr::Column(at) if float(*at) => self.native(names),
-            Expr::Const(Value::Float(_)) => self.native(names),
+            Expr::Column(at) => Some((self.native(names)?, numbers(*at)?)),
+            Expr::Const(Value::Float(_)) => Some((self.native(names)?, Numbers::Floats)),
+            Expr::Const(Value::Scalar(Scalar::Decimal(_))) => Some((self.native(names)?, Numbers::Decimals)),
             Expr::Arithmetic(op, a, b) if *op != Op::Div => {
                 let op = match op {
                     Op::Add => native::Op::Add,
                     Op::Sub => native::Op::Sub,
                     _ => native::Op::Mul,
                 };
-                Some(native::Expr::Binary(
-                    op,
-                    Box::new(a.native_value(names, float)?),
-                    Box::new(b.native_value(names, float)?),
-                ))
+                let whole = |side: &Expr| match side {
+                    Expr::Const(Value::Int(int)) => Some(native::Expr::Int(*int)),
+                    _ => None,
+                };
+                let (a, b, kind) = match (whole(a), whole(b)) {
+                    (Some(a), None) => {
+                        let (b, kind) = b.native_value(names, numbers)?;
+                        (a, b, kind)
+                    }
+                    (None, Some(b)) => {
+                        let (a, kind) = a.native_value(names, numbers)?;
+                        (a, b, kind)
+                    }
+                    _ => {
+                        let ((a, kind), (b, other)) =
+                            (a.native_value(names, numbers)?, b.native_value(names, numbers)?);
+                        (a, b, (kind == other).then_some(kind)?)
+                    }
+                };
+                Some((native::Expr::Binary(op, Box::new(a), Box::new(b)), kind))
             }
             _ => None,
         }

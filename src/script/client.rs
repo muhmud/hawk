@@ -76,11 +76,17 @@ impl HttpClient {
         if let Some(bearer) = authorization {
             headers.insert(reqwest::header::AUTHORIZATION, bearer);
         }
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("hawk/", env!("CARGO_PKG_VERSION")))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| failed(error.into()))?;
+        let client = || {
+            reqwest::Client::builder()
+                .user_agent(concat!("hawk/", env!("CARGO_PKG_VERSION")))
+                .redirect(reqwest::redirect::Policy::none())
+        };
+        // A system with no certificates can still send requests that are not encrypted.
+        let client = match client().build() {
+            Err(_) if base.scheme() == "http" => client().tls_certs_only([]).build(),
+            client => client,
+        };
+        let client = client.map_err(|error| failed(error.into()))?;
         Ok(HttpClient {
             client,
             base,

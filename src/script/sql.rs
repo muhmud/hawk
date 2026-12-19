@@ -39,7 +39,7 @@ use crate::record::{Record, Row};
 use crate::scalar::Op;
 use crate::sql::bind::{self, Action, Conflict, Plan, Relation, Statement, Sub, SubKind, Tables};
 use crate::sql::catalog::{self, Described};
-use crate::sql::expr::{self, Compare, Context, Expr, Found, Known};
+use crate::sql::expr::{self, Compare, Context, Expr, Found, Known, Numbers};
 use crate::sql::server::{Batch, Ending, Mark, Message, Reply, Shape};
 use crate::sql::{self, fail, value, SqlError, Type, OUT_OF_RANGE, SYNTAX, UNSUPPORTED};
 use crate::store::plan::{Choice, Plan as Way};
@@ -780,8 +780,8 @@ struct Running<'r> {
 struct Place {
     name: String,
     at: usize,
-    /// Whether its values are floats, by which arithmetic on it is native.
-    float: bool,
+    /// The numbers it has, if arithmetic on them is native.
+    numbers: Option<Numbers>,
 }
 
 struct Lowered {
@@ -812,19 +812,18 @@ impl Lowered {
             return self.column(*at);
         }
         let names = |at: usize| self.place(at).name.clone();
-        let float = |at: usize| self.place(at).float;
-        let native = expr.native_value(&names, &float);
+        let native = expr.native_value(&names, &|at| self.place(at).numbers);
         let expr = expr.moved(&|at| self.place(at).at);
         let compute = Box::new(move |row: Row<'_>| Ok(expr.value(row.record)?.owned()));
         SelectExpr::Compute(Code::Rust(Rc::new(match native {
-            Some(native) => Closure::Worked(compute, native),
+            Some((native, _)) => Closure::Worked(compute, native),
             None => Closure::Compute(compute),
         })))
     }
 
-    fn is_float(&self, expr: &Expr) -> bool {
-        expr.native_value(&|at| self.place(at).name.clone(), &|at| self.place(at).float)
-            .is_some()
+    fn numbers(&self, expr: &Expr) -> Option<Numbers> {
+        let native = expr.native_value(&|at| self.place(at).name.clone(), &|at| self.place(at).numbers);
+        native.map(|(_, numbers)| numbers)
     }
 }
 
@@ -1338,7 +1337,7 @@ impl Running<'_> {
                     Some(Place {
                         name: name.clone(),
                         at,
-                        float: Type::of(&field.kind) == Type::Float,
+                        numbers: Numbers::of(&field.kind),
                     })
                 });
                 let places = places.collect();
@@ -1375,7 +1374,7 @@ impl Running<'_> {
                             Some(Place {
                                 name: name.clone(),
                                 at,
-                                float: Type::of(&field.kind) == Type::Float,
+                                numbers: Numbers::of(&field.kind),
                             })
                         })
                         .collect(),
@@ -1560,11 +1559,11 @@ impl Running<'_> {
                 reads(&mut keys.iter().chain(of.iter().flatten()), &mut wanted);
                 let input = self.lower(input, &wanted)?;
                 let (mut columns, mut places) = (Vec::new(), Vec::new());
-                let mut add = |expr: SelectExpr, float: bool| {
+                let mut add = |expr: SelectExpr, numbers: Option<Numbers>| {
                     let place = Place {
                         name: self.fresh(),
                         at: columns.len(),
-                        float,
+                        numbers,
                     };
                     columns.push(SelectColumn {
                         name: Some(place.name.clone()),
@@ -1573,7 +1572,7 @@ impl Running<'_> {
                     place
                 };
                 for key in &keys {
-                    places.push(Some(add(input.expr(key), input.is_float(key))));
+                    places.push(Some(add(input.expr(key), input.numbers(key))));
                 }
                 let names: Vec<String> = places
                     .iter()
@@ -1590,19 +1589,19 @@ impl Running<'_> {
                         aggregate.kind != Kind::Count
                             || !matches!(of, Expr::Const(value) if !matches!(value, Value::Null))
                     });
-                    let float = match aggregate.kind {
-                        Kind::Avg | Kind::Stddev | Kind::Variance | Kind::Percentile(_) => true,
-                        Kind::Sum | Kind::Min | Kind::Max => of.is_some_and(|of| input.is_float(of)),
-                        _ => false,
+                    let numbers = match aggregate.kind {
+                        Kind::Avg | Kind::Stddev | Kind::Variance | Kind::Percentile(_) => Some(Numbers::Floats),
+                        Kind::Sum | Kind::Min | Kind::Max => of.and_then(|of| input.numbers(of)),
+                        _ => None,
                     };
                     let of = of.map(|of| Box::new(input.expr(of)));
                     let function = Function::Aggregate(aggregate.kind.clone());
-                    places.push(Some(add(SelectExpr::Aggregate(function, of, None), float)));
+                    places.push(Some(add(SelectExpr::Aggregate(function, of, None), numbers)));
                 }
                 if places.iter().all(Option::is_none) {
                     add(
                         SelectExpr::Aggregate(Function::Aggregate(Kind::Count), None, None),
-                        false,
+                        None,
                     );
                 }
                 let sets = match sets {
@@ -1645,11 +1644,11 @@ impl Running<'_> {
                 }
                 let input = self.lower(input, &wanted)?;
                 let (mut columns, mut places) = (Vec::new(), Vec::new());
-                let mut add = |expr: SelectExpr, float: bool| {
+                let mut add = |expr: SelectExpr, numbers: Option<Numbers>| {
                     let place = Place {
                         name: self.fresh(),
                         at: columns.len(),
-                        float,
+                        numbers,
                     };
                     columns.push(SelectColumn {
                         name: Some(place.name.clone()),
@@ -1658,7 +1657,7 @@ impl Running<'_> {
                     place
                 };
                 for (at, needed) in needed[..middle].iter().enumerate() {
-                    places.push(needed.then(|| add(input.column(at), input.place(at).float)));
+                    places.push(needed.then(|| add(input.column(at), input.place(at).numbers)));
                 }
                 for column in over {
                     places.push(column.map(|column| {
@@ -1677,7 +1676,7 @@ impl Running<'_> {
                             default: column.default,
                         };
                         let of = column.of.as_ref().map(|of| Box::new(input.expr(of)));
-                        add(SelectExpr::Aggregate(column.function, of, Some(Box::new(frame))), false)
+                        add(SelectExpr::Aggregate(column.function, of, Some(Box::new(frame))), None)
                     }));
                 }
                 Ok(Lowered {
@@ -1760,8 +1759,8 @@ impl Running<'_> {
                     Ok(self.selected(lowered, &columns, Some(&names)))
                 };
                 let (left, right) = (side(left)?, side(right)?);
-                let floats = right.places.iter().flatten().map(|place| place.float);
-                let places = left.places.iter().flatten().cloned().zip(floats);
+                let others = right.places.iter().flatten().map(|place| place.numbers);
+                let places = left.places.iter().flatten().cloned().zip(others);
                 Ok(Lowered {
                     node: Rc::new(Node::Combine {
                         parent: left.node.clone(),
@@ -1769,9 +1768,9 @@ impl Running<'_> {
                         op: *op,
                     }),
                     places: places
-                        .map(|(place, float)| {
+                        .map(|(place, other)| {
                             Some(Place {
-                                float: float && place.float,
+                                numbers: place.numbers.filter(|numbers| other == Some(*numbers)),
                                 ..place
                             })
                         })
@@ -1791,7 +1790,7 @@ impl Running<'_> {
                 let place = Place {
                     name: names.map_or_else(|| self.fresh(), |names| names[number].clone()),
                     at: chosen.len(),
-                    float: input.is_float(column),
+                    numbers: input.numbers(column),
                 };
                 chosen.push(SelectColumn {
                     name: Some(place.name.clone()),
@@ -1823,7 +1822,7 @@ impl Running<'_> {
             Some(Place {
                 name: name.clone(),
                 at,
-                float: false,
+                numbers: None,
             })
         });
         Lowered {

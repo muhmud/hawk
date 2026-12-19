@@ -130,3 +130,8 @@ select sum(name) from customers
 selec 1
 select id from orders where status = 5
 select a.id from customers a, customers b where id = 1
+select count(*), sum(o.total) from orders o, customers c where (o.customer = c.id and c.city = 'York' and o.items < 3) or (c.city = 'Bath' and o.customer = c.id and o.items > 6)
+select count(*) from orders where (items = 1 and total > 10) or items = 1
+select sum(price * (1 - price)), sum(price * price * price), sum(2 - price), max(price * 0.5 + 1), min(-1 * price) from stock
+select warehouse, sum(price * (1 - 0.05) * (1 + price)) from stock where price * 2 > 5.5 group by warehouse order by warehouse
+select price * 99999999999 * 99999999999, price + 1.005 from stock where warehouse = 2 order by item limit 5

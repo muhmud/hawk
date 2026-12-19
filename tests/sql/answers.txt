@@ -2474,3 +2474,26 @@ PostgreSQL 18.7. Written by answers.py.
 ! 42883
 > select a.id from customers a, customers b where id = 1
 ! 42702
+> select count(*), sum(o.total) from orders o, customers c where (o.customer = c.id and c.city = 'York' and o.items < 3) or (c.city = 'Bath' and o.customer = c.id and o.items > 6)
+: count	sum
+= 101	7086.25
+> select count(*) from orders where (items = 1 and total > 10) or items = 1
+: count
+= 78
+> select sum(price * (1 - price)), sum(price * price * price), sum(2 - price), max(price * 0.5 + 1), min(-1 * price) from stock
+: sum	sum	sum	max	min
+= -14899.5000	201030.156250	-1140.00	9.575	-17.15
+> select warehouse, sum(price * (1 - 0.05) * (1 + price)) from stock where price * 2 > 5.5 group by warehouse order by warehouse
+: warehouse	sum
+= 1	2823.590000
+= 2	3116.456000
+= 3	3635.555000
+= 4	3795.753500
+= 5	3597.650000
+> select price * 99999999999 * 99999999999, price + 1.005 from stock where warehouse = 2 order by item limit 5
+: ?column?	?column?
+= 6999999999860000000000.70	1.705
+= 13999999999720000000001.40	2.405
+= 20999999999580000000002.10	3.105
+= 27999999999440000000002.80	3.805
+= 34999999999300000000003.50	4.505

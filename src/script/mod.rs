@@ -18,6 +18,7 @@
 
 pub mod code;
 mod crud;
+mod database;
 mod files;
 pub mod mcp;
 mod merge;

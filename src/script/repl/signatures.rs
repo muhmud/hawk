@@ -27,6 +27,8 @@ const SIGNATURES: &[(&str, &str)] = &[
         "(\"hawk://:7070/store\" or { url, ... }, dir, { name =, token =, live =, replace =, mirrors = })",
     ),
     ("mirrors", "()"),
+    ("query", "(sql, ...)"),
+    ("execute", "(sql, ...)"),
     ("transactions", "(store, { name = participant, ... })"),
     ("with", "(participant, function, ...)"),
     ("recover", "()"),

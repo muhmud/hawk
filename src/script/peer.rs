@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{ensure, Result};
 use mlua::{AnyUserData, Function, IntoLua, Lua, MultiValue, Table, UserData, UserDataMethods, Value, Variadic};
 
+use super::database::LuaDatabase;
 use super::model::{Limits, Query};
 use super::plan::Session;
 use super::remote::{plain, RemoteStream};
@@ -391,6 +392,10 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
     env.set(
         "connect",
         lua.create_function(move |lua, (url, options): (String, Option<Table>)| {
+            if crate::database::takes(&url) {
+                let database = LuaDatabase::connect(&session, &url, options)?;
+                return lua.create_userdata(database);
+            }
             let failed = failed("connect");
             let mut timeout = client::TIMEOUT;
             let mut compress = false;
@@ -409,7 +414,7 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
             }
             let token = token("connect", Some(rest))?.unwrap_or_default();
             let client = Client::connect(&url, &token, timeout, compress).map_err(&failed)?;
-            Ok(Remote {
+            lua.create_userdata(Remote {
                 connection: Connection {
                     client: Rc::new(RefCell::new(client)),
                     session: session.clone(),

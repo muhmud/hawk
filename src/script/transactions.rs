@@ -28,6 +28,7 @@ use mlua::{
     Value,
 };
 
+use super::database::LuaDatabase;
 use super::peer;
 use super::remote::plain;
 use super::store::{dispatched, failed, LuaStore};
@@ -381,6 +382,9 @@ fn fits(store: &Rc<Store>, name: &str, participant: &Value) -> mlua::Result<()> 
                 if Rc::ptr_eq(&other.store, store) {
                     return refused("is the store that holds the decisions, which the function writes to directly");
                 }
+                return Ok(());
+            }
+            if object.is::<LuaDatabase>() {
                 return Ok(());
             }
             match peer::pipelined(object) {

@@ -25,6 +25,7 @@
 - [Stores](stores.md)
 - [Mirrors](mirrors.md)
 - [Transactions across stores](transactions.md)
+- [PostgreSQL and MySQL](databases.md)
 
 # Project
 

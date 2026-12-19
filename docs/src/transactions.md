@@ -38,6 +38,26 @@ end)
   promotion can lose a decision, or a part that was prepared.
 - Only one program manages the transactions of `shop` at a time, as only one can open it.
 
+## PostgreSQL and MySQL
+
+What `connect("postgres://...")` and `connect("mysql://...")` give can be participants. The
+function given to `tx:with()` runs in this program, and uses the connection:
+
+```lua
+local billing = connect("postgres://ann:secret@db3/billing")
+local tm = transactions(shop, { billing = billing })
+tm:run(function(tx)
+  shop:table("orders"):insert { id = 1, amount = 5 }
+  tx:with("billing", function() billing:execute("insert into invoices values ($1, $2)", 1, 5) end)
+end)
+```
+
+- PostgreSQL takes prepared transactions only with `max_prepared_transactions` above 0, which is
+  not its default.
+- In MySQL, `recover()` needs the user to have the privilege `XA_RECOVER_ADMIN`.
+- In both, the locks of a prepared transaction are held until it ends, and other transactions
+  wait for them.
+
 ## A participant of your own
 
 A participant can be any table with these functions:

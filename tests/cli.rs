@@ -10311,3 +10311,148 @@ fn a_transaction_takes_in_a_store_that_another_hawk_serves() {
     );
     assert_eq!(printed, "2\tother:1\ttrue\ttrue\n9\tnil\n", "{printed}");
 }
+
+/// Gives the field `n` of the last row of a stream.
+const ONE: &str = "local function one(rows) local n rows:each(function(row) n = row.n end) return n end";
+
+/// Runs `program` with `db` connected to the database that the environment variable `name`
+/// gives the address of. None without it, as the tests of other databases then do nothing.
+///
+/// NOTE: the tests make and drop tables called `hawk_...` there. PostgreSQL has to be started
+/// with `max_prepared_transactions`.
+fn with_database(name: &str, dir: &Path, program: &str) -> Option<String> {
+    let address = std::env::var(name).ok()?;
+    let path = file(
+        dir,
+        "database.lua",
+        &format!("{ONE}\nlocal db = connect('{address}')\n{program}"),
+    );
+    let run = Command::new(env!("CARGO_BIN_EXE_hawk"))
+        .args(["-f", &path])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    Some(String::from_utf8(run.stdout).unwrap() + &String::from_utf8(run.stderr).unwrap())
+}
+
+#[test]
+fn postgresql_values_are_read_and_sent_as_hawks() {
+    let dir = dir("postgres_values");
+    let printed = with_database(
+        "HAWK_POSTGRES",
+        &dir,
+        r#"
+        db:query([[select 1::int2 a, 2.50::numeric b, 'x' c, true d, null::int e, '{1,2}'::int[] f,
+          '{"k": [1]}'::jsonb g, '2026-12-19'::date h, '2026-12-19 10:00+01'::timestamptz i, '\x0aff'::bytea j, 1e300::float8 k]])
+          :write("read.json")
+        db:query("select $1::int + 1 as n, $2 as t, $3::jsonb as o, $4::timestamptz as at, $5::int is null as none",
+          41, "it's", { a = { 1 } }, timestamp("2026-12-19T10:00:00Z"), nil):write("sent.json")
+        print(pcall(function() db:query("select nothing") end))
+        print(one(db:query("select count(*) as n from generate_series(1, 20000)")))
+        print(one(db:query("select * from generate_series(1, 20000) as g(n)"):where |n > 19998|:select { n = count() }))
+        "#,
+    );
+    let Some(printed) = printed else { return };
+    assert!(
+        printed.contains("(42703)") && printed.ends_with("20000\n2\n"),
+        "{printed}"
+    );
+    let written = |name: &str| fs::read_to_string(dir.join(name)).unwrap();
+    assert_eq!(
+        written("read.json"),
+        concat!(
+            r#"{"a":1,"b":2.50,"c":"x","d":true,"e":null,"f":[1,2],"g":{"k":[1]},"h":"2026-12-19","#,
+            r#""i":"2026-12-19T09:00:00Z","j":"0aff","k":1e+300}"#,
+            "\n"
+        )
+    );
+    assert_eq!(
+        written("sent.json"),
+        "{\"n\":42,\"t\":\"it's\",\"o\":{\"a\":[1]},\"at\":\"2026-12-19T10:00:00Z\",\"none\":true}\n"
+    );
+}
+
+/// A value is the same from a statement with parameters, whose rows MySQL sends in another
+/// form.
+#[test]
+fn mysql_values_are_read_and_sent_as_hawks() {
+    let dir = dir("mysql_values");
+    let printed = with_database(
+        "HAWK_MYSQL",
+        &dir,
+        r#"
+        db:execute("drop table if exists hawk_values")
+        db:execute([[create table hawk_values (a int, b decimal(5,2), c varchar(9), e int, g json, h date,
+          i timestamp(3) null, d datetime null, t time, j varbinary(4), k double, u bigint unsigned)]])
+        print(db:execute("insert into hawk_values values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 18446744073709551615)",
+          1, "2.50", "it's", nil, { k = { 1 } }, date("2026-12-19"), timestamp("2026-12-19T09:00:00.5Z"),
+          "2026-12-19 08:00:00", "07:30:00", "ab", 1e300))
+        db:query("select * from hawk_values"):write("text.json")
+        db:query("select * from hawk_values where a = ?", 1):write("binary.json")
+        db:execute("drop table hawk_values")
+        "#,
+    );
+    let Some(printed) = printed else { return };
+    assert_eq!(printed, "1\n");
+    let written = |name: &str| fs::read_to_string(dir.join(name)).unwrap();
+    assert_eq!(
+        written("text.json"),
+        concat!(
+            r#"{"a":1,"b":2.50,"c":"it's","e":null,"g":{"k":[1]},"h":"2026-12-19","i":"2026-12-19T09:00:00.5Z","#,
+            r#""d":"2026-12-19T08:00:00","t":"07:30:00","j":"6162","k":1e+300,"u":18446744073709551615}"#,
+            "\n"
+        )
+    );
+    assert_eq!(written("binary.json"), written("text.json"));
+}
+
+/// Both databases take part in a transaction with a store, and neither keeps a part of one
+/// that fails.
+#[test]
+fn other_databases_take_part_in_transactions() {
+    for (name, first, second) in [("HAWK_POSTGRES", "$1", "$2"), ("HAWK_MYSQL", "?", "?")] {
+        let dir = dir(&format!("participant_{name}"));
+        let printed = with_database(
+            name,
+            &dir,
+            &format!(
+                r#"
+                local shop = store("shop")
+                local orders = shop:table("orders", schema({{ id = types.integer }}, {{ key = "id" }}))
+                db:execute("drop table if exists hawk_paid")
+                db:execute("create table hawk_paid (id int primary key, v int)")
+                local function count() return one(db:query("select count(*) as n from hawk_paid")) end
+                local function pay(id) return db:execute("insert into hawk_paid values ({first}, {second})", id, 1) end
+                print("plain", db:transaction(function() return pay(1) end), pcall(db.transaction, db, function() pay(2) error("stop") end))
+                print("rows", count())
+                print("caught", pcall(function() db:transaction(function() pay(3) pcall(pay, 3) end) end))
+                local tm = transactions(shop, {{ db = db }})
+                print("both", tm:run(function(tx) orders:insert {{ id = 1 }} return tx:with("db", pay, 10) end))
+                print("failed", pcall(function()
+                  tm:run(function(tx) orders:insert {{ id = 2 }} tx:with("db", pay, 11) error("stop") end)
+                end))
+                print("rows", orders:get(2), one(db:query("select count(*) as n from hawk_paid where id >= 10")))
+                db:prepare("hawk:1", pay, 20)
+                print("prepared", #db:prepared(), db:commit("hawk:1"), db:commit("hawk:1"), db:rollback("hawk:1"), #db:prepared())
+                db:prepare(string.rep("0", 32) .. "-x", pay, 21)
+                print("left", #db:prepared())
+                db:rollback(string.rep("0", 32) .. "-x")
+                db:execute("drop table hawk_paid")
+                "#
+            ),
+        );
+        let Some(printed) = printed else { continue };
+        for wanted in [
+            "plain\t1\tfalse\t",
+            "both\t1\n",
+            "failed\tfalse\t",
+            "rows\tnil\t1\n",
+            "prepared\t1\ttrue\tfalse\tfalse\t0\n",
+            "left\t1\n",
+        ] {
+            assert!(printed.contains(wanted), "{name}: no {wanted:?} in {printed}");
+        }
+        assert!(!printed.contains("hawk:"), "{name}: {printed}");
+    }
+}

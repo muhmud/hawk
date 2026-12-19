@@ -7,6 +7,7 @@ pub mod bits;
 pub mod blocks;
 pub mod chunks;
 pub mod csv;
+pub mod database;
 pub mod decimal;
 pub mod format;
 pub mod grid;

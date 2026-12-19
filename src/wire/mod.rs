@@ -37,7 +37,7 @@ use crate::store::Put;
 use crate::value::Value;
 
 /// What a connection's first payload starts with: the protocol and its version.
-const MAGIC: &str = "hawk/1";
+const MAGIC: &str = "hawk/2";
 
 /// The most bytes of a frame after its length.
 const LARGEST_FRAME: usize = 64 << 20;

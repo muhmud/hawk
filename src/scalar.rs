@@ -362,6 +362,9 @@ fn next_big<const CHECKED: bool>(input: &mut &[u8]) -> Option<BigDecimal> {
 impl Scalar {
     /// Writes the scalar to `out` as bytes that `decode()` reads back to the same
     /// scalar. An enum's labels are put in `labels`, and the bytes hold their place.
+    ///
+    /// NOTE: stores and Parquet marks hold these bytes; see `store::codec` and
+    /// `parquet::MARKS_VERSION`.
     pub fn encode(&self, out: &mut Vec<u8>, labels: &mut Labels) {
         match self {
             Scalar::Int128(value) => {

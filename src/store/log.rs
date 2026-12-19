@@ -561,7 +561,7 @@ const END: &[u8; 8] = b"HLOGEND\0";
 const FRAME: usize = 1 << 20;
 
 /// The version of the format of segments, which a reader checks.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 /// The bytes the open segment grows by; see `reserve()`.
 const RESERVED: u64 = 4 << 20;

@@ -100,7 +100,8 @@ fn dirty_limit() -> usize {
     DIRTY_BYTES.min(cache::held().1 / 2)
 }
 
-const MAGIC: &[u8; 8] = b"HAWKST05";
+/// What a manifest starts with: `HAWKST` and the version of the store's files.
+const MAGIC: &[u8; 8] = b"HAWKST06";
 
 /// How far behind the last commit's time the clock may be before a commit warns; see
 /// `Store::commit()`.
@@ -1756,7 +1757,7 @@ impl Store {
         let made = disk.exists(&manifest);
         if made {
             let bytes = disk.read(&manifest)?;
-            let manifested = manifested(&bytes).with_context(|| format!("{} is damaged", manifest.display()))?;
+            let manifested = manifested(&bytes).with_context(|| format!("cannot read {}", manifest.display()))?;
             store.lsn.set(manifested.lsn);
             store.id.set(manifested.id);
             store.time.set(manifested.time);
@@ -4005,9 +4006,11 @@ struct Manifested {
 fn manifested(bytes: &[u8]) -> Result<Manifested> {
     let (payload, _) = log::framed(bytes).ok_or_else(|| anyhow!("its checksum is wrong"))?;
     let mut reader = Reader::new(payload);
-    for byte in MAGIC {
-        if reader.byte()? != *byte {
-            bail!("it is not a hawk store's manifest");
+    let magic = reader.take(MAGIC.len())?;
+    if magic != MAGIC {
+        match magic.strip_prefix(&MAGIC[..6]) {
+            Some(_) => bail!("the store was written by another version of hawk, whose files this one cannot read"),
+            None => bail!("it is not a hawk store's manifest"),
         }
     }
     let lsn = reader.u64()?;

@@ -16,14 +16,14 @@
 //!   indexed the bytes of a field of an index, as `key()` writes them but for a null,
 //!           which is `[0x00]`
 //!
-//! NOTE: the tags of `put()` and `key()` are written to files. Change one only with a
-//! new store version: `MAGIC` in `store`, and `INDEXED` for the indexed form.
+//! NOTE: the tags of `put()` and `key()`, and the bytes of `Scalar::encode()`, are
+//! written to files. Change one only with a new store version: `MAGIC` in `store`, and `INDEXED` for the indexed form.
 
 use std::borrow::Cow;
 
 use anyhow::{anyhow, bail, Result};
 
-use crate::scalar::{self, Scalar};
+use crate::scalar::{Labels, Scalar};
 use crate::value::Value;
 
 pub fn varint(out: &mut Vec<u8>, mut number: u64) {
@@ -39,8 +39,9 @@ pub fn text(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(text.as_bytes());
 }
 
-/// Writes `value`. A hawk scalar is written as its kind and its text, and an enum as
-/// its label, which the table's schema makes an enum again.
+/// Writes `value`. A hawk scalar is written as the length of what `Scalar::encode()`
+/// writes and then that, and an enum as its label, which the table's schema makes an
+/// enum again.
 pub fn put(out: &mut Vec<u8>, value: &Value<'_>) {
     match value {
         Value::Null => out.push(0),
@@ -74,8 +75,13 @@ pub fn put(out: &mut Vec<u8>, value: &Value<'_>) {
         }
         Value::Scalar(scalar) => {
             out.push(8);
-            text(out, scalar.kind().name());
-            text(out, &value.text());
+            let start = out.len();
+            // Only an enum adds labels.
+            scalar.encode(out, &mut Labels::default());
+            let length = out.len() - start;
+            varint(out, length as u64);
+            let prefix = out.len() - start - length;
+            out[start..].rotate_right(prefix);
         }
     }
 }
@@ -211,7 +217,6 @@ impl<'a> Reader<'a> {
             })?,
             8 => {
                 self.bytes()?;
-                self.bytes()?;
             }
             tag => bail!("no value has the tag {tag}"),
         }
@@ -246,12 +251,11 @@ impl<'a> Reader<'a> {
                 Ok(Value::Object(Cow::Owned(fields)))
             })?,
             8 => {
-                let name = self.text()?;
-                let kind = scalar::Kind::ALL
-                    .into_iter()
-                    .find(|kind| kind.name() == name)
-                    .ok_or_else(|| anyhow!("no kind is called {name}"))?;
-                scalar::convert(kind, &Value::Str(Cow::Owned(self.text()?.to_string())))?
+                let mut bytes = self.bytes()?;
+                let scalar = Scalar::read::<true>(&mut bytes, &Labels::default())
+                    .filter(|_| bytes.is_empty())
+                    .ok_or_else(|| anyhow!("the bytes of a scalar are damaged"))?;
+                Value::Scalar(scalar)
             }
             tag => bail!("no value has the tag {tag}"),
         })
@@ -562,6 +566,7 @@ pub fn indexed_length(bytes: &[u8]) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scalar;
 
     fn scalar(kind: scalar::Kind, text: &str) -> Value<'static> {
         scalar::convert(kind, &Value::Str(text.to_string().into())).unwrap()
@@ -800,6 +805,54 @@ mod tests {
             assert_eq!(&reader.value().unwrap(), value);
         }
         assert!(reader.is_empty());
+    }
+
+    /// A scalar keeps all that it holds, and bytes cut short or changed fail or are some
+    /// other scalar.
+    #[test]
+    fn scalars_of_every_kind_come_back() {
+        use scalar::Kind::*;
+        let long = "ab".repeat(300);
+        let mut values: Vec<Value> = [
+            (Int128, "-170141183460469231731687303715884105728"),
+            (Decimal, "12.50"),
+            (Decimal, "123456789012345678901234567890.123456789"),
+            (Uuid, "6f2c3a0e-58d1-4a3b-9c1d-0123456789ab"),
+            (Ip, "10.0.0.0/8"),
+            (Ip, "2001:db8::1"),
+            (Bytes, &long),
+            (Timestamp, "1969-12-31T23:59:59.123456789Z"),
+            (DateTime, "2024-02-29T12:30:00.5"),
+            (Date, "2024-02-29"),
+            (Time, "23:59:59.999999999"),
+            (Duration, "-PT1H30M0.25S"),
+        ]
+        .into_iter()
+        .map(|(kind, text)| scalar(kind, text))
+        .collect();
+        values.push(scalar::money(&Value::Str("9.995".into()), "EUR", Some(2), Some("half_even")).unwrap());
+        for value in &values {
+            let mut out = Vec::new();
+            put(&mut out, value);
+            let length = out.len();
+            put(&mut out, &Value::Bool(true));
+            let mut reader = Reader::new(&out);
+            assert_eq!(&reader.value().unwrap(), value);
+            assert_eq!(reader.rest().len(), 1);
+            let mut reader = Reader::new(&out);
+            reader.skip().unwrap();
+            assert_eq!(reader.value().unwrap(), Value::Bool(true));
+            for cut in 0..length {
+                assert!(Reader::new(&out[..cut]).value().is_err(), "{value:?} cut at {cut}");
+            }
+            for at in 0..length.min(40) {
+                for byte in [0, 1, 0x7f, 0xff] {
+                    let mut changed = out[..length].to_vec();
+                    changed[at] = byte;
+                    let _ = Reader::new(&changed).value();
+                }
+            }
+        }
     }
 
     #[test]

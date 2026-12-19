@@ -338,6 +338,16 @@ impl Drop for Query<'_> {
 /// check.
 static WATCHED: Mutex<(u64, Option<Stopped>)> = Mutex::new((0, None));
 
+/// What ends the query being watched once its time is up.
+static TIMER: Mutex<Option<tokio::task::AbortHandle>> = Mutex::new(None);
+
+fn timer(next: Option<tokio::task::AbortHandle>) {
+    let mut timer = TIMER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(before) = std::mem::replace(&mut *timer, next) {
+        before.abort();
+    }
+}
+
 /// Why a query was stopped.
 #[derive(Clone, Copy, PartialEq)]
 enum Stopped {
@@ -356,10 +366,11 @@ pub(super) fn watch(timeout: Duration) -> u64 {
         crate::io::cancel(false);
         watched.0
     };
-    crate::server::runtime().spawn(async move {
+    let expiry = crate::server::runtime().spawn(async move {
         tokio::time::sleep(timeout).await;
         stop(generation, Stopped::Expired);
     });
+    timer(Some(expiry.abort_handle()));
     generation
 }
 
@@ -410,6 +421,7 @@ fn stop(generation: u64, why: Stopped) {
 
 /// Ends the watch of the query being answered, so that its timer does nothing.
 pub(super) fn unwatch() {
+    timer(None);
     let mut watched = WATCHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     watched.0 += 1;
     crate::io::cancel(false);

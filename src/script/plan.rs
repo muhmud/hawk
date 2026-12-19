@@ -739,17 +739,33 @@ impl Session {
             Consumer::Node(node) => matches!(**node, Node::Join { by_column: true, .. }),
             _ => false,
         };
-        if consumers.values().flatten().any(by_column) {
-            // The side of a join that ends first drops rows of the other as they come, so
-            // the largest table is read last.
-            sources.sort_by_key(|source| match &**source {
-                Node::Appended { table, .. } => table.version().len(),
-                _ => 0,
-            });
-        }
+        let joins = consumers.values().flatten().any(by_column);
         let mut pairs = HashMap::new();
-        for source in sources {
-            let mut stage = stage_after(&source, &self.cursor, &mut consumers, &mut pairs)?;
+        let mut reads: Vec<Read> = Vec::new();
+        if !joins {
+            reads.extend(sources.into_iter().map(|source| (source, None)));
+        } else {
+            // The side of a join that ends first drops rows of the other as they come, so
+            // what gives the most rows is read last. Of two that give as many, the one that is
+            // joined first is read first, which is the last found.
+            let mut sized = Vec::new();
+            for source in sources.into_iter().rev() {
+                let stage = stage_after(&source, &self.cursor, &mut consumers, &mut pairs)?;
+                let rows = match &*source {
+                    Node::Appended { table, .. } => table.version().len(),
+                    Node::Stored { table, choice, .. } => table.estimate(&stage.tests(), choice)?,
+                    _ => 0,
+                };
+                sized.push((rows, source, stage));
+            }
+            sized.sort_by_key(|(rows, ..)| *rows);
+            reads.extend(sized.into_iter().map(|(_, source, stage)| (source, Some(stage))));
+        }
+        for (source, stage) in reads {
+            let mut stage = match stage {
+                Some(stage) => stage,
+                None => stage_after(&source, &self.cursor, &mut consumers, &mut pairs)?,
+            };
             match &*source {
                 // When the program calls `exit()` while rows are being read, the
                 // streams are finished with the rows read so far. No other source is
@@ -776,39 +792,26 @@ impl Session {
                 Node::Stored { table, choice, .. } => {
                     stage.start(&Layout::named(table.fields()))?;
                     let cursor = &self.cursor;
-                    let plan = table.plan(&stage.tests(), choice)?;
-                    let (lower, upper) = match &plan {
-                        crate::store::plan::Plan::Index(lookup) => {
-                            table.lookup(lookup, |record| {
-                                cursor.advance();
-                                stage.push(record)?;
-                                Ok(!stage.done())
-                            })?;
-                            stage.finish()?;
-                            continue;
-                        }
-                        crate::store::plan::Plan::Range(range) => range.bounds(),
-                        crate::store::plan::Plan::Scan(_) => (&[][..], None),
+                    let wanted = stage.wanted();
+                    let plans = match &wanted {
+                        Some(wanted) => table.plans(&stage.tests(), wanted)?,
+                        None => None,
                     };
-                    table.pages_within(lower, upper, |columns| {
-                        let batch = Page {
-                            columns,
-                            cursor,
-                            current: Cell::new(-1),
-                        };
-                        if stage.batch(&batch)? {
-                            cursor.skip(columns.rows() as i64 - 1 - batch.current.get());
-                            return Ok(!stage.done());
-                        }
-                        for row in 0..columns.rows() {
-                            cursor.advance();
-                            stage.push(&columns.row(row))?;
-                            if stage.done() {
-                                return Ok(false);
+                    match (wanted, plans) {
+                        (Some(wanted), Some(plans)) => {
+                            let width = wanted.places.len();
+                            for (key, plan) in wanted.keys.chunks(width).zip(&plans) {
+                                if stage.done() {
+                                    break;
+                                }
+                                read_stored(table, plan, &mut *stage, cursor, Some((&wanted.places, key)))?;
                             }
                         }
-                        Ok(true)
-                    })?;
+                        _ => {
+                            let plan = table.plan(&stage.tests(), choice)?;
+                            read_stored(table, &plan, &mut *stage, cursor, None)?;
+                        }
+                    }
                     stage.finish()?;
                 }
                 Node::Appended { table, .. } => {
@@ -962,6 +965,58 @@ fn read_by(node: &Rc<Node>) -> Vec<PathBuf> {
     }
     files
 }
+
+/// Gives `stage` the rows of `table` that `plan` finds, or of those the ones that have the
+/// values of `key` in the columns at its positions.
+fn read_stored(
+    table: &crate::store::Table,
+    plan: &crate::store::plan::Plan,
+    stage: &mut dyn Stage,
+    cursor: &Cursor,
+    key: Option<(&[usize], &[i64])>,
+) -> Result<()> {
+    let has = |record: &dyn Record| {
+        let equal = |(place, value): (&usize, &i64)| record.get(*place) == crate::value::Value::Int(*value);
+        key.is_none_or(|(places, values)| places.iter().zip(values).all(equal))
+    };
+    let (lower, upper) = match plan {
+        crate::store::plan::Plan::Index(lookup) => {
+            return table.lookup(lookup, |record| {
+                cursor.advance();
+                if has(record) {
+                    stage.push(record)?;
+                }
+                Ok(!stage.done())
+            });
+        }
+        crate::store::plan::Plan::Range(range) => range.bounds(),
+        crate::store::plan::Plan::Scan(_) => (&[][..], None),
+    };
+    table.pages_within(lower, upper, |columns| {
+        let batch = Page {
+            columns,
+            cursor,
+            current: Cell::new(-1),
+        };
+        if key.is_none() && stage.batch(&batch)? {
+            cursor.skip(columns.rows() as i64 - 1 - batch.current.get());
+            return Ok(!stage.done());
+        }
+        for row in 0..columns.rows() {
+            cursor.advance();
+            if has(&columns.row(row)) {
+                stage.push(&columns.row(row))?;
+            }
+            if stage.done() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })
+}
+
+/// A source, with the stage it gives its rows to if that is made by now.
+type Read = (Rc<Node>, Option<Box<dyn Stage>>);
 
 /// Something that receives the rows of a node.
 enum Consumer {

@@ -26,12 +26,16 @@ use crate::native::{Expr, Op};
 use crate::record::Record;
 use crate::scalar::{Kind as ScalarKind, Scalar};
 use crate::schema::Kind;
+use crate::stage::Wanted;
 use crate::value::Value;
 
 /// The most share of an index whose pages a read takes in place of every row's.
 /// Reading by an index reads a page of rows for each row it finds, where a scan reads
 /// each page once and in order, so an index pays only for a small share.
 const SHARE: f64 = 0.2;
+
+/// About how many rows a page has, to compare a table with one whose rows are counted.
+const PAGE_ROWS: usize = 64;
 
 /// How a read asks to find its rows, as `t:rows { index = ... }` gives it.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +55,18 @@ pub enum Plan {
     Scan(String),
     Index(Lookup),
     Range(Range),
+}
+
+impl Plan {
+    /// The share of the pages that a read by the plan takes; see the glossary.
+    fn share(&self) -> f64 {
+        let (pages, total) = match self {
+            Plan::Scan(_) => (1, 1),
+            Plan::Index(lookup) => (lookup.pages, lookup.total),
+            Plan::Range(range) => (range.pages, range.total),
+        };
+        pages as f64 / total as f64
+    }
 }
 
 /// The pages of the rows whose keys are from `lower` on, and before `upper` if there is
@@ -186,6 +202,54 @@ impl Table {
                 }
             }
         }
+    }
+
+    /// How a read finds the rows that have one of the keys `wanted` and may pass `tests`: a plan
+    /// for each key, if all of them take less than `SHARE` of the pages.
+    ///
+    /// NOTE: the rows of a plan have to be tested for its key, as one may take in others.
+    pub fn plans(&self, tests: &[Expr], wanted: &Wanted) -> Result<Option<Vec<Plan>>> {
+        let width = wanted.places.len();
+        let fields: Option<Vec<&str>> = wanted
+            .places
+            .iter()
+            .map(|place| self.schema.fields.get(*place))
+            .map(|field| {
+                field
+                    .filter(|(_, field)| matches!(field.kind, Kind::Integer))
+                    .map(|(name, _)| &**name)
+            })
+            .collect();
+        let (_, total) = self.tree.within(&[], None);
+        let (Some(fields), true) = (fields, (wanted.keys.len() / width) as f64 <= SHARE * total as f64) else {
+            return Ok(None);
+        };
+        let mut plans = Vec::new();
+        let mut share = 0.0;
+        for key in wanted.keys.chunks(width) {
+            let equal = fields.iter().zip(key).map(|(field, value)| {
+                Expr::Binary(
+                    Op::Eq,
+                    Box::new(Expr::Column(field.to_string())),
+                    Box::new(Expr::Int(*value)),
+                )
+            });
+            let tests: Vec<Expr> = tests.iter().cloned().chain(equal).collect();
+            let plan = self.plan(&tests, &Choice::Auto)?;
+            share += plan.share();
+            if share > SHARE {
+                return Ok(None);
+            }
+            plans.push(plan);
+        }
+        Ok(Some(plans))
+    }
+
+    /// About how many rows a read with `tests` takes.
+    pub fn estimate(&self, tests: &[Expr], choice: &Choice) -> Result<usize> {
+        let (_, total) = self.tree.within(&[], None);
+        let rows = (total * PAGE_ROWS) as f64 * self.plan(tests, choice)?.share();
+        Ok(rows as usize)
     }
 
     /// The plan as `explain()` gives it, e.g.

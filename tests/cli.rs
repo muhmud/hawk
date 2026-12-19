@@ -10582,7 +10582,7 @@ impl Postgres {
 
 /// A server of the tables of `tests/sql/rows.sql`, and a client of it.
 fn sql_server(test: &str) -> (Running, String, Postgres) {
-    sql_server_of(
+    let (running, address, mut client) = sql_server_of(
         test,
         r#"
         local shop = store()
@@ -10595,23 +10595,28 @@ fn sql_server(test: &str) -> (Running, String, Postgres) {
         shop:table("stock", schema({ warehouse = types.integer, item = types.integer,
             qty = types.optional(types.integer), price = types.decimal }, { key = { "warehouse", "item" } }))
         "#,
-    )
+    );
+    add_rows(&mut client);
+    (running, address, client)
 }
 
-/// A server of the store `shop` that `tables` makes, with the rows of `tests/sql/rows.sql`, and
-/// a client of it.
+/// A server of the store `shop` that `tables` makes, and a client of it.
 fn sql_server_of(test: &str, tables: &str) -> (Running, String, Postgres) {
     let serve = r#"serve("postgres://127.0.0.1:0", { token = "secret" }):store("shop", shop, { timeout = "20s" })"#;
     let running = Running::start(&dir(test), "serve.lua", &format!("{tables}\n{serve}"));
     let line = running.line("serving postgres://");
     let address = line.rsplit("postgres://").next().unwrap().to_string();
-    let (mut client, answers) = Postgres::connect(&address, "shop", "secret");
+    let (client, answers) = Postgres::connect(&address, "shop", "secret");
     assert!(answers.is_empty(), "{answers:?}");
+    (running, address, client)
+}
+
+/// Adds the rows of `tests/sql/rows.sql`.
+fn add_rows(client: &mut Postgres) {
     for insert in include_str!("sql/rows.sql").lines() {
         let answers = client.query(insert);
         assert!(answers[0].starts_with("INSERT 0 "), "{answers:?}");
     }
-    (running, address, client)
 }
 
 /// The answers of `tests/sql/answers.txt` are PostgreSQL 18.7's, over the same rows in tables
@@ -10640,10 +10645,77 @@ fn sql_over_column_tables_is_answered_as_postgresql_answers_it() {
             qty = types.optional(types.integer), price = types.decimal }, columns)
         "#,
     );
+    add_rows(&mut client);
     // It reads a column that only a key decides, and column tables have no key.
     let keyed = "select c.name, count(o.id) from customers c left join orders o on o.customer = c.id group by c.id order by c.id";
     assert_eq!(client.query(keyed), ["! 42803"]);
     postgresql_agrees(&mut client, &[keyed]);
+}
+
+/// A join of a few rows to a large table looks its rows up, by its key, the first part of its
+/// key or an index. Each query gives what it gives over column tables, which have neither.
+#[test]
+fn sql_joins_look_up_the_rows_of_a_large_table() {
+    let (_running, _, mut client) = sql_server_of(
+        "sql_lookups",
+        r#"
+        local shop = store()
+        local person = { id = types.integer, city = types.integer, name = types.text }
+        local order = { person = types.integer, number = types.integer, item = types.integer,
+            price = types.optional(types.integer) }
+        local columns = { engine = "columns" }
+        local tables = {
+            shop:table("people", schema(person, { key = "id" })),
+            shop:table("orders", schema(order, { key = { "person", "number" }, index = { "item" } })),
+            shop:table("people_whole", schema(person), columns),
+            shop:table("orders_whole", schema(order), columns),
+        }
+        local people, orders = {}, {}
+        shop:transaction(function()
+            for id = 1, 5000 do
+                local row = { id = id * 3 - 4000, city = id % 700, name = "p" .. id }
+                tables[1]:insert(row)
+                people[#people + 1] = row
+                for number = 1, 4 do
+                    local row = { person = row.id, number = number, item = (id * 7 + number) % 3000,
+                        price = number > 1 and id % 50 or nil }
+                    tables[2]:insert(row)
+                    orders[#orders + 1] = row
+                end
+            end
+            tables[3]:append(people)
+            tables[4]:append(orders)
+        end)
+        "#,
+    );
+    let queries = [
+        "select p.name, o.number, o.item from people p join orders o on o.person = p.id where p.id = 500",
+        "select p.name, o.number, o.item from orders o join people p on o.person = p.id where p.city = 12",
+        "select p.name, o.number from orders o join people p on p.id = o.person where o.item = 77",
+        "select p.name, o.number from people p join orders o on p.id = o.person and o.number = 2 where p.city = 9",
+        "select a.item, b.person, b.number from orders a join orders b on b.item = a.item where a.person = 2",
+        "select a.item, b.number from orders a join orders b on b.person = a.person and b.number = a.number where a.item = 5",
+        "select p.name, o.number from people p left join orders o on o.person = p.id and o.price > 20 where p.city = 40",
+        "select p.name, o.number from orders o right join people p on o.person = p.id where p.city < 3",
+        "select count(*), sum(o.price) from people p, orders o where p.id = o.person and p.city = 12 and o.price > 5",
+        "select p.name, q.name from people p, orders o, orders r, people q where p.id = 2 and o.person = p.id and r.item = o.item and q.id = r.person",
+        "select count(*) from people p join orders o on o.person = p.id where p.id = 1",
+    ];
+    for query in queries {
+        let sorted = |mut answers: Vec<String>| {
+            answers.sort();
+            answers
+        };
+        let whole = query
+            .replace("people ", "people_whole ")
+            .replace("orders ", "orders_whole ");
+        let (found, expected) = (sorted(client.query(query)), sorted(client.query(&whole)));
+        assert!(
+            expected.iter().any(|line| line.starts_with("= ")),
+            "{query}: {expected:?}"
+        );
+        assert_eq!(found, expected, "{query}");
+    }
 }
 
 /// Asks the queries of `tests/sql/answers.txt` but for those in `except`.

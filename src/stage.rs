@@ -97,6 +97,13 @@ pub trait Stage {
         false
     }
 
+    /// The keys that a row must have one of to change what this stage puts out, if they are
+    /// known and few, so that a reader may look the rows up. A join says so of its side that
+    /// is still to come.
+    fn wanted(&self) -> Option<Wanted> {
+        None
+    }
+
     /// What of a batch another thread may work out for this stage and the stages after
     /// it, to be given to `merge()`. A `where` and a grouping say what they can.
     fn partial(&self) -> Option<Partial> {
@@ -124,6 +131,15 @@ pub trait Stage {
     fn merge(&mut self, _tally: &Tally) -> Result<bool> {
         Ok(false)
     }
+}
+
+/// Keys of whole numbers; see `Stage::wanted()`.
+#[derive(Debug)]
+pub struct Wanted {
+    /// The position of each column of a key.
+    pub places: Vec<usize>,
+    /// The keys, one after the other, each once.
+    pub keys: Vec<i64>,
 }
 
 /// What a source knows of the values of a run of rows before reading them, such as
@@ -517,6 +533,10 @@ impl Stage for Filter {
 
     fn merge(&mut self, tally: &Tally) -> Result<bool> {
         self.next.merge(tally)
+    }
+
+    fn wanted(&self) -> Option<Wanted> {
+        self.next.wanted()
     }
 
     /// Takes a batch when the test is native, and has Lua test the rows it is unsure
@@ -939,6 +959,15 @@ impl Stage for Select {
             Some(places) => self.next.skips(&Moved { summary, places }),
             None => false,
         }
+    }
+
+    fn wanted(&self) -> Option<Wanted> {
+        let Wanted { places, keys } = self.next.wanted().filter(|_| self.shape.is_none())?;
+        let place = |place: &usize| self.readers.get(*place)?.position();
+        Some(Wanted {
+            places: places.iter().map(place).collect::<Option<_>>()?,
+            keys,
+        })
     }
 
     fn batches(&self) -> bool {

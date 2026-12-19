@@ -40,6 +40,11 @@ impl Ints {
         }
     }
 
+    /// The keys in the order of their numbers, one after the other.
+    pub fn keys(&self) -> &[i64] {
+        &self.keys
+    }
+
     /// How many keys have been met.
     pub fn len(&self) -> usize {
         self.count

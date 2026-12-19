@@ -24,7 +24,7 @@ use crate::group::Keys;
 use crate::ints::Ints;
 use crate::pair::{JoinKind, Rest};
 use crate::record::{Layout, Record, Row};
-use crate::stage::{self, picked, Batch, Bounds, Coded, Expr, Reader, Slice, Stage, Summary, NULL_CODE};
+use crate::stage::{self, picked, Batch, Bounds, Coded, Expr, Reader, Slice, Stage, Summary, Wanted, NULL_CODE};
 use crate::value::Value;
 
 /// In place of a number of a key, or of a row of a side.
@@ -33,6 +33,9 @@ const NONE: u32 = Ints::NONE;
 /// The most rows of a side that is numbered early. The keys of a larger one are better
 /// looked up in those of the other, which may be fewer.
 const MOST_EARLY: usize = 1 << 21;
+
+/// The most keys that a reader is given to look up.
+const MOST_WANTED: usize = 10_000;
 
 /// The numbers of the keys of a side, which are whole numbers.
 struct Known {
@@ -331,6 +334,20 @@ impl Joined {
         }
     }
 
+    /// The keys that a row of a side that comes now must have one of, unless they are many.
+    fn wanted(&self, side: usize) -> Option<Wanted> {
+        let known = self.early.as_ref().filter(|known| known.ints.len() <= MOST_WANTED)?;
+        let held = &self.sides[side];
+        if held.numbers.is_none() || self.keeps(side) {
+            return None;
+        }
+        Some(Wanted {
+            // An outer join may have no equality, and then every row may have a pair.
+            places: held.places().filter(|places| !places.is_empty())?,
+            keys: known.ints.keys().to_vec(),
+        })
+    }
+
     /// Whether no row of a side that comes now can have a pair, nor is kept without.
     fn done(&self, side: usize) -> bool {
         let none = self.early.as_ref().is_some_and(|early| early.ints.is_empty());
@@ -527,6 +544,10 @@ impl Stage for Port {
         Ok(true)
     }
 
+    fn wanted(&self) -> Option<Wanted> {
+        self.joined.borrow().wanted(self.side)
+    }
+
     fn skips(&self, summary: &dyn Summary) -> bool {
         self.joined.borrow().skips(self.side, summary)
     }
@@ -700,7 +721,7 @@ mod tests {
         fn a_join_by_column_gives_what_a_join_by_row_gives(
             sides in [rows(), rows()],
             kind in prop_oneof![Just(JoinKind::Inner), Just(JoinKind::Left), Just(JoinKind::Right), Just(JoinKind::Full)],
-            keys in 1usize..3,
+            keys in 0usize..3,
             worked in any::<bool>(),
             tested in any::<bool>(),
             givens in [given(), given()],
@@ -745,7 +766,7 @@ mod tests {
         fn a_semi_join_by_column_gives_the_rows_with_a_pair(
             sides in [rows(), rows()],
             anti in any::<bool>(),
-            keys in 1usize..3,
+            keys in 0usize..3,
             tested in any::<bool>(),
             givens in [given(), given()],
             right_first in any::<bool>(),

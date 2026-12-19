@@ -349,7 +349,15 @@ fn no_confirmed_commit_is_lost_through_crashes_and_promotions() {
                     primary.expire().unwrap();
                 }
                 4 => cluster.primary().unwrap().checkpoint().unwrap(),
-                5..=8 => cluster.connect(at),
+                5 => {
+                    if let Some(store) = &cluster.nodes[at].store {
+                        match random(2) {
+                            0 => store.begin_checkpoint().unwrap(),
+                            _ => store.land(true).unwrap(),
+                        }
+                    }
+                }
+                6..=8 => cluster.connect(at),
                 9..=14 => {
                     cluster.pump(at);
                 }

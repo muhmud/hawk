@@ -263,15 +263,16 @@ orders:rows():where |qty > 2|:write()
   stops part way loses no commit either way: the log is replayed when the store is
   next opened.
 - The log is a directory of segments, `log/` in the store. A checkpoint writes the
-  changed pages, and the log keeps the records it holds for as long as `keep` says:
+  changed pages, on a thread of its own while commits go on, and the log keeps the
+  records it holds for as long as `keep` says:
 
   ```lua
   local shop = store("data/shop", { keep = "30d", segment = "64MB" })
   ```
 
   - `keep` is how long records are kept once a checkpoint holds them, e.g. `"30d"`,
-    `"12h"` or `"1w 2d"`. Without it, a checkpoint removes every segment. With it,
-    each change also holds the row it replaced.
+    `"12h"` or `"1w 2d"`. Without it, a checkpoint removes every segment it holds.
+    With it, each change also holds the row it replaced.
   - `segment` closes a segment once it holds that much, e.g. `"64MB"`, the default,
     or once it is that old, e.g. `"1d"`. Segments are removed whole, so the log keeps
     `keep` and at most one segment more. With a size, a segment is also closed once

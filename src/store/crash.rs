@@ -200,6 +200,15 @@ fn a_store_keeps_what_it_acknowledged_through_failures_and_crashes() {
                 })
                 .collect();
             let context = format!("seed {seed}, step {step}");
+            // A checkpoint begins, and lands after the commits of later steps or not at all.
+            match random(12) {
+                0 | 1 => store.begin_checkpoint().unwrap(),
+                2 => {
+                    store.land(true).unwrap();
+                    same(&rows(&table), &model, &format!("landed, {context}"));
+                }
+                _ => {}
+            }
             match random(20) {
                 0 => store.checkpoint().unwrap(),
                 1 => {
@@ -213,7 +222,8 @@ fn a_store_keeps_what_it_acknowledged_through_failures_and_crashes() {
                     same(&rows(&table), &model, &format!("crashed, {context}"));
                 }
                 4..=7 => {
-                    sim.fail_after(1 + random(10));
+                    // As far as the last operation of a checkpoint that follows the commit.
+                    sim.fail_after(1 + random(20));
                     let failing = random(4) == 0;
                     let result = commit(&store, &table, &changes, failing);
                     let mut changed = model.clone();
@@ -226,7 +236,11 @@ fn a_store_keeps_what_it_acknowledged_through_failures_and_crashes() {
                         Err(_) => same(&rows(&table), &model, &format!("undone after a failure, {context}")),
                     }
                     if random(4) == 0 {
-                        let _ = store.checkpoint();
+                        let _ = match random(3) {
+                            0 => store.checkpoint(),
+                            1 => store.begin_checkpoint(),
+                            _ => store.land(true),
+                        };
                         same(
                             &rows(&table),
                             &model,

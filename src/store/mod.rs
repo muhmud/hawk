@@ -19,7 +19,8 @@
 //!               write copies whatever a version still holds
 //!   checkpoint  writing the dirty pages at the end of the data file, then a new
 //!               manifest that names every page, swapped in by a rename, and then
-//!               removing the log's segments that `log::Settings` no longer keeps
+//!               removing the log's segments that `log::Settings` no longer keeps. It is
+//!               done beside the program; see `checkpoint`
 //!   pending     changes in the log to a table the program has not declared yet
 //!   catalog     each table's id, the fields its rows are logged with and its key
 //!               fields, e.g. `orders = { id = 3, fields = [id, total], key = [id] }`.
@@ -45,11 +46,12 @@
 //! rows the commit left. A unique index may refuse a step on the way, e.g. two rows
 //! that swap an indexed value, so replay checks no unique index; see `Put::Replay`.
 //!
-//! NOTE: everything here runs on the program's thread. A `Table` is not shared with
-//! other threads.
+//! NOTE: everything here runs on the program's thread, but for what `checkpoint` writes. A
+//! `Table` is not shared with other threads.
 
 pub mod archive;
 pub mod base;
+mod checkpoint;
 pub mod codec;
 pub mod columns;
 #[cfg(test)]
@@ -93,8 +95,7 @@ pub type Row = Arc<[Value<'static>]>;
 /// The most bytes of entries a page holds before it is split.
 const PAGE_BYTES: usize = 32 << 10;
 
-/// The size of the log, and of the dirty pages, past which a commit is followed by a
-/// checkpoint. The dirty pages are measured every 1024 commits, and every 1024 changes
+/// The size of the log, and of the dirty pages, past which a commit begins a checkpoint. The dirty pages are measured every 1024 commits, and every 1024 changes
 /// of a transaction of a store in memory; see `dirty_limit()`.
 const LOG_BYTES: u64 = 64 << 20;
 const DIRTY_BYTES: usize = 64 << 20;
@@ -1647,6 +1648,11 @@ pub struct Store {
     prepared: prepared::Held,
     /// Whether the program answers others; see `Store::serves()`.
     serving: Cell<bool>,
+    /// The checkpoint that runs.
+    checkpointing: RefCell<Option<(checkpoint::Checkpoint, checkpoint::Doing)>>,
+    /// Whether a table is being declared, which no checkpoint is begun in, as the pages it
+    /// takes are in neither `tables` nor `kept` alone.
+    declaring: Cell<bool>,
 }
 
 /// A function that converts a row, as an object, to the next version or back; see
@@ -1754,6 +1760,8 @@ impl Store {
             bare: RefCell::default(),
             prepared: Rc::default(),
             serving: Cell::new(false),
+            checkpointing: RefCell::default(),
+            declaring: Cell::new(false),
         };
         let Some(directory) = directory else {
             let directory = cache::directory().join(format!("hawk-store-{}-{}", std::process::id(), cache::number()));
@@ -1903,7 +1911,9 @@ impl Store {
         });
         // A new store's manifest holds its id, which its segments must match.
         if !made {
-            store.manifest(&files, &BTreeMap::new())?;
+            let none = |_: checkpoint::Named<'_>, _| unreachable!("a new store has no pages");
+            let manifest = store.manifest(&files.data.borrow().0, &BTreeMap::new(), none);
+            checkpoint::write_manifest(&*files.disk, directory, &manifest)?;
         }
         if let (true, Some(log)) = (options.log.archive, &files.log) {
             log.borrow_mut().archived = Some(store.reader(ARCHIVED).unwrap_or(0));
@@ -2100,6 +2110,15 @@ impl Store {
     }
 
     fn declared_as(&self, name: &str, schema: Rc<Schema>, migrate: bool) -> Result<Rc<Table>> {
+        self.landed();
+        let outer = self.declaring.replace(true);
+        let declared = self.declared_in(name, schema, migrate);
+        self.declaring.set(outer);
+        declared
+    }
+
+    /// Declares the table, while no checkpoint runs.
+    fn declared_in(&self, name: &str, schema: Rc<Schema>, migrate: bool) -> Result<Rc<Table>> {
         if schema.key.is_empty() {
             bail!("{name}: a table's schema has a key, e.g. schema({{ ... }}, {{ key = \"id\" }})");
         }
@@ -3109,25 +3128,21 @@ impl Store {
             tag,
             ops,
         };
-        let logged = match &files.log {
-            Some(log) => {
-                // NOTE: it waits before it is written, as a sync at once tells the feeds of it.
-                let waits = count > 0;
-                if waits {
-                    log.borrow().tail().waits(lsn, lsn, count, self.options.confirm.applied);
-                }
-                let sync = self.sync == Durability::Commit && !files.memory;
-                let appended = log.borrow_mut().append(&record, sync, &|| self.named());
-                if let Err(error) = appended {
-                    if waits {
-                        log.borrow().tail().forgets(lsn);
-                    }
-                    return Err(error);
-                }
-                log.borrow().since()
+        if let Some(log) = &files.log {
+            // NOTE: it waits before it is written, as a sync at once tells the feeds of it.
+            let waits = count > 0;
+            if waits {
+                log.borrow().tail().waits(lsn, lsn, count, self.options.confirm.applied);
             }
-            None => 0,
-        };
+            let sync = self.sync == Durability::Commit && !files.memory;
+            let appended = log.borrow_mut().append(&record, sync, &|| self.named());
+            if let Err(error) = appended {
+                if waits {
+                    log.borrow().tail().forgets(lsn);
+                }
+                return Err(error);
+            }
+        }
         self.lsn.set(lsn);
         self.time.set(at);
         self.in_term(record.term, lsn);
@@ -3152,20 +3167,11 @@ impl Store {
             self.queue.borrow_mut().push_back((Rc::new(tx), origin));
         }
         drop_tables();
-        if logged > LOG_BYTES || (lsn.is_multiple_of(1024) && self.dirty() > dirty_limit()) {
-            // NOTE: a logged commit is replayed when the store opens, so it must succeed
-            // even when this checkpoint fails, and the next commit tries it again.
-            let checkpointed = match logged > 2 * LOG_BYTES {
-                true => self.settle().and_then(|()| self.checkpoint()),
-                false => self.checkpoint(),
-            };
-            match (checkpointed, files.memory) {
-                (Err(error), false) => eprintln!(
-                    "hawk: warning: {}: cannot checkpoint, so the log keeps growing: {error:#}",
-                    files.directory.display()
-                ),
-                (result, _) => result?,
-            }
+        // NOTE: a logged commit is replayed when the store opens, so it must succeed even
+        // when a checkpoint fails, and a later commit tries it again.
+        match (self.keep_up(lsn.is_multiple_of(1024)), files.memory) {
+            (Err(error), false) => checkpoint::warn(files, &error),
+            (result, _) => result?,
         }
         Ok(())
     }
@@ -3817,224 +3823,9 @@ impl Store {
         Ok(())
     }
 
-    /// Writes the dirty pages and a manifest naming every page, then removes the
-    /// segments of the log that `log::Settings` no longer keeps.
-    /// Does nothing while a transaction runs, or while the log holds changes to a table
-    /// the program has not declared. A store in memory only writes its dirty pages, so
-    /// that the run's cache can let them go.
-    pub fn checkpoint(&self) -> Result<()> {
-        let Some(files) = self.files.as_ref().filter(|files| !files.read_only) else {
-            return Ok(());
-        };
-        let durable = !files.memory;
-        if self.is_mirror() {
-            self.complete()?;
-        }
-        self.settled();
-        if !self.unconfirmed.borrow().is_empty() {
-            return Ok(());
-        }
-        if durable && (self.pending.borrow().values().any(|ops| !ops.is_empty()) || self.transaction.borrow().is_some())
-        {
-            return Ok(());
-        }
-        self.write_pages(durable)
-    }
-
     /// The bytes of the dirty pages of every table.
     fn dirty(&self) -> usize {
         self.tables.borrow().values().map(|table| table.dirty()).sum()
-    }
-
-    /// Writes the dirty pages, compacts the data file if it is large, and, with
-    /// `durable`, syncs it, writes the manifest and empties the log.
-    fn write_pages(&self, durable: bool) -> Result<()> {
-        let Some(files) = &self.files else {
-            return Ok(());
-        };
-        let tables = self.tables.borrow();
-        // The framed bytes of each dirty page, in the order of the tables and their
-        // indexes, which nothing changes until the pages are written.
-        let mut framed = Vec::new();
-        let mut written = 0u64;
-        let mut live = 0u64;
-        for tree in tables.values().flat_map(|table| table.trees()) {
-            for slot in tree.pages.borrow().values() {
-                match slot.dirty.borrow().clone() {
-                    Some(page) => {
-                        let bytes = log::frame(&page.encoded());
-                        written += bytes.len() as u64;
-                        framed.push(Some((page, bytes)));
-                    }
-                    None => {
-                        live += u64::from(slot.place.get().map_or(0, |place| place.length));
-                        framed.push(None);
-                    }
-                }
-            }
-        }
-        for kept in self.kept.borrow().values() {
-            live += kept.pages.iter().map(|(_, place)| u64::from(place.length)).sum::<u64>();
-        }
-        let data = files.data.borrow();
-        let end = data.1.size()?;
-        let reading = tables.values().any(|table| table.reading.get() > 0);
-        // A data file over twice its live pages, and 4 MB more, is written anew with
-        // only those. NOTE: the old file is then removed, so this waits until no scan
-        // is running, as a scan's version may hold a page the tables no longer do.
-        let fresh = !reading && end + written > 2 * (live + written) + (4 << 20);
-        let (name, file) = match fresh {
-            false => (None, None),
-            true => {
-                let number: u64 = data.0.trim_start_matches("data.").parse().unwrap_or(0) + 1;
-                let name = format!("data.{number}");
-                let file = files.disk.open(&files.directory.join(&name))?;
-                file.set_len(0)?;
-                (Some(name), Some(file))
-            }
-        };
-        let old = &data.1;
-        let mut out = Writer::new(&**file.as_ref().unwrap_or(old), if fresh { 0 } else { end });
-        let mut framed = framed.into_iter();
-        // Where each page is put, which the slots take once every page is written.
-        let mut placed = Vec::new();
-        for tree in tables.values().flat_map(|table| table.trees()) {
-            for slot in tree.pages.borrow().values() {
-                match framed.next().expect("a slot was framed or not") {
-                    Some((page, bytes)) => placed.push((slot.clone(), out.put(&bytes)?, Some(page))),
-                    None if fresh => {
-                        if let Some(place) = slot.place.get() {
-                            placed.push((slot.clone(), out.copy(&**old, place)?, None));
-                        }
-                    }
-                    None => {}
-                }
-            }
-        }
-        let mut moved = Vec::new();
-        if fresh {
-            for (name, kept) in self.kept.borrow().iter() {
-                for (at, (_, place)) in kept.pages.iter().enumerate() {
-                    moved.push((name.clone(), at, out.copy(&**old, *place)?));
-                }
-            }
-        }
-        out.flush()?;
-        drop(out);
-        for (slot, place, page) in placed {
-            slot.place.set(Some(place));
-            if let Some(page) = page {
-                slot.dirty.borrow_mut().take();
-                cache::hold_page(slot.id, page.clone() as Arc<dyn Any + Send + Sync>, page.bytes())?;
-            }
-        }
-        let mut kept = self.kept.borrow_mut();
-        for (name, at, place) in moved {
-            if let Some(kept) = kept.get_mut(&name) {
-                kept.pages[at].1 = place;
-            }
-        }
-        drop(kept);
-        if durable {
-            file.as_ref().unwrap_or(old).sync(true)?;
-        }
-        drop(data);
-        if let (Some(name), Some(file)) = (name, file) {
-            let old_path = files.directory.join(&files.data.borrow().0);
-            *files.data.borrow_mut() = (name, file);
-            files.old.borrow_mut().push(old_path);
-        }
-        if files.memory {
-            for old in files.old.borrow_mut().drain(..) {
-                let _ = files.disk.remove(&old);
-            }
-        } else {
-            self.manifest(files, &tables)?;
-        }
-        match &files.log {
-            Some(log) => log.borrow_mut().checkpointed(self.lsn.get(), now()),
-            None => Ok(()),
-        }
-    }
-
-    /// Writes the manifest of the pages as they are now, by a rename.
-    fn manifest(&self, files: &Files, tables: &BTreeMap<String, Rc<Table>>) -> Result<()> {
-        let mut out = Vec::new();
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&self.lsn.get().to_le_bytes());
-        out.extend_from_slice(&self.id.get().to_le_bytes());
-        out.extend_from_slice(&self.time.get().to_le_bytes());
-        codec::text(&mut out, &files.data.borrow().0);
-        let kept = self.kept.borrow();
-        let trees: usize = tables.values().map(|table| 1 + table.indexes.len()).sum();
-        codec::varint(&mut out, (trees + kept.len()) as u64);
-        let mut write = |name: &str, fields: &[String], pages: Vec<(Vec<u8>, Place)>| {
-            codec::text(&mut out, name);
-            codec::varint(&mut out, fields.len() as u64);
-            for field in fields {
-                codec::text(&mut out, field);
-            }
-            codec::varint(&mut out, pages.len() as u64);
-            for (first, place) in pages {
-                codec::varint(&mut out, first.len() as u64);
-                out.extend_from_slice(&first);
-                out.extend_from_slice(&place.offset.to_le_bytes());
-                out.extend_from_slice(&place.length.to_le_bytes());
-            }
-        };
-        for (name, fields, tree) in tables.values().flat_map(|table| table.manifested()) {
-            let pages = tree
-                .pages
-                .borrow()
-                .iter()
-                .map(|(first, slot)| (first.clone(), slot.place.get().expect("a checkpoint writes every page")))
-                .collect();
-            write(&name, &fields, pages);
-        }
-        for (name, kept) in kept.iter() {
-            write(name, &kept.fields, kept.pages.clone());
-        }
-        let catalog = self.catalog.borrow();
-        codec::varint(&mut out, catalog.len() as u64);
-        for (name, known) in catalog.iter() {
-            codec::text(&mut out, name);
-            codec::varint(&mut out, known.id);
-            for names in [&known.fields, &known.key] {
-                codec::varint(&mut out, names.len() as u64);
-                for name in names {
-                    codec::text(&mut out, name);
-                }
-            }
-            codec::text(&mut out, &known.shape);
-            codec::varint(&mut out, known.migrated);
-        }
-        let readers = self.readers.borrow();
-        codec::varint(&mut out, readers.len() as u64);
-        for (name, lsn) in readers.iter() {
-            codec::text(&mut out, name);
-            codec::varint(&mut out, *lsn);
-        }
-        let terms = self.terms.borrow();
-        codec::varint(&mut out, terms.len() as u64);
-        for (term, first) in terms.iter() {
-            codec::varint(&mut out, *term);
-            codec::varint(&mut out, *first);
-        }
-        let prepared = self.prepared.borrow();
-        codec::varint(&mut out, prepared.len() as u64);
-        prepared.values().for_each(|held| log::prepared_of(&mut out, held));
-        let framed = log::frame(&out);
-        let temporary = files.directory.join("manifest.tmp");
-        let file = files.disk.open(&temporary)?;
-        file.set_len(0)?;
-        file.write_at(&framed, 0)?;
-        file.sync(true)?;
-        files.disk.rename(&temporary, &files.directory.join("manifest"))?;
-        files.disk.sync_dir(&files.directory)?;
-        for old in files.old.borrow_mut().drain(..) {
-            let _ = files.disk.remove(&old);
-        }
-        Ok(())
     }
 }
 
@@ -4245,58 +4036,6 @@ fn net(ops: Vec<Op>, undo: &[Undo], before: bool) -> Result<Vec<Op>> {
         });
     }
     Ok(net)
-}
-
-/// Writes frames to a data file from `at` on, a megabyte at a time.
-struct Writer<'f> {
-    file: &'f dyn Handle,
-    at: u64,
-    buffer: Vec<u8>,
-}
-
-impl<'f> Writer<'f> {
-    fn new(file: &'f dyn Handle, at: u64) -> Writer<'f> {
-        Writer {
-            file,
-            at,
-            buffer: Vec::with_capacity(1 << 20),
-        }
-    }
-
-    /// Adds `bytes`, and gives where they will be.
-    fn put(&mut self, bytes: &[u8]) -> Result<Place> {
-        let place = Place {
-            offset: self.at + self.buffer.len() as u64,
-            length: bytes.len() as u32,
-        };
-        self.buffer.extend_from_slice(bytes);
-        if self.buffer.len() >= 1 << 20 {
-            self.flush()?;
-        }
-        Ok(place)
-    }
-
-    /// Adds the frame at `place` in `file`, and gives where it will be.
-    fn copy(&mut self, file: &dyn Handle, place: Place) -> Result<Place> {
-        let start = self.buffer.len();
-        self.buffer.resize(start + place.length as usize, 0);
-        file.read_at(&mut self.buffer[start..], place.offset)?;
-        let moved = Place {
-            offset: self.at + start as u64,
-            length: place.length,
-        };
-        if self.buffer.len() >= 1 << 20 {
-            self.flush()?;
-        }
-        Ok(moved)
-    }
-
-    fn flush(&mut self) -> Result<()> {
-        self.file.write_at(&self.buffer, self.at)?;
-        self.at += self.buffer.len() as u64;
-        self.buffer.clear();
-        Ok(())
-    }
 }
 
 /// The payload of the frame at `place` in `file`.

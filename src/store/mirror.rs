@@ -656,6 +656,7 @@ impl Store {
         );
         let files = self.files.as_ref().filter(|files| !files.memory && !files.read_only);
         let files = files.context("a store in memory, or opened read-only, has no mirrors")?;
+        self.landed();
         ensure!(
             claim.store == 0 || claim.store == self.id.get(),
             "the mirror is of another store"
@@ -806,11 +807,7 @@ impl Store {
                 format!("the record of LSN {lsn} cannot be applied, so the mirror has to be copied again")
             })?;
         }
-        let logged = self.log()?.borrow().since();
-        if logged > super::LOG_BYTES || self.dirty() > super::dirty_limit() {
-            self.checkpoint()?;
-        }
-        Ok(())
+        self.keep_up(true)
     }
 
     /// Applies `record` to the tables.
@@ -900,6 +897,7 @@ impl Store {
     pub fn adopt(&self, answer: &Answer) -> Result<()> {
         ensure!(answer.term >= self.standing.get().promised, "{}", OLDER);
         let files = self.files.as_ref().context("a mirror is on disk")?;
+        self.landed();
         self.stand(Standing {
             mirror: true,
             promoted: false,

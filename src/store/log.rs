@@ -1111,24 +1111,12 @@ impl Log {
         Ok(())
     }
 
-    /// Closes the open segment: cuts off its reserved bytes, syncs it and compresses
-    /// it; see `zipped` in the glossary. A segment that cannot be compressed is
-    /// kept as it is, with a warning.
+    /// Closes the open segment, and compresses it; see `zipped` in the glossary. A segment
+    /// that cannot be compressed is kept as it is, with a warning.
     fn close(&mut self) -> Result<()> {
-        let Some(open) = self.open.take() else {
+        let Some(mut placed) = self.ended()? else {
             return Ok(());
         };
-        let closing = || -> Result<()> {
-            open.shared.file.set_len(open.end)?;
-            open.shared.file.sync(true)?;
-            Ok(())
-        };
-        if let Err(error) = closing() {
-            open.shared.failed.store(true, Ordering::SeqCst);
-            self.open = Some(open);
-            return Err(error).context("cannot close a segment of the store's log");
-        }
-        let mut placed = open.placed;
         match self.compressed(&placed.path) {
             Ok(path) => placed.path = path,
             Err(error) => eprintln!(
@@ -1139,6 +1127,36 @@ impl Log {
         self.closed.push(placed);
         self.tail.place(self.placed());
         Ok(())
+    }
+
+    /// Ends the open segment, uncompressed, as a checkpoint begins, so that the checkpoint
+    /// can remove it though commits go on. Does nothing if the checkpoint would keep it.
+    pub fn roll(&mut self) -> Result<()> {
+        let holds = |open: &Open| open.placed.last.0 >= open.placed.first;
+        if self.settings.keep.is_none() && self.archived.is_none() && self.open.as_ref().is_some_and(holds) {
+            let placed = self.ended()?;
+            self.closed.extend(placed);
+            self.tail.place(self.placed());
+        }
+        Ok(())
+    }
+
+    /// Takes the open segment, with its reserved bytes cut off, once it is synced.
+    fn ended(&mut self) -> Result<Option<Placed>> {
+        let Some(open) = self.open.take() else {
+            return Ok(None);
+        };
+        let ending = || -> Result<()> {
+            open.shared.file.set_len(open.end)?;
+            open.shared.file.sync(true)?;
+            Ok(())
+        };
+        if let Err(error) = ending() {
+            open.shared.failed.store(true, Ordering::SeqCst);
+            self.open = Some(open);
+            return Err(error).context("cannot close a segment of the store's log");
+        }
+        Ok(Some(open.placed))
     }
 
     /// Writes the compressed form of the closed segment at `path`, syncs it, removes
@@ -1161,9 +1179,10 @@ impl Log {
     }
 
     /// Removes the segments a checkpoint at `lsn` makes needless, at `now`: every one
-    /// without `keep`, and those whose last record is older than it with it.
-    pub fn checkpointed(&mut self, lsn: u64, now: i64) -> Result<()> {
-        self.since = 0;
+    /// without `keep`, and those whose last record is older than it with it. `logged` is
+    /// what `since()` gave as the checkpoint began.
+    pub fn checkpointed(&mut self, lsn: u64, now: i64, logged: u64) -> Result<()> {
+        self.since = self.since.saturating_sub(logged);
         let removable = |placed: &Placed| {
             placed.last.0 <= lsn
                 && self.settings.keep.is_none_or(|keep| placed.last.1 < now - keep)
@@ -1321,7 +1340,7 @@ impl Log {
     #[cfg(test)]
     pub fn forget_before_for_test(&mut self, time: i64) {
         self.settings.keep = Some(0);
-        self.checkpointed(u64::MAX, time).unwrap();
+        self.checkpointed(u64::MAX, time, 0).unwrap();
     }
 
     /// The disk the log is on.
@@ -1855,7 +1874,7 @@ mod tests {
             records.iter().map(|record| record.lsn).collect::<Vec<_>>(),
             (1..=20).collect::<Vec<_>>()
         );
-        log.checkpointed(20, 20_000_000).unwrap();
+        log.checkpointed(20, 20_000_000, 0).unwrap();
         assert!(log.placed().is_empty());
         assert!(segments(&sim, Path::new("/log")).unwrap().is_empty());
         append(&mut log, 21).unwrap();
@@ -1919,7 +1938,7 @@ mod tests {
         for lsn in 1..=12 {
             append(&mut log, lsn).unwrap();
         }
-        log.checkpointed(12, 12_000_000).unwrap();
+        log.checkpointed(12, 12_000_000, 0).unwrap();
         let firsts: Vec<u64> = log.placed().iter().map(|placed| placed.first).collect();
         assert_eq!(firsts, [7, 10]);
         drop(log);

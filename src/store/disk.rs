@@ -58,6 +58,11 @@ pub trait Disk: Send + Sync {
     /// Locks the file at `path` against other processes until what it gives is dropped,
     /// or fails if one holds it.
     fn lock(&self, path: &Path) -> io::Result<Box<dyn Any>>;
+    /// Whether a checkpoint is written on a thread of its own. If not, it is written when
+    /// the store waits for it, so that the order of operations is a test's.
+    fn threaded(&self) -> bool {
+        true
+    }
 }
 
 /// The disk of the system.
@@ -597,6 +602,10 @@ mod sim {
 
         fn lock(&self, _path: &Path) -> io::Result<Box<dyn Any>> {
             Ok(Box::new(()))
+        }
+
+        fn threaded(&self) -> bool {
+            false
         }
     }
 }

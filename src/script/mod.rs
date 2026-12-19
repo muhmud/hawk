@@ -372,10 +372,10 @@ pub(super) fn pure(lua: &Lua, env: &Table) -> mlua::Result<()> {
     values::define(lua, env)
 }
 
-/// Fills the env of `session`, a query's, with the names a query sees besides the
-/// model's streams: `from()` and `at` of its own, `pure()`, and Lua's functions that
-/// have no effect. Each library is a copy, so a query that changes one changes only
-/// its own.
+/// Gives the env of `session`, a query's, the names a query sees besides the model's
+/// streams: `from()` and `at` of its own, `pure()`, and Lua's functions that have no
+/// effect. All but the first two are made once, and the env takes each when it is first
+/// read. A library is taken as a copy, so a query that changes one changes only its own.
 ///
 /// NOTE: a name added here can be used by any client of a model. Lua's `load`,
 /// `require`, `pcall`, `getmetatable`, `rawset`, `io`, `os.execute` and the like stay
@@ -388,9 +388,41 @@ pub(super) fn sandbox(lua: &Lua, session: &Rc<Session>) -> mlua::Result<()> {
         lua.create_function(move |_, rows: Table| Stream::from(&from, rows))?,
     )?;
     env.set("at", At(session.cursor.clone()))?;
-    pure(lua, env)?;
-    library(lua, env)
+    let meta = match lua.named_registry_value::<Option<Table>>(SANDBOX)? {
+        Some(meta) => meta,
+        None => {
+            let names = lua.create_table()?;
+            pure(lua, &names)?;
+            library(lua, &names)?;
+            let meta = lua.load(TAKE).set_name("=sandbox").call::<Table>(names)?;
+            lua.set_named_registry_value(SANDBOX, &meta)?;
+            meta
+        }
+    };
+    env.set_metatable(Some(meta))
 }
+
+/// The registry key of the metatable that every sandbox's env has.
+const SANDBOX: &str = "hawk.sandbox";
+
+/// Gives that metatable for a table of the names.
+const TAKE: &str = r#"
+local names = ...
+local pairs, rawset, type = pairs, rawset, type
+local function copy(value)
+  if type(value) ~= "table" then return value end
+  local copied = {}
+  for key, inner in pairs(value) do copied[key] = copy(inner) end
+  return copied
+end
+return {
+  __index = function(env, name)
+    local value = copy(names[name])
+    if value ~= nil then rawset(env, name, value) end
+    return value
+  end,
+}
+"#;
 
 /// Sets in `env` Lua's functions that have no effect but their result, each library a
 /// copy, as `sandbox()` describes.
@@ -650,10 +682,12 @@ pub(super) fn compile(lua: &Lua, program: &Program, env: &Table) -> mlua::Result
 
 /// An error as a person sees it, without Lua's stack traceback.
 pub fn message(error: &anyhow::Error) -> String {
-    if error
-        .chain()
-        .any(|cause| cause.to_string().contains(crate::io::CANCELLED))
-    {
+    // Lua adds to the message, e.g. `runtime error: cancelled`.
+    let cancelled = |cause: String| {
+        let first = cause.lines().next().unwrap_or_default();
+        first.rsplit(": ").next() == Some(crate::io::CANCELLED)
+    };
+    if error.chain().any(|cause| cancelled(cause.to_string())) {
         return crate::io::CANCELLED.to_string();
     }
     let error = format!("{error:#}");

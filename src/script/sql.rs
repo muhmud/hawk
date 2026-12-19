@@ -1213,12 +1213,13 @@ impl Running<'_> {
                     name: &table.name,
                     schema,
                 };
-                let rows = rows
-                    .into_iter()
-                    .map(|row| Ok(fitting.filled(object(row), None)?))
-                    .collect::<Result<Vec<_>>>()?;
-                rows.iter().try_for_each(&mut add)?;
-                self.store().append(table, rows)?;
+                let mut adding = table.adding();
+                for row in rows {
+                    let row = fitting.filled(object(row), None)?;
+                    add(&row)?;
+                    adding.push(row)?;
+                }
+                self.store().append(adding)?;
                 return Ok((count, returning.is_some().then_some(returned)));
             }
             Relation::Rows(..) => unreachable!("`bind` refuses the catalog"),

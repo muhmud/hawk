@@ -1126,21 +1126,32 @@ impl LuaColumns {
     /// `t:append(rows)`; see `add_methods()`.
     fn append(&self, rows: Value) -> mlua::Result<usize> {
         let fitting = self.fitting();
-        let rows: Vec<Row> = match rows {
-            Value::Table(list) if list.raw_len() > 0 => list
-                .sequence_values::<Value>()
-                .map(|row| fitting.row(row?, None))
-                .collect::<mlua::Result<_>>()?,
-            Value::Table(row) => vec![fitting.lua_row(&row, None)?],
-            rows => incoming(rows)?
-                .into_iter()
-                .map(|row| fitting.filled(row, None))
-                .collect::<mlua::Result<_>>()?,
-        };
-        let count = rows.len();
-        self.store
-            .append(&self.table, rows)
-            .map_err(|error| mlua::Error::runtime(format!("{error:#}")))?;
+        let refused = |error: anyhow::Error| mlua::Error::runtime(format!("{error:#}"));
+        let mut adding = self.table.adding();
+        match rows {
+            Value::Table(list) if list.raw_len() > 0 => {
+                for row in list.sequence_values::<Value>() {
+                    adding.push(fitting.row(row?, None)?).map_err(refused)?;
+                }
+            }
+            Value::Table(row) => adding.push(fitting.lua_row(&row, None)?).map_err(refused)?,
+            rows => {
+                let table = self.table.clone();
+                let shared = Rc::new(RefCell::new(adding));
+                let to = shared.clone();
+                each_present(rows, move |row| {
+                    let fitting = Fitting {
+                        name: &table.name,
+                        schema: &table.schema,
+                    };
+                    let row = fitting.filled(row, None)?;
+                    to.borrow_mut().push(row).map_err(refused)
+                })?;
+                adding = shared.replace(self.table.adding());
+            }
+        }
+        let count = adding.count();
+        self.store.append(adding).map_err(refused)?;
         Ok(count)
     }
 }
@@ -1758,17 +1769,49 @@ pub(super) fn many(rows: &Value) -> bool {
 fn present_rows(stream: &Stream) -> mlua::Result<Vec<Field<'static>>> {
     let read = Rc::new(RefCell::new(Vec::new()));
     let kept = read.clone();
-    let each: super::plan::Each = Rc::new(RefCell::new(move |row: crate::record::Row<'_>| {
-        kept.borrow_mut().push(present(row.fields()));
+    present_each(stream, move |row| {
+        kept.borrow_mut().push(row);
         Ok(())
-    }));
-    stream
-        .each(each)
-        .map_err(|error| match crate::schema::invalid(&error) {
-            Some(invalid) => mlua::Error::external(Invalid(invalid.0.clone())),
-            None => mlua::Error::runtime(format!("{error:#}")),
-        })?;
+    })?;
     Ok(read.take())
+}
+
+/// Calls `each` with the rows that `present_rows()` gives, as they come, until it fails.
+fn present_each(
+    stream: &Stream,
+    mut each: impl FnMut(Field<'static>) -> mlua::Result<()> + 'static,
+) -> mlua::Result<()> {
+    let failed = Rc::new(RefCell::new(None));
+    let kept = failed.clone();
+    let each: super::plan::Each = Rc::new(RefCell::new(move |row: crate::record::Row<'_>| {
+        each(present(row.fields())).map_err(|error| {
+            let told = anyhow::anyhow!("{error}");
+            *kept.borrow_mut() = Some(error);
+            told
+        })
+    }));
+    let outcome = stream.each(each);
+    if let Some(error) = failed.take() {
+        return Err(error);
+    }
+    outcome.map_err(|error| match crate::schema::invalid(&error) {
+        Some(invalid) => mlua::Error::external(Invalid(invalid.0.clone())),
+        None => mlua::Error::runtime(format!("{error:#}")),
+    })
+}
+
+/// Calls `each` with the rows that `incoming()` gives for `rows`, a stream's as they come.
+fn each_present(rows: Value, mut each: impl FnMut(Field<'static>) -> mlua::Result<()> + 'static) -> mlua::Result<()> {
+    if let Value::UserData(data) = &rows {
+        if let Some(stream) = super::remote::taken(data) {
+            return present_each(&stream?, each);
+        }
+        if data.is::<Stream>() {
+            let stream = data.borrow::<Stream>()?.clone();
+            return present_each(&stream, each);
+        }
+    }
+    incoming(rows)?.into_iter().try_for_each(&mut each)
 }
 
 /// The rows of `rows`, a stream or a list of rows, each as an object. A stream is run

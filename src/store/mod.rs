@@ -3031,12 +3031,13 @@ impl Store {
         self.columns.borrow().values().cloned().collect()
     }
 
-    /// Adds `rows` to the column table `table`; see `columns::Appended::append()`.
-    pub fn append(&self, table: &Rc<columns::Appended>, rows: Vec<Row>) -> Result<()> {
+    /// Makes the rows of `adding` its column table's, all or none.
+    pub fn append(&self, adding: columns::Adding) -> Result<()> {
+        let table = adding.table().clone();
         let before = table.version();
-        table.append(rows)?;
+        adding.finish()?;
         if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
-            transaction.undo.push(Undo::Columns(table.clone(), before));
+            transaction.undo.push(Undo::Columns(table, before));
         }
         Ok(())
     }

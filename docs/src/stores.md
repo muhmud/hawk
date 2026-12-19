@@ -198,7 +198,9 @@ orders:rows():where |qty > 2|:write()
   they take `snapshot()`'s. Only `store()` in memory keeps one for now.
 
   - `t:append(rows)` adds a row, a list of rows or a stream's rows, all or none, and
-    gives how many. In a `shop:transaction()`, they are taken back if it fails.
+    gives how many. In a `shop:transaction()`, they are taken back if it fails. A
+    stream's rows are moved into blocks as they come, so a large file is best appended
+    in one go: `t:append(source("events.csv"))`.
   - `t:rows()` is a stream of the rows as they were when it began.
   - `order` names a field, such as a time, that rows are read in order of. Rows held
     since the last block may come in any order, and are sorted. A row before the

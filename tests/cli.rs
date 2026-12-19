@@ -7394,6 +7394,18 @@ fn a_column_table_gives_its_rows_in_order_and_refuses_one_too_late() {
         print(count(events:rows()))
         failed(function() events:append { ts = 69000, host = "late", ms = 0 } end)
         failed(function() events:append { ts = 70020, host = "x", ms = "slow" } end)
+        -- A stream's rows are packed as they come: all or none, and after those there are.
+        local big = shop:table("big", event, { engine = "columns", order = "ts" })
+        big:append { ts = 500, host = "first", ms = 0 }
+        local from = {}
+        for i = 1, 150000 do from[i] = { ts = (i * 7) % 150000, ms = i } end
+        local other = shop:table("other_rows", schema { ts = types.integer, ms = types.any }, { engine = "columns" })
+        other:append(from)
+        print(big:append(other:rows():select { "ts", host = |"s"|, "ms" }), #big)
+        show(big:rows():where |ts == 500|)
+        show(big:rows():head(2))
+        failed(function() big:append(other:rows():select { ts = |ts + 200000|, host = |"s"|, ms = |ms > 149999 and "bad" or 1| }) end)
+        print(#big)
         -- A transaction that fails takes its appends back.
         pcall(shop.transaction, shop, function()
           events:append { ts = 80000, host = "x", ms = 1 }
@@ -7434,6 +7446,13 @@ fn a_column_table_gives_its_rows_in_order_and_refuses_one_too_late() {
             "70002",
             "runtime error: events: a row's ts of 69000 is before 70000, of rows held in blocks already",
             r#"the rows do not fit the schema: ms: "slow" is not a number"#,
+            "150000\t150001",
+            "500\tfirst\t0",
+            "500\ts\t21500",
+            "0\ts\t150000",
+            "1\ts\t107143",
+            r#"the rows do not fit the schema: ms: "bad" is not a number"#,
+            "150001",
             "70002",
             "70002\t70003",
             "b\tb\t0",

@@ -9,13 +9,15 @@
 //!   newest   the greatest `order` value among the frozen rows. A row appended with a
 //!            lesser one is refused, so that every frozen block follows the one before,
 //!            e.g. with `order = "ts"`, rows of 10:00 cannot follow a block up to 11:00
+//!   adding   the rows of one append, which are moved into blocks as they come once they
+//!            fill one, and are the table's only when all have come
 //!   version  the frozen blocks and the delta as a read began, which appends do not
 //!            change
 //!
 //! NOTE: a column table lives only in a store in memory. Its rows are not logged, and a
 //! store on disk refuses one.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -24,8 +26,10 @@ use anyhow::{bail, Result};
 use super::Row;
 use crate::blocks::{Blocks, BLOCK};
 use crate::record::Layout;
+use crate::record::Record;
 use crate::schema::{Kind, Schema};
-use crate::stage::Stage;
+use crate::sort::{Direction, Sort, SortKey};
+use crate::stage::{Expr, Stage};
 use crate::value::Value;
 
 /// A table that rows are appended to; see the module's glossary.
@@ -35,6 +39,103 @@ pub struct Appended {
     /// The place of the `order` field among the schema's.
     order: Option<usize>,
     version: RefCell<Version>,
+    /// How many rows are held before they are moved into blocks, which is `BLOCK` but in tests.
+    full: Cell<usize>,
+}
+
+/// Puts the rows it is given into blocks.
+struct Into(Rc<RefCell<Blocks>>);
+
+impl Stage for Into {
+    fn start(&mut self, _layout: &Layout) -> Result<()> {
+        Ok(())
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        self.0.borrow_mut().push(record)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.0.borrow_mut().finish()
+    }
+}
+
+/// See the glossary.
+pub struct Adding {
+    table: Rc<Appended>,
+    /// The rows so far, while they are few.
+    rows: Vec<Row>,
+    packed: Option<Packed>,
+    count: usize,
+}
+
+/// Rows in blocks, in the order they came.
+#[derive(Default)]
+struct Packed {
+    blocks: Blocks,
+    /// Their least and greatest `order` values, in a table that has an order.
+    bounds: Option<(Value<'static>, Value<'static>)>,
+    /// Whether a row came after one with a greater `order` value.
+    unsorted: bool,
+}
+
+impl Packed {
+    fn push(&mut self, table: &Appended, row: &Row) -> Result<()> {
+        if let Some(at) = table.order {
+            let value = &row[at];
+            match &mut self.bounds {
+                None => self.bounds = Some((value.clone(), value.clone())),
+                Some((least, greatest)) => {
+                    if table.compare(value, greatest)? != Ordering::Less {
+                        *greatest = value.clone();
+                    } else {
+                        self.unsorted = true;
+                        if table.compare(value, least)? == Ordering::Less {
+                            *least = value.clone();
+                        }
+                    }
+                }
+            }
+        }
+        self.blocks.push(row)
+    }
+}
+
+impl Adding {
+    /// Adds `row`, which fits the schema. Fails if its `order` value is before the newest.
+    pub fn push(&mut self, row: Row) -> Result<()> {
+        self.count += 1;
+        if let Some(packed) = &mut self.packed {
+            self.table.follows(&row)?;
+            return packed.push(&self.table, &row);
+        }
+        self.rows.push(row);
+        if self.rows.len() >= self.table.full.get() {
+            let mut packed = Packed::default();
+            for row in self.rows.drain(..) {
+                self.table.follows(&row)?;
+                packed.push(&self.table, &row)?;
+            }
+            self.packed = Some(packed);
+        }
+        Ok(())
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Makes the rows the table's, after those that it has now.
+    pub(super) fn finish(self) -> Result<()> {
+        let Some(packed) = self.packed else {
+            return self.table.append(self.rows);
+        };
+        self.table.append_packed(packed)
+    }
+
+    pub(super) fn table(&self) -> &Rc<Appended> {
+        &self.table
+    }
 }
 
 /// A table's rows as a read began; see the glossary.
@@ -86,6 +187,7 @@ impl Appended {
             schema,
             order,
             version: RefCell::default(),
+            full: Cell::new(BLOCK),
         })
     }
 
@@ -101,28 +203,104 @@ impl Appended {
 
     /// Adds `rows`, which fit the schema, after those there are, and freezes the delta
     /// once it holds a block. Adds none if a row's `order` value is before the newest.
-    pub(super) fn append(&self, rows: Vec<Row>) -> Result<()> {
+    fn append(&self, rows: Vec<Row>) -> Result<()> {
+        rows.iter().try_for_each(|row| self.follows(row))?;
         let mut version = self.version.borrow_mut();
-        if let (Some(at), Some(newest)) = (self.order, &version.newest) {
-            for row in &rows {
-                if self.compare(&row[at], newest)? == Ordering::Less {
-                    bail!(
-                        "{}: a row's {} of {} is before {}, of rows held in blocks already",
-                        self.name,
-                        self.schema.fields[at].0,
-                        row[at].text(),
-                        newest.text()
-                    );
-                }
-            }
-        }
         Rc::make_mut(&mut version.delta).extend(rows);
-        let full = version.delta.len() >= BLOCK;
+        let full = version.delta.len() >= self.full.get();
         drop(version);
         if full {
             self.freeze()?;
         }
         Ok(())
+    }
+
+    /// Begins an append.
+    pub fn adding(self: &Rc<Self>) -> Adding {
+        Adding {
+            table: self.clone(),
+            rows: Vec::new(),
+            packed: None,
+            count: 0,
+        }
+    }
+
+    /// Fails if `row` would have to be before a frozen row.
+    fn follows(&self, row: &Row) -> Result<()> {
+        match self.order {
+            Some(at) => self.not_late(&row[at]),
+            None => Ok(()),
+        }
+    }
+
+    /// `follows()` for a row whose `order` value is `value`.
+    fn not_late(&self, value: &Value<'_>) -> Result<()> {
+        let version = self.version.borrow();
+        let (Some(at), Some(newest)) = (self.order, &version.newest) else {
+            return Ok(());
+        };
+        if self.compare(value, newest)? == Ordering::Less {
+            bail!(
+                "{}: a row's {} of {} is before {}, of rows held in blocks already",
+                self.name,
+                self.schema.fields[at].0,
+                value.text(),
+                newest.text()
+            );
+        }
+        Ok(())
+    }
+
+    /// Adds `packed` after the rows there are, and freezes the delta. Adds none if a row of
+    /// either would have to be before a frozen one.
+    fn append_packed(&self, mut packed: Packed) -> Result<()> {
+        packed.blocks.finish()?;
+        if let (Some(at), Some((least, greatest))) = (self.order, packed.bounds.take()) {
+            // The table may have been appended to since the rows were checked.
+            self.not_late(&least)?;
+            let delta = self.version.borrow().delta.clone();
+            let mut newest = greatest;
+            let mut mixed = packed.unsorted;
+            for row in delta.iter() {
+                mixed |= self.compare(&row[at], &least)? == Ordering::Greater;
+                if self.compare(&row[at], &newest)? == Ordering::Greater {
+                    newest = row[at].clone();
+                }
+            }
+            let blocks = match mixed {
+                true => self.sorted_blocks(at, &delta, &packed.blocks)?,
+                false => {
+                    self.freeze()?;
+                    packed.blocks
+                }
+            };
+            let mut version = self.version.borrow_mut();
+            Rc::make_mut(&mut version.frozen).push(Rc::new(blocks));
+            version.delta = Rc::default();
+            version.newest = Some(newest);
+            return Ok(());
+        }
+        self.freeze()?;
+        Rc::make_mut(&mut self.version.borrow_mut().frozen).push(Rc::new(packed.blocks));
+        Ok(())
+    }
+
+    /// The rows of `delta` and then those of `blocks`, in blocks sorted by the field at `at`,
+    /// as `sorted()` sorts them.
+    fn sorted_blocks(&self, at: usize, delta: &[Row], blocks: &Blocks) -> Result<Blocks> {
+        let made = Rc::new(RefCell::new(Blocks::default()));
+        let key = SortKey {
+            expr: Expr::Position(at),
+            direction: Direction::default(),
+        };
+        let layout = Layout::named(self.fields());
+        let mut sort = Sort::new(vec![key], None, Box::new(Into(made.clone())));
+        sort.start(&layout)?;
+        delta.iter().try_for_each(|row| sort.push(row))?;
+        blocks.replay(&mut sort, &layout)?;
+        sort.finish()?;
+        drop(sort);
+        Ok(made.take())
     }
 
     /// Moves the delta into blocks; see the glossary.
@@ -191,5 +369,93 @@ impl Appended {
 
     fn compare(&self, a: &Value<'_>, b: &Value<'_>) -> Result<Ordering> {
         crate::group::compare(&self.name, a, b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::schema::Type;
+    use crate::stage::testing::Gather;
+
+    /// A table of `value` and `n`, ordered by `value` if `ordered`, that moves 8 rows into blocks.
+    fn table(ordered: bool, text: bool) -> Rc<Appended> {
+        let kind = if text { Kind::Text } else { Kind::Integer };
+        let schema = Schema {
+            fields: vec![
+                ("value".to_string(), Type::new(kind)),
+                ("n".to_string(), Type::new(Kind::Integer)),
+            ],
+            ..Schema::default()
+        };
+        let table = Appended::new("t", Rc::new(schema), ordered.then_some("value")).unwrap();
+        table.full.set(8);
+        Rc::new(table)
+    }
+
+    fn read(table: &Appended, version: &Version) -> Vec<Vec<Value<'static>>> {
+        let gather = Gather::new(true);
+        let read = gather.rows.clone();
+        let mut stage: Box<dyn Stage> = Box::new(gather);
+        stage.start(&Layout::named(table.fields())).unwrap();
+        table.read(version, &mut *stage).unwrap();
+        stage.finish().unwrap();
+        drop(stage);
+        read.take()
+    }
+
+    proptest! {
+        /// Whatever the sizes of the appends and the order of their rows, a table gives every row
+        /// of those it took, sorted by its order and then as they came. It refuses an append with
+        /// a row before its newest whole, and a version read later is as it was.
+        #[test]
+        fn appends_of_any_size_are_read_as_if_sorted_at_once(
+            ordered: bool,
+            text: bool,
+            appends in prop::collection::vec((0i64..60, prop::collection::vec(0i64..40, 0..40), 0u8..6), 1..12),
+        ) {
+            let table = table(ordered, text);
+            let value = |value: i64| match text {
+                true => Value::Str(value.to_string().into()),
+                false => Value::Int(value),
+            };
+            let order = |a: &Value<'static>, b: &Value<'static>| crate::group::compare("t", a, b).unwrap();
+            let mut expected: Vec<Vec<Value<'static>>> = Vec::new();
+            let mut n = 0;
+            let mut before = None;
+            for (from, values, then) in appends {
+                let newest = table.version.borrow().newest.clone();
+                let given: Vec<Vec<Value<'static>>> = values
+                    .iter()
+                    .map(|of| {
+                        n += 1;
+                        vec![value(from + of), Value::Int(n)]
+                    })
+                    .collect();
+                let late = newest.is_some_and(|newest| given.iter().any(|row| order(&row[0], &newest) == Ordering::Less));
+                let mut adding = table.adding();
+                let added = given.iter().try_for_each(|row| adding.push(row.clone().into()));
+                prop_assert_eq!(added.and_then(|()| adding.finish()).is_err(), late);
+                if !late {
+                    expected.extend(given);
+                    if ordered {
+                        expected.sort_by(|a, b| order(&a[0], &b[0]));
+                    }
+                }
+                if then == 0 {
+                    table.freeze().unwrap();
+                }
+                prop_assert_eq!(read(&table, &table.version()), expected.clone());
+                prop_assert_eq!(table.version().len(), expected.len());
+                if then == 1 {
+                    before = Some((table.version(), expected.clone()));
+                }
+            }
+            if let Some((version, expected)) = before {
+                prop_assert_eq!(read(&table, &version), expected);
+            }
+        }
     }
 }

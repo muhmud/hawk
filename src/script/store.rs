@@ -84,6 +84,17 @@ fn dispatched<T>(store: &Store, value: mlua::Result<T>) -> mlua::Result<T> {
     Ok(value)
 }
 
+/// Fails if `name` is not for a program's reader.
+pub(super) fn own_reader(name: &str) -> mlua::Result<()> {
+    match name.starts_with(':') {
+        true => Err(mlua::Error::runtime(format!(
+            "reader: a name that starts with \":\" is hawk's, e.g. \"{}\"",
+            store::ARCHIVED
+        ))),
+        false => Ok(()),
+    }
+}
+
 /// `shop:reader(name)`; see `reader` in `store::log`.
 struct LuaReader {
     store: Rc<Store>,
@@ -120,7 +131,7 @@ impl UserData for LuaReader {
 }
 
 /// The handler that calls `function` with each commit, as `tx_to_lua()` gives it.
-fn handler(lua: &Lua, function: Function) -> store::Handler {
+pub(super) fn handler(lua: &Lua, function: Function) -> store::Handler {
     let lua = lua.weak();
     Rc::new(move |tx| {
         let lua = lua.upgrade();
@@ -913,12 +924,7 @@ impl UserData for LuaStore {
         // `shop:reader(name)`: the reader `name`, whose position the store keeps; see
         // `LuaReader`.
         methods.add_method("reader", |_, this, name: String| {
-            if name.starts_with(':') {
-                return Err(mlua::Error::runtime(format!(
-                    "reader: a name that starts with \":\" is hawk's, e.g. \"{}\"",
-                    store::ARCHIVED
-                )));
-            }
+            own_reader(&name)?;
             Ok(LuaReader {
                 store: this.store.clone(),
                 name,

@@ -120,6 +120,11 @@ impl Client {
         Ok(client)
     }
 
+    /// Another connection to the same store.
+    pub fn again(&self) -> Result<Client> {
+        Client::connect(&self.url, &self.token, self.timeout, self.compress)
+    }
+
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -330,6 +335,17 @@ impl Client {
     }
 
     fn receive(&mut self, deadline: Instant) -> Result<u32> {
+        let bytes = self.frame(deadline)?;
+        let taken = self.take(&bytes);
+        if taken.is_err() {
+            self.stream = None;
+        }
+        taken
+    }
+
+    /// The next frame without its length. The bytes of the window that it took are given
+    /// back once there are enough of them.
+    pub(super) fn frame(&mut self, deadline: Instant) -> Result<Vec<u8>> {
         self.fill(4, deadline)?;
         let head = &self.received[self.taken..self.taken + 4];
         let length = Reader::new(head).u32()? as usize;
@@ -345,26 +361,29 @@ impl Client {
             self.received.clear();
             self.taken = 0;
         }
-        let taken = self.take(&bytes);
-        if taken.is_err() {
+        if bytes[HEAD - 1] & COUNTED != 0 {
+            self.read += length - HEAD;
+            if self.read >= WINDOW / 2 {
+                let more = super::more(std::mem::take(&mut self.read));
+                self.post(&more)?;
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Sends `frame`, which has no reply.
+    pub(super) fn post(&mut self, frame: &[u8]) -> Result<()> {
+        let stream = self.stream.as_mut().context("the connection is closed")?;
+        let sent = stream.write_all(frame);
+        if sent.is_err() {
             self.stream = None;
         }
-        taken
+        sent.with_context(|| format!("the connection to {} broke", self.url))
     }
 
     /// Takes the frame `bytes` into the slot of its request, and gives its ticket.
     fn take(&mut self, bytes: &[u8]) -> Result<u32> {
         let frame = Frame::read(bytes)?;
-        if frame.flags & COUNTED != 0 {
-            self.read += frame.payload.len();
-            if self.read >= WINDOW / 2 {
-                let more = super::more(std::mem::take(&mut self.read));
-                let stream = self.stream.as_mut().context("the connection is closed")?;
-                stream
-                    .write_all(&more)
-                    .with_context(|| format!("the connection to {} broke", self.url))?;
-            }
-        }
         let Some(Slot::InFlight { rows, wanted }) = self.slots.get_mut(&frame.id) else {
             bail!("{} sent a reply to no request", self.url);
         };

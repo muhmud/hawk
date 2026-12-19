@@ -55,6 +55,7 @@ pub mod columns;
 #[cfg(test)]
 mod crash;
 pub mod disk;
+pub mod feed;
 pub mod log;
 pub mod plan;
 pub mod remote;
@@ -3210,6 +3211,27 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// The log's records from LSN `from`, or from the first it holds, for another hawk to
+    /// follow; see `feed`. With `once`, they end with the last commit there is now.
+    pub fn feed(&self, from: Option<u64>, once: bool) -> Result<feed::Feed> {
+        let (log, from, last) = self.bounds(from.map(Position::Lsn), None)?;
+        if from > last + 1 {
+            bail!(
+                "the store's last commit is LSN {last}, so LSN {} is not its own",
+                from - 1
+            );
+        }
+        let catalog = || {
+            let catalog = self.catalog.borrow();
+            catalog
+                .iter()
+                .map(|(name, known)| (known.id, known.entry(name)))
+                .collect()
+        };
+        let catalog = (from == last + 1).then(catalog);
+        Ok(log.borrow().feed(catalog, from, once.then_some(last)))
     }
 
     /// Adds `handle` as a listener, which `dispatch()` gives each later commit that a

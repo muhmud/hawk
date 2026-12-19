@@ -20,6 +20,9 @@ const SIGNATURES: &[(&str, &str)] = &[
     ),
     ("run", "(function(...) ... end, ...)"),
     ("pipelined", "()"),
+    ("reader", "(name)"),
+    ("follow", "(function(tx) ... end, { live = false })"),
+    ("seek", "(lsn)"),
     // Methods of a stream.
     ("select", "{ column, name = expression, matching \"regex\", ... }"),
     ("where", "(condition, { name = aggregate:over(column) })"),

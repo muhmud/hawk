@@ -3099,6 +3099,249 @@ fn a_remote_stream_is_used_as_a_stream_is() {
     });
 }
 
+/// A hawk that runs until it is dropped.
+struct Running {
+    child: std::process::Child,
+    /// The lines of its standard output and its standard error as they come.
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl Running {
+    fn start(dir: &Path, name: &str, program: &str) -> Running {
+        use std::io::{BufRead, BufReader, Read};
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hawk"))
+            .args(["-f", &file(dir, name, program)])
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (sender, lines) = std::sync::mpsc::channel();
+        let outputs: [Box<dyn Read + Send>; 2] = [
+            Box::new(child.stdout.take().unwrap()),
+            Box::new(child.stderr.take().unwrap()),
+        ];
+        for output in outputs {
+            let sender = sender.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(output).lines().map_while(Result::ok) {
+                    let _ = sender.send(line);
+                }
+            });
+        }
+        Running { child, lines }
+    }
+
+    /// The first line from now on that contains `part`.
+    fn line(&self, part: &str) -> String {
+        let mut seen = Vec::new();
+        loop {
+            match self.lines.recv_timeout(std::time::Duration::from_secs(20)) {
+                Ok(line) if line.contains(part) => return line,
+                Ok(line) => seen.push(line),
+                Err(_) => panic!("no line has {part:?}, after {seen:#?}"),
+            }
+        }
+    }
+
+    /// Asks it to stop, as Ctrl-C does, and waits until it has.
+    fn stop(mut self) {
+        let pid = self.child.id().to_string();
+        Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+        self.child.wait().unwrap();
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A server of the store `name` in `dir`, which keeps its log, at `address`.
+fn kept(dir: &Path, name: &str, address: &str, options: &str) -> (Running, String) {
+    let program = format!(
+        r#"
+        local shop = store("{name}", {{ keep = "1h"{options} }})
+        shop:table("orders", schema({{ id = types.integer, qty = types.integer }}, {{ key = "id" }}))
+        shop:table("other", schema({{ id = types.integer }}, {{ key = "id" }}))
+        serve("hawk://{address}"):store("shop", shop)
+        "#
+    );
+    let running = Running::start(dir, &format!("{name}.lua"), &program);
+    let line = running.line("serving hawk://");
+    let address = line.rsplit("hawk://").next().unwrap().to_string();
+    (running, address)
+}
+
+#[test]
+fn a_remote_reader_gives_the_transactions_after_its_position() {
+    let dir = dir("follow_once");
+    let (server, address) = kept(&dir, "data", "127.0.0.1:0", ", segment = \"1KB\"");
+    let run = |program: &str| {
+        let run = hawk(
+            &[&format!(
+                "shop = connect('hawk://{address}/shop'); orders = shop:table('orders')\n{program}"
+            )],
+            "",
+        );
+        assert!(run.success, "{}", run.stderr);
+        run.stdout
+    };
+    let follow = r#"
+        local reader, count, sum = shop:reader("billing"), 0, 0
+        reader:follow(function(tx)
+            for change in tx:changes { table = "orders" } do
+                if change.op == "schema" then goto next end
+                count, sum = count + 1, sum + (change.after and change.after.qty or -change.before.qty)
+                ::next::
+            end
+        end, { live = false })
+        print(count, sum, reader:lsn())
+    "#;
+    run("for i = 1, 100 do orders:insert { id = i, qty = i } end");
+    let first = run(follow);
+    assert!(first.starts_with("100\t5050\t"), "{first}");
+    assert!(run(follow).starts_with("0\t0\t"));
+    run("orders:upsert { { id = 1, qty = 5 }, { id = 101, qty = 7 } } orders:delete(2)");
+    assert!(run(follow).starts_with("3\t10\t"));
+    // Another reader has its own position, and a position can be moved.
+    assert!(run(&follow.replace("billing", "audit")).starts_with("103\t5060\t"));
+    assert!(run(&format!("shop:reader('billing'):seek(0) {follow}")).starts_with("103\t5060\t"));
+    // A transaction whose handler fails is not handled, and those before it are.
+    let failed = run(r#"
+        shop:reader("picky"):follow(function(tx)
+            for change in tx:changes() do
+                if change.op == "insert" and change.key.id == 3 then error("no threes") end
+            end
+        end, { live = false })
+    "#
+    .replace("shop:reader", "print(pcall(function() shop:reader")
+    .replace("{ live = false })", "{ live = false }) end))")
+    .as_str());
+    assert!(failed.starts_with("false") && failed.contains("no threes"), "{failed}");
+    assert!(run(&follow.replace("billing", "picky")).starts_with("101\t5057\t"));
+    for (program, expected) in [
+        ("shop:reader(':archive')", "is hawk's"),
+        ("shop:reader('x'):follow(print, { live = 1 })", "live is true or false"),
+        (
+            "shop:reader('x'):follow(print, { lively = true })",
+            "no option is called",
+        ),
+        (
+            "shop:reader('x'):seek(100000) shop:reader('x'):follow(print)",
+            "is not its own",
+        ),
+    ] {
+        let run = hawk(&[&format!("shop = connect('hawk://{address}/shop'); {program}")], "");
+        assert!(
+            !run.success && run.stderr.contains(expected),
+            "{program}: {}",
+            run.stderr
+        );
+    }
+    server.stop();
+    // The positions are kept as the store is.
+    let (_server, address) = kept(&dir, "data", "127.0.0.1:0", "");
+    let lsn = hawk(
+        &[&format!(
+            "print(connect('hawk://{address}/shop'):reader('billing'):lsn())"
+        )],
+        "",
+    );
+    assert_ne!(lsn.stdout, "nil\n", "{}", lsn.stderr);
+}
+
+#[test]
+fn a_follower_takes_commits_as_they_are_made_and_outlives_its_server() {
+    let dir = dir("follow_live");
+    let (server, address) = kept(&dir, "data", "127.0.0.1:0", "");
+    let write = |program: &str| {
+        let run = hawk(
+            &[&format!(
+                "orders = connect('hawk://{address}/shop'):table('orders') {program}"
+            )],
+            "",
+        );
+        assert!(run.success, "{}", run.stderr);
+    };
+    write("orders:insert { id = 1, qty = 1 }");
+    let follower = format!(
+        r#"
+        local copy = store("copy"):table("orders", schema({{ id = types.integer, qty = types.integer }}, {{ key = "id" }}))
+        local tries = 0
+        connect("hawk://{address}/shop", {{ compress = true }}):reader("copy"):follow(function(tx)
+            for change in tx:changes {{ table = "orders" }} do
+                if change.op == "schema" then return end
+                if change.key.id == 3 then
+                    tries = tries + 1
+                    if tries == 1 then error("not yet") end
+                end
+                if change.after then copy:upsert(change.after) else copy:delete(change.key) end
+                print(change.op, change.key.id, change.after and change.after.qty)
+            end
+        end)
+        print "following"
+        "#
+    );
+    let following = Running::start(&dir, "follow.lua", &follower);
+    following.line("insert\t1\t1");
+    write("orders:insert { id = 2, qty = 2 }");
+    following.line("insert\t2\t2");
+    // A failure is told, and the transaction comes again, before the next.
+    write("orders:insert { id = 3, qty = 3 } orders:insert { id = 4, qty = 4 }");
+    assert!(following.line("hawk: follow: LSN").contains("not yet"));
+    following.line("insert\t3\t3");
+    following.line("insert\t4\t4");
+    server.stop();
+    following.line("trying again");
+    let (server, _) = kept(&dir, "data", &address, "");
+    write("orders:update { id = 4, qty = 40 }");
+    following.line("update\t4\t40");
+    // A follower that stops goes on from where it was.
+    following.stop();
+    write("orders:delete(1)");
+    let following = Running::start(&dir, "follow.lua", &follower);
+    following.line("delete\t1\tnil");
+    // Another that follows as the same reader takes its place.
+    let other = Running::start(
+        &dir,
+        "other.lua",
+        &format!("connect('hawk://{address}/shop'):reader('copy'):follow(|tx => print('other', tx.lsn)|)"),
+    );
+    assert!(following.line("no longer followed").contains("same reader"));
+    write("orders:insert { id = 5, qty = 5 }");
+    other.line("other");
+    drop(other);
+    following.stop();
+    // Its LSNs mean nothing in another store at the same address.
+    let third = Running::start(&dir, "third.lua", &follower.replace("\"copy\")", "\"third\")"));
+    third.line("insert\t5\t5");
+    server.stop();
+    third.line("trying again");
+    // It has more commits, so the follower's place is within its log.
+    let filled = format!(
+        "local t = store('{}', {{ keep = '1h' }}):table('orders', schema({{ id = types.integer, qty = types.integer }}, {{ key = 'id' }})) \
+         for i = 1, 50 do t:insert {{ id = i, qty = i }} end",
+        dir.join("another").display()
+    );
+    assert!(hawk(&[&filled], "").success);
+    let _other = kept(&dir, "another", &address, "");
+    assert!(third.line("no longer followed").contains("another store"));
+    drop(third);
+    let copied = hawk(
+        &[&format!("store('{}'):table('orders', schema({{ id = types.integer, qty = types.integer }}, {{ key = 'id' }})):rows():select {{ 'id', 'qty' }}", dir.join("copy").display())],
+        "",
+    );
+    assert_eq!(
+        copied.stdout, "{\"id\":2,\"qty\":2}\n{\"id\":3,\"qty\":3}\n{\"id\":4,\"qty\":40}\n",
+        "{}",
+        copied.stderr
+    );
+}
+
 #[test]
 fn a_peer_is_held_to_the_sandbox_and_its_limits() {
     peers("peer_limits", |address| {

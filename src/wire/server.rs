@@ -11,24 +11,25 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use super::{
-    begin, end, pack, Frame, Kind, Request, Texts, COUNTED, HEAD, LARGEST_FRAME, LAST, MOST_WAITING, PIECE, WHOLE,
-    WINDOW,
+    begin, end, follow, pack, Frame, Kind, Request, Texts, BUSY, COUNTED, HEAD, LARGEST_FRAME, LAST, MOST_WAITING,
+    PIECE, STOPPING, WHOLE, WINDOW,
 };
 use crate::blocks::Blocks;
 use crate::http::{Held, Sending, PATIENCE};
 use crate::record::Layout;
 use crate::server::{self, Event};
 use crate::store::codec;
+use crate::store::feed::Feed;
 use crate::value::Value;
 
 /// The most bytes of a frame before the peer has shown the token.
@@ -36,6 +37,9 @@ const LARGEST_HELLO: usize = 4 << 10;
 
 /// The most bytes of a reply.
 const MOST_REPLY: usize = 64 << 20;
+
+/// Why a feed ends when another follower takes its reader.
+const REPLACED: &str = "another program follows as the same reader";
 
 /// The bytes read from or written to a connection at once.
 const BATCH: usize = 64 << 10;
@@ -62,7 +66,7 @@ pub struct Cancel(Mutex<(bool, Option<Stop>)>);
 type Stop = Box<dyn FnOnce() + Send>;
 
 impl Cancel {
-    fn cancel(&self) {
+    pub fn cancel(&self) {
         let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.0 = true;
         if let Some(stop) = state.1.take() {
@@ -100,6 +104,7 @@ struct Sent {
     bytes: Vec<u8>,
     /// The rows to send after `bytes`.
     rows: Option<Blocks>,
+    feed: Option<Box<Feed>>,
     cancel: Arc<Cancel>,
     _held: Held,
     _waiting: OwnedSemaphorePermit,
@@ -113,6 +118,7 @@ impl Reply {
                 id,
                 bytes: Vec::new(),
                 rows: None,
+                feed: None,
             },
             cancel: Arc::default(),
             out: out.clone(),
@@ -126,13 +132,14 @@ impl Reply {
         let mut held = Held::default();
         if held.take(self.frames.bytes.len()).is_err() {
             held = Held::default();
-            self.frames.fail("the server is busy");
+            self.frames.fail(BUSY);
         }
         // It fails only if the peer has gone.
         let _ = self.out.send(Sent {
             id: self.frames.id,
             bytes: self.frames.bytes,
             rows: self.frames.rows,
+            feed: self.frames.feed,
             cancel: self.cancel,
             _held: held,
             _waiting: self.waiting,
@@ -152,6 +159,7 @@ pub struct Frames {
     bytes: Vec<u8>,
     /// The rows that `write()` sends after `bytes`.
     rows: Option<Blocks>,
+    feed: Option<Box<Feed>>,
 }
 
 impl Frames {
@@ -199,9 +207,15 @@ impl Frames {
         }
     }
 
+    /// Answers with `feed`, which takes the connection to itself.
+    pub fn feed(&mut self, feed: Feed) {
+        self.feed = Some(Box::new(feed));
+    }
+
     /// Answers with `message` in place of anything written before.
     pub fn fail(&mut self, message: &str) {
         self.rows = None;
+        self.feed = None;
         self.bytes = failure(self.id, message);
     }
 }
@@ -245,19 +259,31 @@ async fn serve(number: usize, token: Token, stream: TcpStream) -> Result<()> {
     stream.set_nodelay(true)?;
     let (reader, writer) = stream.into_split();
     let window = Arc::new(Semaphore::new(WINDOW));
-    let served = read(number, token, reader, writer, &window).await;
+    let mut following = None;
+    let served = read(number, token, reader, writer, &window, &mut following).await;
+    if let Some((store, reader)) = following {
+        let position = Position {
+            server: number,
+            store,
+            reader,
+            lsn: None,
+        };
+        let _ = server::events().send(Event::Position(position));
+    }
     // Rows that wait for the window have no one to go to.
     window.close();
     served
 }
 
-/// Reads the requests of one connection until it ends.
+/// Reads the requests of one connection until it ends. `following` is set to the store
+/// and the reader that the peer follows, if it does.
 async fn read(
     number: usize,
     token: Token,
     reader: OwnedReadHalf,
     writer: OwnedWriteHalf,
     window: &Arc<Semaphore>,
+    following: &mut Option<(Arc<str>, String)>,
 ) -> Result<()> {
     let mut reader = BufReader::with_capacity(BATCH, reader);
     let (out, written) = mpsc::unbounded_channel();
@@ -294,12 +320,24 @@ async fn read(
             window.add_permits(more);
             continue;
         }
+        if length == HEAD + 8 && head[0] == Kind::Handled as u8 {
+            let lsn = timeout(PATIENCE, reader.read_u64_le()).await??;
+            let (store, reader) = following.clone().context("the peer follows nothing")?;
+            server::events().send(Event::Position(Position {
+                server: number,
+                store,
+                reader,
+                lsn: Some(lsn),
+            }))?;
+            continue;
+        }
+        ensure!(following.is_none(), "a feed has its connection to itself");
         let reply = Reply::new(id, &out, waited);
         let mut held = Held::default();
         if held.take(length).is_err() {
             drop(held);
             pass_over(&mut reader, length - HEAD).await?;
-            reply.refuse("the server is busy");
+            reply.refuse(BUSY);
             // It may have a text that the peer takes to be held.
             ensure!(head[0] != Kind::Run as u8, "a program was not read");
             continue;
@@ -347,13 +385,16 @@ async fn read(
         };
         store = Some(opened.clone());
         if server::stopping() {
-            reply.refuse("the server is stopping");
+            reply.refuse(STOPPING);
             continue;
         }
         if cancels.len() >= 2 * MOST_WAITING {
             cancels.retain(|_, cancel| Arc::strong_count(cancel) > 1);
         }
         cancels.insert(id, reply.cancel.clone());
+        if let Request::Follow { reader, .. } = &request {
+            *following = Some((opened.clone(), reader.clone()));
+        }
         server::events().send(Event::Peer(Box::new(Peer {
             server: number,
             store: opened,
@@ -390,6 +431,16 @@ fn admitted(token: &Token, shown: &str) -> bool {
     token.len() == shown.len() && std::hint::black_box(differing) == 0
 }
 
+/// Where the follower of a feed has got to, for the Lua thread.
+pub struct Position {
+    /// The number of the server, and the store and the reader that are followed.
+    pub server: usize,
+    pub store: Arc<str>,
+    pub reader: String,
+    /// The last LSN handled, or none once the connection has ended.
+    pub lsn: Option<u64>,
+}
+
 /// The rows of a reply on their way to the peer.
 struct Stream {
     sent: Sent,
@@ -424,6 +475,17 @@ async fn write(
                 if !write_all(&mut writer, &sent.bytes).await {
                     return;
                 }
+                if let Some(feed) = sent.feed.take() {
+                    let (id, cancel) = (sent.id, sent.cancel.clone());
+                    // A feed may never end, so it must not keep hawk from stopping.
+                    drop(sent);
+                    let compress = compress.load(Ordering::Relaxed);
+                    let mut sender = FeedSender { writer, window, id };
+                    if let Err(error) = sender.send(*feed, &mut written, &cancel, compress).await {
+                        let _ = write_all(&mut sender.writer, &failure(id, &format!("{error:#}"))).await;
+                    }
+                    return;
+                }
                 if let Some(blocks) = sent.rows.take() {
                     streams.push_back(Stream {
                         sent,
@@ -445,6 +507,81 @@ async fn write(
                 }
             }
         }
+    }
+}
+
+/// Writes a feed, and then nothing else, to its connection.
+struct FeedSender {
+    writer: OwnedWriteHalf,
+    window: Arc<Semaphore>,
+    id: u32,
+}
+
+impl FeedSender {
+    /// Sends `feed` until it ends, the connection does, or `cancel` is cancelled. An error
+    /// is for the follower.
+    async fn send(
+        &mut self,
+        mut feed: Feed,
+        written: &mut UnboundedReceiver<Sent>,
+        cancel: &Cancel,
+        compress: bool,
+    ) -> Result<()> {
+        let cancelled = Arc::new(Notify::new());
+        let notify = cancelled.clone();
+        cancel.stops(move || notify.notify_one());
+        let header = super::deflate(&crate::store::log::frame(&feed.header().await?), compress)?;
+        if !self.payload(&header).await {
+            return Ok(());
+        }
+        while !feed.ended() {
+            tokio::select! {
+                biased;
+                _ = cancelled.notified() => bail!(REPLACED),
+                sent = written.recv() => match sent {
+                    // The connection has ended.
+                    None => return Ok(()),
+                    Some(_) => continue,
+                },
+                ready = timeout(follow::BEAT, feed.ready()) => if ready.is_err() {
+                    if !self.frame(&[], 0).await {
+                        return Ok(());
+                    }
+                    continue;
+                },
+            }
+            let records = feed.batch().await?;
+            let payload = tokio::task::spawn_blocking(move || follow::payload(&records, compress)).await??;
+            if !self.payload(&payload).await {
+                return Ok(());
+            }
+        }
+        self.frame(&[], LAST).await;
+        Ok(())
+    }
+
+    /// Sends `payload` in pieces as the window allows. False once the connection has ended.
+    async fn payload(&mut self, payload: &[u8]) -> bool {
+        let count = payload.len().div_ceil(PIECE);
+        for (at, piece) in payload.chunks(PIECE).enumerate() {
+            let Ok(permits) = self.window.acquire_many(piece.len() as u32).await else {
+                return false;
+            };
+            permits.forget();
+            let whole = if at + 1 == count { WHOLE } else { 0 };
+            if !self.frame(piece, COUNTED | whole).await {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn frame(&mut self, payload: &[u8], flags: u8) -> bool {
+        let mut frame = Vec::with_capacity(4 + HEAD + payload.len());
+        let start = begin(&mut frame, Kind::Log, self.id);
+        frame.extend_from_slice(payload);
+        end(&mut frame, start, flags).expect("a piece fits a frame");
+        write_all(&mut self.writer, &frame).await
     }
 }
 

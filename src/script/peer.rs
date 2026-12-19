@@ -15,19 +15,20 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{ensure, Result};
-use mlua::{AnyUserData, Function, Lua, MultiValue, Table, UserData, UserDataMethods, Value, Variadic};
+use mlua::{AnyUserData, Function, IntoLua, Lua, MultiValue, Table, UserData, UserDataMethods, Value, Variadic};
 
 use super::model::{Limits, Query};
 use super::plan::Session;
 use super::remote::{plain, RemoteStream};
 use super::row::{from_lua, portable, to_lua};
-use super::store::{failed, incoming, many, LuaStore, LuaTable};
+use super::store::{failed, handler, incoming, many, own_reader, LuaStore, LuaTable};
 use super::stream::Stream;
 use crate::blocks::Blocks;
 use crate::record::{Layout, Row};
 use crate::store::{Put, Store};
 use crate::value::Value as Field;
 use crate::wire::client::{self, Client};
+use crate::wire::follow::Feed;
 use crate::wire::server::{Cancel, Frames, Token};
 use crate::wire::{Param, Program, Request};
 
@@ -69,6 +70,9 @@ pub(super) struct Offered {
     limits: Limits,
     /// The programs run before, by their source, with the bytes of those sources.
     compiled: RefCell<(HashMap<String, Function>, usize)>,
+    /// The feed of each reader that a peer follows as, which ends once another follows as
+    /// the same one.
+    feeds: RefCell<HashMap<String, Arc<Cancel>>>,
 }
 
 /// The bytes of source at which the compiled programs of a store are all dropped.
@@ -97,7 +101,19 @@ impl Offered {
             store,
             limits,
             compiled: RefCell::default(),
+            feeds: RefCell::default(),
         })
+    }
+
+    /// Moves the reader `name` to `lsn`, which its follower has handled, or without one,
+    /// logs where it is, as its follower has gone.
+    pub fn handled(&self, name: &str, lsn: Option<u64>) -> Result<()> {
+        match lsn {
+            Some(lsn) if self.store.reader(name).is_none_or(|position| position < lsn) => self.store.seek(name, lsn),
+            Some(_) => {}
+            None => self.store.save()?,
+        }
+        Ok(())
     }
 
     fn table(&self, name: &str, session: &Rc<Session>) -> mlua::Result<LuaTable> {
@@ -116,7 +132,7 @@ impl Offered {
         lua: &Lua,
         session: &Rc<Session>,
         request: Request,
-        cancel: &Cancel,
+        cancel: &Arc<Cancel>,
         reply: &mut Frames,
     ) -> Result<()> {
         self.store.undispatched(|| match request {
@@ -156,6 +172,24 @@ impl Offered {
                     .delete(&table.table, key)
                     .map_err(failed(&table.table.name))?;
                 reply.values(&[Field::Bool(deleted)])
+            }
+            Request::Follow { reader, from, once } => {
+                own_reader(&reader)?;
+                let from = from.or(self.store.reader(&reader).map(|position| position + 1));
+                reply.feed(self.store.feed(from, once)?);
+                if let Some(previous) = self.feeds.borrow_mut().insert(reader, cancel.clone()) {
+                    previous.cancel();
+                }
+                Ok(())
+            }
+            Request::Reader { name, seek } => {
+                own_reader(&name)?;
+                if let Some(lsn) = seek {
+                    self.store.seek(&name, lsn);
+                    self.store.save()?;
+                }
+                let position = self.store.reader(&name);
+                reply.values(&[position.map_or(Field::Null, |lsn| Field::Int(lsn as i64))])
             }
             Request::Run { program, params } => self.run(lua, session, program, params, cancel, reply),
         })
@@ -541,9 +575,101 @@ impl UserData for Remote {
             let settled = this.connection.client.borrow_mut().settle();
             settled.map_err(failed("wait"))
         });
+        // `remote:reader(name)`: the reader `name`, whose position the server's store keeps;
+        // see `RemoteReader`.
+        methods.add_method("reader", |_, this, name: String| {
+            own_reader(&name)?;
+            Ok(RemoteReader {
+                connection: this.connection.clone(),
+                name,
+            })
+        });
         methods.add_meta_method(mlua::MetaMethod::ToString, |_, this, ()| {
             Ok(this.connection.client.borrow().url().to_string())
         });
+    }
+}
+
+/// `remote:reader(name)`: a reader of the server's log, as `LuaReader` is of a store's.
+struct RemoteReader {
+    connection: Connection,
+    name: String,
+}
+
+impl RemoteReader {
+    /// `reader:follow(fn, { live = false })`: calls `function` with each transaction from
+    /// the reader's position to the last commit.
+    fn caught_up(&self, lua: &Lua, mut feed: Feed, function: Function) -> mlua::Result<()> {
+        let handle = handler(lua, function);
+        let failed = failed("follow");
+        let mut position = None;
+        let outcome = (|| {
+            while let Some(txs) = feed.transactions()? {
+                for tx in txs {
+                    if !tx.changes.is_empty() {
+                        handle(&tx)?;
+                    }
+                    position = Some(tx.lsn);
+                }
+            }
+            Ok(())
+        })();
+        if let Some(lsn) = position {
+            let seek = Request::Reader {
+                name: self.name.clone(),
+                seek: Some(lsn),
+            };
+            self.connection.client.borrow_mut().send(&seek).map_err(&failed)?;
+        }
+        outcome.map_err(failed)
+    }
+}
+
+impl UserData for RemoteReader {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        // `reader:follow(function(tx) ... end)`: calls the function with each transaction
+        // after the reader's position, then with each later commit, while the program
+        // runs, as a timer does. One may come again, so the function must be idempotent.
+        // With `{ live = false }`, it ends with the last commit there is, and returns.
+        methods.add_method("follow", |lua, this, (function, options): (Function, Option<Table>)| {
+            let mut live = true;
+            for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
+                match pair? {
+                    (name, Value::Boolean(value)) if name == "live" => live = value,
+                    (name, _) if name == "live" => {
+                        return Err(mlua::Error::runtime("follow: live is true or false"));
+                    }
+                    (name, _) => {
+                        return Err(mlua::Error::runtime(format!("follow: no option is called \"{name}\"")));
+                    }
+                }
+            }
+            let client = this.connection.client.borrow().again();
+            let open = |client| Feed::open(client, &this.name, !live);
+            let feed = client.and_then(open).map_err(failed("follow"))?;
+            match live {
+                true => super::serve::follow(lua, feed, handler(lua, function))?.into_lua(lua),
+                false => this.caught_up(lua, feed, function).map(|()| Value::Nil),
+            }
+        });
+        // `reader:lsn()`: the LSN of the last transaction the reader has handled, or nil.
+        methods.add_method("lsn", |_, this, ()| this.position("lsn", None));
+        methods.add_method("seek", |_, this, lsn: u64| this.position("seek", Some(lsn)).map(|_| ()));
+    }
+}
+
+impl RemoteReader {
+    fn position(&self, method: &str, seek: Option<u64>) -> mlua::Result<Option<i64>> {
+        let name = self.name.clone();
+        let request = Request::Reader { name, seek };
+        let reply = self.connection.client.borrow_mut().send(&request);
+        Ok(match reply.map_err(failed(method))? {
+            client::Reply::Values(values) => match values.first() {
+                Some(Field::Int(lsn)) => Some(*lsn),
+                _ => None,
+            },
+            client::Reply::Rows(..) => None,
+        })
     }
 }
 

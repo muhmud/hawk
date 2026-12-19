@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
+
+use crate::wire::follow::{Feed, Followed, Outcome, What};
+use crate::wire::server::Position;
 use mlua::{AnyUserData, Function, Lua, MultiValue, Table, UserData, UserDataMethods, Value};
 
 use super::model::Model;
@@ -39,6 +42,8 @@ struct Serving {
     /// The origins each server lets browsers read its responses from; see `Cors`.
     cors: Vec<Option<Cors>>,
     timers: Vec<(Function, Arc<AtomicBool>)>,
+    /// The handlers of the stores that the program follows, and whether each is stopped.
+    followers: Vec<(crate::store::Handler, Arc<AtomicBool>)>,
     /// The servers of hawk's own protocol, by number; see `peer`.
     peers: std::collections::HashMap<usize, super::peer::Serving>,
     /// The address each server was given, while it serves, by which `serve()` finds
@@ -341,7 +346,7 @@ impl UserData for Peers {
 }
 
 /// What `every()` gives: `timer:stop()` ends the timer.
-struct Timer(Arc<AtomicBool>);
+pub(super) struct Timer(Arc<AtomicBool>);
 
 impl UserData for Timer {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
@@ -1054,6 +1059,8 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
                 held.push(Handled::Http(request, outcome));
             }
             Event::Peer(request) => held.push(peer(lua, session, &serving, *request)),
+            Event::Position(at) => position(&serving, at),
+            Event::Followed(from) => followed(session, &serving, *from),
             Event::Tick(number) => tick(session, &serving, number),
             Event::Stop => stopping = true,
         }
@@ -1067,6 +1074,89 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
     http::wait_for_responses();
     synced?;
     Ok(true)
+}
+
+/// Has `handle` called with the transactions of `feed` as they come, until the timer it
+/// gives is stopped.
+pub(super) fn follow(lua: &Lua, feed: Feed, handle: crate::store::Handler) -> mlua::Result<Timer> {
+    let serving = serving(lua);
+    let mut serving = serving.borrow_mut();
+    if serving.refused {
+        return Err(mlua::Error::runtime(
+            "follow: only the full-screen REPL follows a store as it changes; give { live = false }, or run the \
+             program with -f",
+        ));
+    }
+    let stopped = Arc::new(AtomicBool::new(false));
+    crate::wire::follow::follow(serving.followers.len(), feed, stopped.clone());
+    serving.followers.push((handle, stopped.clone()));
+    Ok(Timer(stopped))
+}
+
+/// Handles what comes from a store that the program follows. The transactions are said to
+/// be handled only once what their handler wrote is on disk.
+fn followed(session: &Rc<Session>, serving: &Shared, followed: Followed) {
+    let (handle, stopped) = serving.borrow().followers[followed.number].clone();
+    if stopped.load(Ordering::SeqCst) {
+        return;
+    }
+    let (mut left, done) = match followed.what {
+        What::Transactions(txs, done) => (txs, done),
+        What::Failed(why) => return note(serving, Note::Failed(why)),
+    };
+    let mut handled = None;
+    while let Some(tx) = left.front() {
+        let outcome = match tx.changes.is_empty() {
+            true => Ok(()),
+            false => handle(tx).and_then(|()| session.execute()),
+        };
+        session.forget();
+        if let Err(error) = outcome {
+            let (lsn, error) = (tx.lsn, super::message(&error));
+            note(
+                serving,
+                Note::Failed(format!("hawk: follow: LSN {lsn}: {error}; trying it again")),
+            );
+            break;
+        }
+        handled = Some(tx.lsn);
+        left.pop_front();
+    }
+    if let Err(error) = crate::store::log::sync_pending() {
+        // The store takes no more commits, so no later try can succeed.
+        stopped.store(true, Ordering::SeqCst);
+        return note(
+            serving,
+            Note::Failed(format!("hawk: follow: cannot sync a store: {error}")),
+        );
+    }
+    let _ = done.send(Outcome {
+        handled,
+        left,
+        _sending: http::Sending::counted(),
+    });
+}
+
+/// Takes the position of a follower of a store served here. What it logs is synced with the
+/// next commits, as a sync for each position would split those that could share one.
+fn position(serving: &Shared, position: Position) {
+    let offered = {
+        let serving = serving.borrow();
+        let stores = serving.peers.get(&position.server).map(|peers| &peers.stores);
+        stores.and_then(|stores| stores.get(&*position.store)).cloned()
+    };
+    let Some(offered) = offered else {
+        return;
+    };
+    if let Err(error) = offered.handled(&position.reader, position.lsn) {
+        note(
+            serving,
+            Note::Failed(format!(
+                "hawk: cannot keep the position of {}: {error:#}",
+                position.reader
+            )),
+        );
+    }
 }
 
 fn tick(session: &Rc<Session>, serving: &Shared, number: usize) {
@@ -1098,6 +1188,8 @@ pub(super) fn between(lua: &Lua, session: &Rc<Session>, event: Event) {
             conclude(&serving, request, outcome);
         }
         Event::Peer(request) => peer(lua, session, &serving, *request).conclude(&serving),
+        Event::Position(at) => position(&serving, at),
+        Event::Followed(from) => followed(session, &serving, *from),
         Event::Tick(number) => tick(session, &serving, number),
         Event::Stop => {}
     }

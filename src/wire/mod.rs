@@ -16,6 +16,8 @@
 //!   captured  a local that a function sent to be run reads, by name
 //!   texts     the programs' texts that both ends of a connection hold, so that each is
 //!             sent once; see `Texts`
+//!   feed      the reply to `Follow`, which goes on as the store takes commits; see
+//!             `follow`
 //!   cancel    a frame with no payload and no reply, whose id is that of the request to
 //!             stop. That request still has its own reply
 //!
@@ -28,6 +30,7 @@
 //! Lua. Nothing on that thread waits for a peer.
 
 pub mod client;
+pub mod follow;
 pub mod server;
 
 use std::collections::HashMap;
@@ -43,7 +46,7 @@ use crate::store::Put;
 use crate::value::Value;
 
 /// What a connection's first payload starts with: the protocol and its version.
-const MAGIC: &str = "hawk/3";
+const MAGIC: &str = "hawk/4";
 
 /// The most bytes of a frame after its length.
 const LARGEST_FRAME: usize = 64 << 20;
@@ -81,17 +84,21 @@ enum Kind {
     Delete,
     Cancel,
     More,
+    Follow,
+    Handled,
+    Reader,
     Values = 16,
     Columns,
     Rows,
     Failed,
+    Log,
 }
 
 impl Kind {
     fn of(byte: u8) -> Result<Kind> {
         use Kind::*;
         [
-            Hello, Run, Get, Put, Delete, Cancel, More, Values, Columns, Rows, Failed,
+            Hello, Run, Get, Put, Delete, Cancel, More, Follow, Handled, Reader, Values, Columns, Rows, Failed, Log,
         ]
         .into_iter()
         .find(|kind| *kind as u8 == byte)
@@ -296,6 +303,19 @@ pub enum Request {
         one: bool,
         rows: Vec<Value<'static>>,
     },
+    /// Replies with a feed of the store's log from LSN `from`, or if there is none, from
+    /// the position of the reader `reader`. With `once`, it ends with the last commit.
+    Follow {
+        reader: String,
+        from: Option<u64>,
+        once: bool,
+    },
+    /// Replies with the position of the reader `name`, or null, after moving it to `seek`
+    /// if that is given.
+    Reader {
+        name: String,
+        seek: Option<u64>,
+    },
     /// Replies with whether there was a row to delete.
     Delete {
         table: String,
@@ -313,6 +333,8 @@ impl Request {
             Request::Get { .. } => Kind::Get,
             Request::Put { .. } => Kind::Put,
             Request::Delete { .. } => Kind::Delete,
+            Request::Follow { .. } => Kind::Follow,
+            Request::Reader { .. } => Kind::Reader,
         };
         let mut out = Vec::new();
         let start = begin(&mut out, kind, id);
@@ -341,6 +363,15 @@ impl Request {
                 }
                 codec::varint(&mut out, params.len() as u64);
                 params.iter().for_each(|param| param.put(&mut out));
+            }
+            Request::Follow { reader, from, once } => {
+                codec::text(&mut out, reader);
+                put_lsn(&mut out, *from);
+                out.push(*once as u8);
+            }
+            Request::Reader { name, seek } => {
+                codec::text(&mut out, name);
+                put_lsn(&mut out, *seek);
             }
             Request::Get { table, key } | Request::Delete { table, key } => {
                 codec::text(&mut out, table);
@@ -401,6 +432,15 @@ impl Request {
                     .collect::<Result<_>>()?;
                 Request::Run { program, params }
             }
+            Kind::Follow => Request::Follow {
+                reader: reader.text()?.to_string(),
+                from: read_lsn(reader)?,
+                once: reader.byte()? != 0,
+            },
+            Kind::Reader => Request::Reader {
+                name: reader.text()?.to_string(),
+                seek: read_lsn(reader)?,
+            },
             Kind::Get => Request::Get {
                 table: reader.text()?.to_string(),
                 key: reader.value()?,
@@ -427,6 +467,26 @@ impl Request {
     }
 }
 
+fn put_lsn(out: &mut Vec<u8>, lsn: Option<u64>) {
+    out.push(lsn.is_some() as u8);
+    codec::varint(out, lsn.unwrap_or(0));
+}
+
+fn read_lsn(reader: &mut Reader<'_>) -> Result<Option<u64>> {
+    let given = reader.byte()? != 0;
+    let lsn = reader.varint()?;
+    Ok(given.then_some(lsn))
+}
+
+/// The frame that says that the follower of feed `id` has handled the log up to `lsn`.
+fn handled(id: u32, lsn: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    let start = begin(&mut out, Kind::Handled, id);
+    out.extend_from_slice(&lsn.to_le_bytes());
+    end(&mut out, start, LAST).expect("a number is short");
+    out
+}
+
 /// The frame that cancels the request numbered `id`.
 fn cancel(id: u32) -> Vec<u8> {
     let mut out = Vec::new();
@@ -447,23 +507,31 @@ fn more(count: usize) -> Vec<u8> {
 /// The most bytes of a packed block, far past where `Blocks` ends one.
 const LARGEST_BLOCK: usize = 1 << 30;
 
+/// What a server that cannot take a request now says. A follower tries again after them.
+const BUSY: &str = "the server is busy";
+const STOPPING: &str = "the server is stopping";
+
 /// The bytes past which a packed block is compressed, if the peer asks for it.
 const COMPRESSED: usize = 1 << 10;
 
 /// Block `place` of `blocks`, as the pieces of a block carry it.
 fn pack(blocks: &Blocks, place: usize, compress: bool) -> Result<Vec<u8>> {
-    let packed = blocks.packed(place)?;
+    deflate(&blocks.packed(place)?, compress)
+}
+
+/// `packed` after a byte that says if it is compressed.
+fn deflate(packed: &[u8], compress: bool) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     match compress && packed.len() > COMPRESSED {
         true => {
             out.push(1);
             codec::varint(&mut out, packed.len() as u64);
-            out.extend_from_slice(&zstd::bulk::compress(&packed, 1)?);
+            out.extend_from_slice(&zstd::bulk::compress(packed, 1)?);
         }
         false => {
             out.reserve(packed.len() + 1);
             out.push(0);
-            out.extend_from_slice(&packed);
+            out.extend_from_slice(packed);
         }
     }
     Ok(out)
@@ -471,13 +539,21 @@ fn pack(blocks: &Blocks, place: usize, compress: bool) -> Result<Vec<u8>> {
 
 /// Adds the block that `pack()` gave as `bytes` to `blocks`.
 fn unpack(blocks: &mut Blocks, bytes: &[u8]) -> Result<()> {
+    match bytes.split_first() {
+        Some((0, packed)) => blocks.push_packed(packed),
+        _ => blocks.push_packed(&inflate(bytes)?),
+    }
+}
+
+/// The bytes that `deflate()` was given.
+fn inflate(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut reader = Reader::new(bytes);
     match reader.byte()? {
-        0 => blocks.push_packed(reader.rest()),
+        0 => Ok(reader.rest().to_vec()),
         _ => {
             let length = reader.varint()? as usize;
             ensure!(length <= LARGEST_BLOCK, "a block is too large");
-            blocks.push_packed(&zstd::bulk::decompress(reader.rest(), length)?)
+            Ok(zstd::bulk::decompress(reader.rest(), length)?)
         }
     }
 }

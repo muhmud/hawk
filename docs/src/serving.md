@@ -231,6 +231,31 @@ end, "ann")
   - It sees the store's tables by name, and otherwise what a model's query sees: no
     files, network or process.
 - `shop:run("orders:get(...)", 5)` runs text, whose arguments are `...`.
+- `shop:reader(name)` is a named reader of the server's log, whose position the server's
+  store keeps. It needs a store that keeps its log, with `keep`.
+
+  ```lua
+  local shop = connect("hawk://:7070/shop", { token = env.TOKEN })
+  shop:reader("billing"):follow(function(tx)
+    for change in tx:changes { table = "orders" } do
+      if change.op == "insert" then bill(change.after) end
+    end
+  end)
+  ```
+
+  - `follow(fn)` gives `fn` each transaction after the position, then each new one as it is
+    committed, as `follow()` of a [store's own reader](stores.md) does. It returns at once,
+    and the program goes on until Ctrl-C. `timer:stop()` on what it returns ends it.
+  - `follow(fn, { live = false })` stops at the last commit there is, and returns. Run from
+    cron, it handles what is new since the last run.
+  - A connection that is lost is made again, and the reader goes on from where it was. A
+    transaction whose `fn` fails is given to it again after a wait, and those after it wait
+    too. So each is handled at least once, in order, and `fn` must be safe to repeat, e.g. by
+    upserting by key.
+  - It ends, and says so, if the server no longer has the log from its position on, if the
+    address now serves another store, or if another program follows as the same reader.
+  - NOTE: a `fn` that writes to the store it follows is given its own commits too.
+  - `reader:lsn()` is the position, and `reader:seek(lsn)` moves it.
 - The text of a program is sent once for each connection and compiled once by the server,
   so pass what changes as an argument or a local, and not in the text.
 - `shop:pipelined()` is the store over the same connection, with methods that do not wait:

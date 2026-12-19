@@ -24,6 +24,10 @@ pub enum Event {
     Request(http::Request),
     /// A request over hawk's own protocol.
     Peer(Box<wire::server::Peer>),
+    /// How far a follower of a store served here has got.
+    Position(wire::server::Position),
+    /// Transactions of a store that the program follows.
+    Followed(Box<wire::follow::Followed>),
     /// The timer of this number is due.
     Tick(usize),
     /// Ctrl-C or SIGTERM: take no more requests and end.

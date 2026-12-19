@@ -54,13 +54,14 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 
 use super::codec::{self, Reader};
 use super::disk::{Disk, Handle};
+use super::feed::{self, Tail};
 use crate::value::Value;
 
 /// A change to a table or to one of its rows.
@@ -146,15 +147,7 @@ pub fn transactions(
         if placed.last.0 < from.max(placed.first) || placed.first > to {
             continue;
         }
-        let mut path = placed.path.clone();
-        let bytes = match disk.read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !is_compressed(&path) => {
-                path = path.with_extension("hlog");
-                disk.read(&path)?
-            }
-            Err(error) => return Err(error.into()),
-        };
+        let (path, bytes) = bytes_of(disk, placed)?;
         let read = read(&path, &bytes, 0)?;
         let mut catalog = read.header.catalog;
         for record in read.records {
@@ -169,6 +162,53 @@ pub fn transactions(
         }
     }
     Ok(())
+}
+
+/// The path and the bytes of the segment `placed`, which may have been compressed since.
+fn bytes_of(disk: &dyn Disk, placed: &Placed) -> Result<(PathBuf, Vec<u8>)> {
+    let path = placed.path.clone();
+    match disk.read(&path) {
+        Ok(bytes) => Ok((path, bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !is_compressed(&path) => {
+            let path = path.with_extension("hlog");
+            let bytes = disk.read(&path)?;
+            Ok((path, bytes))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The records of the segment `placed` from LSN `from` to `to`, both included, as
+/// `decoded()` takes them, and the tables before the first of them.
+pub fn records(disk: &dyn Disk, placed: &Placed, from: u64, to: u64) -> Result<(Catalog, Vec<feed::Encoded>)> {
+    let (path, bytes) = bytes_of(disk, placed)?;
+    let damaged = || format!("{}: the segment's header is damaged", path.display());
+    let (payload, size) = framed(&bytes).with_context(damaged)?;
+    let mut catalog = header(payload).with_context(damaged)?.catalog;
+    let held;
+    let (bytes, mut at) = match is_compressed(&path) {
+        true => {
+            held = decompressed(&path, &bytes)?;
+            (&held[..], 0)
+        }
+        false => (&bytes[..], size),
+    };
+    let mut records = Vec::new();
+    while bytes.get(at..at + 4).is_some_and(|length| length != [0; 4]) {
+        let Some((payload, size)) = framed(&bytes[at..]) else {
+            break;
+        };
+        at += size;
+        let lsn = Reader::new(payload).u64()?;
+        if lsn > to {
+            break;
+        }
+        match lsn >= from {
+            true => records.push(payload.into()),
+            false => drop(Tx::of(decoded(payload)?, &mut catalog)?),
+        }
+    }
+    Ok((catalog, records))
 }
 
 /// A record as a reader of the log sees it: its changes to rows, and the readers whose
@@ -433,6 +473,8 @@ pub struct Log {
     /// The last LSN of the segments archived, when the store archives its log. A
     /// checkpoint removes no segment that is not archived.
     pub archived: Option<u64>,
+    /// What the feeds of the log read; see `feed`.
+    tail: Arc<Tail>,
 }
 
 /// A segment as its header and footer describe it, which `describe()` gives.
@@ -549,6 +591,24 @@ struct Shared {
     pending: AtomicBool,
     /// Whether the log has failed; see the glossary.
     failed: AtomicBool,
+    /// The LSN of the last record written to the file.
+    written: AtomicU64,
+    tail: Arc<Tail>,
+}
+
+impl Shared {
+    /// Syncs the file, and gives its records to the feeds of the log. If it fails, the log
+    /// has failed.
+    fn sync(&self) -> std::io::Result<()> {
+        match self.file.sync(false) {
+            Ok(()) => self.tail.synced(self.written.load(Ordering::SeqCst)),
+            Err(error) => {
+                self.failed.store(true, Ordering::SeqCst);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
 }
 
 const MAGIC: &[u8; 8] = b"HAWKLOG\0";
@@ -584,10 +644,7 @@ pub fn sync_pending() -> std::io::Result<()> {
     let mut result = Ok(());
     for log in pending {
         log.pending.store(false, Ordering::SeqCst);
-        if let Err(error) = log.file.sync(false) {
-            log.failed.store(true, Ordering::SeqCst);
-            result = result.and(Err(error));
-        }
+        result = result.and(log.sync());
     }
     result
 }
@@ -827,6 +884,7 @@ impl Log {
             open: None,
             since: 0,
             archived: None,
+            tail: Arc::new(Tail::new(after)),
         };
         let mut records = Vec::new();
         for (at, (first, path)) in found.iter().enumerate() {
@@ -902,6 +960,7 @@ impl Log {
                 file.set_len(end as u64)?;
                 file.sync(true)?;
             }
+            let placed_last = placed.last.0;
             log.open = Some(Open {
                 placed,
                 end: end as u64,
@@ -910,9 +969,14 @@ impl Log {
                     file,
                     pending: AtomicBool::new(false),
                     failed: AtomicBool::new(false),
+                    written: AtomicU64::new(placed_last),
+                    tail: log.tail.clone(),
                 }),
             });
         }
+        let last = log.placed().last().map_or(after, |placed| placed.last.0.max(after));
+        log.tail.synced(last);
+        log.tail.place(log.placed());
         Ok((log, records))
     }
 
@@ -941,7 +1005,8 @@ impl Log {
         if self.open.is_none() {
             self.begin(record, catalog())?;
         }
-        let framed = frame(&encoded(record));
+        let payload = encoded(record);
+        let framed = frame(&payload);
         let open = self.open.as_mut().expect("a segment is open");
         reserve(open, open.end + framed.len() as u64)?;
         if let Err(error) = open.shared.file.write_at(&framed, open.end) {
@@ -953,14 +1018,13 @@ impl Log {
             open.placed.at = record.at;
         }
         open.placed.last = (record.lsn, record.at);
+        open.shared.written.store(record.lsn, Ordering::SeqCst);
+        self.tail.append(record.lsn, &payload);
         self.since += framed.len() as u64;
         match (sync, DEFERRING.load(Ordering::SeqCst)) {
-            (false, _) => {}
+            (false, _) => self.tail.synced(record.lsn),
             (true, false) => {
-                if let Err(error) = open.shared.file.sync(false) {
-                    open.shared.failed.store(true, Ordering::SeqCst);
-                    return Err(error).context("cannot sync the store's log");
-                }
+                open.shared.sync().context("cannot sync the store's log")?;
             }
             (true, true) => {
                 if !open.shared.pending.swap(true, Ordering::SeqCst) {
@@ -1006,8 +1070,11 @@ impl Log {
                 file,
                 pending: AtomicBool::new(false),
                 failed: AtomicBool::new(false),
+                written: AtomicU64::new(record.lsn - 1),
+                tail: self.tail.clone(),
             }),
         });
+        self.tail.place(self.placed());
         Ok(())
     }
 
@@ -1037,6 +1104,7 @@ impl Log {
             ),
         }
         self.closed.push(placed);
+        self.tail.place(self.placed());
         Ok(())
     }
 
@@ -1080,6 +1148,7 @@ impl Log {
             self.closed.remove(0);
             removed = true;
         }
+        self.tail.place(self.placed());
         if removed {
             self.disk.sync_dir(&self.directory)?;
         }
@@ -1107,6 +1176,24 @@ impl Log {
             self.close()?;
         }
         Ok(())
+    }
+
+    /// The records from LSN `from`, and from each later commit unless `last` ends them;
+    /// see `feed`. `catalog` has the tables before the first, if they are known.
+    pub fn feed(&self, catalog: Option<Catalog>, from: u64, last: Option<u64>) -> feed::Feed {
+        feed::Feed::new(self.tail.clone(), self.disk.clone(), self.store, catalog, from, last)
+    }
+
+    #[cfg(test)]
+    pub fn tail_for_test(&self) -> &Tail {
+        &self.tail
+    }
+
+    /// Drops the closed segments whose last record is before `time`.
+    #[cfg(test)]
+    pub fn forget_before_for_test(&mut self, time: i64) {
+        self.settings.keep = Some(0);
+        self.checkpointed(u64::MAX, time).unwrap();
     }
 
     /// The disk the log is on.
@@ -1212,7 +1299,7 @@ pub fn framed(bytes: &[u8]) -> Option<(&[u8], usize)> {
     (crc32fast::hash(payload) == crc).then_some((payload, 8 + length))
 }
 
-fn header_bytes(header: &Header) -> Vec<u8> {
+pub fn header_bytes(header: &Header) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&FORMAT.to_le_bytes());
@@ -1227,7 +1314,7 @@ fn header_bytes(header: &Header) -> Vec<u8> {
     out
 }
 
-fn header(payload: &[u8]) -> Result<Header> {
+pub fn header(payload: &[u8]) -> Result<Header> {
     let mut reader = Reader::new(payload);
     for byte in MAGIC {
         if reader.byte()? != *byte {
@@ -1360,7 +1447,7 @@ fn read_before(reader: &mut Reader<'_>) -> Result<Before> {
     }
 }
 
-fn decoded(payload: &[u8]) -> Result<Record> {
+pub fn decoded(payload: &[u8]) -> Result<Record> {
     let mut reader = Reader::new(payload);
     let lsn = reader.u64()?;
     let at = reader.u64()? as i64;

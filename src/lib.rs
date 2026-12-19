@@ -26,6 +26,7 @@ pub mod parquet;
 pub mod partial;
 pub mod patch;
 pub mod path;
+pub mod readers;
 pub mod record;
 pub mod rows;
 pub mod scalar;

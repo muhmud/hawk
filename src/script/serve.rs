@@ -38,8 +38,8 @@ use super::stream::Stream;
 use crate::format::{Format, Look};
 use crate::http::{self, Reply};
 use crate::io::{Input, Output};
+use crate::readers;
 use crate::server::{self, Event};
-use crate::sql::readers;
 
 /// What the program serves: kept as the Lua state's app data.
 #[derive(Default)]
@@ -339,6 +339,8 @@ impl UserData for Peers {
                 let serving = serving(lua);
                 let mut serving = serving.borrow_mut();
                 if let Some(peers) = serving.peers.get_mut(&number) {
+                    super::reading::start();
+                    readers::show(number, offered.store.clone(), offered.shown(&name));
                     peers.stores.insert(name, Rc::new(offered));
                 }
                 Ok(this)
@@ -353,6 +355,7 @@ impl UserData for Peers {
             let mut serving = serving.borrow_mut();
             serving.addresses[number] = None;
             if let Some(peers) = serving.peers.get_mut(&number) {
+                readers::hide(number);
                 peers.stores.clear();
             }
             Ok(())
@@ -1103,16 +1106,7 @@ impl Handled {
         let synced = synced.clone().map_err(|error| anyhow::anyhow!(error));
         match self {
             Handled::Http(request, outcome) => conclude(serving, request, outcome.and(synced)),
-            Handled::Peer(mut reply, outcome) => {
-                if let Err(error) = outcome.and(synced) {
-                    // The peer's own Lua error says that it is one.
-                    let message = super::message(&error);
-                    reply
-                        .frames
-                        .fail(message.strip_prefix("runtime error: ").unwrap_or(&message));
-                }
-                reply.send();
-            }
+            Handled::Peer(reply, outcome) => super::peer::conclude(reply, outcome.and(synced)),
             Handled::Sql(answer) => match synced {
                 Ok(()) => answer.send(),
                 Err(error) => answer.undone(&error).send(),
@@ -1304,7 +1298,7 @@ fn batch(session: &Rc<Session>, serving: &Shared, batch: crate::sql::server::Bat
 }
 
 /// How long no event comes before the stores that are stale are published; see
-/// `sql::readers`. It is longer than clients take to send their next requests after a group
+/// `crate::readers`. It is longer than clients take to send their next requests after a group
 /// of replies, e.g. over 1 ms for 32 clients, so that a load of writes copies no pages.
 const QUIET: Duration = Duration::from_millis(10);
 

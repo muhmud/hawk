@@ -1,5 +1,5 @@
 //! What a connection keeps between its batches. It goes with each batch, so that any thread
-//! can answer it; see `readers`.
+//! can answer it; see `crate::readers`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};

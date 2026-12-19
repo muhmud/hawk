@@ -228,6 +228,11 @@ impl Published {
         self.lsn
     }
 
+    /// Whether it holds the table `name`.
+    pub fn has(&self, name: &str) -> bool {
+        self.find(name).is_some()
+    }
+
     fn find(&self, name: &str) -> Option<&Arc<Shared>> {
         let at = self.tables.binary_search_by(|table| (*table.name).cmp(name)).ok()?;
         Some(&self.tables[at])

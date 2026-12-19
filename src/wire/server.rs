@@ -1,6 +1,6 @@
 //! The network side of a hawk that serves stores to peers. Its tasks read requests and
-//! send them to the thread that runs Lua as `server::Event::Peer`, and write the replies
-//! that thread makes.
+//! send them to the thread that runs Lua as `server::Event::Peer`, or to one of `readers`,
+//! and write the replies that thread makes.
 //!
 //! NOTE: the Lua thread never waits for a peer. It writes the values of a reply to
 //! memory, which `MOST_REPLY` and `http::Held` bound. Rows it leaves in `Blocks`, which
@@ -26,6 +26,7 @@ use super::{
 };
 use crate::blocks::Blocks;
 use crate::http::{Held, Sending, PATIENCE};
+use crate::readers;
 use crate::record::Layout;
 use crate::server::{self, Event};
 use crate::store::codec;
@@ -51,7 +52,7 @@ const BATCH: usize = 64 << 10;
 /// The token that peers must show, if any. `serve()` with the same address changes it.
 pub type Token = Arc<Mutex<Option<String>>>;
 
-/// A request from a peer, for the Lua thread.
+/// A request from a peer, for the thread that answers it.
 pub struct Peer {
     /// The number of the server the peer is connected to.
     pub server: usize,
@@ -96,6 +97,8 @@ impl Cancel {
 pub struct Reply {
     pub frames: Frames,
     pub cancel: Arc<Cancel>,
+    /// Held by the replies that the Lua thread has yet to send; see `read()`.
+    _lua: Option<Arc<()>>,
     out: UnboundedSender<Sent>,
     waiting: OwnedSemaphorePermit,
     sending: Sending,
@@ -126,6 +129,7 @@ impl Reply {
                 joined: None,
             },
             cancel: Arc::default(),
+            _lua: None,
             out: out.clone(),
             waiting,
             sending: Sending::counted(),
@@ -331,6 +335,8 @@ async fn read(
     let mut mirroring: Option<Arc<OnceLock<Joined>>> = None;
     // Those of the requests that may still run, by id. The rest are dropped as it grows.
     let mut cancels: HashMap<u32, Arc<Cancel>> = HashMap::new();
+    // Only this holds it once the Lua thread has sent the reply to every request it was given.
+    let mut lua = Arc::new(());
     loop {
         let waited = waiting.clone().acquire_owned().await?;
         let length = match &store {
@@ -450,13 +456,23 @@ async fn read(
             reply.frames.joined = Some(Arc::clone(&joined));
             mirroring = Some(joined);
         }
-        server::events().send(Event::Peer(Box::new(Peer {
+        let peer = Peer {
             server: number,
             store: opened,
             request,
             reply,
             _held: held,
-        })))?;
+        };
+        // NOTE: a reader may answer before the Lua thread does, so it is given nothing that
+        // was sent after a request which the Lua thread still has.
+        let peer = match Arc::get_mut(&mut lua) {
+            Some(_) => readers::offer_peer(peer),
+            None => Some(peer),
+        };
+        if let Some(mut peer) = peer {
+            peer.reply._lua = Some(lua.clone());
+            server::events().send(Event::Peer(Box::new(peer)))?;
+        }
     }
 }
 

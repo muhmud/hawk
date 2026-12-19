@@ -1,6 +1,5 @@
-//! The batches of SQL that only read, on their way from the network to the threads that
-//! answer them from published versions of a store; see `store::published`. The threads are
-//! `script::reading`'s.
+//! What only reads, on its way from the network to the threads that answer it from published
+//! versions of a store; see `store::published`. The threads are `script::reading`'s.
 //!
 //! Glossary:
 //!   shown    a store as the readers have it: what was last published of it
@@ -8,6 +7,7 @@
 //!            published at once only if it was read since the time before, as a write has to
 //!            copy each page that is published. A stale store is read on the program's
 //!            thread, until the next read or a quiet moment has it published
+//!   job      a batch of SQL, or a peer's request for a row
 //!   refused  a batch that a reader cannot answer, e.g. one that writes or that reads the
 //!            catalog. It goes on to the program's thread, which answers every batch
 
@@ -18,10 +18,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-use super::connection::lock;
-use super::server::{Batch, Ending};
+use crate::sql::connection::lock;
+use crate::sql::server::{Batch, Ending};
 use crate::store::published::Published;
 use crate::store::Store;
+use crate::wire::server::Peer;
+use crate::wire::Request;
 
 /// See the glossary.
 pub struct Shown {
@@ -37,12 +39,20 @@ pub struct Shown {
     read: AtomicBool,
 }
 
+/// See the glossary.
+pub enum Job {
+    Sql(Box<Batch>),
+    /// A `Request::Get` of a table that `Published` has. The version is the one that there
+    /// was when the request came, so the answer shows no write that the peer sent after it.
+    Get(Arc<Published>, Box<Peer>),
+}
+
 #[derive(Default)]
 struct Readers {
     open: bool,
     /// By the number of the server, then by the name that clients connect to.
     shown: Option<HashMap<usize, HashMap<String, Arc<Shown>>>>,
-    waiting: VecDeque<(Arc<Shown>, Box<Batch>)>,
+    waiting: VecDeque<(Arc<Shown>, Job)>,
     /// What wakes each reader that has nothing to do. The last to finish is woken first, as
     /// the processor still has what it used in its cache.
     idle: Vec<Arc<Condvar>>,
@@ -54,6 +64,24 @@ static READERS: Mutex<Readers> = Mutex::new(Readers {
     waiting: VecDeque::new(),
     idle: Vec::new(),
 });
+
+impl Readers {
+    /// The store that clients of the server numbered `server` call `name`.
+    fn shown(&self, server: usize, name: &str) -> Option<Arc<Shown>> {
+        let stores = self.shown.as_ref()?.get(&server)?;
+        stores.get(name).filter(|_| self.open).cloned()
+    }
+}
+
+/// Queues `job` and wakes a reader.
+fn give(mut readers: MutexGuard<'static, Readers>, shown: Arc<Shown>, job: Job) {
+    readers.waiting.push_back((shown, job));
+    let wake = readers.idle.pop();
+    drop(readers);
+    if let Some(wake) = wake {
+        wake.notify_one();
+    }
+}
 
 fn readers() -> MutexGuard<'static, Readers> {
     READERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -176,10 +204,8 @@ pub fn offer(mut batch: Batch) -> Option<Batch> {
     if !hello && !lock(&batch.connection).may_read(&batch.messages) {
         return Some(batch);
     }
-    let mut readers = readers();
-    let stores = readers.shown.as_ref().and_then(|servers| servers.get(&batch.server));
-    let shown = stores.and_then(|stores| stores.get(&*batch.database));
-    let Some(shown) = shown.filter(|_| readers.open).cloned() else {
+    let readers = readers();
+    let Some(shown) = readers.shown(batch.server, &batch.database) else {
         return Some(batch);
     };
     if hello {
@@ -192,17 +218,42 @@ pub fn offer(mut batch: Batch) -> Option<Batch> {
     if shown.published().is_none() {
         return Some(batch);
     }
-    readers.waiting.push_back((shown, Box::new(batch)));
-    let wake = readers.idle.pop();
-    drop(readers);
-    if let Some(wake) = wake {
-        wake.notify_one();
-    }
+    give(readers, shown, Job::Sql(Box::new(batch)));
     None
 }
 
-/// The next batch for the reader that `wake` wakes, which waits until there is one.
-pub fn next(wake: &Arc<Condvar>) -> (Arc<Shown>, Box<Batch>) {
+/// Gives `peer` to the readers, or back if it is not for them. Answers the hello of a peer
+/// whose store is shown, as `offer()` does.
+pub fn offer_peer(mut peer: Peer) -> Option<Peer> {
+    let table = match &peer.request {
+        Request::Hello { .. } => None,
+        Request::Get { table, .. } => Some(table),
+        _ => return Some(peer),
+    };
+    let readers = readers();
+    let Some(shown) = readers.shown(peer.server, &peer.store) else {
+        return Some(peer);
+    };
+    let Some(table) = table else {
+        drop(readers);
+        if let Err(error) = peer.reply.frames.values(&[]) {
+            peer.reply.frames.fail(&error.to_string());
+        }
+        peer.reply.send();
+        return None;
+    };
+    shown.read.store(true, Ordering::SeqCst);
+    match shown.published().filter(|published| published.has(table)) {
+        Some(published) => {
+            give(readers, shown, Job::Get(published, Box::new(peer)));
+            None
+        }
+        None => Some(peer),
+    }
+}
+
+/// The next job for the reader that `wake` wakes, which waits until there is one.
+pub fn next(wake: &Arc<Condvar>) -> (Arc<Shown>, Job) {
     let mut readers = readers();
     loop {
         if let Some(next) = readers.waiting.pop_front() {

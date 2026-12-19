@@ -27,7 +27,8 @@
 //! one connection in the order they were sent, and one that fails does not stop the next.
 //!
 //! NOTE: the server runs a request whole, as one transaction, on the thread that runs
-//! Lua. Nothing on that thread waits for a peer.
+//! Lua, or for some that only read, on one of `readers`. Nothing on those threads waits for a
+//! peer.
 
 pub mod client;
 pub mod follow;

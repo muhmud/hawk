@@ -10701,6 +10701,80 @@ fn sql_writes_are_transactions() {
     assert_eq!(other.query(counted)[1], "= 61");
 }
 
+/// A `get()` of a peer is answered while the program's thread is busy, and shows the writes
+/// that the peer sent before it and none that it sent after.
+#[test]
+fn a_peer_gets_rows_while_the_program_is_busy() {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+    let running = Running::start(
+        &dir("peer_readers"),
+        "serve.lua",
+        r#"
+        local shop = store()
+        local t = shop:table("t", schema({ id = types.integer, n = types.integer }, { key = "id" }))
+        t:insert { id = 1, n = 0 }
+        local api = serve "http://127.0.0.1:0"
+        api:get("/busy", function()
+          local until_ = os.time() + 4
+          while os.time() < until_ do end
+          return "done"
+        end)
+        serve("hawk://127.0.0.1:0"):store("shop", shop)
+        "#,
+    );
+    let http = running
+        .line("serving http://")
+        .rsplit("http://")
+        .next()
+        .unwrap()
+        .to_string();
+    let address = running
+        .line("serving hawk://")
+        .rsplit("hawk://")
+        .next()
+        .unwrap()
+        .to_string();
+    let peer = |program: &str| {
+        let shop = format!("local shop = connect('hawk://{address}/shop'); local t = shop:table('t')\n{program}");
+        let run = hawk(&[&shop], "");
+        assert!(run.success, "{}", run.stderr);
+        run.stdout
+    };
+    let ordered = peer(
+        r#"
+        local later = shop:pipelined()
+        local sent = later:table("t")
+        for n = 1, 300 do
+            local before, also = sent:get(1), sent:get(1)
+            sent:update { id = 1, n = n }
+            local after = sent:get(1)
+            assert(before:wait().n == n - 1 and also:wait().n == n - 1, "a get shows a later write")
+            assert(after:wait().n == n, "a get misses an earlier write")
+            assert(t:get(1).n == n, "a get misses a write that was answered")
+        end
+        print(pcall(function() return shop:table("none"):get(1) end))
+        print((pcall(function() return t:get("x") end)))
+        "#,
+    );
+    assert!(ordered.contains("the store has no table called \"none\""), "{ordered}");
+    assert!(ordered.ends_with("false\n"), "{ordered}");
+
+    std::thread::sleep(Duration::from_millis(200));
+    let mut busy = std::net::TcpStream::connect(&http).unwrap();
+    write!(busy, "GET /busy HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let start = Instant::now();
+    assert_eq!(
+        peer("for _ = 1, 100 do assert(t:get(1).n == 300) end print(t:get(2))"),
+        "nil\n"
+    );
+    assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
+    let mut answer = String::new();
+    busy.read_to_string(&mut answer).unwrap();
+    assert!(answer.contains("done"), "{answer}");
+}
+
 /// Statements that only read are answered while the program's thread is busy, and show what
 /// clients were told is written, whichever thread wrote it.
 #[test]

@@ -28,9 +28,10 @@ use tokio::time::timeout;
 
 use super::bind::Field;
 use super::connection::Connection;
-use super::{readers, value, Type};
+use super::{value, Type};
 use crate::blocks::Blocks;
 use crate::http::{Held, Sending, PATIENCE};
+use crate::readers;
 use crate::record::Record;
 use crate::server::{self, Event};
 use crate::value::Value;

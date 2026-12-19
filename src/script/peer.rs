@@ -28,13 +28,14 @@ use super::store::{
 };
 use super::stream::Stream;
 use crate::blocks::Blocks;
+use crate::readers::Shown;
 use crate::record::{Layout, Row};
 use crate::store::{Put, Store};
 use crate::value::Value as Field;
 use crate::wire::client::{self, Client};
 use crate::wire::follow::{Feed, TRIES};
 use crate::wire::mirror::{self, Mirroring, Peer};
-use crate::wire::server::{Cancel, Frames, Joined, Token};
+use crate::wire::server::{Cancel, Frames, Joined, Reply, Token};
 use crate::wire::{Param, Program, Request};
 
 /// A server of hawk's own protocol.
@@ -126,13 +127,13 @@ impl Offered {
         Ok(())
     }
 
+    /// The store as the threads that read have it, for a server that calls it `name`.
+    pub fn shown(&self, name: &str) -> Arc<Shown> {
+        Shown::new(name, self.limits.timeout, self.limits.memory)
+    }
+
     fn table(&self, name: &str, session: &Rc<Session>) -> mlua::Result<LuaTable> {
-        match self.store.find(name).filter(|_| !crate::store::hidden(name)) {
-            Some(table) => Ok(LuaTable::new(&self.store, table, session)),
-            None => Err(mlua::Error::runtime(format!(
-                "the store has no table called \"{name}\""
-            ))),
-        }
+        table(&self.store, name, session)
     }
 
     /// Runs `request` and writes its reply. What the store does for each commit is left
@@ -147,14 +148,7 @@ impl Offered {
     ) -> Result<()> {
         self.store.undispatched(|| match request {
             Request::Hello { .. } => reply.values(&[]),
-            Request::Get { table, key } => {
-                let table = self.table(&table, session)?;
-                let key = table.key_of(key, &table.table.schema.key)?;
-                match self.store.get(&table.table, &key).map_err(failed(&table.table.name))? {
-                    Some(row) => object(reply, &table, &row),
-                    None => reply.values(&[Field::Null]),
-                }
-            }
+            Request::Get { table, key } => get(&self.store, session, &table, key, reply),
             Request::Put { table, put, one, rows } => {
                 let table = self.table(&table, session)?;
                 if !one {
@@ -340,6 +334,44 @@ impl Offered {
             None => anyhow::anyhow!("{}", query.explained(&error)),
         })
     }
+}
+
+fn table(store: &Rc<Store>, name: &str, session: &Rc<Session>) -> mlua::Result<LuaTable> {
+    match store.find(name).filter(|_| !crate::store::hidden(name)) {
+        Some(table) => Ok(LuaTable::new(store, table, session)),
+        None => Err(mlua::Error::runtime(format!(
+            "the store has no table called \"{name}\""
+        ))),
+    }
+}
+
+/// Answers with the row of the table `name` whose key is `key`, or null. Runs no Lua, so any
+/// thread can call it with a store of its own.
+pub(super) fn get(
+    store: &Rc<Store>,
+    session: &Rc<Session>,
+    name: &str,
+    key: Field<'static>,
+    reply: &mut Frames,
+) -> Result<()> {
+    let table = table(store, name, session)?;
+    let key = table.key_of(key, &table.table.schema.key)?;
+    match store.get(&table.table, &key).map_err(failed(&table.table.name))? {
+        Some(row) => object(reply, &table, &row),
+        None => reply.values(&[Field::Null]),
+    }
+}
+
+/// Sends `reply`, which says what failed if `outcome` is an error.
+pub(super) fn conclude(mut reply: Reply, outcome: Result<()>) {
+    if let Err(error) = outcome {
+        // The peer's own Lua error says that it is one.
+        let message = super::message(&error);
+        reply
+            .frames
+            .fail(message.strip_prefix("runtime error: ").unwrap_or(&message));
+    }
+    reply.send();
 }
 
 /// Answers with `row` of `table` as an object.

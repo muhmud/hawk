@@ -691,15 +691,16 @@ fn address(url: &str) -> Result<(String, &str)> {
     })
 }
 
-/// Fails unless `address` is this machine's own, as the protocol is not encrypted.
-fn local(address: &SocketAddr) -> Result<()> {
+/// Fails unless `address` is this machine's own, as neither hawk's protocol nor PostgreSQL's is
+/// encrypted.
+pub(crate) fn local(address: &SocketAddr) -> Result<()> {
     let own = match address.ip() {
         IpAddr::V4(ip) => ip.is_loopback(),
         IpAddr::V6(ip) => ip.is_loopback(),
     };
     ensure!(
         own,
-        "{address} is not on this machine, and hawk:// is not encrypted; reach it through a tunnel, e.g. ssh -L"
+        "{address} is not on this machine, and what it serves is not encrypted; reach it through a tunnel, e.g. ssh -L"
     );
     Ok(())
 }

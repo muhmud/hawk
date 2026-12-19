@@ -2987,6 +2987,16 @@ impl Store {
         Ok(table)
     }
 
+    /// The column table called `name`.
+    pub fn column_table(&self, name: &str) -> Option<Rc<columns::Appended>> {
+        self.columns.borrow().get(name).cloned()
+    }
+
+    /// The column tables the program has declared, by name.
+    pub fn column_tables(&self) -> Vec<Rc<columns::Appended>> {
+        self.columns.borrow().values().cloned().collect()
+    }
+
     /// Adds `rows` to the column table `table`; see `columns::Appended::append()`.
     pub fn append(&self, table: &Rc<columns::Appended>, rows: Vec<Row>) -> Result<()> {
         let before = table.version();

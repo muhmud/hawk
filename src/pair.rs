@@ -293,6 +293,9 @@ pub enum JoinKind {
     Cross,
 }
 
+/// A test of a joined row: the left row's values and then the right's.
+pub type Rest = std::rc::Rc<dyn Fn(&dyn Record) -> Result<bool>>;
+
 /// Joins the rows of two sides whose keys are equal. A null key equals nothing.
 ///
 /// The pairs of a left row are in the order of the right side, and rows of the right
@@ -306,6 +309,9 @@ pub struct Join {
     pub shared: Vec<String>,
     /// What is added to the name of a right column that the left has too.
     pub suffix: String,
+    /// What a pair has to pass besides, for a join that keeps a row with no pair. It takes
+    /// no shared columns.
+    pub rest: Option<Rest>,
 }
 
 impl Combine for Join {
@@ -324,6 +330,19 @@ impl Combine for Join {
         let mut joiner = Joiner::new(self, &left, &right);
         let mut paired = vec![false; right.rows.len()];
         let left_rows = Emitter::new(&left);
+        let rest = self.rest.take();
+        let passes = |row: &Held<'_>, place: usize| match &rest {
+            None => Ok(true),
+            Some(rest) => {
+                let right_row = right.rows.get(place);
+                let values: Vec<Value<'_>> = (0..left.width())
+                    .map(|at| row.get(at))
+                    .chain((0..right.width()).map(|at| right_row.get(at)))
+                    .collect();
+                rest(&values)
+            }
+        };
+        let mut tried = 0;
         for (row, key) in left.rows.iter().zip(&left_keys) {
             let row = &row;
             let pairs: &[usize] = match (self.kind, key) {
@@ -337,9 +356,18 @@ impl Combine for Join {
                 JoinKind::Semi | JoinKind::Anti => {}
                 JoinKind::Left | JoinKind::Full if pairs.is_empty() => joiner.push(Some(row), None, next)?,
                 _ => {
+                    let mut alone = true;
                     for place in pairs {
-                        paired[*place] = true;
-                        joiner.push(Some(row), Some(&right.rows.get(*place)), next)?;
+                        tried += 1;
+                        crate::io::check_at(tried)?;
+                        if passes(row, *place)? {
+                            alone = false;
+                            paired[*place] = true;
+                            joiner.push(Some(row), Some(&right.rows.get(*place)), next)?;
+                        }
+                    }
+                    if alone && matches!(self.kind, JoinKind::Left | JoinKind::Full) {
+                        joiner.push(Some(row), None, next)?;
                     }
                 }
             }

@@ -3455,7 +3455,7 @@ fn a_peer_is_held_to_the_sandbox_and_its_limits() {
         }
     });
     let error = failure(&["serve('hawk://0.0.0.0:0')"], "");
-    assert!(error.contains("hawk:// is not encrypted"), "{error}");
+    assert!(error.contains("0.0.0.0:0 is not on this machine"), "{error}");
 }
 
 /// Requests that wait for no reply run in the order they are sent. One that fails leaves
@@ -10455,4 +10455,300 @@ fn other_databases_take_part_in_transactions() {
         }
         assert!(!printed.contains("hawk:"), "{name}: {printed}");
     }
+}
+
+/// A client of PostgreSQL's protocol, which sends messages as they are given.
+struct Postgres {
+    stream: std::net::TcpStream,
+}
+
+/// What a server answers up to its next `ReadyForQuery`: each row as `= ` and its values
+/// with tabs between them, the names of columns as `: ` and them, and an error as `! ` and
+/// its code. Other messages are their letters.
+type Answers = Vec<String>;
+
+impl Postgres {
+    fn connect(address: &str, database: &str, password: &str) -> (Postgres, Answers) {
+        let stream = std::net::TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+            .unwrap();
+        let mut client = Postgres { stream };
+        let start = format!("\0\x03\0\0user\0ann\0database\0{database}\0\0");
+        client.send(&Postgres::framed(start.as_bytes()));
+        client.message(b'p', format!("{password}\0").as_bytes());
+        let answers = client.answers();
+        (client, answers)
+    }
+
+    fn framed(body: &[u8]) -> Vec<u8> {
+        [&(body.len() as u32 + 4).to_be_bytes(), body].concat()
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        use std::io::Write;
+        self.stream.write_all(bytes).unwrap();
+    }
+
+    fn message(&mut self, letter: u8, body: &[u8]) {
+        self.send(&[&[letter], &Postgres::framed(body)[..]].concat());
+    }
+
+    /// Parses, binds with text `parameters` and executes `sql` for up to `most` rows, or all
+    /// with 0, without a `Sync`.
+    fn extended(&mut self, sql: &str, parameters: &[&str], most: u32) {
+        self.message(b'P', format!("\0{sql}\0\0\0").as_bytes());
+        let mut bind = b"\0\0\0\0".to_vec();
+        bind.extend((parameters.len() as u16).to_be_bytes());
+        for parameter in parameters {
+            bind.extend((parameter.len() as u32).to_be_bytes());
+            bind.extend(parameter.as_bytes());
+        }
+        bind.extend([0, 0]);
+        self.message(b'B', &bind);
+        self.execute(most);
+    }
+
+    fn execute(&mut self, most: u32) {
+        self.message(b'E', &[&[0], &most.to_be_bytes()[..]].concat());
+    }
+
+    fn query(&mut self, sql: &str) -> Answers {
+        self.message(b'Q', format!("{sql}\0").as_bytes());
+        self.answers()
+    }
+
+    fn answers(&mut self) -> Answers {
+        use std::io::Read;
+        let mut answers = Vec::new();
+        loop {
+            let mut head = [0; 5];
+            if self.stream.read_exact(&mut head).is_err() {
+                answers.push("closed".to_string());
+                return answers;
+            }
+            let length = u32::from_be_bytes(head[1..].try_into().unwrap());
+            let mut body = vec![0; length as usize - 4];
+            self.stream.read_exact(&mut body).unwrap();
+            let until_nul = |from: usize| {
+                let end = body[from..].iter().position(|byte| *byte == 0).unwrap() + from;
+                (String::from_utf8(body[from..end].to_vec()).unwrap(), end + 1)
+            };
+            let short = |at: usize| u16::from_be_bytes(body[at..at + 2].try_into().unwrap());
+            match head[0] {
+                b'Z' => return answers,
+                b'T' => {
+                    let mut at = 2;
+                    let mut names = Vec::new();
+                    for _ in 0..short(0) {
+                        let (name, end) = until_nul(at);
+                        names.push(name);
+                        at = end + 18;
+                    }
+                    answers.push(format!(": {}", names.join("\t")));
+                }
+                b'D' => {
+                    let mut at = 2;
+                    let mut values = Vec::new();
+                    for _ in 0..short(0) {
+                        let length = i32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+                        at += 4;
+                        let end = at + length.max(0) as usize;
+                        values.push(match length {
+                            -1 => "\\N".to_string(),
+                            _ => String::from_utf8(body[at..end].to_vec()).unwrap(),
+                        });
+                        at = end;
+                    }
+                    answers.push(format!("= {}", values.join("\t")));
+                }
+                b'C' => answers.push(until_nul(0).0),
+                b'E' => {
+                    let mut at = 0;
+                    while body[at] != 0 {
+                        let (field, end) = until_nul(at + 1);
+                        if body[at] == b'C' {
+                            answers.push(format!("! {field}"));
+                        }
+                        at = end;
+                    }
+                }
+                b'R' | b'S' | b'K' | b'N' => {}
+                letter => answers.push((letter as char).to_string()),
+            }
+        }
+    }
+}
+
+/// A server of the tables of `tests/sql/rows.sql`, and a client of it.
+fn sql_server(test: &str) -> (Running, String, Postgres) {
+    let running = Running::start(
+        &dir(test),
+        "serve.lua",
+        r#"
+        local shop = store()
+        shop:table("customers", schema({ id = types.integer, name = types.text, city = types.optional(types.text),
+            joined = types.date }, { key = "id" }))
+        shop:table("orders", schema({ id = types.integer, customer = types.integer, day = types.date,
+            at = types.datetime, status = types.enum { "new", "paid", "sent" }, total = types.number,
+            discount = types.optional(types.number), items = types.integer },
+            { key = "id", index = { "customer", "status" } }))
+        shop:table("stock", schema({ warehouse = types.integer, item = types.integer,
+            qty = types.optional(types.integer), price = types.decimal }, { key = { "warehouse", "item" } }))
+        serve("postgres://127.0.0.1:0", { token = "secret" }):store("shop", shop, { timeout = "20s" })
+        "#,
+    );
+    let line = running.line("serving postgres://");
+    let address = line.rsplit("postgres://").next().unwrap().to_string();
+    let (mut client, answers) = Postgres::connect(&address, "shop", "secret");
+    assert!(answers.is_empty(), "{answers:?}");
+    for insert in include_str!("sql/rows.sql").lines() {
+        let answers = client.query(insert);
+        assert!(answers[0].starts_with("INSERT 0 "), "{answers:?}");
+    }
+    (running, address, client)
+}
+
+/// The answers of `tests/sql/answers.txt` are PostgreSQL 18.7's, over the same rows in tables
+/// of its types, with text in the order of its bytes. `tests/sql/answers.py` writes them.
+#[test]
+fn sql_is_answered_as_postgresql_answers_it() {
+    let (_running, _, mut client) = sql_server("sql_answers");
+    // Two numbers may differ in their last digits, as the parts of a sum may be added in
+    // another order.
+    let same = |a: &str, b: &str| {
+        let (a, b): (Vec<_>, Vec<_>) = (a.split('\t').collect(), b.split('\t').collect());
+        a.len() == b.len()
+            && a.iter().zip(&b).all(|(a, b)| {
+                let number = |text: &str| text.trim_start_matches("= ").parse::<f64>();
+                a == b
+                    || matches!((number(a), number(b)), (Ok(a), Ok(b)) if (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1e-3))
+            })
+    };
+    let mut wrong = Vec::new();
+    let mut count = 0;
+    for query in include_str!("sql/answers.txt").split("\n> ").skip(1) {
+        let mut lines = query.lines();
+        let sql = lines.next().unwrap();
+        let expected: Vec<&str> = lines.collect();
+        let mut answers = client.query(sql);
+        answers.retain(|line| [": ", "= ", "! "].iter().any(|start| line.starts_with(start)));
+        count += 1;
+        if answers.len() != expected.len() || !answers.iter().zip(&expected).all(|(a, b)| same(a, b)) {
+            wrong.push(format!("{sql}\n  expected {expected:?}\n  got      {answers:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(count > 100, "{count}");
+}
+
+#[test]
+fn sql_writes_are_transactions() {
+    let (_running, address, mut client) = sql_server("sql_writes");
+    let counted = "select count(*) from customers";
+    let row = |id: u32| format!("insert into customers values ({id}, 'a', null, '2024-01-01')");
+    // Each is sent whole, so it is one transaction.
+    for (sql, answers) in [
+        (row(100), "INSERT 0 1"),
+        (row(100), "! 23505"),
+        (format!("{}; select 1 / 0", row(101)), "INSERT 0 1 | ! 22012"),
+        (counted.to_string(), ": count | = 61 | SELECT 1"),
+        (format!("begin; {}; commit", row(102)), "BEGIN | INSERT 0 1 | COMMIT"),
+        (
+            format!("begin; {}; rollback", row(103)),
+            "BEGIN | INSERT 0 1 | ROLLBACK",
+        ),
+        (counted.to_string(), ": count | = 62 | SELECT 1"),
+        (
+            "update customers set city = 'Hull' where id = 102 returning id, city".to_string(),
+            ": id\tcity | = 102\tHull | UPDATE 1",
+        ),
+        ("update customers set id = 1 where id = 102".to_string(), "! 0A000"),
+        (format!("{} on conflict do nothing", row(102)), "INSERT 0 0"),
+        (
+            format!(
+                "{}, (102, 'b', null, '2024-01-01') on conflict (id) do update set name = excluded.name",
+                row(102)
+            ),
+            "! 21000",
+        ),
+        (
+            format!(
+                "{} on conflict (id) do update set name = customers.name || excluded.name returning name, city",
+                row(102)
+            ),
+            ": name\tcity | = aa\tHull | INSERT 0 1",
+        ),
+        ("delete from customers where id >= 100".to_string(), "DELETE 2"),
+        (
+            "insert into orders (id, status) values (1000, 'lost')".to_string(),
+            "! 23514",
+        ),
+        ("create table t (a int)".to_string(), "! 0A000"),
+    ] {
+        assert_eq!(client.query(&sql).join(" | "), answers, "{sql}");
+    }
+    // A block that spans round trips may read. Its writes are refused, and fail it.
+    assert_eq!(client.query("begin"), ["BEGIN"]);
+    assert_eq!(client.query(counted)[1], "= 60");
+    assert_eq!(client.query(&row(104)), ["! 0A000"]);
+    assert_eq!(client.query(counted), ["! 25P02"]);
+    assert_eq!(client.query("commit"), ["ROLLBACK"]);
+    // It may write where the rest of it comes with its end.
+    assert_eq!(client.query("begin"), ["BEGIN"]);
+    assert_eq!(client.query(&format!("{}; commit", row(105))), ["INSERT 0 1", "COMMIT"]);
+    let (mut other, _) = Postgres::connect(&address, "shop", "secret");
+    assert_eq!(other.query(counted)[1], "= 61");
+}
+
+#[test]
+fn the_extended_protocol_runs_batches_of_statements() {
+    let (_running, _, mut client) = sql_server("sql_extended");
+    let (parsed, bound) = ("1", "2");
+    let read = "select id, name from customers where id > $1 and joined < $2 order by id";
+    client.extended(read, &["10", "2024-01-16"], 3);
+    client.execute(3);
+    client.message(b'S', b"");
+    // `s` is a portal with more rows.
+    let names = |ids: std::ops::Range<u32>| ids.map(|id| format!("= {id}\tname {id}")).collect::<Vec<_>>();
+    let mut expected = vec![parsed.to_string(), bound.to_string()];
+    expected.extend(names(11..14));
+    expected.push("s".to_string());
+    expected.extend(names(14..15));
+    expected.push("SELECT 1".to_string());
+    assert_eq!(client.answers(), expected);
+
+    // The statements up to a `Sync` are one transaction, and those after an error are passed
+    // over.
+    let insert = "insert into customers values ($1, $2, null, '2024-01-01')";
+    client.extended(insert, &["200", "x"], 0);
+    client.extended(insert, &["200", "y"], 0);
+    client.extended(insert, &["201", "z"], 0);
+    client.message(b'S', b"");
+    assert_eq!(client.answers(), ["1", "2", "INSERT 0 1", "1", "2", "! 23505"]);
+    assert_eq!(client.query("select count(*) from customers where id >= 200")[1], "= 0");
+
+    client.extended("select $1::int + 1", &["x"], 0);
+    client.message(b'S', b"");
+    assert_eq!(client.answers(), ["1", "! 22P02"]);
+}
+
+#[test]
+fn a_sql_server_admits_those_with_its_token_to_its_stores() {
+    let (_running, address, _client) = sql_server("sql_token");
+    assert_eq!(Postgres::connect(&address, "shop", "wrong").1, ["! 28P01", "closed"]);
+    assert_eq!(Postgres::connect(&address, "bank", "secret").1, ["! 3D000", "closed"]);
+    let error = failure(&["serve('postgres://0.0.0.0:0')"], "");
+    assert!(error.contains("this machine"), "{error}");
+    // hawk's own client of PostgreSQL is one as well.
+    let run = hawk(
+        &[&format!(
+            "db = connect('postgres://ann:secret@{address}/shop')
+            print(db:execute('delete from customers where id > $1', 58))
+            db:query('select count(*) as n, max(joined) as day from customers'):write()"
+        )],
+        "",
+    );
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "2\n{\"n\":58,\"day\":\"2024-02-28\"}\n");
 }

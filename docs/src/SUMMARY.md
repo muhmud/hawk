@@ -21,6 +21,7 @@
 
 - [The REPL](repl.md)
 - [Serving](serving.md)
+- [Serving SQL](sql.md)
 - [Schemas](schemas.md)
 - [Stores](stores.md)
 - [Mirrors](mirrors.md)

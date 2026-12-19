@@ -50,6 +50,7 @@ object_store = { version = "0.14", default-features = false, features = ["aws", 
 postgres-protocol = "0.6.13"
 mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust"] }
 fallible-iterator = "0.2"
+sqlparser = { version = "0.64.0", features = ["visitor"] }
 
 # Lua with hawk's changes; see vendor/README.md.
 [patch.crates-io]

@@ -17,13 +17,15 @@ use std::time::Duration;
 
 use anyhow::{bail, Result};
 
-use crate::{http, wire};
+use crate::{http, sql, wire};
 
 /// Something for the Lua thread to do.
 pub enum Event {
     Request(http::Request),
     /// A request over hawk's own protocol.
     Peer(Box<wire::server::Peer>),
+    /// Messages from a client that speaks SQL.
+    Sql(Box<sql::server::Batch>),
     /// How far a follower of a store served here has got.
     Position(wire::server::Position),
     /// Transactions of a store that the program follows.

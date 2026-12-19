@@ -474,7 +474,7 @@ async fn pass_over(reader: &mut BufReader<OwnedReadHalf>, mut count: usize) -> R
 
 /// Whether `shown` is the server's token, or it has none. The time taken does not tell
 /// how much of it matches.
-fn admitted(token: &Token, shown: &str) -> bool {
+pub(crate) fn admitted(token: &Token, shown: &str) -> bool {
     let token = token.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(token) = token.as_deref() else {
         return true;

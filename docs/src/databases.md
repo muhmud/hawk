@@ -31,5 +31,6 @@ end)
 - A connection that breaks fails its statement, or its whole transaction. The next one connects
   again.
 - NOTE: the connection is not encrypted. Use it on one machine or a network that you trust.
+- To have hawk be the database, see [Serving SQL](sql.md).
 - For transactions that also write to hawk's stores, or to both databases, see
   [Transactions across stores](transactions.md).

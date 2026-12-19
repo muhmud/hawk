@@ -363,6 +363,42 @@ pub(super) fn watch(timeout: Duration) -> u64 {
     generation
 }
 
+/// A watch of work that is not a query of Lua's, which ends as it is dropped. See
+/// `watch()`.
+pub(super) struct Watch {
+    generation: u64,
+    timeout: Duration,
+}
+
+impl Watch {
+    pub fn new(timeout: Duration) -> Watch {
+        Watch {
+            generation: watch(timeout),
+            timeout,
+        }
+    }
+
+    /// A function for any thread that cancels the work.
+    pub fn canceller(&self) -> impl FnOnce() + Send + 'static {
+        let generation = self.generation;
+        move || stop(generation, Stopped::Cancelled)
+    }
+
+    /// What a client is told if the work was stopped.
+    pub fn stopped(&self) -> Option<String> {
+        Some(match stopped(self.generation)? {
+            Stopped::Expired => format!("the statement ran past its limit of {}", seconds(self.timeout)),
+            Stopped::Cancelled => CANCELLED.to_string(),
+        })
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        unwatch();
+    }
+}
+
 /// Stops the query numbered `generation` if it is still being answered.
 fn stop(generation: u64, why: Stopped) {
     let mut watched = WATCHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

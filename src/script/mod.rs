@@ -31,6 +31,7 @@ pub mod repl;
 mod row;
 mod schema;
 pub(super) mod serve;
+mod sql;
 mod store;
 mod stream;
 mod text;

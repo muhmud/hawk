@@ -62,6 +62,7 @@ pub enum Node {
         right: Vec<SelectExpr>,
         shared: Vec<String>,
         suffix: String,
+        rest: Option<crate::pair::Rest>,
     },
     /// Combines the rows of `parent`, the left side, and `other` as sets.
     Combine {
@@ -978,6 +979,7 @@ fn pair_of(
             right,
             shared,
             suffix,
+            rest,
             ..
         } => Box::new(Join {
             kind: *kind,
@@ -985,6 +987,7 @@ fn pair_of(
             right: right.iter().map(expr).collect(),
             shared: shared.clone(),
             suffix: suffix.clone(),
+            rest: rest.clone(),
         }),
         Node::Combine { op, .. } => Box::new(*op),
         Node::Merge {

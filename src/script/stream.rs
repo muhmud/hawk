@@ -869,6 +869,7 @@ impl Stream {
             right,
             shared,
             suffix,
+            rest: None,
         }))
     }
 

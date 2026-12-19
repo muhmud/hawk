@@ -169,6 +169,8 @@ every("5m", function() orders:select { n = count() }:write("count.json") end)
 
 ## Other hawks
 
+For clients of PostgreSQL, see [Serving SQL](sql.md).
+
 A store can be served to other hawks over a protocol of hawk's own, which is binary and
 keeps one connection open:
 

@@ -55,6 +55,8 @@ struct Serving {
     mirrors: Vec<(Rc<Store>, Arc<Mirroring>)>,
     /// The servers of hawk's own protocol, by number; see `peer`.
     peers: std::collections::HashMap<usize, super::peer::Serving>,
+    /// The servers of SQL, by number; see `sql`.
+    databases: std::collections::HashMap<usize, super::sql::Serving>,
     /// The address each server was given, while it serves, by which `serve()` finds
     /// it again, e.g. `http://:8080`.
     addresses: Vec<Option<String>>,
@@ -175,6 +177,9 @@ pub(super) fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
         lua.create_function(|lua, (address, options): (String, Option<Table>)| {
             if address.starts_with("hawk://") {
                 return serve_peers(lua, address, options);
+            }
+            if address.starts_with("postgres://") || address.starts_with("postgresql://") {
+                return serve_sql(lua, address, options);
             }
             let failed = |message: &str| mlua::Error::runtime(format!("serve: {message}"));
             let mut cors = None;
@@ -348,6 +353,64 @@ impl UserData for Peers {
             serving.addresses[number] = None;
             if let Some(peers) = serving.peers.get_mut(&number) {
                 peers.stores.clear();
+            }
+            Ok(())
+        });
+    }
+}
+
+/// `serve("postgres://:5432", { token = "..." })`, whose stores clients of PostgreSQL use;
+/// see `sql`.
+fn serve_sql(lua: &Lua, address: String, options: Option<Table>) -> mlua::Result<AnyUserData> {
+    let token = super::peer::token("serve", options)?;
+    let shared = serving(lua);
+    let mut serving = shared.borrow_mut();
+    if let Some(number) = known(&serving, &address)? {
+        let databases = serving.databases.get(&number).expect("a postgres:// address is of SQL");
+        *databases.token.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = token;
+        return lua.create_userdata(Databases(number));
+    }
+    let number = serving.servers.len();
+    let databases = super::sql::Serving::new(token);
+    let local = crate::sql::server::listen(number, &address, databases.token.clone())
+        .map_err(|error| mlua::Error::runtime(format!("serve: {error:#}")))?;
+    serving.databases.insert(number, databases);
+    added(&mut serving, address, None);
+    drop(serving);
+    note(&shared, Note::Serving(format!("hawk: serving postgres://{local}")));
+    lua.create_userdata(Databases(number))
+}
+
+/// The server that `serve()` gives for a `postgres://` address.
+struct Databases(usize);
+
+impl UserData for Databases {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        // `server:store("shop", shop, { timeout = "5s", memory = "64MB" })` lets clients use
+        // `shop` as the database `shop`, with limits on what each batch of theirs may take.
+        methods.add_function(
+            "store",
+            |lua, (this, name, store, options): (AnyUserData, String, AnyUserData, Option<Table>)| {
+                let number = this.borrow::<Databases>()?.0;
+                let offered = super::sql::Offered::new(&name, &store, options)?;
+                let serving = serving(lua);
+                let mut serving = serving.borrow_mut();
+                if let Some(databases) = serving.databases.get_mut(&number) {
+                    databases.stores.insert(name, Rc::new(offered));
+                }
+                Ok(this)
+            },
+        );
+        // `server:stop()` frees the server's address. Connections it took go on, and have
+        // no store.
+        methods.add_function("stop", |lua, this: AnyUserData| {
+            let number = this.borrow::<Databases>()?.0;
+            http::close(number);
+            let serving = serving(lua);
+            let mut serving = serving.borrow_mut();
+            serving.addresses[number] = None;
+            if let Some(databases) = serving.databases.get_mut(&number) {
+                databases.stores.clear();
             }
             Ok(())
         });
@@ -1013,6 +1076,8 @@ fn read_as(content_type: Option<&str>) -> Option<Format> {
 enum Handled {
     Http(http::Request, Result<()>),
     Peer(crate::wire::server::Reply, Result<()>),
+    /// The answer to a client that speaks SQL, which says itself what failed.
+    Sql(super::sql::Answer),
     /// The primary's records that a mirror has logged, and where to say so.
     Mirrored(Rc<Store>, std::sync::mpsc::Sender<Kept>),
 }
@@ -1036,6 +1101,10 @@ impl Handled {
                 }
                 reply.send();
             }
+            Handled::Sql(answer) => match crate::store::log::sync_pending() {
+                Ok(()) => answer.send(),
+                Err(error) => answer.undone(&error.into()).send(),
+            },
             Handled::Mirrored(store, done) => {
                 let kept = match crate::store::log::sync_pending() {
                     Ok(()) => Ok((store.logged(), store.lsn())),
@@ -1051,6 +1120,7 @@ impl Handled {
         match self {
             Handled::Http(request, _) => Handled::Http(request, Err(error)),
             Handled::Peer(reply, _) => Handled::Peer(reply, Err(error)),
+            Handled::Sql(answer) => Handled::Sql(answer.undone(&error)),
             mirrored => mirrored,
         }
     }
@@ -1195,6 +1265,29 @@ fn peer(lua: &Lua, session: &Rc<Session>, serving: &Shared, peer: crate::wire::s
     Handled::Peer(reply, outcome)
 }
 
+/// Answers `batch`, from a client that speaks SQL. One without messages needs no answer, or
+/// has had it.
+fn batch(session: &Rc<Session>, serving: &Shared, batch: crate::sql::server::Batch) -> Option<Handled> {
+    use crate::sql::server::Ending;
+    let mut serves = serving.borrow_mut();
+    let databases = serves.databases.get_mut(&batch.server)?;
+    let offered = databases.stores.get(&*batch.database).cloned();
+    if matches!(batch.ending, Ending::Hello | Ending::Gone) || offered.is_none() {
+        match batch.ending {
+            Ending::Gone => databases.forget(batch.connection),
+            _ => super::sql::greet(offered.as_ref(), batch),
+        }
+        return None;
+    }
+    let (offered, connection) = (offered?, databases.connection(&batch));
+    drop(serves);
+    let answer = offered.answer(session, connection, batch);
+    if let Err(error) = offered.store.dispatch() {
+        note(serving, Note::Failed(format!("hawk: on_commit: {error:#}")));
+    }
+    Some(Handled::Sql(answer))
+}
+
 /// Answers the events of the servers and timers the program made, if any, until a
 /// stop. Gives whether there were any.
 pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
@@ -1252,6 +1345,10 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
             Event::Peer(request) => {
                 let shows = request.request.shows();
                 waiting.hold(peer(lua, session, &serving, *request), shows);
+            }
+            Event::Sql(from) => {
+                let handled = batch(session, &serving, *from);
+                handled.into_iter().for_each(|handled| waiting.hold(handled, true));
             }
             Event::Mirrored(from) => {
                 let number = from.number;
@@ -1456,6 +1553,11 @@ pub(super) fn between(lua: &Lua, session: &Rc<Session>, event: Event) {
         }
         Event::Peer(request) if request.request.shows() => settled(peer(lua, session, &serving, *request)),
         Event::Peer(request) => peer(lua, session, &serving, *request).conclude(&serving),
+        Event::Sql(from) => {
+            if let Some(handled) = batch(session, &serving, *from) {
+                settled(handled);
+            }
+        }
         Event::Mirrored(from) => {
             if let Some(handled) = mirrored(&serving, *from) {
                 handled.conclude(&serving);

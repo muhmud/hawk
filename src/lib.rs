@@ -34,6 +34,7 @@ pub mod script;
 pub mod server;
 pub mod simd;
 pub mod sort;
+pub mod sql;
 pub mod sqlite;
 pub mod stage;
 pub mod store;

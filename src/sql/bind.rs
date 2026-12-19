@@ -3653,6 +3653,33 @@ fn implied(mut tests: Vec<Expr>) -> Vec<Expr> {
     }
 }
 
+/// The test of the columns `within` that follows from an `or` of tests of others too, e.g.
+/// `a = 1 or a = 2` from `(a = 1 and b = 3) or (a = 2 and b = 4)`. It leaves out rows before
+/// a join that the `or` would after it.
+fn narrowed(test: &Expr, within: &dyn Fn(usize) -> bool) -> Option<Expr> {
+    let Expr::Or(branches) = test else {
+        return None;
+    };
+    let reads = |test: &Expr| {
+        let mut columns = Vec::new();
+        test.columns(&mut columns);
+        columns
+    };
+    if reads(test).into_iter().all(within) {
+        return None;
+    }
+    let own = |branch: &Expr| {
+        let mut tests = branch.clone().conjuncts();
+        tests.retain(|test| {
+            let columns = reads(test);
+            let sub = test.any(&|part| matches!(part, Expr::Sub(..)));
+            !sub && !columns.is_empty() && columns.into_iter().all(within)
+        });
+        Expr::joined(tests)
+    };
+    Some(Expr::Or(branches.iter().map(own).collect::<Option<_>>()?))
+}
+
 /// Joins `units`, each of which has its first column at the place given with it, by the
 /// equalities among `tests`. The columns of the result are in the order of their places.
 fn joined(units: Vec<(Plan, usize)>, tests: Vec<Expr>, width: usize) -> Plan {
@@ -3669,6 +3696,17 @@ fn joined_from(units: Vec<(Plan, usize)>, tests: Vec<Expr>, start: usize, end: u
             Some((plan, at, width))
         })
         .collect();
+    if units.len() > 1 {
+        for (_, at, width) in units.iter().flatten() {
+            let within = |column: usize| (*at..*at + *width).contains(&column);
+            let found: Vec<_> = tests
+                .iter()
+                .flatten()
+                .filter_map(|test| narrowed(test, &within))
+                .collect();
+            tests.extend(found.into_iter().map(Some));
+        }
+    }
     // A sub paired by more than one value costs more than a join does, so it is tested once
     // the joins have left out what they do.
     let alone = units.len() < 2;

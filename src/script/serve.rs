@@ -990,10 +990,10 @@ fn peer(lua: &Lua, session: &Rc<Session>, serving: &Shared, peer: crate::wire::s
         let error = anyhow::anyhow!("the server has no store called \"{}\"", peer.store);
         return Handled::Peer(reply, Err(error));
     };
-    if peer.cancel.cancelled() {
+    if reply.cancel.cancelled() {
         return Handled::Peer(reply, Err(anyhow::anyhow!(super::model::CANCELLED)));
     }
-    let outcome = offered.answer(lua, session, peer.request, &peer.cancel, &mut reply.frames);
+    let outcome = offered.answer(lua, session, peer.request, &reply.cancel, &mut reply.frames);
     if let Err(error) = offered.store.dispatch() {
         note(serving, Note::Failed(format!("hawk: on_commit: {error:#}")));
     }
@@ -1053,7 +1053,7 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
                 let outcome = answer(lua, session, &serving, &request);
                 held.push(Handled::Http(request, outcome));
             }
-            Event::Peer(request) => held.push(peer(lua, session, &serving, request)),
+            Event::Peer(request) => held.push(peer(lua, session, &serving, *request)),
             Event::Tick(number) => tick(session, &serving, number),
             Event::Stop => stopping = true,
         }
@@ -1097,7 +1097,7 @@ pub(super) fn between(lua: &Lua, session: &Rc<Session>, event: Event) {
             let outcome = answer(lua, session, &serving, &request);
             conclude(&serving, request, outcome);
         }
-        Event::Peer(request) => peer(lua, session, &serving, request).conclude(&serving),
+        Event::Peer(request) => peer(lua, session, &serving, *request).conclude(&serving),
         Event::Tick(number) => tick(session, &serving, number),
         Event::Stop => {}
     }

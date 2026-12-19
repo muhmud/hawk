@@ -14,7 +14,10 @@ const SIGNATURES: &[(&str, &str)] = &[
         "(path, { format =, header =, columns =, rows =, table =, query = })",
     ),
     ("from", "{ { column = value, ... }, ... }"),
-    ("connect", "(\"hawk://:7070/store\", { token =, timeout = })"),
+    (
+        "connect",
+        "(\"hawk://:7070/store\", { token =, timeout =, compress = })",
+    ),
     ("run", "(function(...) ... end, ...)"),
     ("pipelined", "()"),
     // Methods of a stream.

@@ -23,7 +23,7 @@ use crate::{http, wire};
 pub enum Event {
     Request(http::Request),
     /// A request over hawk's own protocol.
-    Peer(wire::server::Peer),
+    Peer(Box<wire::server::Peer>),
     /// The timer of this number is due.
     Tick(usize),
     /// Ctrl-C or SIGTERM: take no more requests and end.

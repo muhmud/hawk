@@ -37,6 +37,7 @@ use crate::stage::{Batch, Bounds, Coded, Compiled, Known, Slice, Stage, Summary,
 use crate::value::Value;
 
 pub(crate) mod cache;
+mod packed;
 mod spill;
 
 use cache::Cache;
@@ -44,6 +45,11 @@ pub use cache::{held, set_budget, set_directory};
 
 /// The most rows a block holds.
 pub const BLOCK: usize = 65_536;
+
+/// The bytes of values past which a block ends early, and how many rows are added
+/// between looks.
+const LARGEST: usize = 128 << 20;
+const LOOKED: usize = 256;
 
 /// The fewest rows a block of columns ends with when a row of another shape arrives.
 /// A block with fewer is held as rows, so that rows whose shapes keep changing do not
@@ -54,6 +60,8 @@ const SMALL: usize = 256;
 pub struct Blocks {
     blocks: Vec<Block>,
     building: Option<Building>,
+    /// About the bytes of the values in `blocks`.
+    bytes: usize,
     cache: &'static Cache,
 }
 
@@ -62,6 +70,7 @@ impl Default for Blocks {
         Blocks {
             blocks: Vec::new(),
             building: None,
+            bytes: 0,
             cache: cache::global(),
         }
     }
@@ -101,20 +110,33 @@ impl Blocks {
             Some(_) => {}
             None => self.building = Some(Building::Columns(Builder::new(shape))),
         }
-        let full = match self.building.as_mut().expect("set above") {
+        let rows = match self.building.as_mut().expect("set above") {
             Building::Columns(building) => {
                 building.push(record);
-                building.rows == BLOCK
+                building.rows
             }
             Building::Rows(rows) => {
                 rows.push(record);
-                rows.len() == BLOCK
+                rows.len()
             }
         };
-        if full {
+        if rows == BLOCK || rows.is_multiple_of(LOOKED) && self.building_bytes() > LARGEST {
             self.end_block()?;
         }
         Ok(())
+    }
+
+    /// About the bytes of the values held, before any are written to files.
+    pub fn bytes(&self) -> usize {
+        self.bytes + self.building_bytes()
+    }
+
+    fn building_bytes(&self) -> usize {
+        match &self.building {
+            Some(Building::Columns(building)) => building.bytes(),
+            Some(Building::Rows(rows)) => rows.bytes(),
+            None => 0,
+        }
     }
 
     /// Ends the block being built, after the last row.
@@ -125,7 +147,10 @@ impl Blocks {
     fn end_block(&mut self) -> Result<()> {
         match self.building.take() {
             Some(Building::Columns(building)) => self.keep(building.finish())?,
-            Some(Building::Rows(rows)) => self.blocks.push(Block::Rows(rows)),
+            Some(Building::Rows(rows)) => {
+                self.bytes += rows.bytes();
+                self.blocks.push(Block::Rows(rows));
+            }
             None => {}
         }
         Ok(())
@@ -133,6 +158,7 @@ impl Blocks {
 
     /// Gives the columns of `built` to the cache, which may write them to a file.
     fn keep(&mut self, built: Built) -> Result<()> {
+        self.bytes += built.columns.iter().map(bytes).sum::<usize>();
         let (stored, columns) = built.store(self.cache);
         self.cache.insert(&stored, columns)?;
         self.blocks.push(Block::Columns(stored));
@@ -164,6 +190,7 @@ impl Blocks {
     /// Adds the blocks of `other` after the rows held so far.
     pub fn append(&mut self, other: Blocks) -> Result<()> {
         self.end_block()?;
+        self.bytes += other.bytes;
         self.blocks.extend(other.blocks);
         Ok(())
     }
@@ -546,6 +573,8 @@ struct Builder {
     columns: Vec<ColumnBuilder>,
     lines: Texts,
     labels: Labels,
+    /// The bytes of the text pushed, each time it was.
+    text: usize,
 }
 
 impl Builder {
@@ -556,12 +585,26 @@ impl Builder {
             rows: 0,
             lines: Texts::default(),
             labels: Labels::default(),
+            text: 0,
         }
+    }
+
+    /// About the bytes of the values pushed.
+    fn bytes(&self) -> usize {
+        let encoded = self.columns.iter().map(|column| match &column.encoding {
+            Encoding::Encoded(bytes, _) => bytes.len(),
+            _ => 8 * self.rows,
+        });
+        self.text + self.lines.bytes.len() + encoded.sum::<usize>()
     }
 
     fn push(&mut self, record: &dyn Record) {
         for (position, column) in self.columns.iter_mut().enumerate() {
-            column.push(record.get(position), self.rows, &mut self.labels);
+            let value = record.get(position);
+            if let Value::Str(text) | Value::Text(text) = &value {
+                self.text += text.len();
+            }
+            column.push(value, self.rows, &mut self.labels);
         }
         if let Some(line) = record.line() {
             self.lines.push(line);

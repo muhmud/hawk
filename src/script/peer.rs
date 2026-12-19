@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use mlua::{AnyUserData, Function, Lua, MultiValue, Table, UserData, UserDataMethods, Value, Variadic};
 
 use super::model::{Limits, Query};
@@ -22,6 +22,7 @@ use super::plan::Session;
 use super::row::{from_lua, portable, to_lua};
 use super::store::{failed, incoming, many, LuaStore, LuaTable};
 use super::stream::Stream;
+use crate::blocks::Blocks;
 use crate::record::{Layout, Row};
 use crate::store::{Put, Store};
 use crate::value::Value as Field;
@@ -229,7 +230,9 @@ impl Offered {
             };
             let returned = function.call::<MultiValue>(given(params)?)?;
             match returned.front() {
-                Some(Value::UserData(data)) if data.is::<Stream>() => rows(&*data.borrow::<Stream>()?, reply),
+                Some(Value::UserData(data)) if data.is::<Stream>() => {
+                    rows(&*data.borrow::<Stream>()?, self.limits.memory, reply)
+                }
                 _ => {
                     let values = returned
                         .into_iter()
@@ -252,28 +255,31 @@ fn object(reply: &mut Frames, table: &LuaTable, row: &[Field<'_>]) -> Result<()>
     reply.object(fields.iter().map(|(name, _)| name.as_str()), row)
 }
 
-/// Runs `stream` and answers with its rows.
-fn rows(stream: &Stream, reply: &mut Frames) -> Result<()> {
-    // The frames, and whether their columns are written.
-    let shared = Rc::new(RefCell::new((reply.take(), false)));
-    let writing = shared.clone();
+/// Runs `stream` and answers with its rows, which may take up to `most` bytes.
+fn rows(stream: &Stream, most: usize, reply: &mut Frames) -> Result<()> {
+    let held: Rc<RefCell<(Option<Layout>, Blocks)>> = Rc::default();
+    let holding = held.clone();
+    let mut count = 0usize;
     stream.each(Rc::new(RefCell::new(move |row: Row<'_>| {
-        let (frames, begun) = &mut *writing.borrow_mut();
-        if !std::mem::replace(begun, true) {
-            frames.columns(row.layout)?;
-        }
-        frames.row(row)
+        let (layout, blocks) = &mut *holding.borrow_mut();
+        layout.get_or_insert_with(|| row.layout.clone());
+        blocks.push(row.record)?;
+        count += 1;
+        // A look costs as much as adding a row does.
+        ensure!(
+            !count.is_multiple_of(16) || blocks.bytes() <= most,
+            "the result is larger than the {} that the server lets a program use",
+            crate::page::bytes(most)
+        );
+        Ok(())
     })))?;
-    let (frames, begun) = &mut *shared.borrow_mut();
-    *reply = frames.take();
-    if !*begun {
-        let layout = match stream.columns_known() {
-            Some(names) => Layout::named(names),
-            None => Layout::in_records(),
-        };
-        reply.columns(&layout)?;
-    }
-    reply.end_rows()
+    let (layout, mut blocks) = held.take();
+    blocks.finish()?;
+    let layout = layout.unwrap_or_else(|| match stream.columns_known() {
+        Some(names) => Layout::named(names),
+        None => Layout::in_records(),
+    });
+    reply.rows(&layout, blocks)
 }
 
 /// The store of a peer's program that captured the store it runs on.
@@ -298,17 +304,22 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
         lua.create_function(move |lua, (url, options): (String, Option<Table>)| {
             let failed = failed("connect");
             let mut timeout = client::TIMEOUT;
+            let mut compress = false;
             let rest = lua.create_table()?;
             for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
                 match pair? {
                     (name, value) if name == "timeout" => {
                         timeout = crate::server::interval(&value.to_string()?).map_err(&failed)?
                     }
+                    (name, Value::Boolean(value)) if name == "compress" => compress = value,
+                    (name, _) if name == "compress" => {
+                        return Err(mlua::Error::runtime("connect: compress is true or false"))
+                    }
                     (name, value) => rest.set(name, value)?,
                 }
             }
             let token = token("connect", Some(rest))?.unwrap_or_default();
-            let client = Client::connect(&url, &token, timeout).map_err(&failed)?;
+            let client = Client::connect(&url, &token, timeout, compress).map_err(&failed)?;
             Ok(Remote {
                 connection: Connection {
                     client: Rc::new(RefCell::new(client)),
@@ -363,7 +374,7 @@ impl Connection {
         match reply {
             client::Reply::Values(values) => values.into_iter().map(|value| to_lua(lua, value)).collect(),
             client::Reply::Rows(layout, rows) => {
-                let stream = lua.create_userdata(Stream::held(&self.session, layout, rows))?;
+                let stream = lua.create_userdata(Stream::held(&self.session, layout, *rows))?;
                 Ok(MultiValue::from_iter([Value::UserData(stream)]))
             }
         }

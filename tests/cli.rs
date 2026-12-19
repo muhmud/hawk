@@ -3114,6 +3114,72 @@ fn a_peer_cancels_a_request() {
     });
 }
 
+/// Rows past one block come in parts, and other replies go between them. What nobody
+/// waits for, or is cancelled, stops taking the connection's window.
+#[test]
+fn a_peer_takes_many_rows() {
+    const SERVER: &str = r#"
+        local shop = store("data")
+        local many = shop:table("many", schema({
+            id = types.integer, name = types.text, price = types.decimal, level = types.enum { "low", "high" },
+        }, { key = "id" }))
+        local rows = {}
+        for id = 1, 150000 do
+            rows[id] = { id = id, name = "name " .. id, price = decimal(id .. ".25"), level = id % 2 == 0 and "low" or "high" }
+        end
+        many:insert(rows)
+        local server = serve("hawk://127.0.0.1:0", { token = "secret" })
+        server:store("shop", shop)
+        server:store("small", shop, { memory = "2MB" })
+    "#;
+    let mut sent = false;
+    let run = serving("peer_many", SERVER, |address| {
+        for options in ["", ", compress = true"] {
+            let run = hawk(
+                &[&format!(
+                    r#"
+                    local shop = connect("hawk://{address}/shop", {{ token = "secret"{options} }})
+                    local many, later = shop:table("many"), shop:pipelined()
+                    local all = later:run(function() return many:rows() end)
+                    local left = later:run(function() return many:rows() end)
+                    local stopped = later:run(function() return many:rows() end)
+                    print(many:get(7).name)
+                    stopped:cancel()
+                    left = nil
+                    collectgarbage()
+                    local rows = all:wait()
+                    rows:select {{ n = count(), ids = sum("id"), price = sum("price"), first = min("level"), name = max("name") }}:write()
+                    rows:where |id == 149999|:write()
+                    print((pcall(function() stopped:wait() end)))
+                    for _ = 1, 3 do shop:run(function() return many:rows():head(70000) end) end
+                    print(many:get(8).name)
+                    "#
+                )],
+                "",
+            );
+            assert!(run.success, "{}", run.stderr);
+            for part in [
+                "name 7\n",
+                "\"n\":150000,\"ids\":11250075000,\"price\":11250112500.00",
+                "\"name\":\"name 99999\"",
+                "{\"id\":149999,\"name\":\"name 149999\",\"price\":149999.25,\"level\":\"high\"}",
+                "name 8\n",
+            ] {
+                assert!(run.stdout.contains(part), "{options}: {part} is not in {}", run.stdout);
+            }
+        }
+        let error = failure(
+            &[&format!(
+                "connect('hawk://{address}/small', {{ token = 'secret' }}):run('many:rows()')"
+            )],
+            "",
+        );
+        assert!(error.contains("the result is larger than the 2"), "{error}");
+        sent = true;
+    });
+    assert!(sent && run.success, "{}", run.stderr);
+}
+
 /// Programs share what their sandbox is made from, and the programs compiled before,
 /// and none sees what another changed.
 #[test]
@@ -3155,6 +3221,7 @@ fn a_server_of_peers_survives_what_is_not_a_peer() {
             hello(u32::MAX, &[1; 64]),
             hello(40, &[1, 0, 0]),
             hello(6, &[6, 0, 0, 0, 0, 0]),
+            hello(10, &[7, 0, 0, 0, 0, 0, 255, 255, 255, 255]),
         ] {
             let mut stream = TcpStream::connect(address).unwrap();
             stream.write_all(&bytes).unwrap();

@@ -290,6 +290,10 @@ impl Rows {
         self.len() == 0
     }
 
+    pub fn bytes(&self) -> usize {
+        self.chunks.iter().map(Vec::len).sum()
+    }
+
     /// Adds a copy of `record`.
     pub fn push(&mut self, record: &dyn Record) {
         let mut row = std::mem::take(&mut self.scratch);

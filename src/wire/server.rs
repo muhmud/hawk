@@ -2,11 +2,13 @@
 //! send them to the thread that runs Lua as `server::Event::Peer`, and write the replies
 //! that thread makes.
 //!
-//! NOTE: the Lua thread writes a reply whole to memory, which `MOST_REPLY` and
-//! `http::Held` bound, so a slow peer never holds it up.
+//! NOTE: the Lua thread never waits for a peer. It writes the values of a reply to
+//! memory, which `MOST_REPLY` and `http::Held` bound. Rows it leaves in `Blocks`, which
+//! the connection's `write()` sends as the peer's window lets it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{ensure, Context, Result};
@@ -15,11 +17,16 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use super::{begin, end, Frame, Kind, Request, Texts, HEAD, LARGEST_FRAME, MOST_WAITING};
+use super::{
+    begin, end, pack, Frame, Kind, Request, Texts, COUNTED, HEAD, LARGEST_FRAME, LAST, MOST_WAITING, PIECE, WHOLE,
+    WINDOW,
+};
+use crate::blocks::Blocks;
 use crate::http::{Held, Sending, PATIENCE};
-use crate::record::{Layout, Row};
+use crate::record::Layout;
 use crate::server::{self, Event};
 use crate::store::codec;
 use crate::value::Value;
@@ -30,7 +37,7 @@ const LARGEST_HELLO: usize = 4 << 10;
 /// The most bytes of a reply.
 const MOST_REPLY: usize = 64 << 20;
 
-/// The bytes of rows that a frame is ended at.
+/// The bytes read from or written to a connection at once.
 const BATCH: usize = 64 << 10;
 
 /// The token that peers must show, if any. `serve()` with the same address changes it.
@@ -44,7 +51,6 @@ pub struct Peer {
     pub store: Arc<str>,
     pub request: Request,
     pub reply: Reply,
-    pub cancel: Arc<Cancel>,
     /// The bytes of the request, until it is dropped.
     _held: Held,
 }
@@ -81,6 +87,7 @@ impl Cancel {
 /// The answer to a request, kept until `send()`.
 pub struct Reply {
     pub frames: Frames,
+    pub cancel: Arc<Cancel>,
     out: UnboundedSender<Sent>,
     waiting: OwnedSemaphorePermit,
     sending: Sending,
@@ -89,7 +96,11 @@ pub struct Reply {
 /// A reply on its way to the task that writes it, with what is given back once it is
 /// written.
 struct Sent {
+    id: u32,
     bytes: Vec<u8>,
+    /// The rows to send after `bytes`.
+    rows: Option<Blocks>,
+    cancel: Arc<Cancel>,
     _held: Held,
     _waiting: OwnedSemaphorePermit,
     _sending: Sending,
@@ -98,7 +109,12 @@ struct Sent {
 impl Reply {
     fn new(id: u32, out: &UnboundedSender<Sent>, waiting: OwnedSemaphorePermit) -> Reply {
         Reply {
-            frames: Frames::new(id),
+            frames: Frames {
+                id,
+                bytes: Vec::new(),
+                rows: None,
+            },
+            cancel: Arc::default(),
             out: out.clone(),
             waiting,
             sending: Sending::counted(),
@@ -114,7 +130,10 @@ impl Reply {
         }
         // It fails only if the peer has gone.
         let _ = self.out.send(Sent {
+            id: self.frames.id,
             bytes: self.frames.bytes,
+            rows: self.frames.rows,
+            cancel: self.cancel,
             _held: held,
             _waiting: self.waiting,
             _sending: self.sending,
@@ -131,85 +150,71 @@ impl Reply {
 pub struct Frames {
     id: u32,
     bytes: Vec<u8>,
-    /// Where the frame being written begins.
-    begun: usize,
+    /// The rows that `write()` sends after `bytes`.
+    rows: Option<Blocks>,
 }
 
 impl Frames {
-    fn new(id: u32) -> Frames {
-        Frames {
-            id,
-            bytes: Vec::new(),
-            begun: 0,
-        }
-    }
-
-    /// Takes the frames out, to be written elsewhere and put back.
-    pub fn take(&mut self) -> Frames {
-        let id = self.id;
-        std::mem::replace(self, Frames::new(id))
-    }
-
-    fn begin(&mut self, kind: Kind) -> &mut Vec<u8> {
-        self.begun = begin(&mut self.bytes, kind, self.id);
-        &mut self.bytes
-    }
-
-    fn end(&mut self, last: bool) -> Result<()> {
+    /// Adds a frame of `kind`, whose payload `fill` writes.
+    fn frame(&mut self, kind: Kind, flags: u8, fill: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
+        let start = begin(&mut self.bytes, kind, self.id);
+        fill(&mut self.bytes);
         ensure!(
             self.bytes.len() <= MOST_REPLY,
-            "the result is larger than {} MB; ask for fewer rows or columns",
+            "the result is larger than {} MB; give it as rows, in a stream",
             MOST_REPLY >> 20
         );
-        end(&mut self.bytes, self.begun, last)
+        end(&mut self.bytes, start, flags)
     }
 
     /// Answers with `values`.
     pub fn values(&mut self, values: &[Value<'_>]) -> Result<()> {
-        let out = self.begin(Kind::Values);
-        codec::varint(out, values.len() as u64);
-        values.iter().for_each(|value| codec::put(out, value));
-        self.end(true)
+        self.frame(Kind::Values, LAST, |out| {
+            codec::varint(out, values.len() as u64);
+            values.iter().for_each(|value| codec::put(out, value));
+        })
     }
 
     /// Answers with an object of the fields `names`.
     pub fn object<'n>(&mut self, names: impl ExactSizeIterator<Item = &'n str>, values: &'n [Value<'_>]) -> Result<()> {
-        let out = self.begin(Kind::Values);
-        codec::varint(out, 1);
-        codec::object(out, names.zip(values));
-        self.end(true)
+        self.frame(Kind::Values, LAST, |out| {
+            codec::varint(out, 1);
+            codec::object(out, names.zip(values));
+        })
     }
 
-    /// Answers with rows of `layout`, which `row()` adds and `end_rows()` ends.
-    pub fn columns(&mut self, layout: &Layout) -> Result<()> {
-        super::put_layout(self.begin(Kind::Columns), layout);
-        self.end(false)?;
-        self.begin(Kind::Rows);
-        Ok(())
-    }
-
-    pub fn row(&mut self, row: Row<'_>) -> Result<()> {
-        super::put_row(&mut self.bytes, row);
-        if self.bytes.len() - self.begun >= BATCH {
-            self.end(false)?;
-            self.begin(Kind::Rows);
+    /// Answers with `rows`, which have `layout` and are finished.
+    pub fn rows(&mut self, layout: &Layout, rows: Blocks) -> Result<()> {
+        self.frame(Kind::Columns, 0, |out| super::put_layout(out, layout))?;
+        match rows.count() {
+            0 => self.frame(Kind::Rows, LAST, |_| {}),
+            1 if rows.bytes() <= PIECE => {
+                let packed = pack(&rows, 0, false)?;
+                self.frame(Kind::Rows, WHOLE | LAST, |out| out.extend_from_slice(&packed))
+            }
+            _ => {
+                self.rows = Some(rows);
+                Ok(())
+            }
         }
-        Ok(())
-    }
-
-    pub fn end_rows(&mut self) -> Result<()> {
-        self.end(true)
     }
 
     /// Answers with `message` in place of anything written before.
     pub fn fail(&mut self, message: &str) {
-        self.bytes.clear();
-        let out = self.begin(Kind::Failed);
-        // It is cut so that it always fits a frame.
-        let shown: String = message.chars().take(4096).collect();
-        codec::text(out, &shown);
-        self.end(true).expect("a short message fits a frame");
+        self.rows = None;
+        self.bytes = failure(self.id, message);
     }
+}
+
+/// The frame that says that request `id` failed with `message`.
+fn failure(id: u32, message: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let start = begin(&mut out, Kind::Failed, id);
+    // It is cut so that it always fits a frame.
+    let shown: String = message.chars().take(4096).collect();
+    codec::text(&mut out, &shown);
+    end(&mut out, start, LAST).expect("a short message fits a frame");
+    out
 }
 
 /// Listens on `address`, e.g. `hawk://:7070`, for server `number`, and gives where.
@@ -235,13 +240,29 @@ pub fn listen(number: usize, address: &str, token: Token) -> Result<SocketAddr> 
     })
 }
 
-/// Reads the requests of one connection until it ends.
+/// Serves one connection until it ends.
 async fn serve(number: usize, token: Token, stream: TcpStream) -> Result<()> {
     stream.set_nodelay(true)?;
     let (reader, writer) = stream.into_split();
+    let window = Arc::new(Semaphore::new(WINDOW));
+    let served = read(number, token, reader, writer, &window).await;
+    // Rows that wait for the window have no one to go to.
+    window.close();
+    served
+}
+
+/// Reads the requests of one connection until it ends.
+async fn read(
+    number: usize,
+    token: Token,
+    reader: OwnedReadHalf,
+    writer: OwnedWriteHalf,
+    window: &Arc<Semaphore>,
+) -> Result<()> {
     let mut reader = BufReader::with_capacity(BATCH, reader);
     let (out, written) = mpsc::unbounded_channel();
-    tokio::spawn(write(writer, written));
+    let compress = Arc::new(AtomicBool::new(false));
+    tokio::spawn(write(writer, written, window.clone(), compress.clone()));
     let waiting = Arc::new(Semaphore::new(MOST_WAITING));
     let mut store: Option<Arc<str>> = None;
     let mut texts = Texts::default();
@@ -262,6 +283,15 @@ async fn serve(number: usize, token: Token, stream: TcpStream) -> Result<()> {
             if let Some(cancel) = cancels.remove(&id) {
                 cancel.cancel();
             }
+            continue;
+        }
+        if length == HEAD + 4 && head[0] == Kind::More as u8 && store.is_some() {
+            let more = timeout(PATIENCE, reader.read_u32_le()).await?? as usize;
+            ensure!(
+                more <= WINDOW && window.available_permits() + more <= WINDOW,
+                "the peer gave back more than it was sent"
+            );
+            window.add_permits(more);
             continue;
         }
         let reply = Reply::new(id, &out, waited);
@@ -293,7 +323,17 @@ async fn serve(number: usize, token: Token, stream: TcpStream) -> Result<()> {
         };
         drop(bytes);
         let opened = match (&request, &store) {
-            (Request::Hello { token: shown, store }, None) if admitted(&token, shown) => Arc::from(store.as_str()),
+            (
+                Request::Hello {
+                    token: shown,
+                    store,
+                    compress: asked,
+                },
+                None,
+            ) if admitted(&token, shown) => {
+                compress.store(*asked, Ordering::Relaxed);
+                Arc::from(store.as_str())
+            }
             (Request::Hello { .. }, None) => {
                 reply.refuse("the token is not the server's");
                 return Ok(());
@@ -313,16 +353,14 @@ async fn serve(number: usize, token: Token, stream: TcpStream) -> Result<()> {
         if cancels.len() >= 2 * MOST_WAITING {
             cancels.retain(|_, cancel| Arc::strong_count(cancel) > 1);
         }
-        let cancel = Arc::new(Cancel::default());
-        cancels.insert(id, cancel.clone());
-        server::events().send(Event::Peer(Peer {
+        cancels.insert(id, reply.cancel.clone());
+        server::events().send(Event::Peer(Box::new(Peer {
             server: number,
             store: opened,
             request,
             reply,
-            cancel,
             _held: held,
-        }))?;
+        })))?;
     }
 }
 
@@ -352,14 +390,120 @@ fn admitted(token: &Token, shown: &str) -> bool {
     token.len() == shown.len() && std::hint::black_box(differing) == 0
 }
 
+/// The rows of a reply on their way to the peer.
+struct Stream {
+    sent: Sent,
+    blocks: Arc<Blocks>,
+    /// The place of the next block to pack.
+    next: usize,
+    packing: Option<JoinHandle<Result<Vec<u8>>>>,
+    /// A packed block, and how much of it is sent.
+    packed: Vec<u8>,
+    done: usize,
+}
+
 /// Writes the replies of one connection as they come, until it ends or the peer takes
-/// nothing for `PATIENCE`.
-async fn write(mut writer: OwnedWriteHalf, mut written: UnboundedReceiver<Sent>) {
-    while let Some(sent) = written.recv().await {
-        for part in sent.bytes.chunks(BATCH) {
-            if !matches!(timeout(PATIENCE, writer.write_all(part)).await, Ok(Ok(()))) {
-                return;
+/// nothing for `PATIENCE`. Pieces of rows go between them, one from each reply that has
+/// rows in turn, as far as `window` lets them.
+async fn write(
+    mut writer: OwnedWriteHalf,
+    mut written: UnboundedReceiver<Sent>,
+    window: Arc<Semaphore>,
+    compress: Arc<AtomicBool>,
+) {
+    let mut streams: VecDeque<Stream> = VecDeque::new();
+    let mut open = true;
+    while open || !streams.is_empty() {
+        tokio::select! {
+            biased;
+            sent = written.recv(), if open => {
+                let Some(mut sent) = sent else {
+                    open = false;
+                    continue;
+                };
+                if !write_all(&mut writer, &sent.bytes).await {
+                    return;
+                }
+                if let Some(blocks) = sent.rows.take() {
+                    streams.push_back(Stream {
+                        sent,
+                        blocks: Arc::new(blocks),
+                        next: 0,
+                        packing: None,
+                        packed: Vec::new(),
+                        done: 0,
+                    });
+                }
+            }
+            piece = piece(&mut streams, &window, compress.load(Ordering::Relaxed)), if !streams.is_empty() => {
+                // `_ended` has what is given back once the last piece is written.
+                let Some((frame, _ended)) = piece else {
+                    return;
+                };
+                if !write_all(&mut writer, &frame).await {
+                    return;
+                }
             }
         }
     }
+}
+
+async fn write_all(writer: &mut OwnedWriteHalf, bytes: &[u8]) -> bool {
+    for part in bytes.chunks(BATCH) {
+        if !matches!(timeout(PATIENCE, writer.write_all(part)).await, Ok(Ok(()))) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The next frame of the first of `streams`, which then goes behind the others, or is
+/// given back if it has ended. `None` if the connection has.
+///
+/// NOTE: `write()` drops this while it waits, so it changes `streams` only where no wait
+/// follows, but for `packing`, which the next call goes on with.
+async fn piece(
+    streams: &mut VecDeque<Stream>,
+    window: &Semaphore,
+    compress: bool,
+) -> Option<(Vec<u8>, Option<Stream>)> {
+    let stream = streams.front_mut()?;
+    let id = stream.sent.id;
+    if stream.sent.cancel.cancelled() {
+        return Some((failure(id, "the request was cancelled"), streams.pop_front()));
+    }
+    if stream.done == stream.packed.len() {
+        let packing = stream.packing.get_or_insert_with(|| {
+            let (blocks, place) = (stream.blocks.clone(), stream.next);
+            tokio::task::spawn_blocking(move || pack(&blocks, place, compress))
+        });
+        let packed = packing.await;
+        stream.packing = None;
+        match packed.map_err(anyhow::Error::from).and_then(|packed| packed) {
+            Ok(packed) => {
+                stream.packed = packed;
+                stream.done = 0;
+                stream.next += 1;
+            }
+            Err(error) => return Some((failure(id, &format!("{error:#}")), streams.pop_front())),
+        }
+    }
+    let count = PIECE.min(stream.packed.len() - stream.done);
+    window.acquire_many(count as u32).await.ok()?.forget();
+    let mut frame = Vec::with_capacity(4 + HEAD + count);
+    let start = begin(&mut frame, Kind::Rows, id);
+    frame.extend_from_slice(&stream.packed[stream.done..stream.done + count]);
+    stream.done += count;
+    let whole = stream.done == stream.packed.len();
+    let last = whole && stream.next == stream.blocks.count();
+    let flags = COUNTED | if whole { WHOLE } else { 0 } | if last { LAST } else { 0 };
+    end(&mut frame, start, flags).expect("a piece fits a frame");
+    let ended = match last {
+        true => streams.pop_front(),
+        false => {
+            streams.rotate_left(1);
+            None
+        }
+    };
+    Some((frame, ended))
 }

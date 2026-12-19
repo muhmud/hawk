@@ -200,14 +200,15 @@ end, "ann")
   limits on each program a peer runs. Left out, they are 30 seconds and 256 MB. A peer
   may read and write every table of rows that the program has declared.
 - `token`, if it is given, has to be the same on both sides.
-- `connect()` takes `timeout`, how long to wait for each reply, which is a minute if it
-  is left out. A request that times out is cancelled, unless it had already run. A
+- `connect()` takes `timeout`, how long to wait for each reply, or for more of one that has
+  begun, which is a minute if it is left out. A request that times out is cancelled, unless it had already run. A
   connection that breaks fails the requests sent on it, and the next one connects again.
 - A remote table has `get`, `insert`, `upsert`, `update` and `delete` by key, with a row or
   a key as a table of the store takes them. `insert` and `upsert` also take a list of rows
   or a stream, which they write in one transaction.
 - `shop:run(function, ...)` runs the function on the server as one transaction, which is
-  undone if it fails, and gives what the function returns. A stream comes back whole.
+  undone if it fails, and gives what the function returns. A stream comes back as a stream
+  of your program, whose rows are held here, and written to files past `--memory`.
   - The function's text is sent with the values of the locals it reads. A local that
     holds a remote table, as `orders` does above, is the table itself on the server.
   - It cannot read a local that a function assigns, or that holds a table or a function.
@@ -236,6 +237,10 @@ end, "ann")
   - The server runs them in the order they are sent, each as its own transaction. One that
     fails does not stop the next.
   - At most 63 are sent ahead of their replies. The next waits for one to come.
-  - NOTE: replies are read while something waits. The server drops a peer that leaves
-    large replies unread for 30 seconds.
-- A request or its reply is at most 64 MB.
+  - NOTE: replies are read while something waits. The server drops a peer that leaves more
+    than a few MB of them unread for 30 seconds. The rows of large streams do not count, as
+    the server sends them only as they are read.
+- A request is at most 64 MB, and so are the values of a reply. The rows of a stream may
+  take as much as the `memory` of `server:store()`.
+- `connect(url, { compress = true })` has the server compress the rows it sends, which pays
+  over a network and not on one machine.

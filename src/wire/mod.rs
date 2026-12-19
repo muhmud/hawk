@@ -8,6 +8,11 @@
 //!   request   one frame from a peer, with an id it chooses; see `Request`
 //!   reply     the frames that answer a request, with its id, the last marked `LAST`:
 //!             `Values`, `Failed`, or `Columns` and then `Rows`
+//!   piece     the payload of a `Rows` frame, a part of a packed block; see `blocks`. The
+//!             last piece of a block is marked `WHOLE`
+//!   window    how many bytes of pieces the server may send before the peer says, with a
+//!             `More` frame, that it has read some. All the requests of a connection
+//!             share it, and only pieces marked `COUNTED` take from it
 //!   captured  a local that a function sent to be run reads, by name
 //!   texts     the programs' texts that both ends of a connection hold, so that each is
 //!             sent once; see `Texts`
@@ -31,13 +36,14 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, ensure, Result};
 
-use crate::record::{Layout, Row};
+use crate::blocks::Blocks;
+use crate::record::Layout;
 use crate::store::codec::{self, Reader};
 use crate::store::Put;
 use crate::value::Value;
 
 /// What a connection's first payload starts with: the protocol and its version.
-const MAGIC: &str = "hawk/2";
+const MAGIC: &str = "hawk/3";
 
 /// The most bytes of a frame after its length.
 const LARGEST_FRAME: usize = 64 << 20;
@@ -57,6 +63,14 @@ const LARGEST_TEXT: usize = 16 << 10;
 /// The flag of the last frame of a reply.
 const LAST: u8 = 1;
 
+/// The flags of a piece; see the glossary.
+const WHOLE: u8 = 2;
+const COUNTED: u8 = 4;
+
+/// The bytes of the window, and the most of a piece.
+const WINDOW: usize = 1 << 20;
+const PIECE: usize = 64 << 10;
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
@@ -66,6 +80,7 @@ enum Kind {
     Put,
     Delete,
     Cancel,
+    More,
     Values = 16,
     Columns,
     Rows,
@@ -75,10 +90,12 @@ enum Kind {
 impl Kind {
     fn of(byte: u8) -> Result<Kind> {
         use Kind::*;
-        [Hello, Run, Get, Put, Delete, Cancel, Values, Columns, Rows, Failed]
-            .into_iter()
-            .find(|kind| *kind as u8 == byte)
-            .ok_or_else(|| anyhow!("no frame has the kind {byte}"))
+        [
+            Hello, Run, Get, Put, Delete, Cancel, More, Values, Columns, Rows, Failed,
+        ]
+        .into_iter()
+        .find(|kind| *kind as u8 == byte)
+        .ok_or_else(|| anyhow!("no frame has the kind {byte}"))
     }
 }
 
@@ -93,7 +110,7 @@ fn begin(out: &mut Vec<u8>, kind: Kind, id: u32) -> usize {
 }
 
 /// Ends the frame that begins at `start`, whose payload is the rest of `out`.
-fn end(out: &mut [u8], start: usize, last: bool) -> Result<()> {
+fn end(out: &mut [u8], start: usize, flags: u8) -> Result<()> {
     let length = out.len() - start - 4;
     ensure!(
         length <= LARGEST_FRAME,
@@ -101,7 +118,7 @@ fn end(out: &mut [u8], start: usize, last: bool) -> Result<()> {
         LARGEST_FRAME >> 20
     );
     out[start..start + 4].copy_from_slice(&(length as u32).to_le_bytes());
-    out[start + 4 + HEAD - 1] = if last { LAST } else { 0 };
+    out[start + 4 + HEAD - 1] = flags;
     Ok(())
 }
 
@@ -109,7 +126,7 @@ fn end(out: &mut [u8], start: usize, last: bool) -> Result<()> {
 struct Frame<'a> {
     kind: Kind,
     id: u32,
-    last: bool,
+    flags: u8,
     payload: &'a [u8],
 }
 
@@ -119,7 +136,7 @@ impl<'a> Frame<'a> {
         Ok(Frame {
             kind: Kind::of(reader.byte()?)?,
             id: reader.u32()?,
-            last: reader.byte()? & LAST != 0,
+            flags: reader.byte()?,
             payload: reader.rest(),
         })
     }
@@ -259,6 +276,8 @@ pub enum Request {
     Hello {
         token: String,
         store: String,
+        /// Whether the server compresses rows.
+        compress: bool,
     },
     Run {
         program: Program,
@@ -298,10 +317,11 @@ impl Request {
         let mut out = Vec::new();
         let start = begin(&mut out, kind, id);
         match self {
-            Request::Hello { token, store } => {
+            Request::Hello { token, store, compress } => {
                 codec::text(&mut out, MAGIC);
                 codec::text(&mut out, token);
                 codec::text(&mut out, store);
+                out.push(*compress as u8);
             }
             Request::Run { program, params } => {
                 match program {
@@ -339,7 +359,7 @@ impl Request {
                 rows.iter().for_each(|row| codec::put(&mut out, row));
             }
         }
-        end(&mut out, start, true)?;
+        end(&mut out, start, LAST)?;
         if let Request::Run { program, .. } = self {
             if texts.adds(program.text()) {
                 texts.add(program.text().clone());
@@ -361,6 +381,7 @@ impl Request {
                 Request::Hello {
                     token: reader.text()?.to_string(),
                     store: reader.text()?.to_string(),
+                    compress: reader.byte()? != 0,
                 }
             }
             Kind::Run => {
@@ -410,8 +431,55 @@ impl Request {
 fn cancel(id: u32) -> Vec<u8> {
     let mut out = Vec::new();
     let start = begin(&mut out, Kind::Cancel, id);
-    end(&mut out, start, true).expect("a cancel is short");
+    end(&mut out, start, LAST).expect("a cancel is short");
     out
+}
+
+/// The frame that gives the server `count` more bytes of the window.
+fn more(count: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let start = begin(&mut out, Kind::More, 0);
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    end(&mut out, start, LAST).expect("a number is short");
+    out
+}
+
+/// The most bytes of a packed block, far past where `Blocks` ends one.
+const LARGEST_BLOCK: usize = 1 << 30;
+
+/// The bytes past which a packed block is compressed, if the peer asks for it.
+const COMPRESSED: usize = 1 << 10;
+
+/// Block `place` of `blocks`, as the pieces of a block carry it.
+fn pack(blocks: &Blocks, place: usize, compress: bool) -> Result<Vec<u8>> {
+    let packed = blocks.packed(place)?;
+    let mut out = Vec::new();
+    match compress && packed.len() > COMPRESSED {
+        true => {
+            out.push(1);
+            codec::varint(&mut out, packed.len() as u64);
+            out.extend_from_slice(&zstd::bulk::compress(&packed, 1)?);
+        }
+        false => {
+            out.reserve(packed.len() + 1);
+            out.push(0);
+            out.extend_from_slice(&packed);
+        }
+    }
+    Ok(out)
+}
+
+/// Adds the block that `pack()` gave as `bytes` to `blocks`.
+fn unpack(blocks: &mut Blocks, bytes: &[u8]) -> Result<()> {
+    let mut reader = Reader::new(bytes);
+    match reader.byte()? {
+        0 => blocks.push_packed(reader.rest()),
+        _ => {
+            let length = reader.varint()? as usize;
+            ensure!(length <= LARGEST_BLOCK, "a block is too large");
+            blocks.push_packed(&zstd::bulk::decompress(reader.rest(), length)?)
+        }
+    }
 }
 
 /// Writes the payload of `Columns`, from which `read_layout()` makes the layout again.
@@ -445,16 +513,6 @@ fn read_layout(reader: &mut Reader<'_>) -> Result<Layout> {
         }
         tag => bail!("no layout has the tag {tag}"),
     })
-}
-
-/// Writes one row of `Rows`: a value if rows name their own fields, and otherwise the
-/// number of its fields and then each.
-fn put_row(out: &mut Vec<u8>, row: Row<'_>) {
-    if row.layout.names_in_records() {
-        return codec::put(out, &row.fields());
-    }
-    codec::varint(out, row.record.len() as u64);
-    (0..row.record.len()).for_each(|position| codec::put(out, &row.at(position).infer()));
 }
 
 /// The host and port of an address such as `hawk://:7070`, where no host is this
@@ -493,6 +551,7 @@ mod tests {
             Request::Hello {
                 token: "secret".to_string(),
                 store: "shop".to_string(),
+                compress: true,
             },
             Request::Run {
                 program: Program::Text("orders:get(...)".into()),
@@ -534,7 +593,7 @@ mod tests {
                 bytes.len() - 4
             );
             let frame = Frame::read(&bytes[4..]).unwrap();
-            assert_eq!((frame.id, frame.last), (id as u32, true));
+            assert_eq!((frame.id, frame.flags), (id as u32, LAST));
             assert_eq!(Request::read(&frame, &mut Texts::default()).unwrap(), request);
         }
     }

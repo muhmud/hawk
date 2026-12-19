@@ -5,8 +5,9 @@
 //!   in flight  a request that is sent and has no whole reply yet
 //!   ticket     the id of a request, which `start()` gives and `finish()` takes
 //!
-//! NOTE: nothing reads the connection between calls. The server gives up on a peer that
-//! takes nothing of a reply for `http::PATIENCE`.
+//! NOTE: nothing reads the connection between calls. Rows then wait for the window, but
+//! the server gives up on a peer that takes nothing of other replies for
+//! `http::PATIENCE`, once they fill the buffers of the connection.
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
@@ -15,7 +16,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 
-use super::{Frame, Kind, Request, Texts, HEAD, LARGEST_FRAME, MOST_WAITING};
+use super::{
+    unpack, Frame, Kind, Request, Texts, COUNTED, HEAD, LARGEST_BLOCK, LARGEST_FRAME, LAST, MOST_WAITING, WHOLE, WINDOW,
+};
 use crate::blocks::Blocks;
 use crate::record::Layout;
 use crate::store::codec::Reader;
@@ -34,13 +37,21 @@ const MOST_IN_FLIGHT: usize = MOST_WAITING - 1;
 pub enum Reply {
     /// The values that a program returned, or the one that any other request gives.
     Values(Vec<Value<'static>>),
-    Rows(Layout, Blocks),
+    Rows(Layout, Box<Blocks>),
+}
+
+/// The rows of a reply as they come.
+struct Receiving {
+    layout: Layout,
+    blocks: Blocks,
+    /// The pieces so far of the next block.
+    pieces: Vec<u8>,
 }
 
 /// A request whose reply nobody has taken. A failure is its message.
 enum Slot {
     InFlight {
-        rows: Option<(Layout, Blocks)>,
+        rows: Option<Box<Receiving>>,
         wanted: Wanted,
     },
     Done(Result<Reply, String>),
@@ -62,11 +73,14 @@ pub struct Client {
     host: String,
     store: String,
     token: String,
+    compress: bool,
     timeout: Duration,
     stream: Option<TcpStream>,
     /// Bytes received that are not yet read, from `taken` on.
     received: Vec<u8>,
     taken: usize,
+    /// The bytes of the window that were read and not given back.
+    read: usize,
     texts: Texts,
     /// The ticket of the next request.
     next: u32,
@@ -79,8 +93,9 @@ pub struct Client {
 }
 
 impl Client {
-    /// Connects to `url`, e.g. `hawk://:7070/shop`, and opens its store.
-    pub fn connect(url: &str, token: &str, timeout: Duration) -> Result<Client> {
+    /// Connects to `url`, e.g. `hawk://:7070/shop`, and opens its store. With `compress`,
+    /// the server compresses rows, which pays over a network and not on one machine.
+    pub fn connect(url: &str, token: &str, timeout: Duration, compress: bool) -> Result<Client> {
         let (host, store) = super::address(url)?;
         ensure!(!store.is_empty(), "\"{url}\" names no store, as hawk://:7070/shop does");
         let mut client = Client {
@@ -88,10 +103,12 @@ impl Client {
             host,
             store: store.to_string(),
             token: token.to_string(),
+            compress,
             timeout,
             stream: None,
             received: Vec::new(),
             taken: 0,
+            read: 0,
             texts: Texts::default(),
             next: 0,
             slots: BTreeMap::new(),
@@ -123,10 +140,12 @@ impl Client {
         self.stream = Some(stream);
         self.received.clear();
         self.taken = 0;
+        self.read = 0;
         self.texts = Texts::default();
         let hello = Request::Hello {
             token: self.token.clone(),
             store: self.store.clone(),
+            compress: self.compress,
         };
         let opened = self.write(&hello).and_then(|ticket| self.finish(ticket));
         if let Err(error) = &opened {
@@ -156,9 +175,9 @@ impl Client {
     }
 
     /// The reply to the request that `ticket` is of, once. If it does not come in time,
-    /// the request is cancelled.
+    /// the request is cancelled. Each frame of it that comes starts the time again.
     pub fn finish(&mut self, ticket: u32) -> Result<Reply> {
-        let deadline = Instant::now() + self.timeout;
+        let mut deadline = Instant::now() + self.timeout;
         loop {
             match self.slots.get(&ticket) {
                 Some(Slot::InFlight { .. }) => {}
@@ -170,12 +189,14 @@ impl Client {
                 }
                 None => bail!("the reply was taken"),
             }
-            if let Err(error) = self.read(deadline) {
-                if self.stream.is_some() {
+            match self.read(deadline) {
+                Ok(id) if id == ticket => deadline = Instant::now() + self.timeout,
+                Err(error) if self.stream.is_some() => {
                     self.cancel(ticket);
                     self.drop_slot(ticket, Wanted::Nothing);
                     return Err(error);
                 }
+                _ => {}
             }
         }
     }
@@ -297,10 +318,10 @@ impl Client {
         }
     }
 
-    /// Reads the next frame, of whichever request it is. After an error the connection
+    /// Reads the next frame, and gives the ticket of the request it is of. After an error the connection
     /// is closed, unless the frame did not come by `deadline` or the entry of the REPL
     /// was cancelled.
-    fn read(&mut self, deadline: Instant) -> Result<()> {
+    fn read(&mut self, deadline: Instant) -> Result<u32> {
         let received = self.receive(deadline);
         if let (Err(error), None) = (&received, &self.stream) {
             self.broke(&format!("{error:#}"));
@@ -308,7 +329,7 @@ impl Client {
         received
     }
 
-    fn receive(&mut self, deadline: Instant) -> Result<()> {
+    fn receive(&mut self, deadline: Instant) -> Result<u32> {
         self.fill(4, deadline)?;
         let head = &self.received[self.taken..self.taken + 4];
         let length = Reader::new(head).u32()? as usize;
@@ -331,9 +352,19 @@ impl Client {
         taken
     }
 
-    /// Takes the frame `bytes` into the slot of its request.
-    fn take(&mut self, bytes: &[u8]) -> Result<()> {
+    /// Takes the frame `bytes` into the slot of its request, and gives its ticket.
+    fn take(&mut self, bytes: &[u8]) -> Result<u32> {
         let frame = Frame::read(bytes)?;
+        if frame.flags & COUNTED != 0 {
+            self.read += frame.payload.len();
+            if self.read >= WINDOW / 2 {
+                let more = super::more(std::mem::take(&mut self.read));
+                let stream = self.stream.as_mut().context("the connection is closed")?;
+                stream
+                    .write_all(&more)
+                    .with_context(|| format!("the connection to {} broke", self.url))?;
+            }
+        }
         let Some(Slot::InFlight { rows, wanted }) = self.slots.get_mut(&frame.id) else {
             bail!("{} sent a reply to no request", self.url);
         };
@@ -343,39 +374,39 @@ impl Client {
                 let count = reader.count()?;
                 let values = (0..count).map(|_| reader.value()).collect::<Result<_>>()?;
                 self.done(frame.id, Ok(Reply::Values(values)));
-                return Ok(());
+                return Ok(frame.id);
             }
             (Kind::Failed, _) => {
                 let message = reader.text()?.to_string();
                 self.done(frame.id, Err(message));
-                return Ok(());
+                return Ok(frame.id);
             }
             (Kind::Columns | Kind::Rows, _) if *wanted != Wanted::Whole => {}
-            (Kind::Columns, None) => *rows = Some((super::read_layout(&mut reader)?, Blocks::default())),
-            (Kind::Rows, Some((layout, blocks))) => {
-                while !reader.rest().is_empty() {
-                    if layout.names_in_records() {
-                        blocks.push(&reader.value()?)?;
-                        continue;
-                    }
-                    let count = reader.count()?;
-                    let row = (0..count).map(|_| reader.borrowed()).collect::<Result<Vec<_>>>()?;
-                    blocks.push(&row)?;
+            (Kind::Columns, None) => {
+                *rows = Some(Box::new(Receiving {
+                    layout: super::read_layout(&mut reader)?,
+                    blocks: Blocks::default(),
+                    pieces: Vec::new(),
+                }))
+            }
+            (Kind::Rows, Some(receiving)) => {
+                receiving.pieces.extend_from_slice(frame.payload);
+                ensure!(receiving.pieces.len() <= LARGEST_BLOCK, "a block is too large");
+                if frame.flags & WHOLE != 0 {
+                    unpack(&mut receiving.blocks, &receiving.pieces)?;
+                    receiving.pieces.clear();
                 }
             }
             (kind, _) => bail!("{} sent {kind:?} out of place", self.url),
         }
-        if frame.last {
+        if frame.flags & LAST != 0 {
             let reply = match rows.take() {
-                Some((layout, mut blocks)) => {
-                    blocks.finish()?;
-                    Reply::Rows(layout, blocks)
-                }
+                Some(receiving) => Reply::Rows(receiving.layout, Box::new(receiving.blocks)),
                 None => Reply::Values(Vec::new()),
             };
             self.done(frame.id, Ok(reply));
         }
-        Ok(())
+        Ok(frame.id)
     }
 
     /// Receives until `count` bytes are unread. If they do not come by `deadline`, those

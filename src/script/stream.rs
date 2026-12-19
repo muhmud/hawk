@@ -1385,10 +1385,13 @@ impl Aggregate {
     /// gives both ends on one side of the row, e.g. `preceding = { 3, 1 }` is from 3
     /// rows before it to 1 row before it.
     fn window(&self, lua: &Lua, options: Option<Table>) -> mlua::Result<Self> {
-        let SelectExpr::Aggregate(function, of, _) = &self.0 else {
+        let SelectExpr::Aggregate(function, of, given) = &self.0 else {
             unreachable!("an Aggregate always holds SelectExpr::Aggregate");
         };
         let mut frame = whole_frame();
+        if let Some(given) = given {
+            frame.default = given.default.clone();
+        }
         let (mut preceding, mut following) = (None, None);
         for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
             let (key, value) = pair?;

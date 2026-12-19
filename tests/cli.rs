@@ -2947,6 +2947,15 @@ fn a_peer_sends_a_function_to_run() {
 }
 
 #[test]
+fn a_lag_keeps_its_default_in_a_window() {
+    let run = hawk(
+        &["from { { id = 1 }, { id = 2 } }:select { was = lag('id', 1, -1):window { order = 'id' } }"],
+        "",
+    );
+    assert_eq!(run.stdout, "{\"was\":-1}\n{\"was\":1}\n", "{}", run.stderr);
+}
+
+#[test]
 fn a_peer_is_held_to_the_sandbox_and_its_limits() {
     peers("peer_limits", |address| {
         for (program, expected) in [

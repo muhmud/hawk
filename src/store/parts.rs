@@ -244,6 +244,7 @@ impl Table {
                 tree: &part.rows,
                 page: None,
                 at: 0,
+                key: 0..0,
             };
             cursor.turn(&mut slots)?;
             if let Some(page) = &cursor.page {
@@ -256,24 +257,29 @@ impl Table {
                 cursors.push((cursor, slots));
             }
         }
-        // The cursor with the least key is last.
-        cursors.sort_by(|(a, _), (b, _)| b.key().cmp(a.key()));
-        while let Some((mut cursor, mut slots)) = cursors.pop() {
+        cursors.iter_mut().for_each(|(cursor, _)| cursor.find_key());
+        // The places in `cursors` of those that have rows left, that with the least key last.
+        let mut order: Vec<usize> = (0..cursors.len()).collect();
+        order.sort_by(|a, b| cursors[*b].0.key().cmp(cursors[*a].0.key()));
+        while let Some(at) = order.pop() {
             loop {
+                let (cursor, slots) = &mut cursors[at];
                 let page = cursor.page.as_ref().expect("a cursor here has a page");
                 if !each(page.entry(cursor.at))? {
                     return Ok(());
                 }
                 cursor.at += 1;
                 if cursor.at == page.len() {
-                    cursor.turn(&mut slots)?;
+                    cursor.turn(slots)?;
                     if cursor.page.is_none() {
                         break;
                     }
                 }
-                if cursors.last().is_some_and(|(next, _)| next.key() < cursor.key()) {
-                    let place = cursors.partition_point(|(other, _)| other.key() > cursor.key());
-                    cursors.insert(place, (cursor, slots));
+                cursor.find_key();
+                let key = cursors[at].0.key();
+                if order.last().is_some_and(|next| cursors[*next].0.key() < key) {
+                    let place = order.partition_point(|other| cursors[*other].0.key() > key);
+                    order.insert(place, at);
                     break;
                 }
             }
@@ -316,6 +322,8 @@ struct Cursor<'t> {
     /// None past the last page.
     page: Option<Arc<Page>>,
     at: usize,
+    /// Where the key of the entry at `at` is in the page's data.
+    key: std::ops::Range<usize>,
 }
 
 impl Cursor<'_> {
@@ -329,9 +337,17 @@ impl Cursor<'_> {
         Ok(())
     }
 
+    /// Notes where the key of the entry at `at` is, which `key()` then gives.
+    fn find_key(&mut self) {
+        let page = self.page.as_ref().expect("a cursor that is compared has a page");
+        let key = page.key(self.at);
+        let start = key.as_ptr() as usize - page.data.as_ptr() as usize;
+        self.key = start..start + key.len();
+    }
+
     fn key(&self) -> &[u8] {
         let page = self.page.as_ref().expect("a cursor that is compared has a page");
-        page.key(self.at)
+        &page.data[self.key.clone()]
     }
 }
 

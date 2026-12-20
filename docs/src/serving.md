@@ -17,6 +17,9 @@ end)
 every("5m", function() orders:select { n = count() }:write("count.json") end)
 ```
 
+The program answers one request at a time. `workers(4)` has four copies of it answer, each on
+a thread of its own; see [Parts and workers](parts.md).
+
 - `serve "http://:8080"` listens on this machine alone (`127.0.0.1`),
   `http://0.0.0.0:8080` on every interface, and port 0 on any free port. hawk prints
   where it serves on standard error. NOTE: a server has no authentication, so serve on

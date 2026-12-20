@@ -20,7 +20,8 @@ orders:rows():where |qty > 2|:write()
   a time opens a store. `store()` is a store whose tables last as long as the
   program: its log is kept in memory, and pages that do not fit `--memory` go to a
   file under `--temp-dir`, which is removed at the end. `store(nil, { log = false })`
-  keeps no log, for tables that are only changed in place.
+  keeps no log, for tables that are only changed in place. `store("memory:name")` is one
+  that the [parts](parts.md) of a program share.
 - `store(dir, { read_only = true })` opens a store that another process may have open
   for writing, e.g. to report on it or take a base from a script that cron runs. It
   is the store as of when it opens: what the writer had checkpointed, and the whole

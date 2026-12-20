@@ -449,6 +449,8 @@ pub fn bound_to(address: &str) -> Result<String> {
 /// Listens on `address` for server `number`, and gives where it listens.
 pub fn listen(number: usize, address: &str) -> Result<SocketAddr> {
     accept_on(number, &bound_to(address)?, address, move |stream| async move {
+        // A response is several writes, which the system would hold back for the client's ACK.
+        let _ = stream.set_nodelay(true);
         let service = service_fn(move |request| answer(number, request));
         let _ = http1::Builder::new()
             .timer(TokioTimer::new())

@@ -77,9 +77,6 @@ pub(super) struct Offered {
     limits: Limits,
     /// The programs run before, by their source, with the bytes of those sources.
     compiled: RefCell<(HashMap<String, Function>, usize)>,
-    /// The feed of each reader that a peer follows as, which ends once another follows as
-    /// the same one.
-    feeds: RefCell<HashMap<String, Arc<Cancel>>>,
 }
 
 /// Why a program failed that was stopped, or went past a limit, on whichever thread it ran.
@@ -128,7 +125,6 @@ impl Offered {
             mirroring: None,
             limits,
             compiled: RefCell::default(),
-            feeds: RefCell::default(),
         }
     }
 
@@ -204,9 +200,8 @@ impl Offered {
                 ensure!(!self.store.is_mirror(), MIRRORS_NO_READER);
                 let from = from.or(self.store.reader(&reader).map(|position| position + 1));
                 reply.feed(self.store.feed(from, once)?);
-                if let Some(previous) = self.feeds.borrow_mut().insert(reader, cancel.clone()) {
-                    previous.cancel();
-                }
+                let cancel = cancel.clone();
+                self.store.feeds(&reader, Box::new(move || cancel.cancel()));
                 Ok(())
             }
             Request::Reader { name, seek } => {

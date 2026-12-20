@@ -21,6 +21,7 @@ pub mod code;
 mod crud;
 mod database;
 mod files;
+mod fingerprint;
 pub mod mcp;
 mod merge;
 mod mirror;

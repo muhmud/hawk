@@ -13,9 +13,7 @@
 
 use std::sync::Arc;
 
-use super::locked::Word;
-use super::{Durability, Indexed, Options, Pages, Store, Table, Tree};
-use crate::record::Layout;
+use super::{Durability, Options, Pages, Store, Table};
 use crate::schema::{Fill, Kind, Schema, Type};
 
 /// See the glossary.
@@ -47,7 +45,7 @@ fn called(kind: &Type) -> bool {
 
 /// The plain form of a table's schema; see the glossary. A stored list or object is checked
 /// again as it is read, so there is none if a function takes part in that.
-fn plain(schema: &Schema) -> Option<Schema> {
+pub(super) fn plain(schema: &Schema) -> Option<Schema> {
     // The functions of a table's own fields run only as a row is written.
     let fields = schema.fields.iter().map(|(name, kind)| {
         Some((
@@ -102,10 +100,11 @@ impl Store {
         if self.transaction.borrow().is_some() || log.is_some_and(|log| log.borrow().failed()) {
             return last.cloned();
         }
+        self.refresh();
         let tables = self.tables.borrow();
         let shared: Vec<Arc<Shared>> = tables
             .values()
-            .filter(|table| matches!(self.versioned(table), Ok(false)))
+            .filter(|table| self.single(table))
             .filter_map(|table| {
                 let schema = table
                     .plain
@@ -128,7 +127,7 @@ impl Store {
                 }))
             })
             .collect();
-        let whole = shared.len() == tables.len() && self.columns.borrow().is_empty();
+        let whole = shared.len() == tables.len() && self.columns.borrow().is_empty() && !self.lacks_columns();
         let unchanged = last.filter(|last| {
             last.whole == whole
                 && last.tables.len() == shared.len()
@@ -136,11 +135,25 @@ impl Store {
         });
         Some(unchanged.cloned().unwrap_or_else(|| {
             Arc::new(Published {
-                lsn: self.lsn.get(),
+                lsn: self.viewed(),
                 tables: shared,
                 whole,
             })
         }))
+    }
+}
+
+impl Store {
+    /// Whether a read of `table` gives its own rows alone, as no other version holds any.
+    fn single(&self, table: &Table) -> bool {
+        match self.options.shared {
+            // The versions may be declared by another Lua.
+            true => {
+                let family = table.name.split('@').next().unwrap_or_default();
+                !table.retired.get() && self.stored_versions(family).len() == 1
+            }
+            false => matches!(self.versioned(table), Ok(false)),
+        }
     }
 }
 
@@ -180,31 +193,9 @@ impl Shared {
 
     /// A table of the calling thread, with no rows.
     fn table(&self) -> Table {
-        let schema = &self.schema;
-        let position = |field: &String| schema.fields.iter().position(|(name, _)| name == field);
-        let indexes = schema.indexes.iter().map(|index| Indexed {
-            positions: index
-                .fields
-                .iter()
-                .map(position)
-                .collect::<Option<_>>()
-                .expect("a schema's index names its fields"),
-            tree: Tree::new(format!("{}: the index on {}", self.name, index.name())),
-            index: index.clone(),
-            built: Word::new(true),
-            fresh: Word::new(false),
-        });
-        Table {
-            name: self.name.clone(),
-            id: self.id,
-            tree: Tree::new(self.name.clone()),
-            indexes: indexes.collect(),
-            layout: Layout::named(schema.fields.iter().map(|(name, _)| name.clone())),
-            upgraded: Word::new(false),
-            retired: Word::new(false),
-            plain: Default::default(),
-            schema: schema.clone(),
-        }
+        let table = Table::new(&self.name, self.id, self.schema.clone(), None, 0);
+        table.indexes.iter().for_each(|indexed| indexed.built.set(true));
+        table
     }
 }
 
@@ -218,7 +209,7 @@ pub struct Reading {
 
 impl Default for Reading {
     fn default() -> Reading {
-        let store = Store::empty(Options::new(Durability::None));
+        let store = Store::empty(Options::new(Durability::None), "");
         store.refusing.set(Some(false));
         Reading {
             store: Arc::new(store),

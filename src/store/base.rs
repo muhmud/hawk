@@ -93,6 +93,7 @@ pub fn write(store: &Store, destination: &str) -> Result<String> {
 
 /// Writes a base of `store` into the directory `destination`; see `write()`.
 fn written(store: &Store, destination: &Path) -> Result<PathBuf> {
+    let _turn = store.turn()?;
     let (lsn, at) = (store.lsn(), store.time());
     let time = jiff::Timestamp::from_microsecond(at)
         .map(|at| at.strftime("%Y%m%dT%H%M%SZ").to_string())

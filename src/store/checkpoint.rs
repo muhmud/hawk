@@ -186,6 +186,7 @@ impl Store {
     /// the program has not declared. A store in memory only writes its dirty pages, so
     /// that the run's cache can let them go.
     pub fn checkpoint(&self) -> Result<()> {
+        let _turn = self.turn()?;
         self.landed();
         match self.can_checkpoint()? {
             true => self.write_pages(self.files.as_ref().is_some_and(|files| !files.memory)),
@@ -237,6 +238,7 @@ impl Store {
 
     /// Begins a checkpoint that runs on another thread, unless one runs or none may begin.
     pub(super) fn begin_checkpoint(&self) -> Result<()> {
+        let _turn = self.turn()?;
         if self.checkpointing.borrow().is_some() || !self.can_checkpoint()? {
             return Ok(());
         }

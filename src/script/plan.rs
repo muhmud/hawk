@@ -640,7 +640,7 @@ impl Session {
             .iter()
             .map(|written| written.output.beside(&inputs))
             .collect();
-        let result = self.run(&outputs);
+        let result = crate::store::shared::reading(|| self.run(&outputs));
         for output in &outputs {
             output.replace(result.is_ok())?;
         }

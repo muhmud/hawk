@@ -24,6 +24,7 @@ use crate::schema::Invalid;
 use crate::store::log::Segment;
 use crate::store::mirror::Confirm;
 use crate::store::plan::Choice;
+use crate::store::shared;
 use crate::store::{self, Durability, Options, Put, Row, Store};
 use crate::value::Value as Field;
 use crate::wire::mirror::Mirroring;
@@ -240,6 +241,7 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
                     options: Options::new(Durability::Commit),
                     archive: None,
                     bases: None,
+                    given: false,
                 },
             };
             opened(lua, &program, directory.as_deref().map(Path::new), options, None)
@@ -496,16 +498,18 @@ pub(super) fn opened(
         options,
         archive,
         bases,
+        given,
     } = options;
-    if archive.is_some() && directory.is_none() {
+    let on_disk = directory.is_some_and(|directory| !shared::is_memory(directory));
+    if archive.is_some() && !on_disk {
         return Err(mlua::Error::runtime("store: archive is for a store on disk"));
     }
-    if options.confirm.count > 0 && (directory.is_none() || options.read_only) {
+    if options.confirm.count > 0 && (!on_disk || options.read_only) {
         return Err(mlua::Error::runtime(
             "store: mirrors confirm the commits of a store on disk",
         ));
     }
-    let store = super::mirror::open(directory, options).map_err(failed("store"))?;
+    let store = super::mirror::open(directory, options, given).map_err(failed("store"))?;
     if let Some(function) = archive {
         store.set_archiver(archiver(lua, function));
         store.dispatch().map_err(failed("store"))?;
@@ -546,6 +550,7 @@ pub(super) fn opened(
 pub(super) fn store_options(table: &Table) -> Result<Opened, String> {
     let mut options = Options::new(Durability::Commit);
     let (mut archive, mut bases) = (None, None);
+    let given = !table.is_empty();
     for pair in table.pairs::<String, Value>() {
         let (name, value) = pair.map_err(|error| error.to_string())?;
         let text = match &value {
@@ -638,6 +643,7 @@ pub(super) fn store_options(table: &Table) -> Result<Opened, String> {
     Ok(Opened {
         options,
         archive,
+        given,
         bases,
     })
 }
@@ -675,6 +681,8 @@ pub(super) struct Opened {
     archive: Option<Function>,
     /// When to write a base, where, and whether a missed one is written at open.
     bases: Option<(store::schedule::When, String, bool)>,
+    /// Whether the program gave any.
+    given: bool,
 }
 
 /// The place in the log that `value` names: an LSN, or a time such as
@@ -771,6 +779,7 @@ impl UserData for LuaStore {
                     .ok_or_else(|| mlua::Error::runtime("table: expected a schema, as schema() makes"))?;
                 let (mut columns, mut order, mut migrate) = (false, None, false);
                 let (mut version, mut up, mut down, mut dropped) = (1, None, None, Vec::new());
+                let mut prints = Vec::new();
                 let (mut reference, mut seed): (Option<Table>, Option<Table>) = (None, None);
                 for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
                     match pair? {
@@ -789,8 +798,14 @@ impl UserData for LuaStore {
                         (name, _) if name == "version" => {
                             return Err(mlua::Error::runtime("table: version is a whole number from 1"))
                         }
-                        (name, Value::Function(function)) if name == "up" => up = Some(converter(lua, function)),
-                        (name, Value::Function(function)) if name == "down" => down = Some(converter(lua, function)),
+                        (name, Value::Function(function)) if name == "up" || name == "down" => {
+                            prints.push((format!("the function {name}"), super::fingerprint::of(lua, &function)));
+                            let converter = Some(converter(lua, function));
+                            match name.as_str() {
+                                "up" => up = converter,
+                                _ => down = converter,
+                            }
+                        }
                         (name, _) if name == "up" || name == "down" => {
                             return Err(mlua::Error::runtime(format!(
                                 "table: {name} is a function of a row"
@@ -828,6 +843,8 @@ impl UserData for LuaStore {
                     1 => name.clone(),
                     version => format!("{name}@{version}"),
                 };
+                // The table may be seeded, which is a part of declaring it.
+                let _turn = this.store.turn().map_err(failed("table"))?;
                 let made = !this.store.holds(&stored);
                 if columns {
                     let table = this
@@ -849,7 +866,9 @@ impl UserData for LuaStore {
                 }
                 let declared = match version {
                     1 if up.is_none() && down.is_none() && dropped.is_empty() => this.store.declare(&name, schema, migrate),
-                    _ => this.store.version(&name, schema, version, up, down, &dropped, migrate),
+                    _ => this
+                        .store
+                        .version(&name, schema, version, up, down, &dropped, migrate, &prints),
                 }
                 .map_err(failed("table"));
                 let table = dispatched(&this.store, declared)?;
@@ -1103,7 +1122,10 @@ impl UserData for LuaStore {
             })
         });
         // `shop:lsn()`: the LSN of the last commit.
-        methods.add_method("lsn", |_, this, ()| Ok(this.store.lsn()));
+        methods.add_method("lsn", |_, this, ()| {
+            this.store.refresh();
+            Ok(this.store.viewed())
+        });
         methods.add_method("checkpoint", |_, this, ()| {
             this.store.checkpoint().map_err(failed("checkpoint"))
         });
@@ -1184,7 +1206,10 @@ impl UserData for LuaColumns {
                 frozen.map_err(|error| mlua::Error::runtime(format!("{error:#}"))),
             )
         });
-        methods.add_meta_method(mlua::MetaMethod::Len, |_, this, ()| Ok(this.table.version().len()));
+        methods.add_meta_method(mlua::MetaMethod::Len, |_, this, ()| {
+            this.store.refresh();
+            Ok(this.table.version().len())
+        });
     }
 }
 
@@ -1317,6 +1342,7 @@ impl LuaTable {
                 .map(|count| Value::Integer(count as i64));
         }
         let key = self.key(row.clone())?;
+        let _turn = self.store.turn().map_err(failed(&self.table.name))?;
         let row = self.changed(&key, |stored| self.row(row, Some(stored)))?;
         self.put(lua, row, Put::Update)
     }
@@ -1702,6 +1728,7 @@ impl LuaTable {
     }
 
     fn delete_where(&self, lua: &Lua, filter: Value) -> mlua::Result<usize> {
+        let _turn = self.store.turn().map_err(failed(&self.table.name))?;
         let rows = self.passing(lua, filter, false)?;
         let keys = rows.into_iter().map(|(key, _)| key).collect();
         self.atomically(|| {
@@ -1713,6 +1740,7 @@ impl LuaTable {
 
     fn update_where(&self, lua: &Lua, filter: Value, changes: Value) -> mlua::Result<usize> {
         let changes = Changes::new(lua, self, changes)?;
+        let _turn = self.store.turn().map_err(failed(&self.table.name))?;
         let rows = self.passing(lua, filter, true)?;
         self.atomically(|| {
             let mut keys = Vec::with_capacity(rows.len());

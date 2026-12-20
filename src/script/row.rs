@@ -692,14 +692,14 @@ fn makers(lua: &Lua, env: Option<&Table>, body: &str) -> Vec<native::Maker> {
 }
 
 /// A name that a function reads from around it: a local of the program, or `_ENV`.
-struct Upvalue {
-    name: String,
-    value: mlua::Value,
+pub(super) struct Upvalue {
+    pub(super) name: String,
+    pub(super) value: mlua::Value,
     /// Whether it keeps its value while a stream runs; see `vendor/README.md`.
     fixed: bool,
 }
 
-fn upvalues(lua: &Lua, function: &Function) -> mlua::Result<Vec<Upvalue>> {
+pub(super) fn upvalues(lua: &Lua, function: &Function) -> mlua::Result<Vec<Upvalue>> {
     // SAFETY: the closure reads the function on the stack and replaces it with a value, a
     // boolean and a string for each upvalue. It makes room for them first, and an error
     // is caught by `exec_raw()`.

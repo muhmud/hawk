@@ -26,7 +26,7 @@ use anyhow::Result;
 
 use crate::store::log::Syncing;
 use crate::store::mirror::{self, Seen};
-use crate::store::Store;
+use crate::store::{shared, Store};
 use crate::wire::follow::{Control, Feed, Followed, Outcome, State, What};
 use crate::wire::mirror::{Kept, Mirrored, Mirroring};
 use crate::wire::server::Position;
@@ -1278,13 +1278,35 @@ impl Waiting {
 /// Says that the program serves, so that commits which mirrors do not confirm are undone.
 /// `Event::Confirmed` follows a commit that they do confirm. Several share one.
 fn confirmable(told: &Arc<AtomicBool>) {
-    let (told, events) = (told.clone(), std::sync::Mutex::new(server::events()));
-    mirror::serves(Arc::new(move || {
-        if !told.swap(true, Ordering::SeqCst) {
+    mirror::serves(once(told, || Event::Confirmed));
+}
+
+/// Sends this thread the event that `event` gives, unless `sent` says that one has yet to be
+/// handled.
+fn once(sent: &Arc<AtomicBool>, event: fn() -> Event) -> mirror::Wake {
+    let (sent, events) = (sent.clone(), std::sync::Mutex::new(server::events()));
+    Arc::new(move || {
+        if !sent.swap(true, Ordering::SeqCst) {
             let events = events.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let _ = events.send(Event::Confirmed);
+            let _ = events.send(event());
         }
-    }));
+    })
+}
+
+/// Does what the commits of other Luas call for; see `shared::committed()`.
+fn committed(session: &Rc<Session>, serving: &Shared) {
+    let mut errors = shared::committed();
+    errors.extend(session.execute().err());
+    session.forget();
+    for error in errors {
+        note(serving, Note::Failed(format!("hawk: on_commit: {error:#}")));
+    }
+    if let Err(error) = readers::synced() {
+        note(
+            serving,
+            Note::Failed(format!("hawk: on_commit: cannot sync a store: {error}")),
+        );
+    }
 }
 
 /// Does what the task of a mirror asks, and gives what is left to say once the log is
@@ -1383,6 +1405,10 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
     let mut waiting = Waiting::default();
     let told = Arc::new(AtomicBool::new(false));
     confirmable(&told);
+    let heard = Arc::new(AtomicBool::new(false));
+    if shared::are_several() {
+        shared::wakes(once(&heard, || Event::Committed));
+    }
     crate::store::log::defer(true);
     readers::synced()?;
     readers::open(true);
@@ -1465,6 +1491,10 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
             Event::Confirmed => {
                 told.store(false, Ordering::SeqCst);
                 waiting.settle(&serving);
+            }
+            Event::Committed => {
+                heard.store(false, Ordering::SeqCst);
+                committed(session, &serving);
             }
             // It wakes the loop, which looks after each event whether the sync has ended.
             Event::Synced => {}
@@ -1674,6 +1704,7 @@ pub(super) fn between(lua: &Lua, session: &Rc<Session>, event: Event) {
                 handled.conclude(&serving, &synced());
             }
         }
+        Event::Committed => committed(session, &serving),
         Event::Confirmed | Event::Synced => {}
         Event::Position(at) => position(&serving, at),
         Event::Followed(from) => followed(session, &serving, *from),

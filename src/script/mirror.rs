@@ -1,9 +1,9 @@
 //! `mirror()`, which keeps a copy of a store that another hawk serves, and what a store
 //! says of its mirrors; see `store::mirror` and `wire::mirror`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use mlua::{Lua, Table, Value};
 
@@ -11,7 +11,7 @@ use super::plan::Session;
 use super::store::{failed, opened, store_options, LuaStore};
 use crate::store::disk::{Disk, Real};
 use crate::store::mirror::{Claim, Standing, Start};
-use crate::store::{Options, Store};
+use crate::store::{shared, Options, Store};
 use crate::wire::follow::Control;
 use crate::wire::mirror::{self, Homes, Mirroring, Peer};
 
@@ -68,6 +68,12 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
             if live {
                 super::serve::served(lua, "mirror")?;
             }
+            if shared::are_several() {
+                if let Some(mirroring) = keeper(&directory) {
+                    options.options.mirror = true;
+                    return opened(lua, &session, Some(&directory), options, Some(mirroring));
+                }
+            }
             let disk = Real;
             let made = disk.exists(&directory.join("manifest")) || disk.exists(&directory.join("incoming/whole"));
             let standing = Standing::read(&disk, &directory).map_err(failed("mirror"))?;
@@ -93,6 +99,7 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
                 control: Arc::new(Control::new(1)),
             });
             let shop = opened(lua, &session, Some(&directory), options, Some(mirroring.clone()))?;
+            keep(&directory, &mirroring);
             if let Some(link) = &mut first {
                 // The store opened with the base, and has yet to learn the primary's term.
                 link.answer.start = Start::After(shop.store.logged());
@@ -117,9 +124,34 @@ fn host() -> String {
     name.map(|name| name.trim().to_string()).unwrap_or_default()
 }
 
-/// Opens `directory` for `mirror()` or `store()`.
-pub(super) fn open(directory: Option<&Path>, options: Options) -> anyhow::Result<Arc<Store>> {
-    let store = Arc::new(Store::open_on(Arc::new(Real), directory, options)?);
+/// What links each mirror of the program to its primary, by its directory, for the parts that
+/// have the mirror after the first.
+static KEPT: Mutex<Vec<(PathBuf, Weak<Mirroring>)>> = Mutex::new(Vec::new());
+
+fn kept() -> MutexGuard<'static, Vec<(PathBuf, Weak<Mirroring>)>> {
+    KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What links the mirror in `directory` to its primary, if another part of the program keeps
+/// it.
+fn keeper(directory: &Path) -> Option<Arc<Mirroring>> {
+    let directory = directory.canonicalize().ok()?;
+    let kept = kept();
+    let (_, mirroring) = kept.iter().find(|(known, _)| *known == directory)?;
+    mirroring.upgrade()
+}
+
+fn keep(directory: &Path, mirroring: &Arc<Mirroring>) {
+    let mut kept = kept();
+    kept.retain(|(_, mirroring)| mirroring.strong_count() > 0);
+    if let Ok(directory) = directory.canonicalize() {
+        kept.push((directory, Arc::downgrade(mirroring)));
+    }
+}
+
+/// Opens `directory` for `mirror()` or `store()`, which was given `options` if `given`.
+pub(super) fn open(directory: Option<&Path>, options: Options, given: bool) -> anyhow::Result<Arc<Store>> {
+    let store = Store::share(directory, options, given)?;
     crate::store::mirror::watch(&store);
     Ok(store)
 }

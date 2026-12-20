@@ -14,7 +14,7 @@ use super::sql::Offered;
 use mlua::Lua;
 
 use crate::readers::{self, Job, Shown};
-use crate::server::{self, Event};
+use crate::server::Event;
 use crate::sql::server::Batch;
 use crate::store::published::{Published, Reading};
 use crate::wire::server::{Peer, Reply};
@@ -94,7 +94,7 @@ fn limits(shown: &Shown) -> Limits {
 /// Answers `batch`, or sends it on to the program's thread.
 fn batch(session: &Rc<Session>, stores: &mut HashMap<u64, (Offered, Reading)>, shown: &Shown, batch: Box<Batch>) {
     let Some(published) = shown.published() else {
-        let _ = server::events().send(Event::Sql(batch));
+        shown.lua.send(Event::Sql(batch));
         return;
     };
     let (offered, reading) = stores.entry(shown.number).or_insert_with(|| {
@@ -104,7 +104,7 @@ fn batch(session: &Rc<Session>, stores: &mut HashMap<u64, (Offered, Reading)>, s
     reading.of(&published, |_| match offered.reads(&batch) {
         true => offered.answer(session, *batch).send(),
         false => {
-            let _ = server::events().send(Event::Sql(batch));
+            shown.lua.send(Event::Sql(batch));
         }
     });
 }

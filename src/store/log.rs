@@ -55,6 +55,7 @@
 //! the thread that calls it. The replies that may show a commit are sent once either has
 //! ended, so no client hears of a commit before it is on disk; see `script::serve`.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -652,23 +653,51 @@ const FORMAT: u32 = 5;
 /// The bytes the open segment grows by; see `reserve()`.
 const RESERVED: u64 = 4 << 20;
 
-/// Whether syncs are deferred; see `defer()`.
-static DEFERRING: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Whether the syncs of this thread's commits are deferred; see `defer()`.
+    static DEFERRING: Cell<bool> = const { Cell::new(false) };
+}
 
 /// The logs that wait for a sync.
 static PENDING: Mutex<Vec<Arc<Shared>>> = Mutex::new(Vec::new());
 
-/// Defers the syncs of commits until `sync_pending()`, or syncs each commit again.
+/// Whether the syncs of this thread's commits are deferred.
+pub fn deferring() -> bool {
+    DEFERRING.get()
+}
+
+/// Defers the syncs of this thread's commits until `sync_pending()`, or syncs each commit
+/// again.
 pub fn defer(deferring: bool) {
-    DEFERRING.store(deferring, Ordering::SeqCst);
+    DEFERRING.set(deferring);
 }
 
 /// Syncs every log that has records written since its last sync, and gives the first
-/// error. A log whose sync fails has failed; see the glossary. Waits first for what
-/// `begin_sync()` began, whose error it gives too.
+/// error. A log whose sync fails has failed; see the glossary. Waits first for the syncs
+/// that other threads have begun, whose errors it gives too.
 pub fn sync_pending() -> std::io::Result<()> {
-    let before = syncing().map_or(Ok(()), |syncing| syncing.wait());
-    before.and(sync(&take_pending()))
+    let (syncing, pending, before) = {
+        let mut began = syncs();
+        let pending = take_pending();
+        if pending.is_empty() && began.is_empty() {
+            return Ok(());
+        }
+        let before = began.clone();
+        let syncing = Arc::new(Syncing::default());
+        began.push(syncing.clone());
+        (syncing, pending, before)
+    };
+    syncing.end(sync_after(&before, &pending));
+    end_sync(&syncing)
+}
+
+/// `sync()` of `logs` once the syncs `before` have ended, whose errors it gives too.
+fn sync_after(before: &[Arc<Syncing>], logs: &[Arc<Shared>]) -> std::io::Result<()> {
+    let mut result = Ok(());
+    for syncing in before {
+        result = result.and(syncing.wait());
+    }
+    result.and(sync(logs))
 }
 
 fn take_pending() -> Vec<Arc<Shared>> {
@@ -720,44 +749,52 @@ impl Syncing {
     }
 }
 
-/// What `begin_sync()` began, until `end_sync()`.
-static SYNCING: Mutex<Option<Arc<Syncing>>> = Mutex::new(None);
+/// The syncs that threads have begun and not ended, in the order they began.
+///
+/// NOTE: it is locked while what is pending is taken and its sync is added, so that no other
+/// thread finds records that are in neither.
+static SYNCING: Mutex<Vec<Arc<Syncing>>> = Mutex::new(Vec::new());
 
-/// Waits for what `begin_sync()` began, before the files of a log are changed but for records
+/// Waits for every sync that has begun, before the files of a log are changed but for records
 /// added at the end. What it gives is told to whoever began it.
 fn wait_for_sync() {
-    if let Some(syncing) = syncing() {
+    let began = syncs().clone();
+    for syncing in began {
         let _ = syncing.wait();
     }
 }
 
-fn syncing() -> Option<Arc<Syncing>> {
-    SYNCING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+fn syncs() -> std::sync::MutexGuard<'static, Vec<Arc<Syncing>>> {
+    SYNCING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Begins a sync of every log that has records written since its last sync, and has `then`
-/// called on its thread once it has ended. Gives none if no log has any.
+/// called on its thread once it has ended. It ends after those that other threads began, and
+/// fails if one of them does, as they may hold commits that this thread has read. Gives none
+/// if there are no such records or syncs.
 ///
-/// NOTE: `end_sync()` must be called before the next.
+/// NOTE: `end_sync()` must be called before the next on this thread.
 pub fn begin_sync(then: impl FnOnce() + Send + 'static) -> Option<Arc<Syncing>> {
+    let mut began = syncs();
     let pending = take_pending();
-    if pending.is_empty() {
+    if pending.is_empty() && began.is_empty() {
         return None;
     }
-    let syncing = sync_apart(pending, then);
-    *SYNCING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(syncing.clone());
+    let syncing = sync_apart(pending, began.clone(), then);
+    began.push(syncing.clone());
     Some(syncing)
 }
 
 /// Waits until `syncing` has ended, and gives how it went.
 pub fn end_sync(syncing: &Syncing) -> std::io::Result<()> {
     let outcome = syncing.wait();
-    *SYNCING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    syncs().retain(|known| !std::ptr::eq(&**known, syncing));
     outcome
 }
 
-/// Syncs `logs` on the thread for syncs, or on this one if there can be no other.
-fn sync_apart(logs: Vec<Arc<Shared>>, then: impl FnOnce() + Send + 'static) -> Arc<Syncing> {
+/// Syncs `logs` on the thread for syncs, or on this one if there can be no other. It fails if
+/// one of `before`, which began earlier, did.
+fn sync_apart(logs: Vec<Arc<Shared>>, before: Vec<Arc<Syncing>>, then: impl FnOnce() + Send + 'static) -> Arc<Syncing> {
     type Work = Box<dyn FnOnce() + Send>;
     static THREAD: OnceLock<Option<mpsc::Sender<Work>>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
@@ -769,7 +806,7 @@ fn sync_apart(logs: Vec<Arc<Shared>>, then: impl FnOnce() + Send + 'static) -> A
     let syncing = Arc::new(Syncing::default());
     let given = syncing.clone();
     let work: Work = Box::new(move || {
-        given.end(sync(&logs));
+        given.end(sync_after(&before, &logs));
         then();
     });
     match thread {
@@ -1166,7 +1203,7 @@ impl Log {
         open.shared.written.store(lsn, Ordering::SeqCst);
         self.tail.append(lsn, payload);
         self.since += framed.len() as u64;
-        match (sync, DEFERRING.load(Ordering::SeqCst)) {
+        match (sync, DEFERRING.get()) {
             (false, _) => self.tail.synced(lsn),
             (true, false) => {
                 open.shared.sync().context("cannot sync the store's log")?;
@@ -2026,7 +2063,7 @@ mod tests {
         unsynced(&mut log, 2);
         let (told, ended) = mpsc::channel();
         let again = told.clone();
-        let syncing = sync_apart(vec![shared.clone()], move || told.send(()).unwrap());
+        let syncing = sync_apart(vec![shared.clone()], Vec::new(), move || told.send(()).unwrap());
         begins.recv().unwrap();
         assert!(!syncing.ended());
         unsynced(&mut log, 3);
@@ -2034,7 +2071,7 @@ mod tests {
         ended.recv().unwrap();
         syncing.wait().unwrap();
         assert_eq!(log.tail().on_disk(), 2);
-        let syncing = sync_apart(vec![shared], move || again.send(()).unwrap());
+        let syncing = sync_apart(vec![shared], Vec::new(), move || again.send(()).unwrap());
         gate.send(()).unwrap();
         ended.recv().unwrap();
         syncing.wait().unwrap();
@@ -2049,9 +2086,9 @@ mod tests {
         append(&mut log, 1).unwrap();
         let shared = log.open.as_ref().unwrap().shared.clone();
         sim.fail_after(1);
-        assert!(sync_apart(vec![shared.clone()], || ()).wait().is_err());
+        assert!(sync_apart(vec![shared.clone()], Vec::new(), || ()).wait().is_err());
         sim.clear_failure();
-        let again = sync_apart(vec![shared], || ());
+        let again = sync_apart(vec![shared], Vec::new(), || ());
         assert!(again.wait().is_err());
         assert!(again.wait().is_err());
         assert!(log.rotate().is_err());

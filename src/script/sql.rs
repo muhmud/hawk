@@ -1235,6 +1235,7 @@ impl Running<'_> {
             }
             _ => None,
         };
+        let _turn = self.store().turn()?;
         // The keys written, where a row may be changed.
         let mut written = std::collections::HashSet::new();
         for row in rows {
@@ -1333,6 +1334,7 @@ impl Running<'_> {
             .iter()
             .map(|(at, value)| Ok((*at, self.resolved(value)?)))
             .collect::<Result<Vec<_>>>()?;
+        let _turn = self.store().turn()?;
         let (mut keys, mut rows) = (Vec::new(), Vec::new());
         for (key, stored) in self.passing(table, test)? {
             rows.push(self.changed(&lua, &stored, &set, &stored)?);
@@ -1366,6 +1368,7 @@ impl Running<'_> {
         test: Option<&Expr>,
         returning: Option<&[Expr]>,
     ) -> Result<(usize, Option<Vec<Vec<Value<'static>>>>)> {
+        let _turn = self.store().turn()?;
         let rows = self.passing(table, test)?;
         let returned = self.returned(returning, rows.iter().map(|(_, row)| row))?;
         let keys: Vec<Vec<u8>> = rows.into_iter().map(|(key, _)| key).collect();

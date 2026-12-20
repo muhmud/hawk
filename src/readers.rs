@@ -14,13 +14,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use crate::server::{self, Lane};
 use crate::sql::connection::lock;
 use crate::sql::server::{Batch, Ending};
 use crate::store::published::Published;
-use crate::store::{log, Store};
+use crate::store::{log, shared, Store};
 use crate::wire::line::Line;
 use crate::wire::server::Peer;
 use crate::wire::Request;
@@ -29,12 +30,15 @@ use crate::wire::Request;
 pub struct Shown {
     /// Its own number, by which a reader knows what it made for the store.
     pub number: u64,
+    /// The Lua that serves it, which answers what the readers do not.
+    pub lua: Lane,
     pub name: String,
     /// The limits of a batch.
     pub timeout: Duration,
     pub memory: usize,
-    /// None if it is stale, or may not be read by other threads.
-    published: Mutex<Option<Arc<Published>>>,
+    /// None if it is stale, or may not be read by other threads. With it, the LSN as of which
+    /// that is so.
+    published: Mutex<(u64, Option<Arc<Published>>)>,
     /// Whether a client has read it since it was last published.
     read: AtomicBool,
     /// The texts of the programs that were refused, which go to the program's thread at once,
@@ -67,7 +71,8 @@ pub enum Taken {
 
 #[derive(Default)]
 struct Readers {
-    open: bool,
+    /// The Luas that `open()` let through to.
+    open: Vec<Lane>,
     /// By the number of the server, then by the name that clients connect to.
     shown: Option<HashMap<usize, HashMap<String, Arc<Shown>>>>,
     waiting: VecDeque<(Arc<Shown>, Job)>,
@@ -79,7 +84,7 @@ struct Readers {
 }
 
 static READERS: Mutex<Readers> = Mutex::new(Readers {
-    open: false,
+    open: Vec::new(),
     shown: None,
     waiting: VecDeque::new(),
     jobs: 0,
@@ -90,7 +95,7 @@ impl Readers {
     /// The store that clients of the server numbered `server` call `name`.
     fn shown(&self, server: usize, name: &str) -> Option<Arc<Shown>> {
         let stores = self.shown.as_ref()?.get(&server)?;
-        stores.get(name).filter(|_| self.open).cloned()
+        stores.get(name).filter(|shown| self.open.contains(&shown.lua)).cloned()
     }
 }
 
@@ -114,10 +119,11 @@ impl Shown {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         Arc::new(Shown {
             number: NEXT.fetch_add(1, Ordering::Relaxed),
+            lua: server::lane(),
             name: name.to_string(),
             timeout,
             memory,
-            published: Mutex::new(None),
+            published: Mutex::default(),
             read: AtomicBool::new(false),
             refused: Mutex::default(),
         })
@@ -128,6 +134,7 @@ impl Shown {
         self.published
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .1
             .clone()
     }
 
@@ -165,11 +172,18 @@ impl Shown {
         if stale {
             published = None;
         }
-        Some(Next { published, stale })
+        let lsn = store.viewed();
+        Some(Next { lsn, published, stale })
     }
 
+    /// Publishes `next`, unless another Lua has published a later commit.
     fn publish(&self, next: Next) {
-        *self.published.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = next.published;
+        let mut published = self.published.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if next.lsn < published.0 {
+            return;
+        }
+        *published = (next.lsn, next.published);
+        drop(published);
         if next.stale {
             STALE.set(true);
         }
@@ -178,12 +192,18 @@ impl Shown {
 
 /// What is to be published of a store.
 struct Next {
+    lsn: u64,
     published: Option<Arc<Published>>,
     stale: bool,
 }
 
-/// A store that the program's thread publishes, with the number of the server it is shown by.
+/// A store that the thread publishes, with the number of the server it is shown by.
 type Publishing = (usize, Arc<Store>, Arc<Shown>);
+
+type Other = (usize, Weak<Store>, Arc<Shown>);
+
+/// The stores that Luas show, of those that several have, each with the number of the server.
+static OTHERS: Mutex<Vec<Other>> = Mutex::new(Vec::new());
 
 thread_local! {
     static PUBLISHED: RefCell<Vec<Publishing>> = const { RefCell::new(Vec::new()) };
@@ -212,26 +232,45 @@ pub fn refresh() -> std::io::Result<()> {
 }
 
 fn publish(always: bool) -> std::io::Result<()> {
+    // NOTE: they are taken before the sync, as another Lua may commit during it.
+    let next = take(always);
     log::sync_pending()?;
     // What a sync left to publish is older.
     NEXT.take();
-    take(always).into_iter().for_each(|(shown, next)| shown.publish(next));
+    next.into_iter().for_each(|(shown, next)| shown.publish(next));
     Ok(())
 }
 
-/// What is to be published of each store that is shown.
+/// What is to be published of each store that is shown, by this Lua or, of those it shares, by
+/// another.
 fn take(always: bool) -> Vec<(Arc<Shown>, Next)> {
-    PUBLISHED.with_borrow(|stores| {
+    let mut taken: Vec<_> = PUBLISHED.with_borrow(|stores| {
         let next = |(_, store, shown): &Publishing| Some((shown.clone(), shown.next(store, always)?));
         stores.iter().filter_map(next).collect()
-    })
+    });
+    let own = shared::stores();
+    if !own.is_empty() {
+        let lane = server::lane();
+        let others = OTHERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+        for (_, by, shown) in others.iter().filter(|(_, _, shown)| shown.lua != lane) {
+            let Some(by) = by.upgrade() else { continue };
+            if let Some(store) = own.iter().find(|store| store.is(&by)) {
+                taken.extend(shown.next(store, always).map(|next| (shown.clone(), next)));
+            }
+        }
+    }
+    taken
 }
 
 /// Begins to sync the logs, as `log::begin_sync()` does, and leaves the stores as they are now
-/// to be published by `end_sync()`.
+/// to be published by `end_sync()`. If there is nothing to sync they are published now.
 pub fn begin_sync(then: impl FnOnce() + Send + 'static) -> Option<Arc<log::Syncing>> {
-    let syncing = log::begin_sync(then)?;
-    NEXT.set(take(false));
+    let next = take(false);
+    let Some(syncing) = log::begin_sync(then) else {
+        next.into_iter().for_each(|(shown, next)| shown.publish(next));
+        return None;
+    };
+    NEXT.set(next);
     Some(syncing)
 }
 
@@ -248,6 +287,12 @@ pub fn end_sync(syncing: &log::Syncing) -> std::io::Result<()> {
 /// Has the readers answer for `store`, which this thread writes, as `shown` by the server
 /// numbered `server`.
 pub fn show(server: usize, store: Arc<Store>, shown: Arc<Shown>) {
+    if shared::are_several() {
+        store.shows();
+        let mut others = OTHERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        others.retain(|(of, _, known)| (*of, &known.name) != (server, &shown.name));
+        others.push((server, Arc::downgrade(&store), shown.clone()));
+    }
     PUBLISHED.with_borrow_mut(|stores| {
         stores.retain(|(of, _, known)| (*of, &known.name) != (server, &shown.name));
         stores.push((server, store, shown.clone()));
@@ -259,18 +304,26 @@ pub fn show(server: usize, store: Arc<Store>, shown: Arc<Shown>) {
 
 /// Ends what `show()` began for every store of the server.
 pub fn hide(server: usize) {
+    let mut others = OTHERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    others.retain(|(of, _, _)| *of != server);
+    drop(others);
     PUBLISHED.with_borrow_mut(|stores| stores.retain(|(of, _, _)| *of != server));
     if let Some(servers) = &mut readers().shown {
         servers.remove(&server);
     }
 }
 
-/// Lets batches through to the readers, or no more of them.
+/// Lets batches for the stores that this thread serves through to the readers, or no more of
+/// them.
 ///
 /// NOTE: they are let through only while the program's thread publishes each commit before
 /// it says that it is made, so that a client reads its own writes.
 pub fn open(open: bool) {
-    readers().open = open;
+    let (lane, mut readers) = (server::lane(), readers());
+    readers.open.retain(|known| *known != lane);
+    if open {
+        readers.open.push(lane);
+    }
 }
 
 /// Gives `batch` to the readers, or back if it is not for them. Answers the hello of a

@@ -33,7 +33,7 @@ use crate::blocks::Blocks;
 use crate::http::{Held, Sending, PATIENCE};
 use crate::readers;
 use crate::record::Record;
-use crate::server::{self, Event};
+use crate::server::{self, Event, Lane};
 use crate::value::Value;
 use crate::wire::server::{Cancel, Token};
 
@@ -361,11 +361,12 @@ pub fn listen(number: usize, address: &str, token: Token) -> Result<SocketAddr> 
         .next()
         .with_context(failed)?;
     crate::wire::local(&bound)?;
+    let lua = server::lane();
     crate::http::accept_on(number, &bound.to_string(), address, move |stream| {
         let token = token.clone();
         async move {
             // A connection that breaks or misbehaves is dropped.
-            let _ = serve(number, token, stream).await;
+            let _ = serve(number, lua, token, stream).await;
         }
     })
 }
@@ -390,7 +391,7 @@ impl Drop for Listed {
 }
 
 /// Serves one connection until it ends.
-async fn serve(number: usize, token: Token, stream: TcpStream) -> Result<()> {
+async fn serve(number: usize, lua: Lane, token: Token, stream: TcpStream) -> Result<()> {
     stream.set_nodelay(true)?;
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::with_capacity(PIECE, reader);
@@ -450,7 +451,7 @@ async fn serve(number: usize, token: Token, stream: TcpStream) -> Result<()> {
             _held: held,
         };
         if let Some(batch) = readers::offer(batch) {
-            let _ = server::events().send(Event::Sql(Box::new(batch)));
+            lua.send(Event::Sql(Box::new(batch)));
         }
         receiver
     };

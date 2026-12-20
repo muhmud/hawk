@@ -84,8 +84,8 @@ struct State {
     /// The commits to confirm, and those whose callers are still to be told, in LSN order.
     confirming: VecDeque<Waiting>,
     telling: VecDeque<Waiting>,
-    /// Called as either loses one; see `Store::serves()`.
-    wake: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Called as either loses one, by the Lua that each wakes; see `Store::serves()`.
+    wakes: BTreeMap<u64, Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Tail {
@@ -192,8 +192,9 @@ impl Tail {
         true
     }
 
-    pub fn wakes(&self, wake: Box<dyn Fn() + Send + Sync>) {
-        self.state().wake = Some(wake);
+    /// Has `wake` called in place of the one that the Lua numbered `lua` gave before.
+    pub fn wakes(&self, lua: u64, wake: Box<dyn Fn() + Send + Sync>) {
+        self.state().wakes.insert(lua, wake);
     }
 
     /// Takes a connection of the mirror `name`, which has the log up to `lsn`, in place of
@@ -275,9 +276,7 @@ impl Tail {
         if confirming.len() + telling.len() < before {
             self.progressed(state, |_| ());
             self.changed.notify_all();
-            if let Some(wake) = &state.wake {
-                wake();
-            }
+            state.wakes.values().for_each(|wake| wake());
         }
     }
 

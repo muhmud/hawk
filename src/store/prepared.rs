@@ -131,6 +131,7 @@ impl Store {
     /// Runs `body` as a transaction and prepares it as `id`. Its writes are not seen until
     /// `commit_prepared()`. The tables keep their rows if anything fails.
     pub fn prepare<T>(&self, id: &str, body: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _turn = self.turn()?;
         ensure!(!id.is_empty(), "a prepared transaction needs an id");
         ensure!(
             self.transaction.borrow().is_none(),
@@ -217,6 +218,7 @@ impl Store {
     /// Commits the transaction prepared as `id`, and gives whether there was one, so that it
     /// can be asked again when the answer was lost. Within a transaction it is a part of it.
     pub fn commit_prepared(&self, id: &str) -> Result<bool> {
+        let _turn = self.turn()?;
         let Some(prepared) = self.prepared.borrow().get(id).cloned() else {
             return Ok(false);
         };
@@ -247,6 +249,7 @@ impl Store {
 
     /// Drops the transaction prepared as `id`, and gives whether there was one.
     pub fn rollback_prepared(&self, id: &str) -> Result<bool> {
+        let _turn = self.turn()?;
         if !self.prepared.borrow().contains_key(id) {
             return Ok(false);
         }

@@ -58,6 +58,12 @@ pub trait Callback: fmt::Debug + Send + Sync {
     /// Calls it with a field's value, which is `None` for a check of the row and for a
     /// default, and the row as converted so far.
     fn call(&self, value: Option<&Value<'_>>, row: &[(String, Value<'static>)]) -> Result<Value<'static>>;
+
+    /// A hash by which two Luas that declare one table tell whether they give it the same
+    /// function. None if it cannot be told.
+    fn fingerprint(&self) -> Option<u128> {
+        None
+    }
 }
 
 pub type Function = Arc<dyn Callback>;
@@ -412,7 +418,7 @@ impl fmt::Display for Type {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Schema {
     pub fields: Vec<(String, Type)>,
     pub strict: bool,
@@ -448,6 +454,78 @@ impl fmt::Display for Index {
             (None, [field]) => write!(formatter, "{field:?}"),
             (None, _) => write!(formatter, "{{ {} }}", quoted_list(&self.fields)),
             (Some(filter), _) => write!(formatter, "{{ {}, where = |{filter}| }}", quoted_list(&self.fields)),
+        }
+    }
+}
+
+impl Schema {
+    /// What of the schema a program works out, each with its fingerprint, e.g. `the check on
+    /// qty`. A default that is a value or a serial is among them.
+    pub fn functions(&self) -> Vec<(String, Option<u128>)> {
+        let mut functions = Vec::new();
+        self.add_functions("", &mut functions);
+        functions
+    }
+
+    fn add_functions(&self, within: &str, functions: &mut Vec<(String, Option<u128>)>) {
+        for (name, check) in named(&self.checks) {
+            let of = if within.is_empty() {
+                "the row"
+            } else {
+                within.trim_end_matches('.')
+            };
+            functions.push((format!("the check {name}on {of}"), check.fingerprint()));
+        }
+        for (name, kind) in &self.fields {
+            kind.add_functions(&format!("{within}{name}"), functions);
+        }
+    }
+}
+
+/// `checks`, each with its name, or its place from the second on, e.g. `"sold" ` or `2 `.
+fn named(checks: &[Check]) -> impl Iterator<Item = (String, &Function)> {
+    checks.iter().enumerate().map(|(at, (name, check))| {
+        let called = match (name, at) {
+            (Some(name), _) => format!("{name:?} "),
+            (None, 0) => String::new(),
+            (None, at) => format!("{} ", at + 1),
+        };
+        (called, check)
+    })
+}
+
+/// The hash of `bytes` that a fingerprint is; see `Callback::fingerprint()`.
+pub fn hash_of(bytes: &[u8]) -> u128 {
+    use std::hash::{DefaultHasher, Hasher};
+    let half = |seed: u8| {
+        let mut hasher = DefaultHasher::new();
+        hasher.write_u8(seed);
+        hasher.write(bytes);
+        u128::from(hasher.finish())
+    };
+    half(0) << 64 | half(1)
+}
+
+impl Type {
+    fn add_functions(&self, name: &str, functions: &mut Vec<(String, Option<u128>)>) {
+        for (called, check) in named(&self.checks) {
+            functions.push((format!("the check {called}on {name}"), check.fingerprint()));
+        }
+        if let Some(generated) = &self.generated {
+            functions.push((format!("the function of {name}"), generated.fingerprint()));
+        }
+        if let Some(fill) = &self.default {
+            let print = match fill {
+                Fill::Value(value) => Some(hash_of(format!("{value:?}").as_bytes())),
+                Fill::Function(function) => function.fingerprint(),
+                Fill::Serial(_) => Some(hash_of(b"serial")),
+            };
+            functions.push((format!("the default of {name}"), print));
+        }
+        match &self.kind {
+            Kind::List(item) => item.add_functions(&format!("{name}[]"), functions),
+            Kind::Object(schema) => schema.add_functions(&format!("{name}."), functions),
+            _ => {}
         }
     }
 }

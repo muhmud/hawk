@@ -44,7 +44,7 @@ use super::disk::{Disk, Handle};
 use super::feed::{self, Encoded};
 use super::locked::Locked;
 use super::log::{self, Log, Op, Record};
-use super::{entry, manifested, shape, undo, Durability, Kept, Put, Store, Table, Undo};
+use super::{entry, manifested, shape, Durability, Kept, Put, Store, Table, Undo};
 
 /// The bits of a term that count a primary's undos, and those above them that tell apart
 /// two mirrors that are promoted without knowing of each other.
@@ -495,7 +495,7 @@ impl Store {
     pub fn serves(&self, wake: impl Fn() + Send + Sync + 'static) {
         self.serving.set(true);
         if let Ok(log) = self.log() {
-            log.borrow().tail().wakes(Box::new(wake));
+            log.borrow().tail().wakes(self.lua, Box::new(wake));
         }
     }
 
@@ -545,7 +545,12 @@ impl Store {
     /// Undoes the commits from the first that has waited too long on, if one has. Gives
     /// whether it undid any.
     pub fn expire(&self) -> Result<bool> {
-        if self.deadline().is_none_or(|deadline| deadline > Instant::now()) {
+        let due = || self.deadline().is_some_and(|deadline| deadline <= Instant::now());
+        if !due() {
+            return Ok(false);
+        }
+        let _turn = self.turn()?;
+        if !due() {
             return Ok(false);
         }
         let from = {
@@ -571,10 +576,11 @@ impl Store {
         log::sync_pending().context("cannot sync the store's log")?;
         let tail = self.log()?.borrow().tail().clone();
         let until = Instant::now() + self.options.confirm.timeout;
-        if tail.wait(self.lsn.get(), until) {
+        if tail.wait(self.viewed(), until) {
             self.settled();
             return Ok(());
         }
+        let _turn = self.turn()?;
         let undoable = self.deadline().is_some();
         if undoable {
             let from = {
@@ -597,6 +603,7 @@ impl Store {
     /// Undoes the commits from LSN `from` on, last first. Their LSNs are given again, in a
     /// new term, by which a mirror that has them knows to cut them.
     fn undo_from(&self, from: u64) -> Result<()> {
+        let _turn = self.turn()?;
         let standing = self.standing.get();
         let term = standing.term + 1;
         let cut = self
@@ -611,7 +618,7 @@ impl Store {
         }
         let mut unconfirmed = self.unconfirmed.borrow_mut();
         while let Some(commit) = unconfirmed.pop_back_if(|commit| commit.lsn >= from) {
-            undo(commit.undo.unwrap_or_default());
+            self.undo_any(commit.undo.unwrap_or_default());
             for reader in commit.readers {
                 // `once()` takes the position back with the transaction it names.
                 if reader.starts_with(":once:") {
@@ -624,7 +631,7 @@ impl Store {
         drop(unconfirmed);
         self.lsn.set(from - 1);
         self.terms.borrow_mut().retain(|(_, first)| *first < from);
-        self.queue.borrow_mut().retain(|(tx, _)| tx.lsn < from);
+        self.cut_queues(from);
         self.undone.borrow_mut().push(from);
         cut
     }
@@ -641,6 +648,7 @@ impl Store {
     /// records that follow, and the number of its connection, which its acknowledgements
     /// come with.
     pub fn join(&self, name: &str, claim: Claim) -> Result<(Answer, Option<Base>, feed::Feed, u64)> {
+        let _turn = self.turn()?;
         let standing = self.standing.get();
         ensure!(!standing.mirror, "{}", NOT_PRIMARY);
         if claim.promised > standing.term {
@@ -723,6 +731,7 @@ impl Store {
 
     /// Takes `answer`, of the primary that this mirror has joined, which sends no base.
     pub fn follows(&self, answer: &Answer) -> Result<()> {
+        let _turn = self.turn()?;
         let standing = self.standing.get();
         ensure!(answer.term >= standing.promised, "{}", OLDER);
         let Start::After(last) = answer.start else {
@@ -754,6 +763,7 @@ impl Store {
     /// Logs `records` of the primary, and applies those up to `confirmed`. The log is
     /// synced as a commit's is; see `log::defer()`.
     pub fn receive(&self, records: &[Encoded], confirmed: u64) -> Result<()> {
+        let _turn = self.turn()?;
         let standing = self.standing.get();
         ensure!(standing.mirror, "the store is no longer a mirror");
         ensure!(standing.term >= standing.promised, "{}", OLDER);
@@ -814,10 +824,15 @@ impl Store {
 
     /// Applies `record` to the tables.
     fn take(&self, record: Record) -> Result<()> {
-        if !self.listeners.borrow().is_empty() {
+        let listened = !self.listeners.borrow().is_empty() || self.awaits();
+        if listened || self.others_listen() {
             let tx = log::Tx::of(record.clone(), &mut self.named())?;
             if !tx.changes.is_empty() {
-                self.queue.borrow_mut().push_back((Arc::new(tx), None));
+                let tx = Arc::new(tx);
+                self.told.borrow_mut().push(tx.clone());
+                if listened {
+                    self.queue.borrow_mut().push_back((tx, None));
+                }
             }
         }
         for (at, op) in record.ops.into_iter().enumerate() {
@@ -853,9 +868,17 @@ impl Store {
 
     /// Makes the tables that a mirror's program has not declared; see `bare`.
     pub(super) fn complete(&self) -> Result<()> {
-        if !self.is_mirror() && self.bare.borrow().is_empty() {
+        if !self.is_mirror() && (self.options.shared || self.bare.borrow().is_empty()) {
             return Ok(());
         }
+        let lacks = || {
+            let (catalog, tables) = (self.catalog.borrow(), self.tables.borrow());
+            catalog.keys().any(|name| !tables.contains_key(name))
+        };
+        if !lacks() {
+            return Ok(());
+        }
+        let _turn = self.turn()?;
         let missing: Vec<(String, String)> = {
             let (catalog, tables) = (self.catalog.borrow(), self.tables.borrow());
             let missing = catalog.iter().filter(|(name, _)| !tables.contains_key(*name));
@@ -865,7 +888,7 @@ impl Store {
         };
         for (name, text) in missing {
             let schema = shape::schema(&serde_json::from_str(&text)?).with_context(|| name.clone())?;
-            self.declared_as(&name, Arc::new(schema), false)?;
+            self.declared_as(&name, Arc::new(schema), false, &[])?;
             self.bare.borrow_mut().insert(name);
         }
         Ok(())
@@ -897,6 +920,7 @@ impl Store {
     /// in place of all that this mirror holds. The tables that the program declared go on
     /// with the rows of the base, if it has them with the same schema.
     pub fn adopt(&self, answer: &Answer) -> Result<()> {
+        let _turn = self.turn()?;
         ensure!(answer.term >= self.standing.get().promised, "{}", OLDER);
         let files = self.files.as_ref().context("a mirror is on disk")?;
         self.landed();
@@ -929,7 +953,8 @@ impl Store {
         *self.kept.borrow_mut() = manifest.kept;
         self.pending.borrow_mut().clear();
         self.unapplied.borrow_mut().clear();
-        self.queue.borrow_mut().clear();
+        self.cut_queues(0);
+        self.adopted.set(self.adopted.get() + 1);
         let before = std::mem::replace(&mut *self.catalog.borrow_mut(), manifest.catalog);
         let tables: BTreeMap<String, Arc<Table>> = self.tables.borrow().clone();
         for (name, table) in tables {
@@ -979,6 +1004,7 @@ impl Store {
     /// Promises to take no records of a term below `term`, and gives what the store has.
     /// Fails if it has promised as much already.
     pub fn promise(&self, term: u64) -> Result<Claim> {
+        let _turn = self.turn()?;
         let standing = self.standing.get();
         ensure!(
             term > standing.promised,
@@ -1000,6 +1026,7 @@ impl Store {
     /// Makes this mirror the primary, in `term`, which the other mirrors have promised.
     /// The records it has logged and not applied are kept, as they may have been confirmed.
     pub fn promoted(&self, term: u64) -> Result<()> {
+        let _turn = self.turn()?;
         ensure!(self.is_mirror(), "the store is not a mirror");
         ensure!(term > self.standing.get().promised, "another mirror was promoted");
         self.complete()?;

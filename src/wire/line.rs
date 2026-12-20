@@ -9,14 +9,17 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 
 use super::server::Peer;
 use crate::readers::{self, Taken};
-use crate::server::{self, Event};
+use crate::server::{Event, Lane};
 
-#[derive(Default)]
-pub struct Line(Mutex<Requests>);
+pub struct Line {
+    /// What answers the requests that the readers do not.
+    lua: Lane,
+    requests: Mutex<Requests>,
+}
 
 #[derive(Default)]
 struct Requests {
@@ -29,6 +32,13 @@ struct Requests {
 }
 
 impl Line {
+    pub fn new(lua: Lane) -> Line {
+        Line {
+            lua,
+            requests: Mutex::default(),
+        }
+    }
+
     /// Sends on `event`, a request or a position of the connection.
     pub fn add(self: &Arc<Self>, event: Event) -> Result<()> {
         let mut requests = self.lock();
@@ -46,7 +56,7 @@ impl Line {
         requests.running = false;
         // Sending fails only once the Lua thread is gone, and the process with it.
         if let Some(peer) = refused {
-            let _ = lua(&requests, Event::Peer(peer));
+            let _ = self.lua(&requests, Event::Peer(peer));
         }
         while !requests.running {
             let Some(event) = requests.behind.pop_front() else {
@@ -70,18 +80,19 @@ impl Line {
             },
             event => event,
         };
-        lua(requests, event)
+        self.lua(requests, event)
+    }
+
+    /// Gives `event` to the Lua thread.
+    fn lua(&self, requests: &Requests, mut event: Event) -> Result<()> {
+        if let Event::Peer(peer) = &mut event {
+            peer.reply.lua = Some(requests.lua.clone());
+        }
+        ensure!(self.lua.send(event), "the server has stopped");
+        Ok(())
     }
 
     fn lock(&self) -> MutexGuard<'_, Requests> {
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.requests.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-}
-
-/// Gives `event` to the Lua thread.
-fn lua(requests: &Requests, mut event: Event) -> Result<()> {
-    if let Event::Peer(peer) = &mut event {
-        peer.reply.lua = Some(requests.lua.clone());
-    }
-    Ok(server::events().send(event)?)
 }

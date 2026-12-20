@@ -32,7 +32,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::server::{self, Event};
+use crate::server::{self, Event, Lane};
 
 /// The largest request body that is read, in bytes.
 const LARGEST_BODY: usize = 64 << 20;
@@ -375,8 +375,12 @@ async fn whole(mut body: Incoming, held: &mut Held) -> std::result::Result<Bytes
     }
 }
 
-/// Answers `request` for server `server`, by handing it to the Lua thread.
-async fn answer(server: usize, request: hyper::Request<Incoming>) -> Result<hyper::Response<Channel>, io::Error> {
+/// Answers `request` for server `server`, by handing it to `lua`.
+async fn answer(
+    server: usize,
+    lua: Lane,
+    request: hyper::Request<Incoming>,
+) -> Result<hyper::Response<Channel>, io::Error> {
     if server::stopping() {
         return Ok(plain(503, "the server is stopping"));
     }
@@ -416,7 +420,7 @@ async fn answer(server: usize, request: hyper::Request<Incoming>) -> Result<hype
         received,
         held,
     };
-    if server::events().send(Event::Request(request)).is_err() {
+    if !lua.send(Event::Request(request)) {
         return Ok(plain(503, "the server is stopping"));
     }
     let Ok(Head { status, headers }) = headed.await else {
@@ -447,8 +451,9 @@ pub fn bound_to(address: &str) -> Result<String> {
 
 /// Listens on `address` for server `number`, and gives where it listens.
 pub fn listen(number: usize, address: &str) -> Result<SocketAddr> {
+    let lua = server::lane();
     accept_on(number, &bound_to(address)?, address, move |stream| async move {
-        let service = service_fn(move |request| answer(number, request));
+        let service = service_fn(move |request| answer(number, lua, request));
         let _ = http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(PATIENCE)
@@ -527,14 +532,13 @@ pub fn serving_stdio() -> bool {
 /// hawk.
 pub fn stdio(number: usize, path: &str) -> Result<()> {
     use std::io::BufRead;
-    server::events();
+    let events = server::events();
     replies()?;
     STDIO.store(true, Ordering::SeqCst);
     let path = path.to_string();
     std::thread::Builder::new()
         .name("hawk-stdio".to_string())
         .spawn(move || {
-            let events = server::events();
             for line in io::stdin().lock().lines() {
                 let Ok(line) = line else { break };
                 if line.trim().is_empty() {
@@ -566,7 +570,7 @@ pub fn stdio(number: usize, path: &str) -> Result<()> {
                     break;
                 }
             }
-            let _ = events.send(Event::Stop);
+            server::stop();
         })?;
     Ok(())
 }

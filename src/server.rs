@@ -4,17 +4,18 @@
 //! threads.
 //!
 //! Glossary:
-//!   event    something for the Lua thread to do, sent over one channel: a request,
+//!   event    something for a Lua thread to do, sent over its channel: a request,
 //!            a timer that is due, or the stop that Ctrl-C asks for
+//!   lane     a thread that runs Lua, as the threads that send it events know it
 //!   timer    a function that `every()` runs at an interval, e.g. `every("5m", f)`
 //!
-//! NOTE: Lua runs on one thread, so events are handled one at a time, in the order
+//! NOTE: a Lua runs on one thread, so its events are handled one at a time, in the order
 //! they come. A long handler holds up those after it.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
 use std::time::Duration;
 
 use anyhow::{bail, Result};
@@ -22,7 +23,7 @@ use tokio::task::AbortHandle;
 
 use crate::{http, sql, wire};
 
-/// Something for the Lua thread to do.
+/// Something for a Lua thread to do.
 pub enum Event {
     Request(http::Request),
     /// A request over hawk's own protocol.
@@ -37,6 +38,9 @@ pub enum Event {
     Mirrored(Box<wire::mirror::Mirrored>),
     /// A commit that was waiting is confirmed by enough mirrors.
     Confirmed,
+    /// Another Lua has made a commit that this one has something to do for; see
+    /// `shared::committed()`.
+    Committed,
     /// A sync that `readers::begin_sync()` began has ended.
     Synced,
     /// The timer of this number is due.
@@ -45,45 +49,79 @@ pub enum Event {
     Stop,
 }
 
+/// See the glossary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Lane(usize);
+
 struct Channel {
+    lane: Lane,
     sender: Sender<Event>,
     receiver: Option<Receiver<Event>>,
 }
 
-static CHANNEL: Mutex<Option<Channel>> = Mutex::new(None);
+static CHANNELS: Mutex<Vec<Channel>> = Mutex::new(Vec::new());
+
+fn channels() -> MutexGuard<'static, Vec<Channel>> {
+    CHANNELS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The lane of this thread.
+pub fn lane() -> Lane {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static LANE: Lane = Lane(NEXT.fetch_add(1, Ordering::Relaxed));
+    }
+    LANE.with(|lane| *lane)
+}
+
+impl Lane {
+    /// Gives `event` to the lane, which has called `events()`. Gives whether the lane
+    /// takes it.
+    pub fn send(self, event: Event) -> bool {
+        let channels = channels();
+        let channel = channels.iter().find(|channel| channel.lane == self);
+        channel.is_some_and(|channel| channel.sender.send(event).is_ok())
+    }
+}
 
 /// Whether a stop has been asked for, so that requests that come after are refused.
 static STOPPING: AtomicBool = AtomicBool::new(false);
 
-/// The sender of events, made with its channel the first time something serves. The
-/// first Ctrl-C then sends `Event::Stop`.
+/// The sender of the events of this thread, which runs Lua. It is made with its channel the
+/// first time something serves. The first Ctrl-C then sends `Event::Stop`.
 pub fn events() -> Sender<Event> {
-    let mut channel = CHANNEL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let channel = channel.get_or_insert_with(|| {
-        let (sender, receiver) = mpsc::channel();
-        let stop = Mutex::new(sender.clone());
-        crate::interrupt::on_interrupt(Box::new(move || {
+    static STOPS: Once = Once::new();
+    STOPS.call_once(|| {
+        crate::interrupt::on_interrupt(Box::new(|| {
             STOPPING.store(true, Ordering::SeqCst);
-            let _ = stop
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .send(Event::Stop);
+            stop();
         }));
-        Channel {
-            sender,
-            receiver: Some(receiver),
-        }
     });
-    channel.sender.clone()
+    let (lane, mut channels) = (lane(), channels());
+    if let Some(channel) = channels.iter().find(|channel| channel.lane == lane) {
+        return channel.sender.clone();
+    }
+    let (sender, receiver) = mpsc::channel();
+    channels.push(Channel {
+        lane,
+        sender: sender.clone(),
+        receiver: Some(receiver),
+    });
+    sender
 }
 
-/// The receiver of events, if something serves. It is given once.
+/// The receiver of the events of this thread, if something serves. It is given once.
 pub fn take_events() -> Option<Receiver<Event>> {
-    CHANNEL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_mut()
-        .and_then(|channel| channel.receiver.take())
+    let (lane, mut channels) = (lane(), channels());
+    let channel = channels.iter_mut().find(|channel| channel.lane == lane)?;
+    channel.receiver.take()
+}
+
+/// Sends every lane `Event::Stop`.
+pub fn stop() {
+    for channel in channels().iter() {
+        let _ = channel.sender.send(Event::Stop);
+    }
 }
 
 /// Whether a stop has been asked for.

@@ -207,7 +207,7 @@ fn indexes(lua: &Lua, value: Value, unique: bool) -> Result<Vec<Index>, String> 
 }
 
 /// A function of the program that a schema calls; see the glossary.
-struct LuaCall(Bound<Called>);
+struct LuaCall(Bound<Called>, Option<u128>);
 
 struct Called {
     function: mlua::Function,
@@ -229,17 +229,27 @@ impl fmt::Debug for LuaCall {
 
 impl LuaCall {
     fn shared(lua: &Lua, function: mlua::Function, bare: bool) -> mlua::Result<Arc<dyn Callback>> {
-        Ok(Arc::new(LuaCall(Bound::new(Called {
+        // It is asked for only by a store that several Luas have.
+        let print = match crate::store::shared::are_several() {
+            true => super::fingerprint::of(lua, &function),
+            false => None,
+        };
+        let called = Called {
             scoped: super::row::scoped(lua, &function)?,
             function,
             lua: lua.weak(),
             bare,
             globals: lua.named_registry_value(super::row::GLOBALS)?,
-        }))))
+        };
+        Ok(Arc::new(LuaCall(Bound::new(called), print)))
     }
 }
 
 impl Callback for LuaCall {
+    fn fingerprint(&self) -> Option<u128> {
+        self.1
+    }
+
     /// A scoped lambda is called with the row's fields as its names. Any other function
     /// is called with the field's value, which is nil for a check of the row, and the
     /// row.

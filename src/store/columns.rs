@@ -33,6 +33,7 @@ use anyhow::{bail, ensure, Context, Result};
 
 use super::codec::Reader;
 use super::locked::{Locked, Word};
+use super::shared::Declaration;
 use super::{shape, Pages, Put, Row, Store, Table, Undo};
 use crate::blocks::{Blocks, Source, BLOCK};
 use crate::record::{Layout, Record};
@@ -53,6 +54,32 @@ pub struct Appended {
     full: Word<usize>,
     /// Where a store on disk keeps its rows.
     disk: Locked<Option<Disk>>,
+    /// How this Lua declared the table, if others may too.
+    declaration: Option<Arc<Declaration>>,
+}
+
+/// A column table as the Luas of a store share it; see `shared`.
+pub(super) struct LiveColumns {
+    declaration: Arc<Declaration>,
+    version: Version,
+    /// For a store on disk.
+    disk: Option<SharedDisk>,
+}
+
+/// The `pages` and `next` of a `Disk`.
+type SharedDisk = (Arc<Mutex<Pages>>, Arc<Word<i64>>);
+
+impl LiveColumns {
+    /// The table once the change after `before` is undone.
+    pub(super) fn restored(&self, before: Before) -> LiveColumns {
+        let mut version = self.version.clone();
+        version.restore(before);
+        LiveColumns {
+            declaration: self.declaration.clone(),
+            version,
+            disk: self.disk.clone(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -138,8 +165,17 @@ impl Store {
     /// The column table `name`, whose rows fit `schema` and are ordered by the field
     /// `order` names, if it does. On disk its rows are those stored.
     pub fn columns(&self, name: &str, schema: Arc<Schema>, order: Option<&str>) -> Result<Arc<Appended>> {
+        let _turn = self.turn()?;
         if self.tables.borrow().contains_key(name) || self.columns.borrow().contains_key(name) {
             bail!("{name}: the table is declared already");
+        }
+        let declaration = match self.options.shared {
+            true => Some(Arc::new(Declaration::of(&schema, order, &[]))),
+            false => None,
+        };
+        let live = self.live_columns(name);
+        if let (Some(live), Some(declaration)) = (&live, &declaration) {
+            live.declaration.check(name, declaration)?;
         }
         if self.holds(name) {
             bail!("{name}: the store holds a table of rows of this name");
@@ -169,9 +205,20 @@ impl Store {
                     self.put(&parts.parts, row.into(), Put::Insert)?;
                 }
             }
+            let shared = live.as_ref().and_then(|live| live.disk.clone());
+            let parts = match shared {
+                Some((pages, next)) => Disk { pages, next, ..parts },
+                None => parts,
+            };
             *table.disk.borrow_mut() = Some(parts);
-            table.load(true)?;
+            if live.is_none() || self.is_mirror() {
+                table.load(true)?;
+            }
         }
+        if let Some(live) = live.filter(|_| !self.is_mirror()) {
+            table.hold(&live);
+        }
+        table.declaration = declaration;
         let table = Arc::new(table);
         self.columns.borrow_mut().insert(name.to_string(), table.clone());
         Ok(table)
@@ -183,8 +230,8 @@ impl Store {
         let held = |name: String, schema: Schema| {
             let declared = self.tables.borrow().get(&name).cloned();
             match declared {
-                Some(table) => Ok(table),
-                None => self.declare(&name, Arc::new(schema), false),
+                Some(table) if !self.is_bare(&table) => Ok(table),
+                _ => self.declare(&name, Arc::new(schema), false),
             }
         };
         Ok(Disk {
@@ -197,6 +244,7 @@ impl Store {
 
     /// Makes the rows of `adding` its column table's, all or none.
     pub fn append(&self, adding: Adding) -> Result<()> {
+        let _turn = self.turn()?;
         let table = adding.table().clone();
         let freezes = adding.freezes();
         self.change(&table, freezes, || adding.finish())
@@ -204,6 +252,7 @@ impl Store {
 
     /// Moves the delta of `table` into blocks; see the glossary of `columns`.
     pub fn freeze(&self, table: &Arc<Appended>) -> Result<()> {
+        let _turn = self.turn()?;
         self.change(table, true, || table.freeze())
     }
 
@@ -227,6 +276,20 @@ impl Store {
             return Ok(());
         };
         self.writable()?;
+        let disk = match self.is_bare(&disk.parts) || self.is_bare(&disk.data) {
+            // The tables were made as a mirror, which has since been promoted.
+            true => {
+                let declared = self.part_tables(&table.name)?;
+                let disk = Disk {
+                    parts: declared.parts,
+                    data: declared.data,
+                    ..disk
+                };
+                table.disk.set(Some(disk.clone()));
+                disk
+            }
+            false => disk,
+        };
         self.transaction(|| {
             let mut transaction = self.transaction.borrow_mut();
             transaction
@@ -297,18 +360,31 @@ impl Store {
     /// Has the column tables of a mirror hold what its tables of rows now do. With `all`,
     /// nothing of what they held is kept.
     pub(super) fn reload_columns(&self, all: bool) -> Result<()> {
-        for table in self.column_tables() {
-            let Some(disk) = table.disk.borrow().clone() else {
-                continue;
+        self.complete()?;
+        self.column_tables()
+            .iter()
+            .try_for_each(|table| self.reload(table, all))
+    }
+
+    /// `reload_columns()` for `table`, once the tables of rows that hold it are made.
+    pub(super) fn reload(&self, table: &Appended, all: bool) -> Result<()> {
+        let Some(disk) = table.disk.borrow().clone() else {
+            return Ok(());
+        };
+        let retired = disk.parts.retired.get() || disk.data.retired.get();
+        if retired {
+            let found = |name: String| {
+                let table = self.tables.borrow().get(&name).cloned();
+                table.with_context(|| format!("{name}: there is no such table"))
             };
-            let retired = disk.parts.retired.get() || disk.data.retired.get();
-            if retired {
-                self.complete()?;
-                *table.disk.borrow_mut() = Some(self.part_tables(&table.name)?);
-            }
-            table.load(all || retired)?;
+            table.disk.set(Some(Disk {
+                parts: found(parts_of(&table.name))?,
+                data: found(data_of(&table.name))?,
+                pages: Arc::default(),
+                next: Arc::new(Word::new(1)),
+            }));
         }
-        Ok(())
+        table.load(all || retired)
     }
 }
 
@@ -454,6 +530,23 @@ impl Version {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    fn same(&self, other: &Version) -> bool {
+        Arc::ptr_eq(&self.frozen, &other.frozen)
+            && Arc::ptr_eq(&self.delta, &other.delta)
+            && Arc::ptr_eq(&self.frozen_parts, &other.frozen_parts)
+            && Arc::ptr_eq(&self.delta_parts, &other.delta_parts)
+    }
+
+    fn restore(&mut self, before: Before) {
+        match before {
+            Before::Frozen(whole) => *self = whole,
+            Before::Added(rows, parts) => {
+                Arc::make_mut(&mut self.delta).truncate(rows);
+                Arc::make_mut(&mut self.delta_parts).truncate(parts);
+            }
+        }
+    }
 }
 
 impl Appended {
@@ -488,6 +581,7 @@ impl Appended {
             version: Locked::default(),
             full: Word::new(BLOCK),
             disk: Locked::default(),
+            declaration: None,
         })
     }
 
@@ -509,13 +603,26 @@ impl Appended {
     ///
     /// NOTE: the changes after `before` have to be undone first, the last one first.
     pub(super) fn restore(&self, before: Before) {
-        let mut version = self.version.borrow_mut();
-        match before {
-            Before::Frozen(whole) => *version = whole,
-            Before::Added(rows, parts) => {
-                Arc::make_mut(&mut version.delta).truncate(rows);
-                Arc::make_mut(&mut version.delta_parts).truncate(parts);
-            }
+        self.version.borrow_mut().restore(before);
+    }
+
+    /// Takes the rows of `live`, which another Lua may have added to.
+    pub(super) fn hold(&self, live: &LiveColumns) {
+        self.version.set(live.version.clone());
+    }
+
+    /// Whether `live` has the rows of this table.
+    pub(super) fn is(&self, live: &LiveColumns) -> bool {
+        live.version.same(&self.version.borrow())
+    }
+
+    /// The table for the other Luas.
+    pub(super) fn live(&self) -> LiveColumns {
+        let disk = self.disk.borrow();
+        LiveColumns {
+            declaration: self.declaration.clone().expect("a table of a shared store has one"),
+            version: self.version(),
+            disk: disk.as_ref().map(|disk| (disk.pages.clone(), disk.next.clone())),
         }
     }
 

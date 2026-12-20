@@ -2176,12 +2176,16 @@ fn csv_arrives_over_a_unix_socket_with_a_header_from_each_connection() {
 /// Runs `program` from a file, calls `send` with the address it serves once it says
 /// it serves, then stops it with SIGTERM and returns what it wrote.
 fn serving(test: &str, program: &str, send: impl FnOnce(&str)) -> Run {
+    serving_in(&dir(test), program, send)
+}
+
+/// `serving()` in a folder that is there.
+fn serving_in(dir: &Path, program: &str, send: impl FnOnce(&str)) -> Run {
     use std::io::{BufRead, BufReader, Read};
-    let dir = dir(test);
-    let path = file(&dir, "serve.lua", program);
+    let path = file(dir, "serve.lua", program);
     let mut child = Command::new(env!("CARGO_BIN_EXE_hawk"))
         .args(["-f", &path])
-        .current_dir(&dir)
+        .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -11366,4 +11370,387 @@ fn a_peers_function_reads_the_tables_in_columns() {
     let run = hawk(&[&program], "");
     assert!(run.success, "{}", run.stderr);
     assert_eq!(run.stdout, "{\"n\":6}\n");
+}
+
+/// An address that nothing listens on, as the parts of a program have to name the one they
+/// share.
+fn free_address() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().to_string()
+}
+
+/// Runs the files `parts` in the folder of `test`, each with its name, and gives the run and
+/// the folder.
+fn run_parts(test: &str, args: &[&str], parts: &[(&str, &str)]) -> (Run, PathBuf) {
+    let dir = dir(test);
+    let paths: Vec<String> = parts.iter().map(|(name, text)| file(&dir, name, text)).collect();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hawk"));
+    paths.iter().for_each(|path| {
+        command.args(["-f", path]);
+    });
+    let output = command
+        .args(args)
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let run = Run {
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: String::from_utf8(output.stderr).unwrap(),
+        success: output.status.success(),
+        code: output.status.code(),
+    };
+    (run, dir)
+}
+
+/// The declaration that the parts of the programs below share.
+const SHOP: &str = r#"
+    local least = 0
+    local M = {}
+    function M.stock(shop)
+        return shop:table("stock", schema({
+            id = types.integer,
+            left = types.integer { check = { enough = |v => v >= least| } },
+        }, { key = "id" }))
+    end
+    return M
+"#;
+
+#[test]
+fn parts_share_a_store_and_a_listener_hears_the_commits_of_the_others() {
+    let program = r#"
+        -- A listener, a part that fills the store, and one with two copies that take from it.
+        -- hawk::listen
+        local shop = store("shop")
+        local seen = 0
+        shop:on_commit(function(tx)
+            for change in tx:changes { table = "stock" } do seen = seen + 1 end
+            if seen == 401 then print("seen " .. seen) end
+        end)
+        shop = nil
+        collectgarbage()
+        shared = "a global of one part"
+
+        -- hawk::fill
+        assert(shared == nil)
+        local stock = require("shop").stock(store("shop"))
+        stock:insert { id = 1, left = 400 }
+
+        -- hawk::take
+        workers(2)
+        local shop = store("shop")
+        local stock = require("shop").stock(shop)
+        for _ = 1, 200 do
+            shop:transaction(function()
+                stock:update { id = 1, left = stock:get(1).left - 1 }
+            end)
+        end
+
+        -- hawk::tell
+        local stock = require("shop").stock(store("shop"))
+        print(step .. " left " .. stock:get(1).left)
+    "#;
+    // `require()` looks beside the script, and the markers have no space before them.
+    let program: String = program.lines().map(|line| format!("{}\n", line.trim_start())).collect();
+    let dir = dir("parts_share");
+    file(&dir, "shop.lua", SHOP);
+    let path = file(&dir, "program.lua", &program);
+    let elsewhere = dir.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_hawk"))
+        .args(["-v", "step=end:", "-f", &path])
+        .current_dir(&elsewhere)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{error}");
+    let mut lines: Vec<String> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    lines.sort();
+    assert_eq!(lines, ["end: left 0", "seen 401"], "{error}");
+}
+
+#[test]
+fn parts_that_cannot_run_as_they_ask_are_errors() {
+    let refused = |test: &str, args: &[&str], parts: &[(&str, &str)], why: &str| {
+        let (run, _) = run_parts(&format!("parts_refused_{test}"), args, parts);
+        assert!(!run.success, "{test}");
+        assert!(run.stderr.contains(why), "{test}: {}", run.stderr);
+    };
+    let two = [("a.lua", "print(1)"), ("b.lua", "print(input:rows())")];
+    refused(
+        "files",
+        &["orders.csv"],
+        &two,
+        "orders.csv: there are 2 parts, so none is given the input",
+    );
+    let reads = [("a.lua", "print(1)"), ("b.lua", "input:select { n = count() }:write()")];
+    refused(
+        "stdin",
+        &[],
+        &reads,
+        "standard input cannot be read by a program of 2 parts",
+    );
+    let first = "local shop = store()\nworkers(2)";
+    refused(
+        "late",
+        &[],
+        &[("a.lua", first)],
+        "workers: call it first in the part, before store()",
+    );
+    for (test, what, call) in [
+        ("every", "every", "every('1s', function() end)"),
+        ("listen", "on_commit", "store('memory:a'):on_commit(function() end)"),
+        (
+            "schedule",
+            "schedule",
+            "store('memory:a'):schedule('x', '1d', function() end)",
+        ),
+    ] {
+        let why = format!("{what}: this part has workers(3), so it would run 3 times");
+        refused(test, &[], &[("a.lua", &format!("workers(3)\n{call}"))], &why);
+    }
+    let file = [("a.lua", "workers(2)")];
+    refused(
+        "workers_files",
+        &["orders.csv"],
+        &file,
+        "orders.csv: the part has 2 copies, so none",
+    );
+    refused(
+        "update",
+        &["-u", "orders.csv"],
+        &two,
+        "-u takes a program of one part, and this has 2",
+    );
+    let outside = "local a = 1\n-- hawk::api\nprint(a)\n";
+    refused(
+        "outside",
+        &[],
+        &[("a.lua", outside)],
+        "a.lua:1: this comes before the first part, hawk::api",
+    );
+    // Line numbers are the file's, and the error says which part it is of.
+    let fails = "-- hawk::one\nprint('one')\n-- hawk::two\nerror('no')\n-- hawk::three\nprint('three')\n";
+    let (run, _) = run_parts("parts_refused_fails", &[], &[("a.lua", fails)]);
+    assert!(!run.success);
+    assert_eq!(run.stdout, "one\n");
+    assert!(
+        run.stderr.contains("the part two: ") && run.stderr.contains("a.lua:4: no"),
+        "{}",
+        run.stderr
+    );
+    let (run, _) = run_parts("parts_exit", &[], &[("a.lua", "exit(3)"), ("b.lua", "print('never')")]);
+    assert_eq!((run.code, &*run.stdout), (Some(3), ""), "{}", run.stderr);
+}
+
+#[test]
+fn parts_declare_a_table_the_same_or_the_second_is_refused() {
+    let declares = |check: &str, kind: &str| {
+        format!(
+            "local least = 1\nstore('shop'):table('stock', schema({{ id = types.integer, \
+             n = types.{kind} {{ check = {check} }} }}, {{ key = 'id' }}))"
+        )
+    };
+    // The first still has the store as the second opens it, as it listens to it.
+    let first = declares("|v => v > least|", "integer") + "\nstore('shop'):on_commit(function() end)";
+    let run = |test: &str, second: &str| run_parts(test, &[], &[("one.lua", &first), ("two.lua", second)]).0;
+    let same = run(
+        "parts_same",
+        &format!("\n\n-- The same.\n{}", declares("|w  =>  w > least|", "integer")),
+    );
+    assert!(same.success, "{}", same.stderr);
+    let check = run("parts_check", &declares("|v => v > 1|", "integer"));
+    assert!(
+        !check.success && check.stderr.contains("the check on n differs between"),
+        "{}",
+        check.stderr
+    );
+    assert!(check.stderr.contains("two.lua"), "{}", check.stderr);
+    let captured = run(
+        "parts_captured",
+        &declares("|v => v > least|", "integer").replace("least = 1", "least = 2"),
+    );
+    assert!(
+        !captured.success && captured.stderr.contains("the check on n differs"),
+        "{}",
+        captured.stderr
+    );
+    let kind = run("parts_kind", &declares("|v => v > least|", "number"));
+    assert!(!kind.success && kind.stderr.contains("the schema"), "{}", kind.stderr);
+}
+
+#[test]
+fn the_parts_of_a_program_serve_one_address_and_its_copies_answer_at_once() {
+    let address = free_address();
+    let program = format!(
+        r#"
+-- hawk::api
+workers(4)
+local stock = require("shop").stock(store("memory:shop"))
+local api = serve("http://{address}")
+api:get("/stock/{{id}}", function(req) return stock:get(tonumber(req.params.id)) end)
+api:post("/take", function()
+    return store("memory:shop"):transaction(function()
+        return stock:update {{ id = 1, left = stock:get(1).left - 1 }}
+    end)
+end)
+-- Each waits until the others have come too, which only copies that run at once can do.
+local met = store("memory:met"):table("met", schema({{ id = types.integer {{ serial = true }} }}, {{ key = "id" }}))
+api:get("/meet", function()
+    met:insert {{}}
+    local until_ = os.time() + 10
+    while not met:get(4) do
+        if os.time() > until_ then error("the others never came") end
+    end
+    return {{ met = true }}
+end)
+
+-- hawk::admin
+local stock = require("shop").stock(store("memory:shop"))
+stock:insert {{ id = 1, left = 100 }}
+serve("http://{address}")
+    :post("/stock", function(req) return stock:insert(req.body) end)
+    :openapi("/openapi.json")
+"#
+    );
+    let dir = dir("parts_serve");
+    file(&dir, "shop.lua", SHOP);
+    let run = serving_in(&dir, &program, |_| {
+        let at_once = |count: usize, head: &'static str| {
+            let clients: Vec<_> = (0..count)
+                .map(|_| {
+                    let address = address.clone();
+                    std::thread::spawn(move || request(&address, head, "").0)
+                })
+                .collect();
+            clients
+                .into_iter()
+                .for_each(|client| assert_eq!(client.join().unwrap(), 200));
+        };
+        assert_eq!(request(&address, "GET /openapi.json HTTP/1.1", "").0, 200);
+        at_once(4, "GET /meet HTTP/1.1");
+        at_once(40, "POST /take HTTP/1.1");
+        let (_, _, body) = request(&address, "GET /stock/1 HTTP/1.1", "");
+        assert_eq!(body.trim(), r#"{"id":1,"left":60}"#);
+        let (status, headers, _) = request(&address, "DELETE /stock HTTP/1.1", "");
+        assert_eq!(status, 405);
+        assert!(headers.contains("allow: post"), "{headers}");
+        assert_eq!(request(&address, "GET /none HTTP/1.1", "").0, 404);
+        let (_, _, document) = request(&address, "GET /openapi.json HTTP/1.1", "");
+        let document: serde_json::Value = serde_json::from_str(&document).unwrap();
+        let paths: Vec<&String> = document["paths"].as_object().unwrap().keys().collect();
+        assert_eq!(paths, ["/meet", "/openapi.json", "/stock", "/stock/{id}", "/take"]);
+    });
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stderr.matches("hawk: serving").count(), 1, "{}", run.stderr);
+    let twice = format!("serve('http://{address}'):get('/a/{{x}}', function() end)");
+    let (run, _) = run_parts(
+        "parts_route",
+        &[],
+        &[("a.lua", &twice), ("b.lua", &twice.replace("{x}", "{y}"))],
+    );
+    assert!(!run.success, "{}", run.stderr);
+    assert!(
+        run.stderr.contains("has a route for GET /a/{y} already"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn two_parts_that_wait_for_each_others_stores_fail_one_and_the_other_commits() {
+    let address = free_address();
+    let part = |name: &str, first: &str, second: &str| {
+        format!(
+            r#"
+-- hawk::{name}
+local s = schema({{ id = types.integer {{ serial = true }} }}, {{ key = "id" }})
+local first, second = store("memory:{first}"), store("memory:{second}")
+local a, b = first:table("t", s), second:table("t", s)
+local flags = store("memory:flags"):table("flags", schema({{ name = types.text }}, {{ key = "name" }}))
+serve("http://{address}"):post("/{name}", function()
+    local done, why = pcall(first.transaction, first, function()
+        a:insert {{}}
+        flags:insert {{ name = "{name}" }}
+        while not (flags:get("one") and flags:get("two")) do end
+        b:insert {{}}
+    end)
+    return {{ done = done, why = tostring(why) }}
+end)
+"#
+        )
+    };
+    let count = format!(
+        r#"
+-- hawk::count
+local s = schema({{ id = types.integer {{ serial = true }} }}, {{ key = "id" }})
+local a, b = store("memory:a"):table("t", s), store("memory:b"):table("t", s)
+local api = serve("http://{address}")
+api:get("/a", function() return a:rows():select {{ n = count() }} end)
+api:get("/b", function() return b:rows():select {{ n = count() }} end)
+"#
+    );
+    let program = part("one", "a", "b") + &part("two", "b", "a") + &count;
+    let run = serving("parts_deadlock", &program, |_| {
+        let count = |name: &str| request(&address, &format!("GET /{name} HTTP/1.1"), "").2;
+        // It is answered once every part is up, so that none has yet to open a store.
+        assert_eq!(count("a").trim(), r#"[{"n":0}]"#);
+        let asks = ["one", "two"].map(|name| {
+            let address = address.clone();
+            std::thread::spawn(move || request(&address, &format!("POST /{name} HTTP/1.1"), "").2)
+        });
+        let answers = asks.map(|ask| ask.join().unwrap());
+        let failed: Vec<&String> = answers
+            .iter()
+            .filter(|answer| answer.contains("\"done\":false"))
+            .collect();
+        assert_eq!(failed.len(), 1, "{answers:?}");
+        assert!(
+            failed[0].contains("deadlock: ") && failed[0].contains("waits for memory:"),
+            "{answers:?}"
+        );
+        assert_eq!((count("a").trim(), count("b").trim()), (r#"[{"n":1}]"#, r#"[{"n":1}]"#));
+    });
+    assert!(run.success, "{}", run.stderr);
+}
+
+#[test]
+fn a_store_that_only_a_listener_or_a_schedule_needs_stays_open() {
+    let program = r#"
+        local s = schema({ id = types.integer }, { key = "id" })
+        do
+            local shop = store("memory:shop")
+            shop:on_commit(function(tx) print("heard " .. tx.lsn) end)
+        end
+        do
+            local ticks = 0
+            store("memory:other"):schedule("tick", "50ms", function()
+                ticks = ticks + 1
+                print("tick " .. ticks)
+                if ticks == 2 then exit(3) end
+            end)
+        end
+        collectgarbage()
+        collectgarbage()
+        store("memory:shop"):table("orders", s):insert { id = 1 }
+        every("1h", function() end)
+    "#;
+    let (run, _) = run_parts("kept_stores", &[], &[("a.lua", program)]);
+    assert_eq!((run.code, &*run.stderr), (Some(3), ""));
+    let mut lines: Vec<&str> = run.stdout.lines().collect();
+    lines.sort();
+    assert_eq!(lines, ["heard 2", "tick 1", "tick 2"]);
+    // It ends the other parts too.
+    let exits = "every('10ms', function() exit(4) end)";
+    let (run, _) = run_parts(
+        "exit_parts",
+        &[],
+        &[("a.lua", "every('1h', function() end)"), ("b.lua", exits)],
+    );
+    assert_eq!((run.code, &*run.stderr), (Some(4), ""));
 }

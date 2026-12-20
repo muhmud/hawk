@@ -7,17 +7,19 @@
 //!            what came after it waits
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 
 use super::server::Peer;
 use crate::readers::{self, Taken};
 use crate::server::{Event, Lane};
 
+#[derive(Default)]
 pub struct Line {
-    /// What answers the requests that the readers do not.
-    lua: Lane,
+    /// What answers the requests that the readers do not, once the connection has opened a
+    /// store.
+    lua: OnceLock<Lane>,
     requests: Mutex<Requests>,
 }
 
@@ -32,11 +34,9 @@ struct Requests {
 }
 
 impl Line {
-    pub fn new(lua: Lane) -> Line {
-        Line {
-            lua,
-            requests: Mutex::default(),
-        }
+    /// Has `lua` answer the connection's requests.
+    pub fn opened(&self, lua: Lane) {
+        let _ = self.lua.set(lua);
     }
 
     /// Sends on `event`, a request or a position of the connection.
@@ -88,7 +88,8 @@ impl Line {
         if let Event::Peer(peer) = &mut event {
             peer.reply.lua = Some(requests.lua.clone());
         }
-        ensure!(self.lua.send(event), "the server has stopped");
+        let lua = self.lua.get().context("the connection has opened no store")?;
+        ensure!(lua.send(event), "the server has stopped");
         Ok(())
     }
 

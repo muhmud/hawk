@@ -50,7 +50,7 @@ static WAITS: Mutex<Option<HashMap<u64, Arc<Turn>>>> = Mutex::new(None);
 /// See the glossary.
 pub struct Turn {
     /// The store, as errors name it.
-    store: String,
+    store: Mutex<String>,
     state: Mutex<State>,
     passed: Condvar,
 }
@@ -68,10 +68,22 @@ const WOKEN: Duration = Duration::from_millis(100);
 impl Turn {
     pub fn new(store: String) -> Arc<Turn> {
         Arc::new(Turn {
-            store,
+            store: Mutex::new(store),
             state: Mutex::default(),
             passed: Condvar::new(),
         })
+    }
+
+    /// Has errors name the store `store`.
+    pub fn call_it(&self, store: &str) {
+        *self.store.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = store.to_string();
+    }
+
+    fn store(&self) -> String {
+        self.store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -150,7 +162,9 @@ impl Turn {
             };
             told.push(format!(
                 "{}, which {} has while it waits for {}",
-                turn.store, owner.name, next.store
+                turn.store(),
+                owner.name,
+                next.store()
             ));
             turn = next.clone();
         }

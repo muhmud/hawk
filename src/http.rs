@@ -32,7 +32,8 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::server::{self, Event, Lane};
+use crate::addresses;
+use crate::server::{self, Event};
 
 /// The largest request body that is read, in bytes.
 const LARGEST_BODY: usize = 64 << 20;
@@ -375,12 +376,8 @@ async fn whole(mut body: Incoming, held: &mut Held) -> std::result::Result<Bytes
     }
 }
 
-/// Answers `request` for server `server`, by handing it to `lua`.
-async fn answer(
-    server: usize,
-    lua: Lane,
-    request: hyper::Request<Incoming>,
-) -> Result<hyper::Response<Channel>, io::Error> {
+/// Answers `request` for server `server`, by handing it to a Lua thread.
+async fn answer(server: usize, request: hyper::Request<Incoming>) -> Result<hyper::Response<Channel>, io::Error> {
     if server::stopping() {
         return Ok(plain(503, "the server is stopping"));
     }
@@ -420,7 +417,7 @@ async fn answer(
         received,
         held,
     };
-    if !lua.send(Event::Request(request)) {
+    if !addresses::send(request).await {
         return Ok(plain(503, "the server is stopping"));
     }
     let Ok(Head { status, headers }) = headed.await else {
@@ -451,9 +448,8 @@ pub fn bound_to(address: &str) -> Result<String> {
 
 /// Listens on `address` for server `number`, and gives where it listens.
 pub fn listen(number: usize, address: &str) -> Result<SocketAddr> {
-    let lua = server::lane();
     accept_on(number, &bound_to(address)?, address, move |stream| async move {
-        let service = service_fn(move |request| answer(number, lua, request));
+        let service = service_fn(move |request| answer(number, request));
         let _ = http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(PATIENCE)
@@ -473,7 +469,6 @@ pub fn accept_on<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    server::events();
     let listener = TcpListener::bind(host).with_context(|| format!("cannot listen on {address}"))?;
     listener.set_nonblocking(true)?;
     let local = listener.local_addr()?;

@@ -119,9 +119,11 @@ impl UserData for LuaReader {
         // does. A transaction may come again after the program stops, so the function
         // must be idempotent.
         methods.add_method("follow", |lua, this, function: Function| {
+            super::parts::alone("follow")?;
             if this.store.is_mirror() {
                 return Err(mlua::Error::runtime(MIRRORS_NO_READER));
             }
+            keep(lua, &this.store)?;
             let result =
                 this.store
                     .follow(&this.name, handler(lua, function))
@@ -142,6 +144,29 @@ impl UserData for LuaReader {
             this.store.save().map_err(failed("seek"))
         });
     }
+}
+
+/// A store that a Lua holds on to; see `keep()`.
+struct Kept(#[allow(dead_code)] Arc<Store>);
+
+impl UserData for Kept {}
+
+/// Keeps `store` open until `lua` ends, as it has a function to call for it. The program may
+/// have the store only in a local, which Lua collects.
+fn keep(lua: &Lua, store: &Arc<Store>) -> mlua::Result<()> {
+    const KEPT: &str = "hawk.kept";
+    let kept = match lua.named_registry_value::<Option<Table>>(KEPT)? {
+        Some(kept) => kept,
+        None => {
+            let kept = lua.create_table()?;
+            lua.set_named_registry_value(KEPT, &kept)?;
+            kept
+        }
+    };
+    kept.raw_set(
+        mlua::LightUserData(Arc::as_ptr(store) as *mut std::ffi::c_void),
+        Kept(store.clone()),
+    )
 }
 
 /// The handler that calls `function` with each commit, as `tx_to_lua()` gives it.
@@ -233,6 +258,7 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
     env.set(
         "store",
         lua.create_function(move |lua, (directory, options): (Option<String>, Option<Table>)| {
+            super::parts::began("store");
             let options = match options {
                 Some(options) => {
                     store_options(&options).map_err(|error| mlua::Error::runtime(format!("store: {error}")))?
@@ -501,6 +527,12 @@ pub(super) fn opened(
         given,
     } = options;
     let on_disk = directory.is_some_and(|directory| !shared::is_memory(directory));
+    if archive.is_some() {
+        super::parts::alone("archive")?;
+    }
+    if bases.is_some() {
+        super::parts::alone("bases")?;
+    }
     if archive.is_some() && !on_disk {
         return Err(mlua::Error::runtime("store: archive is for a store on disk"));
     }
@@ -511,6 +543,7 @@ pub(super) fn opened(
     }
     let store = super::mirror::open(directory, options, given).map_err(failed("store"))?;
     if let Some(function) = archive {
+        keep(lua, &store)?;
         store.set_archiver(archiver(lua, function));
         store.dispatch().map_err(failed("store"))?;
     }
@@ -520,6 +553,7 @@ pub(super) fn opened(
             let store = weak.upgrade().ok_or_else(|| anyhow::anyhow!("the store is closed"))?;
             store::base::write(&store, &destination).map(|_| ())
         });
+        keep(lua, &store)?;
         store::schedule::watch(&store);
         store.schedule(":base", when, catch_up, run).map_err(failed("store"))?;
     }
@@ -1050,7 +1084,8 @@ impl UserData for LuaStore {
         // while a program has the store open; see `store::schedule`.
         methods.add_method(
             "schedule",
-            |_, this, (name, when, function, options): (String, String, Function, Option<Table>)| {
+            |lua, this, (name, when, function, options): (String, String, Function, Option<Table>)| {
+                super::parts::alone("schedule")?;
                 if name.starts_with(':') {
                     return Err(mlua::Error::runtime(
                         "schedule: a name that starts with \":\" is hawk's",
@@ -1066,6 +1101,7 @@ impl UserData for LuaStore {
                     let function = function.get()?;
                     function.call::<()>(()).map_err(|error| anyhow::anyhow!("{error}"))
                 });
+                keep(lua, &this.store)?;
                 store::schedule::watch(&this.store);
                 let result = this
                     .store
@@ -1084,6 +1120,8 @@ impl UserData for LuaStore {
         // the function makes. A commit has stood by then, so a function that fails
         // does not undo it.
         methods.add_method("on_commit", |lua, this, function: Function| {
+            super::parts::alone("on_commit")?;
+            keep(lua, &this.store)?;
             this.store.on_commit(handler(lua, function));
             Ok(())
         });

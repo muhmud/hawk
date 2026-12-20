@@ -333,6 +333,15 @@ enum Place {
     Memory(String),
 }
 
+impl Place {
+    fn name(&self) -> String {
+        match self {
+            Place::Directory(directory) => directory.display().to_string(),
+            Place::Memory(name) => format!("{MEMORY}{name}"),
+        }
+    }
+}
+
 static OPEN: Mutex<Vec<Open>> = Mutex::new(Vec::new());
 
 fn open() -> MutexGuard<'static, Vec<Open>> {
@@ -413,6 +422,9 @@ impl Store {
             ..options
         };
         let store = Arc::new(Store::open_on(disk, directory.filter(|_| named.is_none()), options)?);
+        if named.is_some() {
+            store.sharing.turn.call_it(&place().name());
+        }
         store.join_luas();
         open.retain(|open| open.core.strong_count() > 0);
         open.push(Open {

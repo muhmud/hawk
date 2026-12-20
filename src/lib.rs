@@ -3,6 +3,7 @@
 
 pub use stream::Stream;
 
+pub mod addresses;
 pub mod bits;
 pub mod blocks;
 pub mod bound;

@@ -1,13 +1,14 @@
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::Parser;
 
 use hawk::format::{Format, Source};
 use hawk::io::Input;
+use hawk::script::parts::{self, Part};
 use hawk::script::Program;
 use hawk::{blocks, format, grid, io, native, script, size};
 
@@ -45,9 +46,11 @@ fn keep_freed_memory() {}
 #[derive(Parser, Debug)]
 #[command(name = "hawk", version, verbatim_doc_comment)]
 struct Args {
-    /// Read the program from a file instead of the first argument
+    /// Read the program from a file instead of the first argument. Each -f is a part of the
+    /// program, which runs beside the others with variables of its own, as does what follows
+    /// each line such as `-- hawk::api` in a file
     #[arg(short = 'f', long = "file", value_name = "SCRIPT")]
-    file: Option<PathBuf>,
+    files: Vec<PathBuf>,
 
     /// The input has no header row (default for text)
     #[arg(long = "no-header")]
@@ -270,11 +273,11 @@ fn mcp(args: Mcp) -> Result<()> {
     let Some(path) = args.file else {
         return script::mcp::serve_files();
     };
-    let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
-    let program = Program {
-        name: format!("@{}", path.display()),
-        text: without_shebang(text),
-    };
+    let mut parts = parts::split(vec![read_program(&path)?])?;
+    if parts.len() > 1 {
+        bail!("hawk mcp takes a program of one part, and this has {}", parts.len());
+    }
+    let program = parts.remove(0).program();
     script::run(&program, Source::default(), None, None, &[], None)?;
     if !hawk::http::serving_stdio() {
         bail!("{} did not call mcp(), so it serves nothing", path.display());
@@ -336,27 +339,26 @@ fn run(args: Args) -> Result<()> {
         },
     });
     let mut files = args.args.into_iter();
-    let program = match &args.file {
-        Some(path) => {
-            let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-            Some(Program {
-                name: format!("@{}", path.display()),
-                text: without_shebang(text),
-            })
-        }
-        None if args.repl => None,
-        None => {
+    let programs = match &args.files[..] {
+        paths @ [_, ..] => paths.iter().map(|path| read_program(path)).collect::<Result<_>>()?,
+        [] if args.repl => Vec::new(),
+        [] => {
             let text = match files.next() {
                 Some(text) if text.trim() == IDENTITY => PASS_ON.to_string(),
                 Some(text) => text,
                 None if std::io::stdin().is_terminal() => bail!("no program given; see --help"),
                 None => PASS_ON.to_string(),
             };
-            Some(Program {
+            vec![Program {
                 name: "=program".to_string(),
                 text,
-            })
+            }]
         }
+    };
+    let parts = parts::split(programs)?;
+    let whole = |mut parts: Vec<Part>, what: &str| match parts.len() {
+        0 | 1 => Ok(parts.pop().map(Part::program)),
+        count => Err(anyhow!("{what} takes a program of one part, and this has {count}")),
     };
     let mut inputs: Vec<Input> = files.map(|file| Input::named(&file)).collect();
     if inputs.is_empty() && !args.repl {
@@ -386,16 +388,17 @@ fn run(args: Args) -> Result<()> {
         ..Default::default()
     };
     if args.update {
-        let Some(program) = &program else {
+        if args.repl {
             bail!("-u cannot be used with --repl");
-        };
-        return update(program, source, header, args.output_format, &args.vars);
+        }
+        let program = whole(parts, "-u")?.expect("a run that is not interactive has a program");
+        return update(&program, source, header, args.output_format, &args.vars);
     }
-    match (args.repl, &program) {
-        (true, first) => script::repl::run(first.as_ref(), source, header, args.output_format, &args.vars),
-        (false, Some(program)) => script::run(program, source, header, args.output_format, &args.vars, None),
-        (false, None) => unreachable!("a run that is not interactive has a program"),
+    if args.repl {
+        let first = whole(parts, "--repl")?;
+        return script::repl::run(first.as_ref(), source, header, args.output_format, &args.vars);
     }
+    parts::run(parts, source, header, args.output_format, &args.vars)
 }
 
 /// Runs `program` on each file of `source` alone, writing what it gives back into the
@@ -449,6 +452,15 @@ fn update(
 /// unchanged.
 fn unescaped(text: &str) -> String {
     text.replace("\\t", "\t").replace("\\n", "\n")
+}
+
+/// The program in the file `path`.
+fn read_program(path: &Path) -> Result<Program> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    Ok(Program {
+        name: format!("@{}", path.display()),
+        text: without_shebang(text),
+    })
 }
 
 /// Blanks a leading `#!` line, which Lua cannot parse. The line break is kept so that

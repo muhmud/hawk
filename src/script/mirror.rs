@@ -29,6 +29,7 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
     env.set(
         "mirror",
         lua.create_function(move |lua, (urls, directory, options): (Value, String, Option<Table>)| {
+            super::parts::began("mirror");
             let error = |message: &str| mlua::Error::runtime(format!("mirror: {message}"));
             let urls = match urls {
                 Value::String(url) => vec![url.to_str()?.to_string()],

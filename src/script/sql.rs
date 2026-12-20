@@ -48,23 +48,6 @@ use crate::store::plan::{Choice, Plan as Way};
 use crate::store::{self, Put, Store};
 use crate::value::Value;
 use crate::window::{Exclude, Function};
-use crate::wire::server::Token;
-
-/// A server of SQL.
-pub(super) struct Serving {
-    pub token: Token,
-    /// The stores it offers, by the name of the database that clients connect to.
-    pub stores: HashMap<String, Rc<Offered>>,
-}
-
-impl Serving {
-    pub fn new(token: Option<String>) -> Serving {
-        Serving {
-            token: Arc::new(Mutex::new(token)),
-            stores: HashMap::new(),
-        }
-    }
-}
 
 /// A store that clients use, with the limits of a batch.
 pub(super) struct Offered {

@@ -7,6 +7,8 @@
 //!   event    something for a Lua thread to do, sent over its channel: a request,
 //!            a timer that is due, or the stop that Ctrl-C asks for
 //!   lane     a thread that runs Lua, as the threads that send it events know it
+//!   up       of a program whose every part has run to its end, so that all it serves is
+//!            known
 //!   timer    a function that `every()` runs at an interval, e.g. `every("5m", f)`
 //!
 //! NOTE: a Lua runs on one thread, so its events are handled one at a time, in the order
@@ -40,7 +42,11 @@ pub enum Event {
     Confirmed,
     /// Another Lua has made a commit that this one has something to do for; see
     /// `shared::committed()`.
-    Committed,
+    Committed(Left),
+    /// A request waits for a free Lua of this one's crew; see `addresses`.
+    Waiting,
+    /// No Lua of the program has anything left to do.
+    End,
     /// A sync that `readers::begin_sync()` began has ended.
     Synced,
     /// The timer of this number is due.
@@ -110,6 +116,54 @@ pub fn events() -> Sender<Event> {
     sender
 }
 
+/// What a Lua of a program that has several has left to do: to run its part and answer events
+/// until a stop, or to take the commits of another. Once nothing is left anywhere, every lane
+/// is sent `Event::End`.
+pub struct Left(());
+
+static LEFT: AtomicUsize = AtomicUsize::new(0);
+
+impl Left {
+    pub fn new() -> Left {
+        LEFT.fetch_add(1, Ordering::SeqCst);
+        Left(())
+    }
+}
+
+impl Default for Left {
+    fn default() -> Left {
+        Left::new()
+    }
+}
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        if LEFT.fetch_sub(1, Ordering::SeqCst) == 1 {
+            send_all(|| Event::End);
+        }
+    }
+}
+
+/// Whether the program is up; see the glossary.
+fn ups() -> &'static tokio::sync::watch::Sender<bool> {
+    static UP: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
+    UP.get_or_init(|| tokio::sync::watch::Sender::new(true))
+}
+
+/// Says that the program is up, or that a part of it has yet to run.
+pub fn set_up(up: bool) {
+    ups().send_replace(up);
+}
+
+pub fn is_up() -> bool {
+    *ups().borrow()
+}
+
+/// Waits until the program is up.
+pub async fn up() {
+    let _ = ups().subscribe().wait_for(|up| *up).await;
+}
+
 /// The receiver of the events of this thread, if something serves. It is given once.
 pub fn take_events() -> Option<Receiver<Event>> {
     let (lane, mut channels) = (lane(), channels());
@@ -119,8 +173,12 @@ pub fn take_events() -> Option<Receiver<Event>> {
 
 /// Sends every lane `Event::Stop`.
 pub fn stop() {
+    send_all(|| Event::Stop);
+}
+
+fn send_all(event: impl Fn() -> Event) {
     for channel in channels().iter() {
-        let _ = channel.sender.send(Event::Stop);
+        let _ = channel.sender.send(event());
     }
 }
 

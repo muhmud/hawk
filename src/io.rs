@@ -40,7 +40,10 @@ impl Input {
     pub fn open(&self) -> Result<Box<dyn Read>> {
         let reader: Box<dyn Read> = match self {
             Input::Listen(address) => bail!("{address} is not read here"),
-            Input::Stdin => Box::new(io::stdin().lock()),
+            Input::Stdin => match REFUSED.get() {
+                Some(why) => bail!("{why}"),
+                None => Box::new(io::stdin().lock()),
+            },
             Input::File(path) => Box::new(File::open(path).with_context(|| format!("cannot open {self}"))?),
             Input::Bytes(_, bytes) => Box::new(io::Cursor::new(bytes.clone())),
         };
@@ -63,6 +66,9 @@ impl Input {
     /// `[12:00] started` does not and `[1, 2]` does. Nothing is consumed, so the input
     /// can still be read from its start. NOTE: this waits for the first input to arrive.
     pub fn stdin_looks_like_json() -> bool {
+        if REFUSED.get().is_some() {
+            return false;
+        }
         let mut stdin = io::stdin().lock();
         let Ok(buffer) = stdin.fill_buf() else {
             return false;
@@ -79,6 +85,14 @@ impl Input {
             _ => true,
         }
     }
+}
+
+/// Why standard input is not read, if it is not.
+static REFUSED: OnceLock<String> = OnceLock::new();
+
+/// Has every later read of standard input fail with `why`.
+pub fn refuse_stdin(why: String) {
+    let _ = REFUSED.set(why);
 }
 
 impl fmt::Display for Input {
@@ -744,6 +758,11 @@ pub fn exit_status() -> Option<i32> {
 pub fn returned(text: &[u8], empty: bool) -> io::Result<()> {
     RESULT.set(Some(!empty));
     print(text)
+}
+
+/// Has `gave_a_result()` say that the run did.
+pub fn give_a_result() {
+    RESULT.set(Some(true));
 }
 
 /// Whether the run wrote a row to standard output, and its last one was not a single

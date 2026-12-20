@@ -26,6 +26,7 @@ pub mod mcp;
 mod merge;
 mod mirror;
 mod model;
+pub mod parts;
 mod peer;
 pub mod plan;
 mod reading;
@@ -42,7 +43,7 @@ mod transactions;
 mod typed;
 mod values;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use anyhow::{bail, Context, Result};
@@ -74,6 +75,20 @@ pub fn run(
     vars: &[(String, String)],
     back: Option<(PathBuf, Option<Format>)>,
 ) -> Result<()> {
+    run_then(program, input, header, output, vars, back, || Ok(None))
+}
+
+/// `run()`, which calls `up` once the program has run to its end, before it answers events.
+/// `up` gives what `serve::run()` takes.
+fn run_then(
+    program: &Program,
+    input: Source,
+    header: Option<bool>,
+    output: Option<Format>,
+    vars: &[(String, String)],
+    back: Option<(PathBuf, Option<Format>)>,
+    up: impl FnOnce() -> Result<Option<crate::server::Left>>,
+) -> Result<()> {
     let lua = Lua::new();
     // NOTE: Lua does not see the memory a userdata holds outside it, such as the
     // digits of a decimal, and its incremental collector lets millions of dead ones
@@ -88,6 +103,7 @@ pub fn run(
     let input = Stream::source(&session, input);
     define(&lua, &env, &session, &input)?;
     assign(&lua, &env, vars)?;
+    beside(&lua, program)?;
     show(&lua, &input, compile(&lua, program, &env)?.call::<MultiValue>(())?)?;
     if !session.has_outputs() && session.derived.get() && !session.ran.get() {
         eprintln!("hawk: warning: the program built a stream but did not return it or call write()");
@@ -104,8 +120,41 @@ pub fn run(
         std::fs::write(&path, "").with_context(|| format!("cannot empty {}", path.display()))?;
     }
     session.forget();
-    serve::run(&lua, &session)?;
+    if crate::store::shared::are_several() {
+        // The readers have yet to be given what the program did.
+        crate::readers::synced()?;
+    }
+    serve::run(&lua, &session, up()?)?;
     Ok(())
+}
+
+/// Has `require()` give a Lua file the names that the program `env` is of sees, such as
+/// `schema`, in place of Lua's own alone.
+const REQUIRE: &str = r#"
+local package, env = ...
+local searchpath, loadfile, error = package.searchpath, loadfile, error
+package.searchers[2] = function(name)
+  local path, missing = searchpath(name, package.path)
+  if not path then return missing end
+  local run, wrong = loadfile(path, "t", env)
+  if not run then error("cannot load " .. path .. ": " .. wrong, 0) end
+  return run, path
+end
+"#;
+
+/// Has `require()` look for a file beside `program`, if that is a file, before anywhere else.
+fn beside(lua: &Lua, program: &Program) -> mlua::Result<()> {
+    let directory = program.name.strip_prefix('@').and_then(|path| Path::new(path).parent());
+    let directory = directory
+        .map(|directory| directory.display().to_string())
+        .unwrap_or_default();
+    // Lua gives `?` and `;` a meaning in its path.
+    if directory.is_empty() || directory.contains(['?', ';']) {
+        return Ok(());
+    }
+    let package: Table = lua.globals().get("package")?;
+    let path: String = package.get("path")?;
+    package.set("path", format!("{directory}/?.lua;{directory}/?/init.lua;{path}"))
 }
 
 /// Shows what a program or a REPL entry returned. A stream is written to standard
@@ -662,7 +711,11 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stre
     let meta = lua.create_table()?;
     meta.set("__index", lua.globals())?;
     env.set_metatable(Some(meta))?;
+    lua.load(REQUIRE)
+        .set_name("=require")
+        .call::<()>((lua.globals().get::<Table>("package")?, env))?;
     serve::define(lua, env)?;
+    parts::define(lua, env)?;
     store::define(lua, env, session)?;
     peer::define(lua, env, session)?;
     mirror::define(lua, env, session)?;

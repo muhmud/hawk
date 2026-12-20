@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{ensure, Result};
 use mlua::{AnyUserData, Function, IntoLua, Lua, MultiValue, Table, UserData, UserDataMethods, Value, Variadic};
@@ -35,24 +35,8 @@ use crate::value::Value as Field;
 use crate::wire::client::{self, Client};
 use crate::wire::follow::{Feed, TRIES};
 use crate::wire::mirror::{self, Mirroring, Peer};
-use crate::wire::server::{Cancel, Frames, Joined, Reply, Token};
+use crate::wire::server::{Cancel, Frames, Joined, Reply};
 use crate::wire::{Param, Program, Request};
-
-/// A server of hawk's own protocol.
-pub(super) struct Serving {
-    pub token: Token,
-    /// The stores it offers, by the name peers open them with.
-    pub stores: HashMap<String, Rc<Offered>>,
-}
-
-impl Serving {
-    pub fn new(token: Option<String>) -> Serving {
-        Serving {
-            token: Arc::new(Mutex::new(token)),
-            stores: HashMap::new(),
-        }
-    }
-}
 
 /// The `token` of `options`, the only option that the function called `function` takes.
 pub(super) fn token(function: &str, options: Option<Table>) -> mlua::Result<Option<String>> {
@@ -805,6 +789,7 @@ impl UserData for RemoteReader {
         // With `{ tries = 3 }`, it stops once the function has failed three times in a row
         // on one transaction.
         methods.add_method("follow", |lua, this, (function, options): (Function, Option<Table>)| {
+            super::parts::alone("follow")?;
             let (mut live, mut tries) = (true, TRIES);
             for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
                 match pair? {

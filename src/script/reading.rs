@@ -22,7 +22,7 @@ use crate::wire::Request;
 
 /// The stack of a reader, as deep as that of the program's thread, as a plan is lowered by
 /// recursion.
-const STACK: usize = 8 << 20;
+pub(super) const STACK: usize = 8 << 20;
 
 /// Starts the threads, one for each core, the first time it is called.
 pub(super) fn start() {

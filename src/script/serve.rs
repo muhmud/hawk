@@ -16,7 +16,7 @@
 //! with the program's session. Outputs they register with `write()` run when they end.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -29,25 +29,25 @@ use crate::store::mirror::{self, Seen};
 use crate::store::{shared, Store};
 use crate::wire::follow::{Control, Feed, Followed, Outcome, State, What};
 use crate::wire::mirror::{Kept, Mirrored, Mirroring};
-use crate::wire::server::Position;
+use crate::wire::server::{Position, Token};
 use mlua::{AnyUserData, Function, Lua, MultiValue, Table, UserData, UserDataMethods, Value};
 
 use super::model::Model;
 use super::plan::Session;
 use super::row;
 use super::stream::Stream;
+use crate::addresses::{self, decoded, matched, pattern, shown, About, Asked, Cors, Events, Part, Settings};
 use crate::format::{Format, Look};
 use crate::http::{self, Reply};
 use crate::io::{Input, Output};
 use crate::readers;
-use crate::server::{self, Event};
+use crate::server::{self, Event, Left};
 
 /// What the program serves: kept as the Lua state's app data.
 #[derive(Default)]
 struct Serving {
-    servers: Vec<Vec<Route>>,
-    /// The origins each server lets browsers read its responses from; see `Cors`.
-    cors: Vec<Option<Cors>>,
+    /// The routes of this Lua for each server that it serves, by number; see `addresses`.
+    servers: BTreeMap<usize, Vec<Route>>,
     /// The function of each timer, the flag that a tick of it waits or runs, and whether it
     /// is stopped.
     timers: Vec<(Function, Arc<AtomicBool>, Arc<AtomicBool>)>,
@@ -55,13 +55,13 @@ struct Serving {
     followers: Vec<(crate::store::Handler, Arc<Control>)>,
     /// The mirrors that the program keeps.
     mirrors: Vec<(Arc<Store>, Arc<Mirroring>)>,
-    /// The servers of hawk's own protocol, by number; see `peer`.
-    peers: std::collections::HashMap<usize, super::peer::Serving>,
-    /// The servers of SQL, by number; see `sql`.
-    databases: std::collections::HashMap<usize, super::sql::Serving>,
-    /// The address each server was given, while it serves, by which `serve()` finds
-    /// it again, e.g. `http://:8080`.
-    addresses: Vec<Option<String>>,
+    /// The stores that each server of hawk's own protocol offers, by the name peers open them
+    /// with; see `peer`.
+    peers: HashMap<usize, HashMap<String, Rc<super::peer::Offered>>>,
+    /// Those that each server of SQL offers, by the name of the database; see `sql`.
+    databases: HashMap<usize, HashMap<String, Rc<super::sql::Offered>>>,
+    /// How many times the program asked for any free port.
+    any: usize,
     /// Set in the REPL that reads lines, which cannot serve.
     refused: bool,
     /// Where notes go when not to standard error; see `embed()`.
@@ -80,6 +80,11 @@ pub(super) enum Note {
 
 /// Gives `note` to the program's sink of notes, or writes it to standard error.
 fn note(serving: &Shared, note: Note) {
+    // `exit()` raises an error to stop the handler that calls it, which is none to report.
+    let exits = |text: &String| crate::io::exit_status().is_some() && text.contains("runtime error: exit\n");
+    if matches!(&note, Note::Failed(text) if exits(text)) {
+        return;
+    }
     let sink = serving.borrow().notes.clone();
     match (sink, note) {
         (Some(sink), note) => sink(note),
@@ -93,9 +98,12 @@ pub(super) fn embed(lua: &Lua, sink: impl Fn(Note) + 'static) {
     serving(lua).borrow_mut().notes = Some(Rc::new(sink));
 }
 
-/// Adds `route` to `routes`, in place of one of the same method and path, so that a
-/// route defined again, as in the REPL, takes effect.
-fn add(routes: &mut Vec<Route>, route: Route) {
+/// Adds `route` to server `number`, in place of one of the same method and path, so that a
+/// route defined again, as in the REPL, takes effect. Fails if another part has it.
+fn add(serving: &mut Serving, number: usize, route: Route, about: About) -> mlua::Result<()> {
+    addresses::route(number, route.method, &route.pattern, about)
+        .map_err(|error| mlua::Error::runtime(format!("{error:#}")))?;
+    let routes = serving.servers.entry(number).or_default();
     match routes
         .iter_mut()
         .find(|known| known.method == route.method && known.pattern == route.pattern)
@@ -103,41 +111,13 @@ fn add(routes: &mut Vec<Route>, route: Route) {
         Some(known) => *known = route,
         None => routes.push(route),
     }
+    Ok(())
 }
 
 struct Route {
     method: &'static str,
     pattern: Vec<Part>,
     handler: Handler,
-    about: About,
-}
-
-/// What a route serves, as `server:openapi()` describes it.
-#[derive(Clone)]
-enum About {
-    Function,
-    /// A route of `server:crud()`, whose path has the key if it is `keyed`.
-    Crud {
-        name: String,
-        schema: Arc<crate::schema::Schema>,
-        keyed: bool,
-    },
-    Query,
-    /// The pages of a model's streams, which the last param names.
-    Page(Vec<String>),
-    OpenApi,
-    /// A page for a person, which the OpenAPI document leaves out.
-    Html,
-    /// An MCP endpoint, which the OpenAPI document leaves out.
-    Mcp,
-}
-
-/// The origins a server lets browsers read its responses from: any, as
-/// `{ cors = "*" }` gives, or those listed.
-#[derive(Clone)]
-enum Cors {
-    Any,
-    Origins(Vec<String>),
 }
 
 /// What answers a route: a function of the program, or a model, which runs the query
@@ -159,12 +139,6 @@ enum Handler {
     },
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum Part {
-    Text(String),
-    Param(String),
-}
-
 type Shared = Rc<RefCell<Serving>>;
 
 fn serving(lua: &Lua) -> Shared {
@@ -177,6 +151,7 @@ pub(super) fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
     env.set(
         "serve",
         lua.create_function(|lua, (address, options): (String, Option<Table>)| {
+            super::parts::began("serve");
             if address.starts_with("hawk://") {
                 return serve_peers(lua, address, options);
             }
@@ -199,21 +174,11 @@ pub(super) fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
                     (name, _) => return Err(failed(&format!("no option is called \"{name}\""))),
                 };
             }
-            let serving = serving(lua);
-            let mut serving = serving.borrow_mut();
-            if let Some(number) = known(&serving, &address)? {
-                serving.cors[number] = cors;
-                return lua.create_userdata(Server(number));
-            }
-            let number = serving.servers.len();
-            let local =
-                http::listen(number, &address).map_err(|error| mlua::Error::runtime(format!("serve: {error:#}")))?;
-            added(&mut serving, address, cors);
-            drop(serving);
-            note(
-                &self::serving(lua),
-                Note::Serving(format!("hawk: serving http://{local}")),
-            );
+            let settings = Settings { cors, token: None };
+            let host = http::bound_to(&address).map_err(|error| failed(&format!("{error:#}")))?;
+            let number = begin(lua, &address, format!("http://{host}"), settings, |number, _| {
+                http::listen(number, &address).map(|local| format!("http://{local}"))
+            })?;
             lua.create_userdata(Server(number))
         })?,
     )?;
@@ -221,6 +186,7 @@ pub(super) fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
         "mcp",
         lua.create_function(|lua, (streams, options): (Table, Option<Table>)| {
             let failed = |message: String| mlua::Error::runtime(format!("mcp: {message}"));
+            super::parts::alone("mcp")?;
             let model = Rc::new(Model::new(streams, options)?);
             let serving = serving(lua);
             let mut serving = serving.borrow_mut();
@@ -229,19 +195,18 @@ pub(super) fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
                     "only the full-screen REPL serves; run the program with -f".to_string(),
                 ));
             }
-            if serving.addresses.iter().any(|known| known.as_deref() == Some(STDIO)) {
+            let asked = Asked::At(STDIO.to_string());
+            let (number, made) = addresses::serve(asked, Settings::default(), |_, _| Ok(()))?;
+            if !made {
                 return Err(failed("standard input serves one MCP model".to_string()));
             }
-            let number = serving.servers.len();
             http::stdio(number, "/").map_err(|error| failed(format!("{error:#}")))?;
-            serving.servers.push(vec![Route {
+            let route = Route {
                 method: "POST",
                 pattern: Vec::new(),
                 handler: Handler::Mcp(model),
-                about: About::Mcp,
-            }]);
-            serving.cors.push(None);
-            serving.addresses.push(Some(STDIO.to_string()));
+            };
+            add(&mut serving, number, route, About::Mcp)?;
             drop(serving);
             note(
                 &self::serving(lua),
@@ -253,6 +218,7 @@ pub(super) fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
     env.set(
         "every",
         lua.create_function(|lua, (interval, function): (Value, Function)| {
+            super::parts::alone("every")?;
             let interval = match &interval {
                 Value::Integer(seconds) => server::interval(&seconds.to_string()),
                 Value::Number(seconds) => server::interval(&seconds.to_string()),
@@ -282,46 +248,52 @@ pub(super) fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
     )
 }
 
-/// The number of the server at `address`, if it is served already. Fails where nothing
-/// can be served.
-fn known(serving: &Serving, address: &str) -> mlua::Result<Option<usize>> {
+/// The number of the server at `host`, what `address` stands for, which `listen` makes if the
+/// program does not serve it. It gives where that listens, e.g. `http://127.0.0.1:8080`.
+fn begin(
+    lua: &Lua,
+    address: &str,
+    host: String,
+    settings: Settings,
+    listen: impl FnOnce(usize, Token) -> Result<String>,
+) -> mlua::Result<usize> {
+    let shared = serving(lua);
+    let mut serving = shared.borrow_mut();
     if serving.refused {
         return Err(mlua::Error::runtime(
             "serve: only the full-screen REPL serves; run the program with -f",
         ));
     }
-    let mut addresses = serving.addresses.iter();
-    Ok(addresses.position(|known| known.as_deref() == Some(address)))
-}
-
-/// Adds a server at `address`, which has no routes yet, under the next number.
-fn added(serving: &mut Serving, address: String, cors: Option<Cors>) {
-    serving.servers.push(Vec::new());
-    serving.cors.push(cors);
-    // An address with port 0 asks for any free port, so a server is never found again by
-    // it.
-    let any = address.trim_end_matches('/').ends_with(":0");
-    serving.addresses.push((!any).then_some(address));
+    let asked = match address.trim_end_matches('/').ends_with(":0") {
+        true => {
+            serving.any += 1;
+            Asked::Any(host, addresses::crew(), serving.any)
+        }
+        false => Asked::At(host),
+    };
+    server::events();
+    let mut local = None;
+    let (number, _) = addresses::serve(asked, settings, |number, token| {
+        local = Some(listen(number, token)?);
+        Ok(())
+    })
+    .map_err(|error| mlua::Error::runtime(format!("serve: {error:#}")))?;
+    serving.servers.entry(number).or_default();
+    drop(serving);
+    if let Some(local) = local {
+        note(&shared, Note::Serving(format!("hawk: serving {local}")));
+    }
+    Ok(number)
 }
 
 /// `serve("hawk://:7070", { token = "..." })`, whose stores other hawks use; see `peer`.
 fn serve_peers(lua: &Lua, address: String, options: Option<Table>) -> mlua::Result<AnyUserData> {
     let token = super::peer::token("serve", options)?;
-    let shared = serving(lua);
-    let mut serving = shared.borrow_mut();
-    if let Some(number) = known(&serving, &address)? {
-        let peers = serving.peers.get(&number).expect("a hawk:// address is of peers");
-        *peers.token.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = token;
-        return lua.create_userdata(Peers(number));
-    }
-    let number = serving.servers.len();
-    let peers = super::peer::Serving::new(token);
-    let local = crate::wire::server::listen(number, &address, peers.token.clone())
-        .map_err(|error| mlua::Error::runtime(format!("serve: {error:#}")))?;
-    serving.peers.insert(number, peers);
-    added(&mut serving, address, None);
-    drop(serving);
-    note(&shared, Note::Serving(format!("hawk: serving hawk://{local}")));
+    let settings = Settings { cors: None, token };
+    let number = begin(lua, &address, address.clone(), settings, |number, token| {
+        crate::wire::server::listen(number, &address, token).map(|local| format!("hawk://{local}"))
+    })?;
+    serving(lua).borrow_mut().peers.entry(number).or_default();
     lua.create_userdata(Peers(number))
 }
 
@@ -342,7 +314,8 @@ impl UserData for Peers {
                 if let Some(peers) = serving.peers.get_mut(&number) {
                     super::reading::start();
                     readers::show(number, offered.store.clone(), offered.shown(&name));
-                    peers.stores.insert(name, Rc::new(offered));
+                    addresses::offer(number, &name);
+                    peers.insert(name, Rc::new(offered));
                 }
                 Ok(this)
             },
@@ -351,13 +324,12 @@ impl UserData for Peers {
         // no store.
         methods.add_function("stop", |lua, this: AnyUserData| {
             let number = this.borrow::<Peers>()?.0;
-            http::close(number);
+            addresses::close(number);
             let serving = serving(lua);
             let mut serving = serving.borrow_mut();
-            serving.addresses[number] = None;
             if let Some(peers) = serving.peers.get_mut(&number) {
                 readers::hide(number);
-                peers.stores.clear();
+                peers.clear();
             }
             Ok(())
         });
@@ -368,21 +340,11 @@ impl UserData for Peers {
 /// see `sql`.
 fn serve_sql(lua: &Lua, address: String, options: Option<Table>) -> mlua::Result<AnyUserData> {
     let token = super::peer::token("serve", options)?;
-    let shared = serving(lua);
-    let mut serving = shared.borrow_mut();
-    if let Some(number) = known(&serving, &address)? {
-        let databases = serving.databases.get(&number).expect("a postgres:// address is of SQL");
-        *databases.token.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = token;
-        return lua.create_userdata(Databases(number));
-    }
-    let number = serving.servers.len();
-    let databases = super::sql::Serving::new(token);
-    let local = crate::sql::server::listen(number, &address, databases.token.clone())
-        .map_err(|error| mlua::Error::runtime(format!("serve: {error:#}")))?;
-    serving.databases.insert(number, databases);
-    added(&mut serving, address, None);
-    drop(serving);
-    note(&shared, Note::Serving(format!("hawk: serving postgres://{local}")));
+    let settings = Settings { cors: None, token };
+    let number = begin(lua, &address, address.clone(), settings, |number, token| {
+        crate::sql::server::listen(number, &address, token).map(|local| format!("postgres://{local}"))
+    })?;
+    serving(lua).borrow_mut().databases.entry(number).or_default();
     lua.create_userdata(Databases(number))
 }
 
@@ -403,7 +365,8 @@ impl UserData for Databases {
                 if let Some(databases) = serving.databases.get_mut(&number) {
                     super::reading::start();
                     readers::show(number, offered.store.clone(), offered.shown.clone());
-                    databases.stores.insert(name, Rc::new(offered));
+                    addresses::offer(number, &name);
+                    databases.insert(name, Rc::new(offered));
                 }
                 Ok(this)
             },
@@ -412,13 +375,12 @@ impl UserData for Databases {
         // no store.
         methods.add_function("stop", |lua, this: AnyUserData| {
             let number = this.borrow::<Databases>()?.0;
-            http::close(number);
+            addresses::close(number);
             let serving = serving(lua);
             let mut serving = serving.borrow_mut();
-            serving.addresses[number] = None;
             if let Some(databases) = serving.databases.get_mut(&number) {
                 readers::hide(number);
-                databases.stores.clear();
+                databases.clear();
             }
             Ok(())
         });
@@ -500,14 +462,15 @@ impl UserData for Server {
                     let pattern = pattern(&path)
                         .map_err(|error| mlua::Error::runtime(format!("{}: {error}", method.to_ascii_lowercase())))?;
                     add(
-                        &mut serving(lua).borrow_mut().servers[number],
+                        &mut serving(lua).borrow_mut(),
+                        number,
                         Route {
                             method,
                             pattern,
                             handler: Handler::Function(handler),
-                            about: About::Function,
                         },
-                    );
+                        About::Function,
+                    )?;
                     Ok(this)
                 },
             );
@@ -561,18 +524,19 @@ impl UserData for Server {
                         continue;
                     }
                     add(
-                        &mut serving.servers[number],
+                        &mut serving,
+                        number,
                         Route {
                             method,
                             pattern: if by_key { keyed.clone() } else { base.clone() },
                             handler: Handler::Function(handler),
-                            about: About::Crud {
-                                name: crud.name.clone(),
-                                schema: crud.schema.clone(),
-                                keyed: by_key,
-                            },
                         },
-                    );
+                        About::Crud {
+                            name: crud.name.clone(),
+                            schema: crud.schema.clone(),
+                            keyed: by_key,
+                        },
+                    )?;
                 }
                 Ok(this)
             },
@@ -599,7 +563,8 @@ impl UserData for Server {
                     }
                 }
                 add(
-                    &mut serving(lua).borrow_mut().servers[number],
+                    &mut serving(lua).borrow_mut(),
+                    number,
                     Route {
                         method: "GET",
                         pattern,
@@ -608,9 +573,9 @@ impl UserData for Server {
                             title,
                             version,
                         },
-                        about: About::OpenApi,
                     },
-                );
+                    About::OpenApi,
+                )?;
                 Ok(this)
             },
         );
@@ -639,7 +604,7 @@ impl UserData for Server {
                 }
                 let serving = serving(lua);
                 let mut serving = serving.borrow_mut();
-                let document = serving.servers[number]
+                let document = addresses::routes(number)
                     .iter()
                     .find(|route| matches!(route.about, About::OpenApi))
                     .map(|route| shown(&route.pattern))
@@ -660,14 +625,15 @@ impl UserData for Server {
                         })),
                     );
                 add(
-                    &mut serving.servers[number],
+                    &mut serving,
+                    number,
                     Route {
                         method: "GET",
                         pattern,
                         handler: Handler::Html(Rc::new(page)),
-                        about: About::Html,
                     },
-                );
+                    About::Html,
+                )?;
                 Ok(this)
             },
         );
@@ -692,10 +658,10 @@ impl UserData for Server {
                 }
                 let serving = serving(lua);
                 let mut serving = serving.borrow_mut();
-                let models: Vec<(String, Vec<String>)> = serving.servers[number]
-                    .iter()
-                    .filter_map(|route| match &route.handler {
-                        Handler::Query(model) => Some((shown(&route.pattern), model.names())),
+                let models: Vec<(String, Vec<String>)> = addresses::routes(number)
+                    .into_iter()
+                    .filter_map(|route| match route.about {
+                        About::Query(names) => Some((shown(&route.pattern), names)),
                         _ => None,
                     })
                     .collect();
@@ -721,14 +687,15 @@ impl UserData for Server {
                     &embedded(&serde_json::json!({ "model": model, "streams": streams })),
                 );
                 add(
-                    &mut serving.servers[number],
+                    &mut serving,
+                    number,
                     Route {
                         method: "GET",
                         pattern,
                         handler: Handler::Html(Rc::new(page)),
-                        about: About::Html,
                     },
-                );
+                    About::Html,
+                )?;
                 Ok(this)
             },
         );
@@ -736,11 +703,12 @@ impl UserData for Server {
         // it took go on, and get 404.
         methods.add_function("stop", |lua, this: AnyUserData| {
             let number = this.borrow::<Server>()?.0;
-            http::close(number);
+            addresses::close(number);
             let serving = serving(lua);
             let mut serving = serving.borrow_mut();
-            serving.servers[number].clear();
-            serving.addresses[number] = None;
+            if let Some(routes) = serving.servers.get_mut(&number) {
+                routes.clear();
+            }
             Ok(())
         });
         methods.add_function(
@@ -754,16 +722,17 @@ impl UserData for Server {
                 }
                 let model = Rc::new(Model::new(streams, options)?);
                 let serving = serving(lua);
-                let routes = &mut serving.borrow_mut().servers[number];
+                let mut serving = serving.borrow_mut();
                 add(
-                    routes,
+                    &mut serving,
+                    number,
                     Route {
                         method: "POST",
                         pattern,
                         handler: Handler::Mcp(model),
-                        about: About::Mcp,
                     },
-                );
+                    About::Mcp,
+                )?;
                 Ok(this)
             },
         );
@@ -777,29 +746,31 @@ impl UserData for Server {
                     return Err(failed(format!("a model's path has no {{name}}, unlike \"{path}\"")));
                 }
                 let model = Rc::new(Model::new(streams, options)?);
+                let names = model.names();
                 let mut paged = queried.clone();
                 paged.push(Part::Param("stream".to_string()));
                 let serving = serving(lua);
                 let mut serving = serving.borrow_mut();
-                let routes = &mut serving.servers[number];
                 add(
-                    routes,
+                    &mut serving,
+                    number,
                     Route {
                         method: "POST",
                         pattern: queried,
                         handler: Handler::Query(model.clone()),
-                        about: About::Query,
                     },
-                );
+                    About::Query(names.clone()),
+                )?;
                 add(
-                    routes,
+                    &mut serving,
+                    number,
                     Route {
                         method: "GET",
                         pattern: paged,
-                        about: About::Page(model.names()),
                         handler: Handler::Page(model),
                     },
-                );
+                    About::Page(names),
+                )?;
                 Ok(this)
             },
         );
@@ -899,86 +870,9 @@ fn embedded(json: &serde_json::Value) -> String {
     json.to_string().replace("</", "<\\/")
 }
 
-/// The path that `pattern` matches, with `{name}` for each param, e.g. `/orders/{id}`.
-fn shown(pattern: &[Part]) -> String {
-    let path: String = pattern
-        .iter()
-        .map(|part| match part {
-            Part::Text(text) => format!("/{text}"),
-            Part::Param(name) => format!("/{{{name}}}"),
-        })
-        .collect();
-    match path.is_empty() {
-        true => "/".to_string(),
-        false => path,
-    }
-}
-
 /// Whether `value` is what `serve()` gives.
 pub(super) fn is_server(value: &Value) -> bool {
     matches!(value, Value::UserData(data) if data.is::<Server>())
-}
-
-/// The parts of a route's path, e.g. `/orders/{customer}`.
-fn pattern(path: &str) -> std::result::Result<Vec<Part>, String> {
-    if !path.starts_with('/') {
-        return Err(format!("a route's path starts with /, unlike \"{path}\""));
-    }
-    segments(path)
-        .map(
-            |segment| match segment.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) {
-                Some("") => Err(format!("a {{}} in \"{path}\" has no name")),
-                Some(name) => Ok(Part::Param(name.to_string())),
-                None if segment.contains(['{', '}']) => Err(format!("a {{name}} in \"{path}\" is not a whole segment")),
-                None => Ok(Part::Text(segment.to_string())),
-            },
-        )
-        .collect()
-}
-
-/// The segments of a path, without the empty ones that `/` at its start or end makes.
-fn segments(path: &str) -> impl Iterator<Item = &str> {
-    path.split('/').filter(|segment| !segment.is_empty())
-}
-
-/// The params of `path` if `pattern` matches it.
-fn matched(pattern: &[Part], path: &str) -> Option<Vec<(String, String)>> {
-    let segments: Vec<&str> = segments(path).collect();
-    if segments.len() != pattern.len() {
-        return None;
-    }
-    let mut params = Vec::new();
-    for (part, segment) in pattern.iter().zip(segments) {
-        let segment = decoded(segment, false);
-        match part {
-            Part::Text(text) if *text == segment => {}
-            Part::Text(_) => return None,
-            Part::Param(name) => params.push((name.clone(), segment)),
-        }
-    }
-    Some(params)
-}
-
-/// `text` with each `%XX` made the byte it stands for, and with `plus`, each `+` a
-/// space, as in a query string.
-fn decoded(text: &str, plus: bool) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        let hex = |at: usize| bytes.get(at).and_then(|byte| (*byte as char).to_digit(16));
-        match bytes[at] {
-            b'%' if hex(at + 1).is_some() && hex(at + 2).is_some() => {
-                out.push((hex(at + 1).unwrap_or(0) * 16 + hex(at + 2).unwrap_or(0)) as u8);
-                at += 3;
-                continue;
-            }
-            b'+' if plus => out.push(b' '),
-            byte => out.push(byte),
-        }
-        at += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The names and values of a query string, e.g. `from=2026-01-01&customer=ann`.
@@ -1344,7 +1238,7 @@ fn mirrored(serving: &Shared, mirrored: Mirrored) -> Option<Handled> {
 fn peer(lua: &Lua, session: &Rc<Session>, serving: &Shared, peer: crate::wire::server::Peer) -> Handled {
     let offered = {
         let serving = serving.borrow();
-        let stores = serving.peers.get(&peer.server).map(|peers| &peers.stores);
+        let stores = serving.peers.get(&peer.server);
         stores.and_then(|stores| stores.get(&*peer.store)).cloned()
     };
     let mut reply = peer.reply;
@@ -1367,17 +1261,10 @@ fn peer(lua: &Lua, session: &Rc<Session>, serving: &Shared, peer: crate::wire::s
 fn batch(session: &Rc<Session>, serving: &Shared, batch: crate::sql::server::Batch) -> Option<Handled> {
     use crate::sql::server::Ending;
     let serves = serving.borrow();
-    let offered = serves
-        .databases
-        .get(&batch.server)?
-        .stores
-        .get(&*batch.database)
-        .cloned();
+    let offered = serves.databases.get(&batch.server)?.get(&*batch.database).cloned();
     drop(serves);
     let Some(offered) = offered.filter(|_| batch.ending != Ending::Hello) else {
-        let known = serving.borrow().databases[&batch.server]
-            .stores
-            .contains_key(&*batch.database);
+        let known = serving.borrow().databases[&batch.server].contains_key(&*batch.database);
         super::sql::greet(known, batch);
         return None;
     };
@@ -1395,8 +1282,15 @@ const QUIET: Duration = Duration::from_millis(10);
 
 /// Answers the events of the servers and timers the program made, if any, until a
 /// stop. Gives whether there were any.
-pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
-    let Some(events) = server::take_events() else {
+///
+/// `left` is what this Lua has left to do, if the program has several. It is let go once this
+/// one would end, which then goes on with the commits of others until none has anything left.
+pub(super) fn run(lua: &Lua, session: &Rc<Session>, mut left: Option<Left>) -> Result<bool> {
+    let several = shared::are_several();
+    if several && shared::listens() {
+        server::events();
+    }
+    let Some(events) = Events::take() else {
         return Ok(false);
     };
     let serving = serving(lua);
@@ -1407,12 +1301,22 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
     confirmable(&told);
     let heard = Arc::new(AtomicBool::new(false));
     if shared::are_several() {
-        shared::wakes(once(&heard, || Event::Committed));
+        shared::wakes(once(&heard, || Event::Committed(Left::new())));
+        // Those made before are not woken for.
+        committed(session, &serving);
     }
     crate::store::log::defer(true);
     readers::synced()?;
     readers::open(true);
     loop {
+        if !stopping && crate::io::exit_status().is_some() {
+            // A handler called `exit()`, which ends every part.
+            stopping = true;
+            server::stop();
+        }
+        if several && !serving.borrow().running() {
+            drop(left.take());
+        }
         // NOTE: `busy()` is asked first, as a reader that refuses a job sends it here before it
         // is done.
         let busy = stopping && {
@@ -1425,6 +1329,15 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
                 Err(_) if busy => {
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
+                }
+                Err(_) if several => {
+                    waiting.conclude(&serving);
+                    waiting.settle(&serving);
+                    drop(left.take());
+                    match events.recv_timeout(waiting.idle_for()) {
+                        Ok(event) => event,
+                        Err(_) => continue,
+                    }
                 }
                 Err(_) => break,
             },
@@ -1492,10 +1405,12 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>) -> Result<bool> {
                 told.store(false, Ordering::SeqCst);
                 waiting.settle(&serving);
             }
-            Event::Committed => {
+            Event::Committed(_left) => {
                 heard.store(false, Ordering::SeqCst);
                 committed(session, &serving);
             }
+            Event::Waiting => {}
+            Event::End => break,
             // It wakes the loop, which looks after each event whether the sync has ended.
             Event::Synced => {}
             Event::Position(at) => position(&serving, at),
@@ -1640,7 +1555,7 @@ fn followed(session: &Rc<Session>, serving: &Shared, followed: Followed) {
 fn position(serving: &Shared, position: Position) {
     let offered = {
         let serving = serving.borrow();
-        let stores = serving.peers.get(&position.server).map(|peers| &peers.stores);
+        let stores = serving.peers.get(&position.server);
         stores.and_then(|stores| stores.get(&*position.store)).cloned()
     };
     let Some(offered) = offered else {
@@ -1704,8 +1619,7 @@ pub(super) fn between(lua: &Lua, session: &Rc<Session>, event: Event) {
                 handled.conclude(&serving, &synced());
             }
         }
-        Event::Committed => committed(session, &serving),
-        Event::Confirmed | Event::Synced => {}
+        Event::Confirmed | Event::Synced | Event::Committed(_) | Event::Waiting | Event::End => {}
         Event::Position(at) => position(&serving, at),
         Event::Followed(from) => followed(session, &serving, *from),
         Event::Tick(number) => tick(session, &serving, number),
@@ -1755,12 +1669,14 @@ const EXPOSED: &str = "content-range, location, etag, preference-applied";
 
 /// Adds the CORS headers to the reply to `request` if its server allows its origin,
 /// and answers a preflight request. Gives whether it answered.
-fn cors(serving: &Shared, request: &http::Request) -> bool {
-    let serving = serving.borrow();
-    let (Some(cors), Some(origin)) = (&serving.cors[request.server], request.header("origin")) else {
+fn cors(request: &http::Request) -> bool {
+    let Some(origin) = request.header("origin") else {
         return false;
     };
-    let allowed = match cors {
+    let Some(cors) = addresses::cors(request.server) else {
+        return false;
+    };
+    let allowed = match &cors {
         Cors::Any => "*",
         Cors::Origins(origins) if origins.iter().any(|known| known == origin) => origin,
         Cors::Origins(_) => return false,
@@ -1774,11 +1690,7 @@ fn cors(serving: &Shared, request: &http::Request) -> bool {
     if request.method != "OPTIONS" || request.header("access-control-request-method").is_none() {
         return false;
     }
-    let methods: Vec<&str> = serving.servers[request.server]
-        .iter()
-        .filter(|route| matched(&route.pattern, &request.path).is_some())
-        .map(|route| route.method)
-        .collect();
+    let methods = addresses::methods(request.server, &request.path);
     if methods.is_empty() {
         return false;
     }
@@ -1798,7 +1710,7 @@ fn cors(serving: &Shared, request: &http::Request) -> bool {
 
 /// The OpenAPI document of `routes`, the routes of one server, which `host`, the
 /// request's `Host` header, serves if it is given.
-fn openapi(routes: &[Route], title: &str, version: &str, host: Option<&str>) -> serde_json::Value {
+fn openapi(routes: &[addresses::Route], title: &str, version: &str, host: Option<&str>) -> serde_json::Value {
     use serde_json::json;
     let error = json!({ "$ref": "#/components/schemas/error" });
     let failure = |description: &str| json!({ "description": description, "content": { "application/json": { "schema": error } } });
@@ -1881,7 +1793,7 @@ fn openapi(routes: &[Route], title: &str, version: &str, host: Option<&str>) -> 
                     }),
                 }
             }
-            About::Query => json!({
+            About::Query(_) => json!({
                 "summary": "runs a hawk query of the model's streams",
                 "requestBody": { "required": true, "content": { "text/plain": { "schema": { "type": "string" } } } },
                 "responses": { "200": rows(json!({ "type": "array", "items": { "type": "object" } })), "400": failure("the query is refused") },
@@ -1907,7 +1819,7 @@ fn openapi(routes: &[Route], title: &str, version: &str, host: Option<&str>) -> 
         }
         let tag = match &route.about {
             About::Crud { name, .. } => Some(name.clone()),
-            About::Query => Some(format!("model {}", shown(&route.pattern))),
+            About::Query(_) => Some(format!("model {}", shown(&route.pattern))),
             About::Page(_) => Some(format!("model {}", shown(&route.pattern[..route.pattern.len() - 1]))),
             _ => None,
         };
@@ -1932,29 +1844,24 @@ fn openapi(routes: &[Route], title: &str, version: &str, host: Option<&str>) -> 
 /// Answers `request` with the handler of the route that matches it. The reply is
 /// finished by `conclude()`.
 fn answer(lua: &Lua, session: &Rc<Session>, serving: &Shared, request: &http::Request) -> Result<()> {
-    if cors(serving, request) {
+    if cors(request) {
         return Ok(());
     }
     let found = {
         let serving = serving.borrow();
-        let routes = &serving.servers[request.server];
-        let found = routes.iter().find_map(|route| {
+        let routes = serving.servers.get(&request.server);
+        let found = routes.into_iter().flatten().find_map(|route| {
             (route.method == request.method)
                 .then(|| matched(&route.pattern, &request.path))
                 .flatten()
                 .map(|params| (route.handler.clone(), params))
         });
-        let allowed: Vec<&str> = routes
-            .iter()
-            .filter(|route| matched(&route.pattern, &request.path).is_some())
-            .map(|route| route.method)
-            .collect();
-        found.ok_or(allowed.join(", "))
+        found.ok_or_else(|| addresses::methods(request.server, &request.path).join(", "))
     };
     let outcome = match found {
         Ok((Handler::Function(handler), params)) => handle(lua, session, request, handler, params),
         Ok((Handler::Query(model), _)) => queried(lua, session, request, &model),
-        Ok((Handler::Mcp(_), _)) if !local(request.header("origin"), &serving.borrow().cors[request.server]) => {
+        Ok((Handler::Mcp(_), _)) if !local(request.header("origin"), &addresses::cors(request.server)) => {
             let hint =
                 "an MCP endpoint takes requests from pages on this machine, or from origins its server's cors lists";
             failed(
@@ -1993,8 +1900,7 @@ fn answer(lua: &Lua, session: &Rc<Session>, serving: &Shared, request: &http::Re
             )
         }
         Ok((Handler::OpenApi { server, title, version }, _)) => {
-            let routes = &serving.borrow().servers[server];
-            let document = openapi(routes, &title, &version, request.header("host")).to_string();
+            let document = openapi(&addresses::routes(server), &title, &version, request.header("host")).to_string();
             let headers = vec![("content-type".to_string(), "application/json".to_string())];
             reply(
                 session,
@@ -2415,20 +2321,6 @@ fn size(bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn routes_match_paths_and_give_their_params() {
-        let route = pattern("/orders/{customer}/lines").unwrap();
-        assert_eq!(
-            matched(&route, "/orders/ann%20lee/lines/"),
-            Some(vec![("customer".to_string(), "ann lee".to_string())])
-        );
-        assert_eq!(matched(&route, "/orders/ann"), None);
-        assert_eq!(matched(&pattern("/").unwrap(), "/"), Some(Vec::new()));
-        assert!(pattern("orders").is_err());
-        assert!(pattern("/orders/{}").is_err());
-        assert!(pattern("/orders/x{id}").is_err());
-    }
 
     #[test]
     fn queries_are_decoded() {

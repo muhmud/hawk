@@ -28,7 +28,7 @@ use super::{
 use crate::blocks::Blocks;
 use crate::http::{Held, Sending, PATIENCE};
 use crate::record::Layout;
-use crate::server::{self, Event, Lane};
+use crate::server::{self, Event};
 use crate::store::codec;
 use crate::store::feed::{Feed, Tail};
 use crate::store::mirror::{Answer, Base};
@@ -291,23 +291,22 @@ pub fn listen(number: usize, address: &str, token: Token) -> Result<SocketAddr> 
         .next()
         .with_context(failed)?;
     super::local(&bound)?;
-    let lua = server::lane();
     crate::http::accept_on(number, &bound.to_string(), address, move |stream| {
         let token = token.clone();
         async move {
             // A connection that breaks or misbehaves is dropped.
-            let _ = serve(number, lua, token, stream).await;
+            let _ = serve(number, token, stream).await;
         }
     })
 }
 
 /// Serves one connection until it ends.
-async fn serve(number: usize, lua: Lane, token: Token, stream: TcpStream) -> Result<()> {
+async fn serve(number: usize, token: Token, stream: TcpStream) -> Result<()> {
     stream.set_nodelay(true)?;
     let (reader, writer) = stream.into_split();
     let window = Arc::new(Semaphore::new(WINDOW));
     let mut following = None;
-    let line = Arc::new(Line::new(lua));
+    let line = Arc::new(Line::default());
     let served = read(number, token, reader, writer, &window, &line, &mut following).await;
     if let Some((store, reader)) = following {
         let position = Position {
@@ -446,6 +445,9 @@ async fn read(
             (_, None) => return Ok(()),
             (_, Some(store)) => store.clone(),
         };
+        if store.is_none() {
+            line.opened(crate::addresses::opened(number, &opened).await);
+        }
         store = Some(opened.clone());
         if server::stopping() {
             reply.refuse(STOPPING);

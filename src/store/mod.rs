@@ -77,6 +77,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -543,7 +544,7 @@ pub struct Table {
     pub name: String,
     /// The number the log names the table by; see `catalog` in the glossary.
     id: u64,
-    pub schema: Rc<Schema>,
+    pub schema: Arc<Schema>,
     /// The rows, by key.
     tree: Tree,
     /// The table's indexes, in the schema's order.
@@ -557,7 +558,7 @@ pub struct Table {
     retired: Cell<bool>,
     /// The schema that other threads are given, once it is asked for, if they can read the
     /// table; see `published`.
-    plain: OnceCell<Option<Arc<published::Plain>>>,
+    plain: OnceCell<Option<Arc<Schema>>>,
 }
 
 /// An index of a table, whose entries hold no fields. An entry's key is the indexed
@@ -2019,7 +2020,7 @@ impl Store {
     /// Declares the table `name` with `schema`, whose rows are those stored, changed by
     /// the log. Stored rows whose fields differ from the schema's are filled in by it
     /// again; a field the schema lacks fails.
-    pub fn table(&self, name: &str, schema: Rc<Schema>) -> Result<Rc<Table>> {
+    pub fn table(&self, name: &str, schema: Arc<Schema>) -> Result<Rc<Table>> {
         self.declare(name, schema, false)
     }
 
@@ -2029,7 +2030,7 @@ impl Store {
     /// new id, and `at()` cannot reach back before it. A change that stored rows may
     /// not fit applies once every stored row passes `schema`. A field added with a
     /// default or generated is filled in every stored row, which the log does not hold.
-    pub fn declare(&self, name: &str, schema: Rc<Schema>, migrate: bool) -> Result<Rc<Table>> {
+    pub fn declare(&self, name: &str, schema: Arc<Schema>, migrate: bool) -> Result<Rc<Table>> {
         if name.contains('@') {
             bail!("{name:?}: a table's name has no @ in it, which names its versions");
         }
@@ -2045,7 +2046,7 @@ impl Store {
     pub fn version(
         &self,
         name: &str,
-        schema: Rc<Schema>,
+        schema: Arc<Schema>,
         version: u32,
         up: Option<Convert>,
         down: Option<Convert>,
@@ -2109,7 +2110,7 @@ impl Store {
         Ok(declared)
     }
 
-    fn declared_as(&self, name: &str, schema: Rc<Schema>, migrate: bool) -> Result<Rc<Table>> {
+    fn declared_as(&self, name: &str, schema: Arc<Schema>, migrate: bool) -> Result<Rc<Table>> {
         self.landed();
         let outer = self.declaring.replace(true);
         let declared = self.declared_in(name, schema, migrate);
@@ -2118,7 +2119,7 @@ impl Store {
     }
 
     /// Declares the table, while no checkpoint runs.
-    fn declared_in(&self, name: &str, schema: Rc<Schema>, migrate: bool) -> Result<Rc<Table>> {
+    fn declared_in(&self, name: &str, schema: Arc<Schema>, migrate: bool) -> Result<Rc<Table>> {
         if schema.key.is_empty() {
             bail!("{name}: a table's schema has a key, e.g. schema({{ ... }}, {{ key = \"id\" }})");
         }
@@ -2515,7 +2516,7 @@ impl Store {
                 }
                 Ok(true)
             })?;
-            next.set(next.get().max(largest + 1));
+            next.fetch_max(largest + 1, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -2569,7 +2570,7 @@ impl Store {
         let old = table.put(key.clone(), entry(&key, &row), put)?;
         for ((_, kind), value) in table.schema.fields.iter().zip(row.iter()) {
             if let (Some(Fill::Serial(next)), Value::Int(value)) = (&kind.default, value) {
-                next.set(next.get().max(value + 1));
+                next.fetch_max(value + 1, Ordering::Relaxed);
             }
         }
         let op = Op::Row {
@@ -2954,7 +2955,7 @@ impl Store {
         for (((key, _), row), old) in entries.into_iter().zip(rows).zip(old) {
             for ((_, kind), value) in table.schema.fields.iter().zip(row.iter()) {
                 if let (Some(Fill::Serial(next)), Value::Int(value)) = (&kind.default, value) {
-                    next.set(next.get().max(value + 1));
+                    next.fetch_max(value + 1, Ordering::Relaxed);
                 }
             }
             let op = Op::Row {
@@ -3876,7 +3877,7 @@ fn undo(undo: Vec<Undo>) {
 /// `Delete` of its key's values.
 /// `schema` with the indexes of `previous`, the schema of the version before it, whose
 /// fields it has with the same kinds, but those named in `dropped`.
-fn carried(previous: &Schema, schema: Rc<Schema>, dropped: &[String]) -> Result<Rc<Schema>> {
+fn carried(previous: &Schema, schema: Arc<Schema>, dropped: &[String]) -> Result<Arc<Schema>> {
     for name in dropped {
         if !previous.indexes.iter().any(|index| index.name() == *name) {
             bail!("the version before has no index on {name} to drop");
@@ -3899,7 +3900,7 @@ fn carried(previous: &Schema, schema: Rc<Schema>, dropped: &[String]) -> Result<
     if taken.is_empty() {
         return Ok(schema);
     }
-    Ok(Rc::new(Schema {
+    Ok(Arc::new(Schema {
         fields: schema.fields.clone(),
         strict: schema.strict,
         checks: schema.checks.clone(),
@@ -3950,7 +3951,7 @@ fn object(table: &Table, row: &[Value<'_>]) -> Value<'static> {
 }
 
 /// `schema` with its fields in the order of `names`, which `shape::ordered()` gives.
-fn ordered(schema: Rc<Schema>, names: &[String]) -> Rc<Schema> {
+fn ordered(schema: Arc<Schema>, names: &[String]) -> Arc<Schema> {
     let same = schema.fields.iter().map(|(name, _)| name).eq(names.iter());
     if same {
         return schema;
@@ -3963,7 +3964,7 @@ fn ordered(schema: Rc<Schema>, names: &[String]) -> Rc<Schema> {
             .cloned()
             .expect("the names are the schema's fields")
     };
-    Rc::new(Schema {
+    Arc::new(Schema {
         fields: names.iter().map(field).collect(),
         strict: schema.strict,
         checks: schema.checks.clone(),
@@ -4151,7 +4152,7 @@ mod tests {
     use super::*;
 
     /// A schema of an integer key `id` and the optional text fields `fields`.
-    fn texts(fields: &[&str]) -> Rc<Schema> {
+    fn texts(fields: &[&str]) -> Arc<Schema> {
         use crate::schema::Type;
         let mut all = vec![("id".to_string(), Type::new(Kind::Integer))];
         for field in fields {
@@ -4161,7 +4162,7 @@ mod tests {
             };
             all.push((field.to_string(), text));
         }
-        Rc::new(Schema {
+        Arc::new(Schema {
             fields: all,
             strict: false,
             checks: Vec::new(),
@@ -4247,7 +4248,7 @@ mod tests {
     fn a_migration_replays_after_a_crash_in_place_of_the_rows_it_replaced() {
         use crate::schema::Type;
         let text = |text: &str| Value::Str(text.to_string().into());
-        let numbers = Rc::new(Schema {
+        let numbers = Arc::new(Schema {
             fields: vec![
                 ("id".to_string(), Type::new(Kind::Integer)),
                 ("v".to_string(), Type::new(Kind::Integer)),
@@ -4339,7 +4340,7 @@ mod tests {
     #[test]
     fn a_swap_of_unique_values_replays() {
         use crate::schema::{Index, Type};
-        let schema = Rc::new(Schema {
+        let schema = Arc::new(Schema {
             fields: vec![
                 ("id".to_string(), Type::new(Kind::Integer)),
                 ("v".to_string(), Type::new(Kind::Integer)),
@@ -4707,7 +4708,7 @@ mod tests {
     fn indexes_follow_the_rows_and_refuse_what_unique_refuses() {
         use crate::native::{Expr, Op as Operator};
         use crate::schema::{Index, Type};
-        let schema = Rc::new(Schema {
+        let schema = Arc::new(Schema {
             fields: vec![
                 ("id".to_string(), Type::new(Kind::Integer)),
                 (

@@ -11,15 +11,15 @@
 //!   scoped   a lambda without parameters, e.g. `|qty > 1|`, which a schema calls with
 //!            the row's fields as its names, as `where` does
 
-use std::cell::Cell;
 use std::fmt;
-use std::rc::Rc;
+use std::sync::atomic::AtomicI64;
 use std::sync::Arc;
 
 use mlua::{AnyUserData, Lua, MetaMethod, Table, UserData, UserDataMethods, Value};
 use regex::Regex;
 
 use super::row::{from_lua, to_lua};
+use crate::bound::Bound;
 use crate::scalar;
 use crate::schema::{Callback, Check, Fill, Index, Kind, Schema, Type};
 
@@ -29,7 +29,7 @@ pub(super) struct LuaType(Type);
 
 /// A schema as a Lua value, which can also be the type of a nested object.
 #[derive(Clone)]
-pub(super) struct LuaSchema(pub Rc<Schema>);
+pub(super) struct LuaSchema(pub Arc<Schema>);
 
 /// The global `types`.
 struct Types;
@@ -134,7 +134,7 @@ fn schema(lua: &Lua, fields: Table, options: Option<Table>) -> mlua::Result<LuaS
     if let Some(name) = names.windows(2).find(|pair| pair[0] == pair[1]) {
         return Err(failed(format!("two indexes are on {}", name[0])));
     }
-    Ok(LuaSchema(Rc::new(schema)))
+    Ok(LuaSchema(Arc::new(schema)))
 }
 
 /// The indexes that a schema's `unique` or `index` option lists. The option is a
@@ -207,7 +207,9 @@ fn indexes(lua: &Lua, value: Value, unique: bool) -> Result<Vec<Index>, String> 
 }
 
 /// A function of the program that a schema calls; see the glossary.
-struct LuaCall {
+struct LuaCall(Bound<Called>);
+
+struct Called {
     function: mlua::Function,
     lua: mlua::WeakLua,
     /// Whether it is called with nothing.
@@ -226,14 +228,14 @@ impl fmt::Debug for LuaCall {
 }
 
 impl LuaCall {
-    fn shared(lua: &Lua, function: mlua::Function, bare: bool) -> mlua::Result<Rc<dyn Callback>> {
-        Ok(Rc::new(LuaCall {
+    fn shared(lua: &Lua, function: mlua::Function, bare: bool) -> mlua::Result<Arc<dyn Callback>> {
+        Ok(Arc::new(LuaCall(Bound::new(Called {
             scoped: super::row::scoped(lua, &function)?,
             function,
             lua: lua.weak(),
             bare,
             globals: lua.named_registry_value(super::row::GLOBALS)?,
-        }))
+        }))))
     }
 }
 
@@ -246,18 +248,20 @@ impl Callback for LuaCall {
         value: Option<&crate::value::Value<'_>>,
         row: &[(String, crate::value::Value<'static>)],
     ) -> anyhow::Result<crate::value::Value<'static>> {
-        let lua = self.lua.upgrade();
-        let returned: Value = match (self.bare, self.scoped) {
-            (true, _) => self.function.call(())?,
+        let called = self.0.get();
+        let called = called.ok_or_else(|| anyhow::anyhow!("a function of the schema belongs to another Lua"))?;
+        let lua = called.lua.upgrade();
+        let returned: Value = match (called.bare, called.scoped) {
+            (true, _) => called.function.call(())?,
             (false, true) => {
                 let names = lua.create_table()?;
                 for (name, value) in row {
                     names.raw_set(name.as_str(), to_lua(&lua, value.borrowed())?)?;
                 }
                 let meta = lua.create_table()?;
-                meta.set("__index", &self.globals)?;
+                meta.set("__index", &called.globals)?;
                 names.set_metatable(Some(meta))?;
-                self.function.call(names)?
+                called.function.call(names)?
             }
             (false, false) => {
                 let value = match value {
@@ -265,7 +269,7 @@ impl Callback for LuaCall {
                     None => Value::Nil,
                 };
                 let row = to_lua(&lua, crate::value::Value::Object(row.into()))?;
-                self.function.call((value, row))?
+                called.function.call((value, row))?
             }
         };
         from_lua(returned, 0)
@@ -358,7 +362,7 @@ fn refined(lua: &Lua, kind: &Type, options: Table) -> mlua::Result<Type> {
             ("serial", _) if !matches!(kind.kind, Kind::Integer) => {
                 return Err(failed("takes no serial; it is for integer".to_string()))
             }
-            ("serial", Value::Boolean(true)) => refined.default = Some(Fill::Serial(Rc::new(Cell::new(1)))),
+            ("serial", Value::Boolean(true)) => refined.default = Some(Fill::Serial(Arc::new(AtomicI64::new(1)))),
             ("serial", Value::Boolean(false)) => {}
             ("serial", value) => return Err(failed(format!("serial is true or false, not {}", value.type_name()))),
             ("generated", Value::Function(function)) => {
@@ -491,6 +495,6 @@ impl UserData for Types {
 }
 
 /// The schema that `value` holds, if `schema()` made it.
-pub(super) fn schema_of(value: &AnyUserData) -> Option<Rc<Schema>> {
+pub(super) fn schema_of(value: &AnyUserData) -> Option<Arc<Schema>> {
     value.borrow::<LuaSchema>().ok().map(|schema| schema.0.clone())
 }

@@ -19,7 +19,6 @@
 //! A declaration's fields keep the stored order, with the fields it adds after them, so
 //! that a stored row reads without being rewritten; see `ordered()`.
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -115,7 +114,7 @@ fn type_of(shape: &Json) -> Result<Type> {
             Kind::Enum(Arc::new(labels.filter_map(Json::as_str).map(str::to_string).collect()))
         }
         kind if !kind["list"].is_null() => Kind::List(Box::new(type_of(&kind["list"])?)),
-        kind => Kind::Object(Rc::new(Schema {
+        kind => Kind::Object(Arc::new(Schema {
             fields: fields_of(&kind["object"])?,
             ..Schema::default()
         })),

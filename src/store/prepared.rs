@@ -360,7 +360,7 @@ mod tests {
             }],
             ..Schema::default()
         };
-        let table = store.table("t", Rc::new(schema)).unwrap();
+        let table = store.table("t", Arc::new(schema)).unwrap();
         (store, table)
     }
 

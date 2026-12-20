@@ -604,7 +604,7 @@ fn lowest(a: Option<Vec<u8>>, b: Option<Vec<u8>>) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use std::cmp::Ordering;
-    use std::rc::Rc;
+    use std::sync::Arc;
 
     use super::*;
     use crate::scalar;
@@ -654,7 +654,7 @@ mod tests {
             optional: true,
             ..Type::new(kind)
         };
-        let schema = Rc::new(Schema {
+        let schema = Arc::new(Schema {
             fields: vec![
                 ("id".to_string(), Type::new(Kind::Integer)),
                 ("n".to_string(), optional(Kind::Number)),
@@ -795,7 +795,7 @@ mod tests {
     #[test]
     fn a_read_by_a_range_of_keys_takes_every_row_that_passes() {
         let schema = |key: &[&str]| {
-            Rc::new(Schema {
+            Arc::new(Schema {
                 fields: vec![
                     ("t".to_string(), Type::new(Kind::Text)),
                     ("id".to_string(), Type::new(Kind::Integer)),
@@ -910,7 +910,7 @@ mod tests {
     /// that a float cannot hold, such as `0.10000000000000001`.
     #[test]
     fn a_read_by_a_range_of_decimal_keys_takes_every_row_that_passes() {
-        let schema = Rc::new(Schema {
+        let schema = Arc::new(Schema {
             fields: vec![
                 ("d".to_string(), Type::new(Kind::Scalar(scalar::Kind::Decimal))),
                 ("pad".to_string(), Type::new(Kind::Text)),
@@ -1036,7 +1036,7 @@ mod tests {
         ];
         let store = Store::open(None, Durability::None).unwrap();
         for (case, (field, constants, text)) in cases.into_iter().enumerate() {
-            let schema = Rc::new(Schema {
+            let schema = Arc::new(Schema {
                 fields: vec![
                     ("k".to_string(), Type::new(field.clone())),
                     ("pad".to_string(), Type::new(Kind::Text)),

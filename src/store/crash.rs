@@ -26,8 +26,8 @@ enum Change {
     Delete(i64),
 }
 
-fn schema() -> Rc<Schema> {
-    Rc::new(Schema {
+fn schema() -> Arc<Schema> {
+    Arc::new(Schema {
         fields: vec![
             ("id".to_string(), Type::new(Kind::Integer)),
             ("v".to_string(), Type::new(Kind::Text)),

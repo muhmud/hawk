@@ -5,6 +5,7 @@ pub use stream::Stream;
 
 pub mod bits;
 pub mod blocks;
+pub mod bound;
 pub mod chunks;
 pub mod column;
 pub mod csv;

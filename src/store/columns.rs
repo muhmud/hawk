@@ -44,7 +44,7 @@ use crate::value::Value;
 /// A table that rows are appended to; see the module's glossary.
 pub struct Appended {
     pub name: String,
-    pub schema: Rc<Schema>,
+    pub schema: Arc<Schema>,
     /// The place of the `order` field among the schema's.
     order: Option<usize>,
     version: RefCell<Version>,
@@ -136,7 +136,7 @@ fn bytes(bytes: Vec<u8>) -> Value<'static> {
 impl Store {
     /// The column table `name`, whose rows fit `schema` and are ordered by the field
     /// `order` names, if it does. On disk its rows are those stored.
-    pub fn columns(&self, name: &str, schema: Rc<Schema>, order: Option<&str>) -> Result<Rc<Appended>> {
+    pub fn columns(&self, name: &str, schema: Arc<Schema>, order: Option<&str>) -> Result<Rc<Appended>> {
         if self.tables.borrow().contains_key(name) || self.columns.borrow().contains_key(name) {
             bail!("{name}: the table is declared already");
         }
@@ -183,7 +183,7 @@ impl Store {
             let declared = self.tables.borrow().get(&name).cloned();
             match declared {
                 Some(table) => Ok(table),
-                None => self.declare(&name, Rc::new(schema), false),
+                None => self.declare(&name, Arc::new(schema), false),
             }
         };
         Ok(Disk {
@@ -457,7 +457,7 @@ impl Version {
 
 impl Appended {
     /// The table `name` of rows of `schema`, ordered by the field `order` names.
-    pub(super) fn new(name: &str, schema: Rc<Schema>, order: Option<&str>) -> Result<Appended> {
+    pub(super) fn new(name: &str, schema: Arc<Schema>, order: Option<&str>) -> Result<Appended> {
         if !schema.key.is_empty() || !schema.indexes.is_empty() {
             bail!("{name}: a column table has no key or index, so its schema names none");
         }
@@ -767,7 +767,7 @@ mod tests {
             ],
             ..Schema::default()
         };
-        let table = Appended::new("t", Rc::new(schema), ordered.then_some("value")).unwrap();
+        let table = Appended::new("t", Arc::new(schema), ordered.then_some("value")).unwrap();
         table.full.set(8);
         Rc::new(table)
     }

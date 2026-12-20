@@ -15,13 +15,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use regex::Regex;
-
 use super::{Durability, Indexed, Options, Pages, Store, Table, Tree};
 use crate::record::Layout;
-use crate::scalar;
-use crate::schema::{Fill, Index, Kind, Schema, Type};
-use crate::value::Value;
+use crate::schema::{Fill, Kind, Schema, Type};
 
 /// See the glossary.
 pub struct Published {
@@ -37,40 +33,10 @@ struct Shared {
     name: String,
     id: u64,
     /// The same one for as long as the table is declared, by which a `Reading` knows it.
-    schema: Arc<Plain>,
+    schema: Arc<Schema>,
     rows: Pages,
     /// The entries of each index, in the schema's order.
     indexes: Vec<Pages>,
-}
-
-/// See the glossary.
-pub(super) struct Plain {
-    fields: Vec<(String, PlainType)>,
-    strict: bool,
-    key: Vec<String>,
-    indexes: Vec<Index>,
-}
-
-struct PlainType {
-    kind: PlainKind,
-    optional: bool,
-    min: Option<f64>,
-    max: Option<f64>,
-    matches: Option<Regex>,
-    places: Option<u8>,
-    default: Option<Value<'static>>,
-}
-
-enum PlainKind {
-    Integer,
-    Number,
-    Text,
-    Boolean,
-    Any,
-    Scalar(scalar::Kind),
-    Enum(Arc<Vec<String>>),
-    List(Box<PlainType>),
-    Object(Box<Plain>),
 }
 
 /// Whether a value of `kind` within a row calls a function as it is checked.
@@ -80,95 +46,46 @@ fn called(kind: &Type) -> bool {
         || matches!(kind.default, Some(Fill::Function(_) | Fill::Serial(_)))
 }
 
-impl Plain {
-    /// The plain form of a table's schema. A stored list or object is checked again as it
-    /// is read, so there is none if a function takes part in that.
-    pub(super) fn of(schema: &Schema) -> Option<Plain> {
-        let fields = schema.fields.iter().map(|(name, kind)| {
-            // The functions of a table's own fields run only as a row is written.
-            Some((name.clone(), PlainType::of(kind)?))
-        });
-        Some(Plain {
-            fields: fields.collect::<Option<_>>()?,
-            strict: schema.strict,
-            key: schema.key.clone(),
-            indexes: schema.indexes.clone(),
-        })
-    }
-
-    /// `of()` for the schema of an object within a row.
-    fn within(schema: &Schema) -> Option<Plain> {
-        let calls = !schema.checks.is_empty() || schema.fields.iter().any(|(_, kind)| called(kind));
-        match calls {
-            true => None,
-            false => Plain::of(schema),
-        }
-    }
-
-    fn schema(&self) -> Schema {
-        Schema {
-            fields: self
-                .fields
-                .iter()
-                .map(|(name, kind)| (name.clone(), kind.kind()))
-                .collect(),
-            strict: self.strict,
-            key: self.key.clone(),
-            indexes: self.indexes.clone(),
-            ..Schema::default()
-        }
-    }
+/// The plain form of a table's schema; see the glossary. A stored list or object is checked
+/// again as it is read, so there is none if a function takes part in that.
+fn plain(schema: &Schema) -> Option<Schema> {
+    // The functions of a table's own fields run only as a row is written.
+    let fields = schema.fields.iter().map(|(name, kind)| {
+        Some((
+            name.clone(),
+            Type {
+                kind: plain_kind(&kind.kind)?,
+                default: kind.default.clone().filter(|fill| matches!(fill, Fill::Value(_))),
+                generated: None,
+                checks: Vec::new(),
+                description: None,
+                ..kind.clone()
+            },
+        ))
+    });
+    Some(Schema {
+        fields: fields.collect::<Option<_>>()?,
+        strict: schema.strict,
+        key: schema.key.clone(),
+        indexes: schema.indexes.clone(),
+        ..Schema::default()
+    })
 }
 
-impl PlainType {
-    fn of(from: &Type) -> Option<PlainType> {
-        Some(PlainType {
-            kind: match &from.kind {
-                Kind::Integer => PlainKind::Integer,
-                Kind::Number => PlainKind::Number,
-                Kind::Text => PlainKind::Text,
-                Kind::Boolean => PlainKind::Boolean,
-                Kind::Any => PlainKind::Any,
-                Kind::Scalar(kind) => PlainKind::Scalar(*kind),
-                Kind::Enum(labels) => PlainKind::Enum(labels.clone()),
-                Kind::List(item) if called(item) => return None,
-                Kind::List(item) => PlainKind::List(Box::new(PlainType::of(item)?)),
-                Kind::Object(schema) => PlainKind::Object(Box::new(Plain::within(schema)?)),
-            },
-            optional: from.optional,
-            min: from.min,
-            max: from.max,
-            matches: from.matches.clone(),
-            places: from.places,
-            default: match &from.default {
-                Some(Fill::Value(value)) => Some(value.clone()),
-                _ => None,
-            },
-        })
-    }
-
-    fn kind(&self) -> Type {
-        let kind = match &self.kind {
-            PlainKind::Integer => Kind::Integer,
-            PlainKind::Number => Kind::Number,
-            PlainKind::Text => Kind::Text,
-            PlainKind::Boolean => Kind::Boolean,
-            PlainKind::Any => Kind::Any,
-            PlainKind::Scalar(kind) => Kind::Scalar(*kind),
-            PlainKind::Enum(labels) => Kind::Enum(labels.clone()),
-            PlainKind::List(item) => Kind::List(Box::new(item.kind())),
-            PlainKind::Object(schema) => Kind::Object(Rc::new(schema.schema())),
-        };
-        Type {
-            optional: self.optional,
-            min: self.min,
-            max: self.max,
-            matches: self.matches.clone(),
-            places: self.places,
-            default: self.default.clone().map(Fill::Value),
-            ..Type::new(kind)
+/// `kind`, or none if a value of it calls a function as it is checked.
+fn plain_kind(kind: &Kind) -> Option<Kind> {
+    let calls = match kind {
+        Kind::List(item) => called(item) || plain_kind(&item.kind).is_none(),
+        Kind::Object(schema) => {
+            !schema.checks.is_empty()
+                || schema
+                    .fields
+                    .iter()
+                    .any(|(_, kind)| called(kind) || plain_kind(&kind.kind).is_none())
         }
-    }
+        _ => false,
+    };
+    (!calls).then(|| kind.clone())
 }
 
 impl Store {
@@ -193,7 +110,7 @@ impl Store {
             .filter_map(|table| {
                 let schema = table
                     .plain
-                    .get_or_init(|| Plain::of(&table.schema).map(Arc::new))
+                    .get_or_init(|| plain(&table.schema).map(Arc::new))
                     .as_ref()?;
                 let before = last.and_then(|last| last.find(&table.name));
                 let same = before.filter(|before| before.is(schema, table));
@@ -252,7 +169,7 @@ impl Published {
 
 impl Shared {
     /// Whether it holds what `table`, whose plain schema is `schema`, holds now.
-    fn is(&self, schema: &Arc<Plain>, table: &Table) -> bool {
+    fn is(&self, schema: &Arc<Schema>, table: &Table) -> bool {
         Arc::ptr_eq(&self.schema, schema)
             && self.rows.same(&table.tree.pages.borrow())
             && self
@@ -264,7 +181,7 @@ impl Shared {
 
     /// A table of the calling thread, with no rows.
     fn table(&self) -> Table {
-        let schema = Rc::new(self.schema.schema());
+        let schema = &self.schema;
         let position = |field: &String| schema.fields.iter().position(|(name, _)| name == field);
         let indexes = schema.indexes.iter().map(|index| Indexed {
             positions: index
@@ -297,7 +214,7 @@ pub struct Reading {
     pub store: Rc<Store>,
     /// The plain schema that each table was made from, by which what was prepared for the
     /// table is known to fit it still.
-    made: Vec<(String, Arc<Plain>)>,
+    made: Vec<(String, Arc<Schema>)>,
 }
 
 impl Default for Reading {
@@ -370,11 +287,13 @@ mod tests {
 
     use super::super::{disk, Put};
     use super::*;
+    use crate::schema::Index;
+    use crate::value::Value;
 
-    fn schema(extra: Vec<(String, Type)>) -> Rc<Schema> {
+    fn schema(extra: Vec<(String, Type)>) -> Arc<Schema> {
         let int = |name: &str| (name.to_string(), Type::new(Kind::Integer));
         let pad = ("pad".to_string(), Type::new(Kind::Text));
-        Rc::new(Schema {
+        Arc::new(Schema {
             fields: [vec![int("id"), int("n"), pad], extra].concat(),
             key: vec!["id".to_string()],
             indexes: vec![Index {
@@ -532,7 +451,7 @@ mod tests {
             }
         }
         let checked = || Type {
-            checks: vec![(None, Rc::new(Check))],
+            checks: vec![(None, Arc::new(Check))],
             ..Type::new(Kind::Integer)
         };
         let field = |kind: Type| vec![("more".to_string(), kind)];
@@ -544,7 +463,7 @@ mod tests {
         let tables = [
             ("field", checked()),
             ("list", Type::new(Kind::List(Box::new(checked())))),
-            ("object", Type::new(Kind::Object(Rc::new(within)))),
+            ("object", Type::new(Kind::Object(Arc::new(within)))),
             ("plain", Type::new(Kind::List(Box::new(Type::new(Kind::Integer))))),
         ];
         for (name, kind) in tables {

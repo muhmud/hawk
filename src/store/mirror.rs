@@ -864,7 +864,7 @@ impl Store {
         };
         for (name, text) in missing {
             let schema = shape::schema(&serde_json::from_str(&text)?).with_context(|| name.clone())?;
-            self.declared_as(&name, Rc::new(schema), false)?;
+            self.declared_as(&name, Arc::new(schema), false)?;
             self.bare.borrow_mut().insert(name);
         }
         Ok(())

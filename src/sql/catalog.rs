@@ -6,6 +6,7 @@
 //! an error to a client, as a column of a table is.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::bind::Relation;
 use super::value::text;
@@ -16,7 +17,7 @@ use crate::value::Value;
 /// A table of the store, to the catalog.
 pub struct Described {
     pub name: String,
-    pub schema: Rc<Schema>,
+    pub schema: Arc<Schema>,
 }
 
 type Row = Vec<Value<'static>>;

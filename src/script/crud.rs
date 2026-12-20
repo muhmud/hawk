@@ -21,7 +21,7 @@
 //! not fit the schema is answered with 422, as any handler's is.
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use mlua::{AnyUserData, Function, Lua, ObjectLike, Table, Value};
 
@@ -40,7 +40,7 @@ pub(super) type Route = (&'static str, bool, Function);
 /// in the order the keyed path has them, and the routes.
 pub(super) struct Routes {
     pub name: String,
-    pub schema: Rc<Schema>,
+    pub schema: Arc<Schema>,
     pub key: Vec<String>,
     pub routes: Vec<Route>,
 }
@@ -297,7 +297,7 @@ fn view_routes(lua: &Lua, view: &AnyUserData) -> mlua::Result<Routes> {
     })?;
     Ok(Routes {
         name,
-        schema: Rc::new(Schema::default()),
+        schema: Arc::new(Schema::default()),
         key: Vec::new(),
         routes: vec![("GET", false, list)],
     })

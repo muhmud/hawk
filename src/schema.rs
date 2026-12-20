@@ -23,9 +23,8 @@
 //!            `unique = { { "email", where = |email ~= nil| } }`
 
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::fmt;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -48,17 +47,20 @@ pub enum Kind {
     /// One of the labels, as hawk's `enum()` makes.
     Enum(Arc<Vec<String>>),
     List(Box<Type>),
-    Object(Rc<Schema>),
+    Object(Arc<Schema>),
 }
 
 /// A function of a program that a schema calls, such as a check or a default.
-pub trait Callback: fmt::Debug {
+///
+/// NOTE: a schema is shared between threads, and a function of Lua fails on any but its own;
+/// see `bound`.
+pub trait Callback: fmt::Debug + Send + Sync {
     /// Calls it with a field's value, which is `None` for a check of the row and for a
     /// default, and the row as converted so far.
     fn call(&self, value: Option<&Value<'_>>, row: &[(String, Value<'static>)]) -> Result<Value<'static>>;
 }
 
-pub type Function = Rc<dyn Callback>;
+pub type Function = Arc<dyn Callback>;
 
 /// A check, with its name if it was given one.
 pub type Check = (Option<String>, Function);
@@ -70,7 +72,7 @@ pub enum Fill {
     /// Called with no field and no row.
     Function(Function),
     /// The next number of a sequence, which starts at 1.
-    Serial(Rc<Cell<i64>>),
+    Serial(Arc<AtomicI64>),
 }
 
 #[derive(Clone, Debug)]
@@ -263,8 +265,7 @@ impl Type {
         match self.default.as_ref()? {
             Fill::Value(value) => Some(value.clone()),
             Fill::Serial(next) => {
-                let number = next.get();
-                next.set(number + 1);
+                let number = next.fetch_add(1, Ordering::Relaxed);
                 Some(Value::Int(number))
             }
             Fill::Function(function) => match function.call(None, &[]) {
@@ -773,7 +774,7 @@ fn within(error: &mlua::Error) -> Option<&Invalid> {
 /// its order. Once a row does not fit, no more rows are passed on, the rest are
 /// checked, and `finish()` fails with the problems of all of them.
 pub struct Conform {
-    schema: Rc<Schema>,
+    schema: Arc<Schema>,
     read: Read,
     rows: usize,
     problems: Vec<Problem>,
@@ -791,7 +792,7 @@ enum Read {
 }
 
 impl Conform {
-    pub fn new(schema: Rc<Schema>, next: Box<dyn Stage>) -> Self {
+    pub fn new(schema: Arc<Schema>, next: Box<dyn Stage>) -> Self {
         Conform {
             schema,
             read: Read::Order,
@@ -995,7 +996,7 @@ mod tests {
                 ("note".to_string(), note),
                 (
                     "lines".to_string(),
-                    Type::new(Kind::List(Box::new(Type::new(Kind::Object(Rc::new(line)))))),
+                    Type::new(Kind::List(Box::new(Type::new(Kind::Object(Arc::new(line)))))),
                 ),
             ],
             strict,

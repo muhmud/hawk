@@ -119,7 +119,7 @@ enum About {
     /// A route of `server:crud()`, whose path has the key if it is `keyed`.
     Crud {
         name: String,
-        schema: Rc<crate::schema::Schema>,
+        schema: Arc<crate::schema::Schema>,
         keyed: bool,
     },
     Query,

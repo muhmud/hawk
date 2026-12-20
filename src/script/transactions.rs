@@ -21,6 +21,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use mlua::{
@@ -116,7 +117,7 @@ impl Manager {
             key: vec!["branch".to_string()],
             ..Schema::default()
         };
-        self.store.table(DECISIONS, Rc::new(schema))
+        self.store.table(DECISIONS, Arc::new(schema))
     }
 
     /// The branches to commit.

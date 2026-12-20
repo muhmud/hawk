@@ -12025,13 +12025,13 @@ timer = every("1ms", function()
                 totals:upsert { id = 1, n = (counted and counted.n or 0) + 1 }
                 local sum = total(accounts:rows())
                 assert(sum == 0, "the accounts add up to " .. sum)
-            end)
+            end, { tables = { totals } })
             moves:insert { { customer = "x" .. i, amount = 1 }, { customer = "y" .. i, amount = 1 }, { customer = "z" .. i, amount = 1 } }
         end
     end
     if ended:insert {}.id < 3 then return end
     print(totals:get(1).n, total(moves:rows():where |amount == 1 and customer >= "x"|))
-    for _, why in ipairs { { partitions = 5 }, { partitions = { {} } } } do
+    for _, why in ipairs { { partitions = 5 }, { partitions = { {} } }, { tables = { "totals" } } } do
         local _, refused = pcall(shop.transaction, shop, function() end, why)
         print(refused)
     end
@@ -12045,7 +12045,12 @@ end)
     );
     assert_eq!((run.code, &*run.stderr), (Some(0), ""), "{}", run.stdout);
     assert!(run.stdout.starts_with("9\t27\n"), "{}", run.stdout);
-    for refusal in ["transaction: partitions is a list of values", "accounts: customer: "] {
+    let refusals = [
+        "transaction: partitions is a list of values",
+        "accounts: customer: ",
+        "tables is a list of tables of rows of the store",
+    ];
+    for refusal in refusals {
         assert!(run.stdout.contains(refusal), "{refusal}: {}", run.stdout);
     }
 }

@@ -997,22 +997,38 @@ impl UserData for LuaStore {
         });
         // `shop:transaction(fn, { tag = "checkout", confirm = 0 })`: calls `fn`, whose writes
         // are one commit if it returns and are undone if it fails. Gives what `fn` gives. The
-        // tag names the commit in the log, `partitions` has the values of the partition field
-        // whose rows it will touch, so that it takes their turns first and in order, and `confirm` is how many mirrors confirm it, in
-        // place of what the store's `mirrors` option says.
+        // tag names the commit in the log, and `confirm` is how many mirrors confirm it, in
+        // place of what the store's `mirrors` option says. `partitions = { "ann" }` and
+        // `tables = { rates }` take the turns of the rows with those values in the field that
+        // divides their table, and of tables to write, before `fn` runs; see `store::portions`.
         methods.add_method("transaction", |_, this, (body, options): (Function, Option<Table>)| {
-            let (mut tag, mut confirm, mut partitions) = (None, None, None);
+            let (mut tag, mut confirm) = (None, None);
+            let (mut partitions, mut tables) = (Vec::new(), Vec::new());
             for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
                 match pair? {
                     (name, Value::Table(values)) if name == "partitions" => {
                         let values = values.sequence_values::<Value>().map(|value| {
                             from_lua(value?, 1).map_err(|error| mlua::Error::runtime(format!("transaction: {error}")))
                         });
-                        partitions = Some(values.collect::<mlua::Result<Vec<_>>>()?);
+                        partitions = values.collect::<mlua::Result<_>>()?;
                     }
                     (name, _) if name == "partitions" => {
                         return Err(mlua::Error::runtime(
                             "transaction: partitions is a list of values, e.g. { \"ann\", \"bob\" }",
+                        ))
+                    }
+                    (name, Value::Table(list)) if name == "tables" => {
+                        for table in list.sequence_values::<mlua::UserDataRef<LuaTable>>() {
+                            let table = table.ok().filter(|table| table.store.is(&this.store));
+                            let table = table.ok_or_else(|| {
+                                mlua::Error::runtime("transaction: tables is a list of tables of rows of the store")
+                            })?;
+                            tables.push(table.table.clone());
+                        }
+                    }
+                    (name, _) if name == "tables" => {
+                        return Err(mlua::Error::runtime(
+                            "transaction: tables is a list of tables of rows of the store",
                         ))
                     }
                     (name, Value::String(text)) if name == "tag" => tag = Some(text.to_str()?.to_string()),
@@ -1035,8 +1051,8 @@ impl UserData for LuaStore {
                 if let Some(tag) = &tag {
                     this.store.tag(tag)?;
                 }
-                if let Some(partitions) = &partitions {
-                    this.store.touch_values(partitions)?;
+                if !partitions.is_empty() || !tables.is_empty() {
+                    this.store.touch_first(&partitions, &tables)?;
                 }
                 body.call::<MultiValue>(()).map_err(|error| {
                     *raised.borrow_mut() = Some(error);

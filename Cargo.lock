@@ -1300,6 +1300,7 @@ dependencies = [
  "mlua",
  "mysql",
  "object_store",
+ "parking_lot 0.12.5",
  "parquet",
  "postgres-protocol",
  "proptest",

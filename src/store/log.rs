@@ -93,16 +93,13 @@ pub enum Op {
     /// A row of a declared table, which is logged as a `Put`, so that a write need not
     /// copy its values.
     Row {
-        table: std::rc::Rc<super::Table>,
+        table: Arc<super::Table>,
         row: super::Row,
         before: Before,
     },
     /// The removal of the row of a declared table whose key is `key`, which a commit
     /// logs as a `Delete`; see `Store::commit()`.
-    Remove {
-        table: std::rc::Rc<super::Table>,
-        key: Vec<u8>,
-    },
+    Remove { table: Arc<super::Table>, key: Vec<u8> },
     /// The reader `name` has handled the records up to `lsn`. With `own`, the record
     /// is one its handler made; see `reader` in the glossary.
     Reader { name: String, lsn: u64, own: bool },

@@ -41,7 +41,7 @@ use crate::value::Value as Field;
 const DECISIONS: &str = ":transactions";
 
 struct Manager {
-    store: Rc<Store>,
+    store: Arc<Store>,
     participants: BTreeMap<String, Value>,
     /// The branches that are committed, whose decisions the next commit removes.
     done: RefCell<BTreeSet<String>>,
@@ -105,7 +105,7 @@ impl Manager {
         }
     }
 
-    fn table(&self) -> Result<Rc<store::Table>> {
+    fn table(&self) -> Result<Arc<store::Table>> {
         if let Some(table) = self.store.find(DECISIONS).filter(|table| !self.store.is_bare(table)) {
             return Ok(table);
         }
@@ -375,12 +375,12 @@ impl UserData for LuaManager {
 }
 
 /// Fails if `participant` cannot take part in the transactions of `store`.
-fn fits(store: &Rc<Store>, name: &str, participant: &Value) -> mlua::Result<()> {
+fn fits(store: &Arc<Store>, name: &str, participant: &Value) -> mlua::Result<()> {
     let refused = |why: &str| Err(mlua::Error::runtime(format!("transactions: {name} {why}")));
     match participant {
         Value::UserData(object) => {
             if let Ok(other) = object.borrow::<LuaStore>() {
-                if Rc::ptr_eq(&other.store, store) {
+                if Arc::ptr_eq(&other.store, store) {
                     return refused("is the store that holds the decisions, which the function writes to directly");
                 }
                 return Ok(());

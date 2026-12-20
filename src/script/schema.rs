@@ -248,8 +248,7 @@ impl Callback for LuaCall {
         value: Option<&crate::value::Value<'_>>,
         row: &[(String, crate::value::Value<'static>)],
     ) -> anyhow::Result<crate::value::Value<'static>> {
-        let called = self.0.get();
-        let called = called.ok_or_else(|| anyhow::anyhow!("a function of the schema belongs to another Lua"))?;
+        let called = self.0.get()?;
         let lua = called.lua.upgrade();
         let returned: Value = match (called.bare, called.scoped) {
             (true, _) => called.function.call(())?,

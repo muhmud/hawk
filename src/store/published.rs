@@ -11,10 +11,9 @@
 //! one with versions, whose rows `up` and `down` convert. What reads another has to run on
 //! the program's thread.
 
-use std::cell::Cell;
-use std::rc::Rc;
 use std::sync::Arc;
 
+use super::locked::Word;
 use super::{Durability, Indexed, Options, Pages, Store, Table, Tree};
 use crate::record::Layout;
 use crate::schema::{Fill, Kind, Schema, Type};
@@ -192,8 +191,8 @@ impl Shared {
                 .expect("a schema's index names its fields"),
             tree: Tree::new(format!("{}: the index on {}", self.name, index.name())),
             index: index.clone(),
-            built: Cell::new(true),
-            fresh: Cell::new(false),
+            built: Word::new(true),
+            fresh: Word::new(false),
         });
         Table {
             name: self.name.clone(),
@@ -201,8 +200,8 @@ impl Shared {
             tree: Tree::new(self.name.clone()),
             indexes: indexes.collect(),
             layout: Layout::named(schema.fields.iter().map(|(name, _)| name.clone())),
-            upgraded: Cell::new(false),
-            retired: Cell::new(false),
+            upgraded: Word::new(false),
+            retired: Word::new(false),
             plain: Default::default(),
             schema: schema.clone(),
         }
@@ -211,7 +210,7 @@ impl Shared {
 
 /// The store of a thread that reads; see the glossary.
 pub struct Reading {
-    pub store: Rc<Store>,
+    pub store: Arc<Store>,
     /// The plain schema that each table was made from, by which what was prepared for the
     /// table is known to fit it still.
     made: Vec<(String, Arc<Schema>)>,
@@ -222,7 +221,7 @@ impl Default for Reading {
         let store = Store::empty(Options::new(Durability::None));
         store.refusing.set(Some(false));
         Reading {
-            store: Rc::new(store),
+            store: Arc::new(store),
             made: Vec::new(),
         }
     }
@@ -231,7 +230,7 @@ impl Default for Reading {
 impl Reading {
     /// Runs `body` with the store as `published` has it. The pages are let go after, as a
     /// write copies each page that a reader holds.
-    pub fn of<T>(&mut self, published: &Published, body: impl FnOnce(&Rc<Store>) -> T) -> T {
+    pub fn of<T>(&mut self, published: &Published, body: impl FnOnce(&Arc<Store>) -> T) -> T {
         self.declare(published);
         let set = |empty: bool| {
             let tables = self.store.tables.borrow();
@@ -268,7 +267,7 @@ impl Reading {
             let kept = known.filter(|(_, schema)| Arc::ptr_eq(schema, &shared.schema));
             let table = match kept {
                 Some(_) => before[&shared.name].clone(),
-                None => Rc::new(shared.table()),
+                None => Arc::new(shared.table()),
             };
             tables.insert(shared.name.clone(), table);
         }
@@ -403,7 +402,7 @@ mod tests {
         let rows = |reading: &mut Reading, published: &Published| {
             reading.of(published, |store| {
                 // What was prepared for the table fits it still.
-                assert!(Rc::ptr_eq(&store.find("a").unwrap(), &before));
+                assert!(Arc::ptr_eq(&store.find("a").unwrap(), &before));
                 let mut rows = 0;
                 before
                     .scan(|_, _| {

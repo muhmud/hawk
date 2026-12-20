@@ -5,7 +5,6 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
@@ -44,7 +43,7 @@ fn schema() -> Arc<Schema> {
     })
 }
 
-fn open(sim: &Arc<Sim>, settings: Settings) -> Result<(Store, Rc<Table>)> {
+fn open(sim: &Arc<Sim>, settings: Settings) -> Result<(Store, Arc<Table>)> {
     let options = Options {
         log: settings,
         ..Options::new(Durability::Commit)
@@ -98,7 +97,7 @@ fn apply(rows: &mut Rows, changes: &[Change]) {
 
 /// Makes `changes` as one commit, or as a transaction that fails at its end when
 /// `failing`.
-fn commit(store: &Store, table: &Rc<Table>, changes: &[Change], failing: bool) -> Result<()> {
+fn commit(store: &Store, table: &Arc<Table>, changes: &[Change], failing: bool) -> Result<()> {
     let change = |change: &Change| -> Result<()> {
         match change {
             Change::Put(id, text) => {
@@ -140,7 +139,7 @@ fn recover(
     settings: Settings,
     random: &mut impl FnMut(u64) -> u64,
     seed: u64,
-) -> (Arc<Sim>, Store, Rc<Table>) {
+) -> (Arc<Sim>, Store, Arc<Table>) {
     let crashed = sim.crashed(random);
     if random(3) == 0 {
         crashed.fail_after(1 + random(6));

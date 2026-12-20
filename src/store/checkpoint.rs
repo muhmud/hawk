@@ -21,7 +21,6 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 
@@ -426,7 +425,7 @@ impl Store {
     pub(super) fn manifest(
         &self,
         data: &str,
-        tables: &BTreeMap<String, Rc<Table>>,
+        tables: &BTreeMap<String, Arc<Table>>,
         mut place: impl FnMut(Named<'_>, usize) -> Place,
     ) -> Vec<u8> {
         let mut out = Vec::new();

@@ -69,7 +69,7 @@ impl Serving {
 /// A store that clients use, with the limits of a batch.
 pub(super) struct Offered {
     name: String,
-    pub store: Rc<Store>,
+    pub store: Arc<Store>,
     limits: Limits,
     /// The store as the threads that read have it.
     pub shown: Arc<Shown>,
@@ -87,7 +87,7 @@ const MOST_BOUND: usize = 1 << 20;
 struct Bound {
     statements: Vec<Statement>,
     /// The tables they read, by which `Offered::fresh()` tells whether they still fit.
-    tables: Vec<(String, Option<Rc<store::Table>>)>,
+    tables: Vec<(String, Option<Arc<store::Table>>)>,
 }
 
 /// What a statement did: the rows it answers with, and the rows it wrote.
@@ -129,7 +129,7 @@ impl Answer {
 /// The tables of a store, and those of its catalog, as `bind` looks for them.
 struct Offering<'s> {
     offered: &'s Offered,
-    used: RefCell<Vec<(String, Option<Rc<store::Table>>)>>,
+    used: RefCell<Vec<(String, Option<Arc<store::Table>>)>>,
     described: OnceCell<Vec<Described>>,
 }
 
@@ -260,7 +260,7 @@ impl Offered {
         Ok(Offered::of(name, store, limits))
     }
 
-    pub fn of(name: &str, store: Rc<Store>, limits: Limits) -> Offered {
+    pub fn of(name: &str, store: Arc<Store>, limits: Limits) -> Offered {
         Offered {
             name: name.to_string(),
             shown: Shown::new(name, limits.timeout, limits.memory),
@@ -305,7 +305,7 @@ impl Offered {
             && bound.tables.iter().all(|(name, table)| {
                 let found = self.store.find(name);
                 match (found, table) {
-                    (Some(found), Some(table)) => Rc::ptr_eq(&found, table),
+                    (Some(found), Some(table)) => Arc::ptr_eq(&found, table),
                     (None, None) => true,
                     _ => false,
                 }
@@ -757,7 +757,7 @@ struct Lowered {
     places: Vec<Option<Place>>,
     /// The table whose rows these are, in the order of its key, and the tests they pass,
     /// where they are not changed since.
-    ordered: Option<(Rc<store::Table>, Vec<native::Expr>)>,
+    ordered: Option<(Arc<store::Table>, Vec<native::Expr>)>,
 }
 
 impl Lowered {
@@ -875,7 +875,7 @@ fn gathers(plan: &Plan) -> bool {
 /// How a point reads: the table, the expression of each field of its key, the whole test,
 /// and what is done to its row.
 struct Point<'p> {
-    table: &'p Rc<store::Table>,
+    table: &'p Arc<store::Table>,
     key: Vec<&'p Expr>,
     test: &'p Expr,
     steps: Vec<PointStep<'p>>,
@@ -939,7 +939,7 @@ fn point(mut plan: &Plan) -> Option<Point<'_>> {
 }
 
 impl Running<'_> {
-    fn store(&self) -> &Rc<Store> {
+    fn store(&self) -> &Arc<Store> {
         &self.offered.store
     }
 
@@ -983,7 +983,7 @@ impl Running<'_> {
         format!(":{number}")
     }
 
-    fn table(&self, table: &Rc<store::Table>) -> LuaTable {
+    fn table(&self, table: &Arc<store::Table>) -> LuaTable {
         LuaTable::new(self.store(), table.clone(), self.session)
     }
 
@@ -992,7 +992,7 @@ impl Running<'_> {
     #[allow(clippy::type_complexity)]
     fn looked_up(
         &self,
-        table: &Rc<store::Table>,
+        table: &Arc<store::Table>,
         key: &[&Expr],
         test: &Expr,
     ) -> Result<Option<Option<(Vec<u8>, store::Row)>>> {
@@ -1302,7 +1302,7 @@ impl Running<'_> {
     }
 
     /// The rows of `table` that pass `test`, each with its key.
-    fn passing(&self, table: &Rc<store::Table>, test: Option<&Expr>) -> Result<Vec<(Vec<u8>, store::Row)>> {
+    fn passing(&self, table: &Arc<store::Table>, test: Option<&Expr>) -> Result<Vec<(Vec<u8>, store::Row)>> {
         if let Some((key, test)) = test.and_then(|test| Some((key_of(table, test)?, test))) {
             if let Some(found) = self.looked_up(table, &key, test)? {
                 return Ok(found.into_iter().collect());
@@ -1323,7 +1323,7 @@ impl Running<'_> {
     #[allow(clippy::type_complexity)]
     fn update(
         &self,
-        table: &Rc<store::Table>,
+        table: &Arc<store::Table>,
         test: Option<&Expr>,
         set: &[(usize, Expr)],
         returning: Option<&[Expr]>,
@@ -1362,7 +1362,7 @@ impl Running<'_> {
     #[allow(clippy::type_complexity)]
     fn delete(
         &self,
-        table: &Rc<store::Table>,
+        table: &Arc<store::Table>,
         test: Option<&Expr>,
         returning: Option<&[Expr]>,
     ) -> Result<(usize, Option<Vec<Vec<Value<'static>>>>)> {

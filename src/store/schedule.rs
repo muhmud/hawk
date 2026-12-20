@@ -16,10 +16,12 @@
 //! serves, every second; see `run_due()`. A schedule does not keep a program running.
 
 use std::cell::RefCell;
-use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::Weak;
 
 use anyhow::{bail, Context, Result};
 
+use super::locked::Word;
 use super::Store;
 
 /// How late a cron run may be and still not be missed, in microseconds.
@@ -172,7 +174,7 @@ fn civil(day: i64) -> (i64, usize, usize) {
 }
 
 /// What a schedule runs.
-pub type Run = Rc<dyn Fn() -> Result<()>>;
+pub type Run = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
 /// A schedule of a store; see `Store::schedule()`.
 pub struct Scheduled {
@@ -180,7 +182,7 @@ pub struct Scheduled {
     pub when: When,
     pub run: Run,
     /// When it is next due, in microseconds since 1970.
-    pub next: std::cell::Cell<i64>,
+    pub next: Word<i64>,
 }
 
 thread_local! {
@@ -189,12 +191,12 @@ thread_local! {
 }
 
 /// Makes `run_due()` check the schedules of `store`.
-pub fn watch(store: &Rc<Store>) {
+pub fn watch(store: &Arc<Store>) {
     WATCHED.with(|watched| {
         let mut watched = watched.borrow_mut();
         watched.retain(|store| store.strong_count() > 0);
-        if !watched.iter().any(|known| known.ptr_eq(&Rc::downgrade(store))) {
-            watched.push(Rc::downgrade(store));
+        if !watched.iter().any(|known| known.ptr_eq(&Arc::downgrade(store))) {
+            watched.push(Arc::downgrade(store));
         }
     });
 }
@@ -202,7 +204,7 @@ pub fn watch(store: &Rc<Store>) {
 /// Runs the schedules that are due in every store `watch()` was given, and gives the
 /// errors of those that failed.
 pub fn run_due() -> Vec<anyhow::Error> {
-    let stores: Vec<Rc<Store>> = WATCHED.with(|watched| watched.borrow().iter().filter_map(Weak::upgrade).collect());
+    let stores: Vec<Arc<Store>> = WATCHED.with(|watched| watched.borrow().iter().filter_map(Weak::upgrade).collect());
     stores.iter().filter_map(|store| store.run_due().err()).collect()
 }
 

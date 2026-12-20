@@ -13,7 +13,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -184,7 +183,7 @@ struct Next {
 }
 
 /// A store that the program's thread publishes, with the number of the server it is shown by.
-type Publishing = (usize, Rc<Store>, Arc<Shown>);
+type Publishing = (usize, Arc<Store>, Arc<Shown>);
 
 thread_local! {
     static PUBLISHED: RefCell<Vec<Publishing>> = const { RefCell::new(Vec::new()) };
@@ -248,7 +247,7 @@ pub fn end_sync(syncing: &log::Syncing) -> std::io::Result<()> {
 
 /// Has the readers answer for `store`, which this thread writes, as `shown` by the server
 /// numbered `server`.
-pub fn show(server: usize, store: Rc<Store>, shown: Arc<Shown>) {
+pub fn show(server: usize, store: Arc<Store>, shown: Arc<Shown>) {
     PUBLISHED.with_borrow_mut(|stores| {
         stores.retain(|(of, _, known)| (*of, &known.name) != (server, &shown.name));
         stores.push((server, store, shown.clone()));

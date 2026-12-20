@@ -13,6 +13,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use anyhow::Result;
 use sqlparser::ast::{self, Expr as Ast, SetExpr, TableFactor};
@@ -35,8 +36,8 @@ use crate::window::{Function as Over, Unit, RANGE_SCALE};
 /// A table that a name of SQL stands for.
 #[derive(Clone)]
 pub enum Relation {
-    Table(Rc<store::Table>),
-    Columns(Rc<Appended>),
+    Table(Arc<store::Table>),
+    Columns(Arc<Appended>),
     /// A table of the catalog.
     Rows(Vec<(String, Type)>, Rc<Vec<Vec<Value<'static>>>>),
 }
@@ -51,8 +52,8 @@ pub trait Tables {
 
 /// The steps of a query.
 pub enum Plan {
-    Table(Rc<store::Table>),
-    Columns(Rc<Appended>),
+    Table(Arc<store::Table>),
+    Columns(Arc<Appended>),
     Rows(Rc<Vec<Vec<Value<'static>>>>, usize),
     Values(Vec<Vec<Expr>>),
     /// `generate_series()`: the first value, the last, and the step.
@@ -167,13 +168,13 @@ pub enum Action {
         returning: Option<Vec<Expr>>,
     },
     Update {
-        table: Rc<store::Table>,
+        table: Arc<store::Table>,
         test: Option<Expr>,
         set: Vec<(usize, Expr)>,
         returning: Option<Vec<Expr>>,
     },
     Delete {
-        table: Rc<store::Table>,
+        table: Arc<store::Table>,
         test: Option<Expr>,
         returning: Option<Vec<Expr>>,
     },
@@ -1792,7 +1793,7 @@ impl Binder<'_> {
     }
 
     /// The table of an `update` or a `delete`, which has a key, and its scope.
-    fn changing(&self, from: &ast::TableWithJoins) -> Result<(Rc<store::Table>, Scope, ast::ObjectName)> {
+    fn changing(&self, from: &ast::TableWithJoins) -> Result<(Arc<store::Table>, Scope, ast::ObjectName)> {
         let TableFactor::Table { name, alias, .. } = &from.relation else {
             return Err(unsupported("changing this"));
         };

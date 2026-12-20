@@ -19,6 +19,7 @@ use super::merge::{policy, Policy};
 use super::plan::Session;
 use super::row::{from_lua, present, to_lua};
 use super::stream::Stream;
+use crate::bound::Bound;
 use crate::schema::Invalid;
 use crate::store::log::Segment;
 use crate::store::mirror::Confirm;
@@ -28,7 +29,7 @@ use crate::value::Value as Field;
 use crate::wire::mirror::Mirroring;
 
 pub(super) struct LuaStore {
-    pub(super) store: Rc<Store>,
+    pub(super) store: Arc<Store>,
     /// The session whose streams read the store's tables.
     session: Rc<Session>,
     /// The views declared, by name; see `LuaView`.
@@ -70,8 +71,8 @@ impl UserData for LuaView {
 }
 
 pub(super) struct LuaTable {
-    pub(super) store: Rc<Store>,
-    pub(super) table: Rc<store::Table>,
+    pub(super) store: Arc<Store>,
+    pub(super) table: Arc<store::Table>,
     pub(super) session: Rc<Session>,
     /// The names of the table's fields as a Lua array, made once; see `object()`.
     names: std::cell::OnceCell<Table>,
@@ -106,7 +107,7 @@ pub(super) const MIRRORS_NO_READER: &str =
     "follow: the store is a mirror, which keeps no reader's position; follow the primary, or use on_commit()";
 
 struct LuaReader {
-    store: Rc<Store>,
+    store: Arc<Store>,
     name: String,
 }
 
@@ -144,8 +145,10 @@ impl UserData for LuaReader {
 
 /// The handler that calls `function` with each commit, as `tx_to_lua()` gives it.
 pub(super) fn handler(lua: &Lua, function: Function) -> store::Handler {
-    let lua = lua.weak();
-    Rc::new(move |tx| {
+    let own = Bound::new((lua.weak(), function));
+    Arc::new(move |tx| {
+        let own = own.get()?;
+        let (lua, function) = &*own;
         let lua = lua.upgrade();
         let tx = tx_to_lua(&lua, tx).map_err(|error| anyhow::anyhow!("{error}"))?;
         function.call::<()>(tx).map_err(|error| anyhow::anyhow!("{error}"))
@@ -196,7 +199,7 @@ fn tx_to_lua(lua: &Lua, tx: &store::log::Tx) -> mlua::Result<Table> {
 
 /// The store's prepared transactions, as `shop:prepared()` gives them.
 pub(super) fn prepared_values(store: &Store) -> Vec<Field<'static>> {
-    let described = |held: Rc<store::prepared::Prepared>| {
+    let described = |held: Arc<store::prepared::Prepared>| {
         let tag = held.tag.clone().map_or(Field::Null, |tag| Field::Str(tag.into()));
         let fields = vec![
             ("id".to_string(), Field::Str(held.id.clone().into())),
@@ -315,8 +318,10 @@ impl UserData for LuaSegment {
 
 /// The archiver that calls `function` with each segment, as `LuaSegment`.
 fn archiver(lua: &Lua, function: Function) -> store::Archiver {
-    let lua = lua.weak();
-    Rc::new(move |segment| {
+    let own = Bound::new((lua.weak(), function));
+    Arc::new(move |segment| {
+        let own = own.get()?;
+        let (lua, function) = &*own;
         let lua = lua
             .try_upgrade()
             .ok_or_else(|| anyhow::anyhow!("the program has ended"))?;
@@ -330,8 +335,10 @@ fn archiver(lua: &Lua, function: Function) -> store::Archiver {
 /// `function` as a `store::Convert`, which gives it a row as a table and takes the row it
 /// returns.
 fn converter(lua: &Lua, function: Function) -> store::Convert {
-    let lua = lua.weak();
-    Rc::new(move |row| {
+    let own = Bound::new((lua.weak(), function));
+    Arc::new(move |row| {
+        let own = own.get()?;
+        let (lua, function) = &*own;
         let lua = lua
             .try_upgrade()
             .ok_or_else(|| anyhow::anyhow!("the program has ended"))?;
@@ -504,8 +511,8 @@ pub(super) fn opened(
         store.dispatch().map_err(failed("store"))?;
     }
     if let Some((when, destination, catch_up)) = bases {
-        let weak = Rc::downgrade(&store);
-        let run: store::schedule::Run = Rc::new(move || {
+        let weak = Arc::downgrade(&store);
+        let run: store::schedule::Run = Arc::new(move || {
             let store = weak.upgrade().ok_or_else(|| anyhow::anyhow!("the store is closed"))?;
             store::base::write(&store, &destination).map(|_| ())
         });
@@ -1035,8 +1042,11 @@ impl UserData for LuaStore {
                     Some(options) => options.get::<Option<bool>>("catch_up")?.unwrap_or(false),
                     None => false,
                 };
-                let run: store::schedule::Run =
-                    Rc::new(move || function.call::<()>(()).map_err(|error| anyhow::anyhow!("{error}")));
+                let function = Bound::new(function);
+                let run: store::schedule::Run = Arc::new(move || {
+                    let function = function.get()?;
+                    function.call::<()>(()).map_err(|error| anyhow::anyhow!("{error}"))
+                });
                 store::schedule::watch(&this.store);
                 let result = this
                     .store
@@ -1103,13 +1113,13 @@ impl UserData for LuaStore {
 /// A column table of a store, as `shop:table(name, schema, { engine = "columns" })`
 /// gives it.
 pub(super) struct LuaColumns {
-    store: Rc<Store>,
-    table: Rc<store::columns::Appended>,
+    store: Arc<Store>,
+    table: Arc<store::columns::Appended>,
     session: Rc<Session>,
 }
 
 impl LuaColumns {
-    pub fn new(store: &Rc<Store>, table: Rc<store::columns::Appended>, session: &Rc<Session>) -> LuaColumns {
+    pub fn new(store: &Arc<Store>, table: Arc<store::columns::Appended>, session: &Rc<Session>) -> LuaColumns {
         LuaColumns {
             store: store.clone(),
             table,
@@ -1277,7 +1287,7 @@ impl Fitting<'_> {
 }
 
 impl LuaTable {
-    pub(super) fn new(store: &Rc<Store>, table: Rc<store::Table>, session: &Rc<Session>) -> LuaTable {
+    pub(super) fn new(store: &Arc<Store>, table: Arc<store::Table>, session: &Rc<Session>) -> LuaTable {
         LuaTable {
             store: store.clone(),
             table,

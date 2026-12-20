@@ -12,6 +12,8 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use anyhow::{Context, Result};
+
 thread_local! {
     static VALUES: RefCell<HashMap<u64, Rc<dyn Any>>> = RefCell::default();
 }
@@ -38,10 +40,11 @@ impl<T: 'static> Bound<T> {
         }
     }
 
-    /// The value, or none on another thread.
-    pub fn get(&self) -> Option<Rc<T>> {
-        let value = VALUES.with_borrow(|values| values.get(&self.number).cloned())?;
-        Some(value.downcast().expect("a number is of one value"))
+    /// The value. Fails on another thread.
+    pub fn get(&self) -> Result<Rc<T>> {
+        let value = VALUES.with_borrow(|values| values.get(&self.number).cloned());
+        let value = value.context("a function of the program can be called only by the Lua that made it")?;
+        Ok(value.downcast().expect("a number is of one value"))
     }
 }
 
@@ -62,7 +65,7 @@ mod tests {
         let value = Rc::new(5);
         let bound = Bound::new(value.clone());
         assert_eq!(**bound.get().unwrap(), 5);
-        std::thread::scope(|scope| scope.spawn(|| assert!(bound.get().is_none())).join().unwrap());
+        std::thread::scope(|scope| scope.spawn(|| assert!(bound.get().is_err())).join().unwrap());
         assert_eq!(Rc::strong_count(&value), 2);
         drop(bound);
         assert_eq!(Rc::strong_count(&value), 1);

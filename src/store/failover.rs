@@ -8,7 +8,6 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,7 +50,7 @@ fn schema() -> Arc<Schema> {
 struct Node {
     sim: Arc<Sim>,
     /// None while it is down, or for a mirror that has no base yet.
-    store: Option<Rc<Store>>,
+    store: Option<Arc<Store>>,
     link: Option<(Feed, u64)>,
 }
 
@@ -106,7 +105,7 @@ impl Cluster {
         cluster
     }
 
-    fn primary(&self) -> Option<&Rc<Store>> {
+    fn primary(&self) -> Option<&Arc<Store>> {
         self.nodes[self.primary].store.as_ref()
     }
 
@@ -118,7 +117,7 @@ impl Cluster {
             return;
         }
         let options = options(mirror, self.confirm, self.settings);
-        let store = Rc::new(Store::open_on(disk, Some(Path::new("/store")), options).unwrap());
+        let store = Arc::new(Store::open_on(disk, Some(Path::new("/store")), options).unwrap());
         if !mirror {
             store.table("t", schema()).unwrap();
             store.serves(|| ());

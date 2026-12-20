@@ -118,8 +118,8 @@ fn host() -> String {
 }
 
 /// Opens `directory` for `mirror()` or `store()`.
-pub(super) fn open(directory: Option<&Path>, options: Options) -> anyhow::Result<Rc<Store>> {
-    let store = Rc::new(Store::open_on(Arc::new(Real), directory, options)?);
+pub(super) fn open(directory: Option<&Path>, options: Options) -> anyhow::Result<Arc<Store>> {
+    let store = Arc::new(Store::open_on(Arc::new(Real), directory, options)?);
     crate::store::mirror::watch(&store);
     Ok(store)
 }

@@ -37,7 +37,7 @@ pub enum Node {
     /// an empty JSON source, which `source()` gives for the stream's formats.
     Stored {
         parent: Rc<Node>,
-        table: Rc<crate::store::Table>,
+        table: Arc<crate::store::Table>,
         /// How the read finds its rows; see `store::plan`.
         choice: crate::store::plan::Choice,
     },
@@ -45,7 +45,7 @@ pub enum Node {
     /// `parent` is as `Stored` has it.
     Appended {
         parent: Rc<Node>,
-        table: Rc<crate::store::columns::Appended>,
+        table: Arc<crate::store::columns::Appended>,
     },
     /// Rows that `rows` makes when the stream runs, with the fields `fields`, e.g. the
     /// changes in a store's log. `rows` gives each row to the function it is given,

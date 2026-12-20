@@ -207,7 +207,7 @@ impl Disk for Remote {
         Ok(())
     }
 
-    fn lock(&self, _path: &Path) -> io::Result<Box<dyn Any>> {
+    fn lock(&self, _path: &Path) -> io::Result<Box<dyn Any + Send + Sync>> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "an object store has no locks",

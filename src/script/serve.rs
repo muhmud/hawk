@@ -54,7 +54,7 @@ struct Serving {
     /// The handlers of the stores that the program follows.
     followers: Vec<(crate::store::Handler, Arc<Control>)>,
     /// The mirrors that the program keeps.
-    mirrors: Vec<(Rc<Store>, Arc<Mirroring>)>,
+    mirrors: Vec<(Arc<Store>, Arc<Mirroring>)>,
     /// The servers of hawk's own protocol, by number; see `peer`.
     peers: std::collections::HashMap<usize, super::peer::Serving>,
     /// The servers of SQL, by number; see `sql`.
@@ -473,7 +473,7 @@ pub(super) fn served(lua: &Lua, function: &str) -> mlua::Result<()> {
 }
 
 /// Keeps `store`, a mirror in `directory`, linked to its primary while the program runs.
-pub(super) fn mirror(lua: &Lua, store: &Rc<Store>, mirroring: Arc<Mirroring>, directory: std::path::PathBuf) {
+pub(super) fn mirror(lua: &Lua, store: &Arc<Store>, mirroring: Arc<Mirroring>, directory: std::path::PathBuf) {
     let serving = serving(lua);
     let mut serving = serving.borrow_mut();
     crate::wire::mirror::start(serving.mirrors.len(), mirroring.clone(), directory);
@@ -1088,7 +1088,7 @@ enum Handled {
     /// The answer to a client that speaks SQL, which says itself what failed.
     Sql(super::sql::Answer),
     /// The primary's records that a mirror has logged, and where to say so.
-    Mirrored(Rc<Store>, tokio::sync::oneshot::Sender<Kept>),
+    Mirrored(Arc<Store>, tokio::sync::oneshot::Sender<Kept>),
 }
 
 /// What `readers::synced()` gave, for each of the replies that one sync covers.

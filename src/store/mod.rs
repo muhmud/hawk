@@ -62,6 +62,7 @@ pub mod disk;
 mod failover;
 pub mod feed;
 mod index;
+mod locked;
 pub mod log;
 pub mod mirror;
 pub mod plan;
@@ -73,18 +74,18 @@ pub mod shape;
 
 use std::any::Any;
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use anyhow::{anyhow, bail, Context, Result};
 
 use self::codec::Reader;
 use self::disk::{Disk, Handle, Real};
 use self::index::{Index, Key};
+use self::locked::{Locked, Word};
 use self::log::{Before, Log, Op, Record};
 use crate::bits::Bits;
 use crate::blocks::cache;
@@ -518,18 +519,18 @@ struct Files {
     disk: Arc<dyn Disk>,
     directory: PathBuf,
     /// The data file's name and the file.
-    data: RefCell<(String, Arc<dyn Handle>)>,
+    data: Locked<(String, Arc<dyn Handle>)>,
     /// Whether the store is in memory, whose files are removed with it.
     memory: bool,
     /// See `Options::read_only`.
     read_only: bool,
     /// The log, which a store in memory without one lacks; see `Options::logged`.
-    log: Option<RefCell<Log>>,
+    log: Option<Locked<Log>>,
     /// Data files that a compaction replaced, removed once a manifest no longer names
     /// them.
-    old: RefCell<Vec<PathBuf>>,
+    old: Locked<Vec<PathBuf>>,
     /// Held for as long as the store is open, so that no other process opens it.
-    _lock: Option<Box<dyn Any>>,
+    _lock: Option<Box<dyn Any + Send + Sync>>,
 }
 
 impl Drop for Files {
@@ -553,12 +554,12 @@ pub struct Table {
     layout: Layout,
     /// Whether `Store::upgrade()` has moved the rows into the next version and dropped
     /// the table, which then takes no reads or writes.
-    upgraded: Cell<bool>,
+    upgraded: Word<bool>,
     /// Whether a mirror took another table in its place; see `Store::retire()`.
-    retired: Cell<bool>,
+    retired: Word<bool>,
     /// The schema that other threads are given, once it is asked for, if they can read the
     /// table; see `published`.
-    plain: OnceCell<Option<Arc<Schema>>>,
+    plain: OnceLock<Option<Arc<Schema>>>,
 }
 
 /// An index of a table, whose entries hold no fields. An entry's key is the indexed
@@ -571,10 +572,10 @@ struct Indexed {
     positions: Vec<usize>,
     /// Whether the tree holds an entry for every row it should. It does once the table
     /// is declared; see `Store::table()`.
-    built: Cell<bool>,
+    built: Word<bool>,
     /// Whether the entries were made from the rows as the table was declared. Then
     /// `Store::version()` checks the other versions for its values.
-    fresh: Cell<bool>,
+    fresh: Word<bool>,
 }
 
 impl Indexed {
@@ -614,7 +615,7 @@ struct Tree {
     /// What its errors name, e.g. `orders` or `orders: the index on customer`.
     name: String,
     /// The pages by their first key. A read clones it; see `version` in the glossary.
-    pages: RefCell<Pages>,
+    pages: Locked<Pages>,
 }
 
 /// How a write treats a row whose key the table has.
@@ -1044,7 +1045,7 @@ impl Tree {
     fn new(name: String) -> Tree {
         Tree {
             name,
-            pages: RefCell::default(),
+            pages: Locked::default(),
         }
     }
 
@@ -1560,11 +1561,11 @@ type Replaced = (Vec<Vec<u8>>, Option<Vec<u8>>);
 /// What a change replaced, to put back if its transaction fails.
 enum Undo {
     /// The entry with this key, or none.
-    Row(Rc<Table>, Vec<u8>, Option<Vec<u8>>),
+    Row(Arc<Table>, Vec<u8>, Option<Vec<u8>>),
     /// The rows of a column table before an append.
-    Columns(Rc<columns::Appended>, columns::Before),
+    Columns(Arc<columns::Appended>, columns::Before),
     /// The transaction prepared with this id, or none.
-    Prepared(prepared::Held, String, Option<Rc<prepared::Prepared>>),
+    Prepared(prepared::Held, String, Option<Arc<prepared::Prepared>>),
 }
 
 #[derive(Default)]
@@ -1579,86 +1580,86 @@ struct Transaction {
 }
 
 pub struct Store {
-    files: Option<Rc<Files>>,
+    files: Option<Arc<Files>>,
     sync: Durability,
     options: Options,
     /// See `store` in the glossary.
-    id: Cell<u128>,
+    id: Locked<u128>,
     /// The time of the last commit; see `time` in `log`.
-    time: Cell<i64>,
+    time: Word<i64>,
     /// Whether a commit has warned that the clock is behind the last commit's time.
-    warned: Cell<bool>,
-    tables: RefCell<BTreeMap<String, Rc<Table>>>,
+    warned: Word<bool>,
+    tables: Locked<BTreeMap<String, Arc<Table>>>,
     /// The column tables, whose names no table of rows has.
-    columns: RefCell<BTreeMap<String, Rc<columns::Appended>>>,
-    kept: RefCell<BTreeMap<String, Kept>>,
-    catalog: RefCell<BTreeMap<String, Known>>,
-    pending: RefCell<HashMap<String, Vec<Change>>>,
+    columns: Locked<BTreeMap<String, Arc<columns::Appended>>>,
+    kept: Locked<BTreeMap<String, Kept>>,
+    catalog: Locked<BTreeMap<String, Known>>,
+    pending: Locked<HashMap<String, Vec<Change>>>,
     /// The LSN of the last commit.
-    lsn: Cell<u64>,
-    transaction: RefCell<Option<Transaction>>,
+    lsn: Word<u64>,
+    transaction: Locked<Option<Transaction>>,
     /// The LSN each named reader has handled; see `reader` in `log`. The next commit
     /// logs the positions in `unsaved`.
-    readers: RefCell<BTreeMap<String, u64>>,
-    unsaved: RefCell<BTreeSet<String>>,
+    readers: Locked<BTreeMap<String, u64>>,
+    unsaved: Locked<BTreeSet<String>>,
     /// How many peers follow as each reader; see `Store::followed()`.
-    followed: RefCell<BTreeMap<String, usize>>,
-    listeners: RefCell<Vec<Listener>>,
+    followed: Locked<BTreeMap<String, usize>>,
+    listeners: Locked<Vec<Listener>>,
     /// The commits that `dispatch()` has yet to give the listeners, each with the id
     /// of the listener whose handler made it.
-    queue: RefCell<VecDeque<(Rc<log::Tx>, Option<usize>)>>,
+    queue: Locked<VecDeque<(Arc<log::Tx>, Option<usize>)>>,
     /// The listener whose handler is running, and the reader it is, if it is one.
-    running: RefCell<Option<(usize, Option<String>)>>,
-    dispatching: Cell<bool>,
+    running: Locked<Option<(usize, Option<String>)>>,
+    dispatching: Word<bool>,
     /// The id the next listener takes.
-    listened: Cell<usize>,
-    archiver: RefCell<Option<Archiver>>,
-    schedules: RefCell<Vec<Rc<schedule::Scheduled>>>,
+    listened: Word<usize>,
+    archiver: Locked<Option<Archiver>>,
+    schedules: Locked<Vec<Arc<schedule::Scheduled>>>,
     /// Whether `run_due()` is running, so that a schedule's writes do not run it again.
-    scheduling: Cell<bool>,
+    scheduling: Word<bool>,
     /// The first LSN of the segment the archiver last failed on, so that it warns once
     /// for each.
-    unarchived: Cell<u64>,
+    unarchived: Word<u64>,
     /// The versions declared of each family, by its name; see `family` in the
     /// glossary.
-    versions: RefCell<HashMap<String, BTreeMap<u32, Version>>>,
+    versions: Locked<HashMap<String, BTreeMap<u32, Version>>>,
     /// The family and version of each table declared, by the table's name.
-    families: RefCell<HashMap<String, (String, u32)>>,
+    families: Locked<HashMap<String, (String, u32)>>,
     /// The families whose stored versions the program has each declared; see
     /// `whole()`.
-    whole: RefCell<HashSet<String>>,
+    whole: Locked<HashSet<String>>,
     /// See `mirror` for these.
-    standing: Cell<mirror::Standing>,
-    terms: RefCell<Vec<(u64, u64)>>,
+    standing: Locked<mirror::Standing>,
+    terms: Locked<Vec<(u64, u64)>>,
     /// The commits that mirrors have yet to confirm, in LSN order.
-    unconfirmed: RefCell<VecDeque<mirror::Unconfirmed>>,
+    unconfirmed: Locked<VecDeque<mirror::Unconfirmed>>,
     /// The first LSN of each undo, in the order they were done.
-    undone: RefCell<Vec<u64>>,
+    undone: Locked<Vec<u64>>,
     /// The records a mirror has logged and not applied.
-    unapplied: RefCell<mirror::Unapplied>,
-    bare: RefCell<BTreeSet<String>>,
+    unapplied: Locked<mirror::Unapplied>,
+    bare: Locked<BTreeSet<String>>,
     prepared: prepared::Held,
     /// Set for the store of a `published::Reading`, which takes no writes and has no log:
     /// whether it was asked for either.
-    refusing: Cell<Option<bool>>,
+    refusing: Word<Option<bool>>,
     /// Whether the program answers others; see `Store::serves()`.
-    serving: Cell<bool>,
+    serving: Word<bool>,
     /// The checkpoint that runs.
-    checkpointing: RefCell<Option<(checkpoint::Checkpoint, checkpoint::Doing)>>,
+    checkpointing: Locked<Option<(checkpoint::Checkpoint, checkpoint::Doing)>>,
     /// Whether a table is being declared, which no checkpoint is begun in, as the pages it
     /// takes are in neither `tables` nor `kept` alone.
-    declaring: Cell<bool>,
+    declaring: Word<bool>,
 }
 
 /// A function that converts a row, as an object, to the next version or back; see
 /// `family` in the glossary.
-pub type Convert = Rc<dyn Fn(Value<'static>) -> Result<Value<'static>>>;
+pub type Convert = Arc<dyn Fn(Value<'static>) -> Result<Value<'static>> + Send + Sync>;
 
 /// A version of a table, with `up`, which converts a row of the version before it to
 /// this one, and `down`, which converts back.
 #[derive(Clone)]
 struct Version {
-    table: Rc<Table>,
+    table: Arc<Table>,
     up: Option<Convert>,
     down: Option<Convert>,
 }
@@ -1673,11 +1674,11 @@ struct Listener {
 }
 
 /// What a listener runs for each commit.
-pub type Handler = Rc<dyn Fn(&log::Tx) -> Result<()>>;
+pub type Handler = Arc<dyn Fn(&log::Tx) -> Result<()> + Send + Sync>;
 
 /// What a store that archives its log runs for each closed segment, in order; see
 /// `Store::archive()`.
-pub type Archiver = Rc<dyn Fn(&log::Described) -> Result<()>>;
+pub type Archiver = Arc<dyn Fn(&log::Described) -> Result<()> + Send + Sync>;
 
 /// The reader whose position is the last LSN of the segments archived; see
 /// `Log::archived`. A user's reader cannot have a name that starts with `:`, as
@@ -1723,42 +1724,42 @@ impl Store {
             files: None,
             sync: options.sync,
             options,
-            id: Cell::new(new_id()),
-            time: Cell::new(0),
-            warned: Cell::new(false),
-            tables: RefCell::default(),
-            columns: RefCell::default(),
-            kept: RefCell::default(),
-            catalog: RefCell::default(),
-            pending: RefCell::default(),
-            lsn: Cell::new(0),
-            transaction: RefCell::new(None),
-            readers: RefCell::default(),
-            unsaved: RefCell::default(),
-            followed: RefCell::default(),
-            listeners: RefCell::default(),
-            queue: RefCell::default(),
-            running: RefCell::new(None),
-            dispatching: Cell::new(false),
-            listened: Cell::new(0),
-            archiver: RefCell::new(None),
-            schedules: RefCell::default(),
-            scheduling: Cell::new(false),
-            unarchived: Cell::new(0),
-            versions: RefCell::default(),
-            families: RefCell::default(),
-            whole: RefCell::default(),
-            standing: Cell::new(mirror::Standing::FIRST),
-            terms: RefCell::default(),
-            unconfirmed: RefCell::default(),
-            undone: RefCell::default(),
-            unapplied: RefCell::default(),
-            bare: RefCell::default(),
-            prepared: Rc::default(),
-            refusing: Cell::new(None),
-            serving: Cell::new(false),
-            checkpointing: RefCell::default(),
-            declaring: Cell::new(false),
+            id: Locked::new(new_id()),
+            time: Word::new(0),
+            warned: Word::new(false),
+            tables: Locked::default(),
+            columns: Locked::default(),
+            kept: Locked::default(),
+            catalog: Locked::default(),
+            pending: Locked::default(),
+            lsn: Word::new(0),
+            transaction: Locked::new(None),
+            readers: Locked::default(),
+            unsaved: Locked::default(),
+            followed: Locked::default(),
+            listeners: Locked::default(),
+            queue: Locked::default(),
+            running: Locked::new(None),
+            dispatching: Word::new(false),
+            listened: Word::new(0),
+            archiver: Locked::new(None),
+            schedules: Locked::default(),
+            scheduling: Word::new(false),
+            unarchived: Word::new(0),
+            versions: Locked::default(),
+            families: Locked::default(),
+            whole: Locked::default(),
+            standing: Locked::new(mirror::Standing::FIRST),
+            terms: Locked::default(),
+            unconfirmed: Locked::default(),
+            undone: Locked::default(),
+            unapplied: Locked::default(),
+            bare: Locked::default(),
+            prepared: Arc::default(),
+            refusing: Word::new(None),
+            serving: Word::new(false),
+            checkpointing: Locked::default(),
+            declaring: Word::new(false),
         }
     }
 
@@ -1774,18 +1775,18 @@ impl Store {
                     let memory: Arc<dyn Disk> = Arc::new(disk::Memory::default());
                     let settings = options.log;
                     let (log, _) = Log::open(memory, Path::new("/log"), store.id.get(), settings, 0)?;
-                    Some(RefCell::new(log))
+                    Some(Locked::new(log))
                 }
                 false => None,
             };
-            store.files = Some(Rc::new(Files {
+            store.files = Some(Arc::new(Files {
                 disk,
                 directory,
                 memory: true,
                 read_only: false,
-                data: RefCell::new(("data.0".to_string(), file)),
+                data: Locked::new(("data.0".to_string(), file)),
                 log,
-                old: RefCell::default(),
+                old: Locked::default(),
                 _lock: None,
             }));
             return Ok(store);
@@ -1900,14 +1901,14 @@ impl Store {
                 );
             }
         }
-        let files = Rc::new(Files {
+        let files = Arc::new(Files {
             disk,
             directory: directory.to_path_buf(),
             memory: false,
             read_only: options.read_only,
-            data: RefCell::new((data, file)),
-            log: Some(RefCell::new(log)),
-            old: RefCell::default(),
+            data: Locked::new((data, file)),
+            log: Some(Locked::new(log)),
+            old: Locked::default(),
             _lock: lock,
         });
         // A new store's manifest holds its id, which its segments must match.
@@ -2004,7 +2005,7 @@ impl Store {
             }
             Op::Prepare(prepared) => {
                 let mut held = self.prepared.borrow_mut();
-                held.insert(prepared.id.clone(), Rc::new(*prepared));
+                held.insert(prepared.id.clone(), Arc::new(*prepared));
                 return Ok(());
             }
             Op::Ended { id } => {
@@ -2020,7 +2021,7 @@ impl Store {
     /// Declares the table `name` with `schema`, whose rows are those stored, changed by
     /// the log. Stored rows whose fields differ from the schema's are filled in by it
     /// again; a field the schema lacks fails.
-    pub fn table(&self, name: &str, schema: Arc<Schema>) -> Result<Rc<Table>> {
+    pub fn table(&self, name: &str, schema: Arc<Schema>) -> Result<Arc<Table>> {
         self.declare(name, schema, false)
     }
 
@@ -2030,7 +2031,7 @@ impl Store {
     /// new id, and `at()` cannot reach back before it. A change that stored rows may
     /// not fit applies once every stored row passes `schema`. A field added with a
     /// default or generated is filled in every stored row, which the log does not hold.
-    pub fn declare(&self, name: &str, schema: Arc<Schema>, migrate: bool) -> Result<Rc<Table>> {
+    pub fn declare(&self, name: &str, schema: Arc<Schema>, migrate: bool) -> Result<Arc<Table>> {
         if name.contains('@') {
             bail!("{name:?}: a table's name has no @ in it, which names its versions");
         }
@@ -2052,7 +2053,7 @@ impl Store {
         down: Option<Convert>,
         dropped: &[String],
         migrate: bool,
-    ) -> Result<Rc<Table>> {
+    ) -> Result<Arc<Table>> {
         let lowest = self.stored_versions(name).first().copied();
         if let Some(lowest) = lowest.filter(|lowest| version < *lowest) {
             bail!("{name}: version {version} is upgraded into version {lowest}");
@@ -2110,7 +2111,7 @@ impl Store {
         Ok(declared)
     }
 
-    fn declared_as(&self, name: &str, schema: Arc<Schema>, migrate: bool) -> Result<Rc<Table>> {
+    fn declared_as(&self, name: &str, schema: Arc<Schema>, migrate: bool) -> Result<Arc<Table>> {
         self.landed();
         let outer = self.declaring.replace(true);
         let declared = self.declared_in(name, schema, migrate);
@@ -2119,7 +2120,7 @@ impl Store {
     }
 
     /// Declares the table, while no checkpoint runs.
-    fn declared_in(&self, name: &str, schema: Arc<Schema>, migrate: bool) -> Result<Rc<Table>> {
+    fn declared_in(&self, name: &str, schema: Arc<Schema>, migrate: bool) -> Result<Arc<Table>> {
         if schema.key.is_empty() {
             bail!("{name}: a table's schema has a key, e.g. schema({{ ... }}, {{ key = \"id\" }})");
         }
@@ -2201,20 +2202,20 @@ impl Store {
                     .expect("a schema's index names its fields"),
                 tree: Tree::new(format!("{name}: the index on {}", index.name())),
                 index: index.clone(),
-                built: Cell::new(false),
-                fresh: Cell::new(false),
+                built: Word::new(false),
+                fresh: Word::new(false),
             })
             .collect();
-        let table = Rc::new(Table {
+        let table = Arc::new(Table {
             name: name.to_string(),
             id,
             schema: schema.clone(),
             tree: Tree::new(name.to_string()),
             indexes,
             layout: Layout::named(fields.iter().cloned()),
-            upgraded: Cell::new(false),
-            retired: Cell::new(false),
-            plain: OnceCell::new(),
+            upgraded: Word::new(false),
+            retired: Word::new(false),
+            plain: OnceLock::new(),
         });
         // What the store holds for the table is taken from it only once the table is
         // declared, so that a declaration that fails loses none of it.
@@ -2373,7 +2374,7 @@ impl Store {
 
     /// Commits `op`, the `Table` op of `table` migrated, with `rows`, its rows as they
     /// were stored, converted by its schema, in one transaction.
-    fn moved(&self, table: &Rc<Table>, op: Op, rows: BTreeMap<Vec<u8>, Value<'static>>) -> Result<()> {
+    fn moved(&self, table: &Arc<Table>, op: Op, rows: BTreeMap<Vec<u8>, Value<'static>>) -> Result<()> {
         self.transaction(|| {
             if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
                 transaction.ops.push(op);
@@ -2528,7 +2529,7 @@ impl Store {
     /// A put to a version of a table removes the row with its key from the other
     /// versions, so that a key is in one version at most, and an insert fails if one
     /// has it; see `family` in the glossary.
-    pub fn put(&self, table: &Rc<Table>, row: Row, put: Put) -> Result<()> {
+    pub fn put(&self, table: &Arc<Table>, row: Row, put: Put) -> Result<()> {
         self.writable()?;
         self.whole(table)?;
         if self.is_bare(table) {
@@ -2565,7 +2566,7 @@ impl Store {
         })
     }
 
-    fn put_in(&self, table: &Rc<Table>, row: Row, put: Put) -> Result<()> {
+    fn put_in(&self, table: &Arc<Table>, row: Row, put: Put) -> Result<()> {
         let key = table.key(&row)?;
         let old = table.put(key.clone(), entry(&key, &row), put)?;
         for ((_, kind), value) in table.schema.fields.iter().zip(row.iter()) {
@@ -2584,7 +2585,7 @@ impl Store {
     /// Removes the row of `table` whose key is `key`, and gives whether there was one.
     /// It is removed from the versions whose key is the same too; see `family` in the
     /// glossary.
-    pub fn delete(&self, table: &Rc<Table>, key: Vec<u8>) -> Result<bool> {
+    pub fn delete(&self, table: &Arc<Table>, key: Vec<u8>) -> Result<bool> {
         self.writable()?;
         self.whole(table)?;
         let others = self.same_keys(table);
@@ -2600,7 +2601,7 @@ impl Store {
         })
     }
 
-    fn delete_in(&self, table: &Rc<Table>, key: Vec<u8>) -> Result<bool> {
+    fn delete_in(&self, table: &Arc<Table>, key: Vec<u8>) -> Result<bool> {
         let Some(old) = table.remove(&key)? else {
             return Ok(false);
         };
@@ -2615,7 +2616,7 @@ impl Store {
     /// Removes the rows of `table` whose keys are in `keys`, and gives how many there
     /// were. Keys in key order, as a scan gives them, are removed a page at a time.
     /// Outside a transaction each is its own commit.
-    pub fn delete_sorted(&self, table: &Rc<Table>, mut keys: Vec<Vec<u8>>) -> Result<usize> {
+    pub fn delete_sorted(&self, table: &Arc<Table>, mut keys: Vec<Vec<u8>>) -> Result<usize> {
         self.writable()?;
         self.whole(table)?;
         if !keys.is_sorted() {
@@ -2645,7 +2646,7 @@ impl Store {
 
     /// The row of `table` whose key is `key`, or else that of a version whose key is
     /// the same, converted to `table`'s; see `family` in the glossary.
-    pub fn get(&self, table: &Rc<Table>, key: &[u8]) -> Result<Option<Row>> {
+    pub fn get(&self, table: &Arc<Table>, key: &[u8]) -> Result<Option<Row>> {
         self.whole(table)?;
         if let Some(row) = table.get(key)? {
             return Ok(Some(row));
@@ -2747,7 +2748,7 @@ impl Store {
     /// version, each through the next's `up()`, and drops `table`, in one commit.
     /// Gives how many rows moved. From then on the program declares the next version
     /// as the lowest, without `table`; see `family` in the glossary.
-    pub fn upgrade(&self, table: &Rc<Table>) -> Result<usize> {
+    pub fn upgrade(&self, table: &Arc<Table>) -> Result<usize> {
         self.writable()?;
         self.whole(table)?;
         if self.transaction.borrow().is_some() {
@@ -2823,7 +2824,7 @@ impl Store {
     /// another version with its key.
     ///
     /// NOTE: the rows are held in memory, as a conversion may give a row any key.
-    pub fn versions_rows(&self, table: &Rc<Table>, each: &mut dyn FnMut(Row) -> Result<bool>) -> Result<()> {
+    pub fn versions_rows(&self, table: &Arc<Table>, each: &mut dyn FnMut(Row) -> Result<bool>) -> Result<()> {
         self.whole(table)?;
         let mut rows: BTreeMap<Vec<u8>, Row> = BTreeMap::new();
         table.scan(|key, values| {
@@ -2856,7 +2857,7 @@ impl Store {
     }
 
     /// The other versions declared of the table `table` is a version of.
-    fn others(&self, table: &Table) -> Vec<(u32, Rc<Table>)> {
+    fn others(&self, table: &Table) -> Vec<(u32, Arc<Table>)> {
         let families = self.families.borrow();
         let Some((family, version)) = families.get(&table.name) else {
             return Vec::new();
@@ -2873,7 +2874,7 @@ impl Store {
 
     /// The other versions of `table` whose key is the same, which hold a row by the
     /// same bytes.
-    fn same_keys(&self, table: &Table) -> Vec<Rc<Table>> {
+    fn same_keys(&self, table: &Table) -> Vec<Arc<Table>> {
         self.others(table)
             .into_iter()
             .map(|(_, other)| other)
@@ -2935,7 +2936,7 @@ impl Store {
     /// Puts each of `rows`, rows of `table` with the keys `keys`, in place of the row
     /// with its key, and fails if one has none. Keys in key order, as a scan gives
     /// them, are put a page at a time. Outside a transaction each is its own commit.
-    pub fn update_sorted(&self, table: &Rc<Table>, keys: Vec<Vec<u8>>, rows: Vec<Row>) -> Result<()> {
+    pub fn update_sorted(&self, table: &Arc<Table>, keys: Vec<Vec<u8>>, rows: Vec<Row>) -> Result<()> {
         self.writable()?;
         if self.transaction.borrow().is_none() || !keys.is_sorted() || self.versioned(table)? {
             for row in rows {
@@ -3002,7 +3003,7 @@ impl Store {
         self.files.as_ref().is_some_and(|files| files.read_only)
     }
 
-    fn changed(&self, table: &Rc<Table>, key: Vec<u8>, old: Option<Vec<u8>>, op: Op) -> Result<()> {
+    fn changed(&self, table: &Arc<Table>, key: Vec<u8>, old: Option<Vec<u8>>, op: Op) -> Result<()> {
         let undone = Undo::Row(table.clone(), key, old);
         if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
             transaction.ops.push(op);
@@ -3022,12 +3023,12 @@ impl Store {
     }
 
     /// The column table called `name`.
-    pub fn column_table(&self, name: &str) -> Option<Rc<columns::Appended>> {
+    pub fn column_table(&self, name: &str) -> Option<Arc<columns::Appended>> {
         self.columns.borrow().get(name).cloned()
     }
 
     /// The column tables the program has declared, by name.
-    pub fn column_tables(&self) -> Vec<Rc<columns::Appended>> {
+    pub fn column_tables(&self) -> Vec<Arc<columns::Appended>> {
         self.columns.borrow().values().cloned().collect()
     }
 
@@ -3169,7 +3170,7 @@ impl Store {
             let mut catalog = self.named();
             let tx = log::Tx::of(record, &mut catalog)?;
             let origin = running.map(|(id, _)| id);
-            self.queue.borrow_mut().push_back((Rc::new(tx), origin));
+            self.queue.borrow_mut().push_back((Arc::new(tx), origin));
         }
         drop_tables();
         // NOTE: a logged commit is replayed when the store opens, so it must succeed even
@@ -3249,7 +3250,7 @@ impl Store {
     }
 
     /// The table called `name` that the program has declared.
-    pub fn find(&self, name: &str) -> Option<Rc<Table>> {
+    pub fn find(&self, name: &str) -> Option<Arc<Table>> {
         if self.is_mirror() && !self.tables.borrow().contains_key(name) {
             if let Err(error) = self.complete() {
                 eprintln!("hawk: warning: the tables of the mirror cannot be made: {error:#}");
@@ -3268,7 +3269,7 @@ impl Store {
     }
 
     /// The tables the program has declared, by name.
-    pub fn declared(&self) -> Vec<Rc<Table>> {
+    pub fn declared(&self) -> Vec<Arc<Table>> {
         self.tables.borrow().values().cloned().collect()
     }
 
@@ -3295,7 +3296,7 @@ impl Store {
     }
 
     /// The store's log, and the LSNs that `from` and `to` name; see `changes()`.
-    fn bounds(&self, from: Option<Position>, to: Option<Position>) -> Result<(&RefCell<Log>, u64, u64)> {
+    fn bounds(&self, from: Option<Position>, to: Option<Position>) -> Result<(&Locked<Log>, u64, u64)> {
         let cell = self
             .files
             .as_ref()
@@ -3351,7 +3352,7 @@ impl Store {
     /// changes replaced, as a store without `keep` logs none.
     pub fn at(
         &self,
-        table: &Rc<Table>,
+        table: &Arc<Table>,
         position: Position,
         each: &mut dyn FnMut(Vec<Value<'static>>) -> Result<bool>,
     ) -> Result<()> {
@@ -3480,10 +3481,10 @@ impl Store {
             let queued = self.queue.borrow().front().map_or(last + 1, |(tx, _)| tx.lsn);
             let mut waiting = Vec::new();
             self.transactions(Some(Position::Lsn(from)), Some(Position::Lsn(queued - 1)), &mut |tx| {
-                waiting.push((Rc::new(tx), None));
+                waiting.push((Arc::new(tx), None));
                 Ok(true)
             })?;
-            waiting.retain(|(tx, _): &(Rc<log::Tx>, _)| !tx.changes.is_empty());
+            waiting.retain(|(tx, _): &(Arc<log::Tx>, _)| !tx.changes.is_empty());
             waiting
                 .into_iter()
                 .rev()
@@ -3546,11 +3547,11 @@ impl Store {
                 due => due,
             },
         };
-        self.schedules.borrow_mut().push(Rc::new(schedule::Scheduled {
+        self.schedules.borrow_mut().push(Arc::new(schedule::Scheduled {
             name: name.to_string(),
             when,
             run,
-            next: Cell::new(next),
+            next: Word::new(next),
         }));
         self.run_due()
     }
@@ -3722,7 +3723,7 @@ impl Store {
     /// Makes `table` hold `rows` and no others, in one transaction: inserts those it
     /// lacks, puts those whose fields differ, and deletes the rest. Gives how many rows
     /// it changed, so a table that holds `rows` already is not written.
-    pub fn reference(&self, table: &Rc<Table>, rows: Vec<Row>) -> Result<usize> {
+    pub fn reference(&self, table: &Arc<Table>, rows: Vec<Row>) -> Result<usize> {
         let mut wanted = BTreeMap::new();
         for row in rows {
             if wanted.insert(table.key(&row)?, row).is_some() {
@@ -3790,7 +3791,7 @@ impl Store {
         let result = (|| -> Result<()> {
             loop {
                 let from = self.waits_from(false);
-                let confirmed = |(tx, _): &mut (Rc<log::Tx>, _)| from.is_none_or(|from| tx.lsn < from);
+                let confirmed = |(tx, _): &mut (Arc<log::Tx>, _)| from.is_none_or(|from| tx.lsn < from);
                 let next = self.queue.borrow_mut().pop_front_if(confirmed);
                 let Some((tx, origin)) = next else {
                     return Ok(());
@@ -3834,6 +3835,13 @@ impl Store {
         self.tables.borrow().values().map(|table| table.dirty()).sum()
     }
 }
+
+/// Threads share a store. The functions of a program that it holds are kept by their own
+/// thread; see `bound`.
+const _: fn() = || {
+    fn shared<T: Send + Sync>() {}
+    shared::<Store>();
+};
 
 impl Drop for Store {
     /// Checkpoints, so that the next open has no log to replay. A failure leaves the
@@ -4068,7 +4076,7 @@ struct Manifested {
     readers: BTreeMap<String, u64>,
     /// See `terms` in `mirror`.
     terms: Vec<(u64, u64)>,
-    prepared: BTreeMap<String, Rc<prepared::Prepared>>,
+    prepared: BTreeMap<String, Arc<prepared::Prepared>>,
 }
 
 fn manifested(bytes: &[u8]) -> Result<Manifested> {
@@ -4132,7 +4140,7 @@ fn manifested(bytes: &[u8]) -> Result<Manifested> {
         .map(|_| Ok((reader.varint()?, reader.varint()?)))
         .collect::<Result<_>>()?;
     let prepared = (0..reader.count()?)
-        .map(|_| log::read_prepared(&mut reader).map(|held| (held.id.clone(), Rc::new(held))))
+        .map(|_| log::read_prepared(&mut reader).map(|held| (held.id.clone(), Arc::new(held))))
         .collect::<Result<_>>()?;
     Ok(Manifested {
         lsn,
@@ -4300,7 +4308,7 @@ mod tests {
     #[test]
     fn an_upgraded_version_replays_after_a_crash_as_dropped() {
         let text = |text: &str| Value::Str(text.to_string().into());
-        let same: Convert = Rc::new(Ok);
+        let same: Convert = Arc::new(Ok);
         let sim = disk::Sim::new();
         let store = on(&sim);
         let v1 = store.table("t", texts(&["v"])).unwrap();
@@ -4459,15 +4467,15 @@ mod tests {
             },
             ..Options::new(Durability::Commit)
         };
-        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen = Arc::new(Locked::new(Vec::new()));
         let open = |disk: Arc<disk::Sim>| {
-            let store = Rc::new(Store::open_on(Arc::new(disk), Some(Path::new("/store")), options()).unwrap());
+            let store = Arc::new(Store::open_on(Arc::new(disk), Some(Path::new("/store")), options()).unwrap());
             let t = store.table("t", texts(&["v"])).unwrap();
             (store, t)
         };
-        let follow = |store: &Rc<Store>, t: &Rc<Table>| {
-            let (seen, writer, t) = (seen.clone(), Rc::downgrade(store), t.clone());
-            let handle: Handler = Rc::new(move |tx| {
+        let follow = |store: &Arc<Store>, t: &Arc<Table>| {
+            let (seen, writer, t) = (seen.clone(), Arc::downgrade(store), t.clone());
+            let handle: Handler = Arc::new(move |tx| {
                 let store = writer.upgrade().expect("the store is open");
                 for change in tx.changes.iter().filter(|change| change.of_row()) {
                     let id = change.key[0].1.clone();
@@ -4583,9 +4591,9 @@ mod tests {
             if let Some(days) = last {
                 store.seek(":schedule:nightly", (now() - days * 86_400_000_000) as u64);
             }
-            let ran = Rc::new(Cell::new(0));
+            let ran = Arc::new(Locked::new(0));
             let counted = ran.clone();
-            let run: schedule::Run = Rc::new(move || {
+            let run: schedule::Run = Arc::new(move || {
                 counted.set(counted.get() + 1);
                 Ok(())
             });

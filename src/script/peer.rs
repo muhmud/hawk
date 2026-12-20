@@ -72,7 +72,7 @@ pub(super) fn token(function: &str, options: Option<Table>) -> mlua::Result<Opti
 }
 
 pub(super) struct Offered {
-    pub store: Rc<Store>,
+    pub store: Arc<Store>,
     mirroring: Option<Arc<Mirroring>>,
     limits: Limits,
     /// The programs run before, by their source, with the bytes of those sources.
@@ -122,7 +122,7 @@ impl Offered {
         })
     }
 
-    pub fn of(store: Rc<Store>, limits: Limits) -> Offered {
+    pub fn of(store: Arc<Store>, limits: Limits) -> Offered {
         Offered {
             store,
             mirroring: None,
@@ -359,7 +359,7 @@ impl Offered {
     }
 }
 
-fn table(store: &Rc<Store>, name: &str, session: &Rc<Session>) -> mlua::Result<LuaTable> {
+fn table(store: &Arc<Store>, name: &str, session: &Rc<Session>) -> mlua::Result<LuaTable> {
     match store.find(name).filter(|_| !crate::store::hidden(name)) {
         Some(table) => Ok(LuaTable::new(store, table, session)),
         None => Err(mlua::Error::runtime(format!(
@@ -371,7 +371,7 @@ fn table(store: &Rc<Store>, name: &str, session: &Rc<Session>) -> mlua::Result<L
 /// Answers with the row of the table `name` whose key is `key`, or null. Runs no Lua, so any
 /// thread can call it with a store of its own.
 pub(super) fn get(
-    store: &Rc<Store>,
+    store: &Arc<Store>,
     session: &Rc<Session>,
     name: &str,
     key: Field<'static>,
@@ -432,7 +432,7 @@ fn rows(stream: &Stream, most: usize, reply: &mut Frames) -> Result<()> {
 }
 
 /// The store of a peer's program that captured the store it runs on.
-struct OfferedStore(Rc<Store>, Rc<Session>);
+struct OfferedStore(Arc<Store>, Rc<Session>);
 
 impl UserData for OfferedStore {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {

@@ -33,8 +33,8 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::sync::Weak;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -42,6 +42,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use super::codec::{self, Reader};
 use super::disk::{Disk, Handle};
 use super::feed::{self, Encoded};
+use super::locked::Locked;
 use super::log::{self, Log, Op, Record};
 use super::{entry, manifested, shape, undo, Durability, Kept, Put, Store, Table, Undo};
 
@@ -299,7 +300,7 @@ pub(super) struct Unconfirmed {
 /// confirmed; see `Store::seen()`.
 #[derive(Clone)]
 pub struct Seen {
-    store: Rc<Store>,
+    store: Arc<Store>,
     lsn: u64,
     /// How many undos the store had done.
     undone: usize,
@@ -347,7 +348,7 @@ thread_local! {
     static CONFIRMING: RefCell<(Vec<Weak<Store>>, Option<Wake>)> = RefCell::default();
 }
 
-fn confirming() -> Vec<Rc<Store>> {
+fn confirming() -> Vec<Arc<Store>> {
     CONFIRMING.with_borrow_mut(|(stores, _)| {
         stores.retain(|store| store.strong_count() > 0);
         stores.iter().filter_map(Weak::upgrade).collect()
@@ -355,12 +356,12 @@ fn confirming() -> Vec<Rc<Store>> {
 }
 
 /// Notes `store` among those whose commits wait for mirrors, if they do.
-pub fn watch(store: &Rc<Store>) {
+pub fn watch(store: &Arc<Store>) {
     if store.options.confirm.count == 0 {
         return;
     }
     let wake = CONFIRMING.with_borrow_mut(|(stores, wake)| {
-        stores.push(Rc::downgrade(store));
+        stores.push(Arc::downgrade(store));
         wake.clone()
     });
     if let Some(wake) = wake {
@@ -396,7 +397,7 @@ pub fn deadline() -> Option<Instant> {
 /// Undoes the commits that have waited too long, and gives an error for each store that
 /// had any.
 pub fn expire() -> Vec<anyhow::Error> {
-    let expired = |store: &Rc<Store>| match store.expire() {
+    let expired = |store: &Arc<Store>| match store.expire() {
         Ok(false) => None,
         Ok(true) => Some(not_confirmed(store.options.confirm.count)),
         Err(error) => Some(error),
@@ -455,7 +456,7 @@ impl Store {
         }
     }
 
-    fn log(&self) -> Result<&RefCell<Log>> {
+    fn log(&self) -> Result<&Locked<Log>> {
         let files = self.files.as_ref();
         files
             .and_then(|files| files.log.as_ref())
@@ -463,7 +464,7 @@ impl Store {
     }
 
     #[cfg(test)]
-    pub fn log_for_test(&self) -> &RefCell<Log> {
+    pub fn log_for_test(&self) -> &Locked<Log> {
         self.log().unwrap()
     }
 
@@ -479,7 +480,7 @@ impl Store {
     }
 
     /// What a caller has been shown if the store has commits that are not confirmed.
-    pub fn seen(self: &Rc<Self>) -> Option<Seen> {
+    pub fn seen(self: &Arc<Self>) -> Option<Seen> {
         self.waits_from(true).map(|_| Seen {
             store: self.clone(),
             lsn: self.lsn.get(),
@@ -816,7 +817,7 @@ impl Store {
         if !self.listeners.borrow().is_empty() {
             let tx = log::Tx::of(record.clone(), &mut self.named())?;
             if !tx.changes.is_empty() {
-                self.queue.borrow_mut().push_back((Rc::new(tx), None));
+                self.queue.borrow_mut().push_back((Arc::new(tx), None));
             }
         }
         for (at, op) in record.ops.into_iter().enumerate() {
@@ -846,7 +847,7 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn of_id(&self, id: u64) -> Option<Rc<Table>> {
+    pub(super) fn of_id(&self, id: u64) -> Option<Arc<Table>> {
         self.tables.borrow().values().find(|table| table.id == id).cloned()
     }
 
@@ -930,7 +931,7 @@ impl Store {
         self.unapplied.borrow_mut().clear();
         self.queue.borrow_mut().clear();
         let before = std::mem::replace(&mut *self.catalog.borrow_mut(), manifest.catalog);
-        let tables: BTreeMap<String, Rc<Table>> = self.tables.borrow().clone();
+        let tables: BTreeMap<String, Arc<Table>> = self.tables.borrow().clone();
         for (name, table) in tables {
             let known = self.catalog.borrow().get(&name).cloned();
             let same = match (before.get(&name), &known) {
@@ -1100,7 +1101,7 @@ const UNCONFIRMED: &str = "the store holds commits that its mirrors have not con
 pub const OLDER: &str = "the store is of an older term than one this mirror has promised";
 
 /// Applies `op`, a row put or deleted on the primary, to `table`.
-fn put_back(table: &Rc<Table>, op: Op) -> Result<()> {
+fn put_back(table: &Arc<Table>, op: Op) -> Result<()> {
     let (key, row) = table.changed_by(&op)?.expect("the change is of the table");
     match row {
         Some(row) => table.put(key.clone(), entry(&key, &row), Put::Replay).map(|_| ()),

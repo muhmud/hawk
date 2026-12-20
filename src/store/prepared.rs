@@ -11,18 +11,18 @@
 //!
 //! NOTE: what a prepared transaction only read is not held.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use anyhow::{bail, ensure, Result};
 
+use super::locked::Locked;
 use super::log::{Before, Op};
 use super::{net, undo, Put, Row, Store, Table, Transaction, Undo};
 use crate::value::Value;
 
 /// The store's prepared transactions, by their ids.
-pub(super) type Held = Rc<RefCell<BTreeMap<String, Rc<Prepared>>>>;
+pub(super) type Held = Arc<Locked<BTreeMap<String, Arc<Prepared>>>>;
 
 /// See the glossary.
 #[derive(Clone)]
@@ -35,7 +35,7 @@ pub struct Prepared {
     /// The rows it puts and deletes, as `Op::Put` and `Op::Delete`.
     pub ops: Vec<Op>,
     /// What it holds of each table, by the table's id, once a write has asked.
-    holds: RefCell<HashMap<u64, Rc<Holds>>>,
+    holds: Locked<HashMap<u64, Arc<Holds>>>,
 }
 
 /// What a prepared transaction holds of one table; see `held` in the glossary.
@@ -53,7 +53,7 @@ impl Prepared {
             at,
             tag,
             ops,
-            holds: RefCell::default(),
+            holds: Locked::default(),
         }
     }
 
@@ -66,7 +66,7 @@ impl Prepared {
         ids.collect()
     }
 
-    fn holds(&self, table: &Table) -> Result<Rc<Holds>> {
+    fn holds(&self, table: &Table) -> Result<Arc<Holds>> {
         if let Some(holds) = self.holds.borrow().get(&table.id) {
             return Ok(holds.clone());
         }
@@ -80,7 +80,7 @@ impl Prepared {
             }
             holds.keys.insert(key);
         }
-        let holds = Rc::new(holds);
+        let holds = Arc::new(holds);
         self.holds.borrow_mut().insert(table.id, holds.clone());
         Ok(holds)
     }
@@ -153,7 +153,7 @@ impl Store {
         let (value, ops) = result?;
         let prepared = Prepared::new(id.to_string(), super::now(), transaction.tag, ops);
         self.transaction(|| {
-            self.keep(id, Some(Rc::new(prepared.clone())), Op::Prepare(Box::new(prepared)));
+            self.keep(id, Some(Arc::new(prepared.clone())), Op::Prepare(Box::new(prepared)));
             Ok(())
         })?;
         Ok(value)
@@ -199,7 +199,7 @@ impl Store {
 
     /// Has the transaction running put `to` in the place of the transaction prepared as
     /// `id`, and log `op`.
-    fn keep(&self, id: &str, to: Option<Rc<Prepared>>, op: Op) {
+    fn keep(&self, id: &str, to: Option<Arc<Prepared>>, op: Op) {
         let mut held = self.prepared.borrow_mut();
         let was = match to {
             Some(prepared) => held.insert(id.to_string(), prepared),
@@ -257,7 +257,7 @@ impl Store {
     }
 
     /// The transactions that are prepared, in the order of their ids.
-    pub fn prepared(&self) -> Vec<Rc<Prepared>> {
+    pub fn prepared(&self) -> Vec<Arc<Prepared>> {
         self.prepared.borrow().values().cloned().collect()
     }
 
@@ -344,7 +344,7 @@ mod tests {
     use super::*;
     use crate::schema::{Index, Kind, Schema, Type};
 
-    fn open(sim: &Arc<Sim>) -> (Store, Rc<Table>) {
+    fn open(sim: &Arc<Sim>) -> (Store, Arc<Table>) {
         let disk: Arc<dyn Disk> = Arc::new(sim.clone());
         let store = Store::open_on(disk, Some(Path::new("/store")), Options::new(Durability::Commit)).unwrap();
         let schema = Schema {
@@ -428,7 +428,7 @@ mod tests {
             let mut expected = BTreeMap::new();
             for step in 0..60 {
                 let context = format!("seed {seed}, step {step}");
-                let write = |t: &Rc<Table>, id: i64, v: Option<i64>| match v {
+                let write = |t: &Arc<Table>, id: i64, v: Option<i64>| match v {
                     Some(v) => store.put(t, row(id, v), Put::Upsert),
                     None => store.delete(t, t.key(&row(id, 0))?).map(|_| ()),
                 };

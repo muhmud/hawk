@@ -24,7 +24,7 @@
 //! transaction that writes rows of both, so the log, checkpoints, bases and mirrors have them
 //! as they have all rows. An append that freezes writes the delta a second time, as blocks.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{bail, ensure, Context, Result};
 
 use super::codec::Reader;
+use super::locked::{Locked, Word};
 use super::{shape, Pages, Put, Row, Store, Table, Undo};
 use crate::blocks::{Blocks, Source, BLOCK};
 use crate::record::{Layout, Record};
@@ -47,24 +48,24 @@ pub struct Appended {
     pub schema: Arc<Schema>,
     /// The place of the `order` field among the schema's.
     order: Option<usize>,
-    version: RefCell<Version>,
+    version: Locked<Version>,
     /// How many rows are held before they are moved into blocks, which is `BLOCK` but in tests.
-    full: Cell<usize>,
+    full: Word<usize>,
     /// Where a store on disk keeps its rows.
-    disk: RefCell<Option<Disk>>,
+    disk: Locked<Option<Disk>>,
 }
 
 #[derive(Clone)]
 struct Disk {
     /// See the glossary.
-    parts: Rc<Table>,
-    data: Rc<Table>,
+    parts: Arc<Table>,
+    data: Arc<Table>,
     /// The pages of `data` as they last were, from which the threads that read blocks take
     /// columns.
     pages: Arc<Mutex<Pages>>,
     /// The number of the next part. None is used twice in a run, as a block that a failed
     /// transaction took back may still be read.
-    next: Rc<Cell<i64>>,
+    next: Arc<Word<i64>>,
 }
 
 impl Disk {
@@ -136,7 +137,7 @@ fn bytes(bytes: Vec<u8>) -> Value<'static> {
 impl Store {
     /// The column table `name`, whose rows fit `schema` and are ordered by the field
     /// `order` names, if it does. On disk its rows are those stored.
-    pub fn columns(&self, name: &str, schema: Arc<Schema>, order: Option<&str>) -> Result<Rc<Appended>> {
+    pub fn columns(&self, name: &str, schema: Arc<Schema>, order: Option<&str>) -> Result<Arc<Appended>> {
         if self.tables.borrow().contains_key(name) || self.columns.borrow().contains_key(name) {
             bail!("{name}: the table is declared already");
         }
@@ -171,7 +172,7 @@ impl Store {
             *table.disk.borrow_mut() = Some(parts);
             table.load(true)?;
         }
-        let table = Rc::new(table);
+        let table = Arc::new(table);
         self.columns.borrow_mut().insert(name.to_string(), table.clone());
         Ok(table)
     }
@@ -190,7 +191,7 @@ impl Store {
             parts: held(parts_of(name), parts)?,
             data: held(data_of(name), data)?,
             pages: Arc::default(),
-            next: Rc::new(Cell::new(1)),
+            next: Arc::new(Word::new(1)),
         })
     }
 
@@ -202,13 +203,13 @@ impl Store {
     }
 
     /// Moves the delta of `table` into blocks; see the glossary of `columns`.
-    pub fn freeze(&self, table: &Rc<Appended>) -> Result<()> {
+    pub fn freeze(&self, table: &Arc<Appended>) -> Result<()> {
         self.change(table, true, || table.freeze())
     }
 
     /// Runs `body`, which appends to `table`, and freezes its delta only if `freezes` is set,
     /// and stores what it did. Undoes it if either fails.
-    fn change(&self, table: &Rc<Appended>, freezes: bool, body: impl FnOnce() -> Result<()>) -> Result<()> {
+    fn change(&self, table: &Arc<Appended>, freezes: bool, body: impl FnOnce() -> Result<()>) -> Result<()> {
         let held = {
             let version = table.version.borrow();
             (version.frozen.len(), version.delta.len())
@@ -286,10 +287,10 @@ impl Store {
         disk.refresh();
         let mut version = table.version.borrow_mut();
         if froze {
-            version.delta_parts = Rc::default();
+            version.delta_parts = Arc::default();
         }
-        Rc::make_mut(&mut version.frozen_parts).extend(frozen_parts);
-        Rc::make_mut(&mut version.delta_parts).extend(delta_parts);
+        Arc::make_mut(&mut version.frozen_parts).extend(frozen_parts);
+        Arc::make_mut(&mut version.delta_parts).extend(delta_parts);
         Ok(())
     }
 
@@ -343,7 +344,7 @@ impl Stage for Into {
 
 /// See the glossary.
 pub struct Adding {
-    table: Rc<Appended>,
+    table: Arc<Appended>,
     /// The rows so far, while they are few.
     rows: Vec<Row>,
     packed: Option<Packed>,
@@ -420,7 +421,7 @@ impl Adding {
         self.table.append_packed(packed)
     }
 
-    pub(super) fn table(&self) -> &Rc<Appended> {
+    pub(super) fn table(&self) -> &Arc<Appended> {
         &self.table
     }
 }
@@ -428,12 +429,12 @@ impl Adding {
 /// A table's rows as a read began; see the glossary.
 #[derive(Clone, Default)]
 pub struct Version {
-    frozen: Rc<Vec<Rc<Blocks>>>,
-    delta: Rc<Vec<Row>>,
+    frozen: Arc<Vec<Arc<Blocks>>>,
+    delta: Arc<Vec<Row>>,
     newest: Option<Value<'static>>,
     /// The parts that hold the frozen blocks, and those that hold the delta, on disk.
-    frozen_parts: Rc<Vec<i64>>,
-    delta_parts: Rc<Vec<i64>>,
+    frozen_parts: Arc<Vec<i64>>,
+    delta_parts: Arc<Vec<i64>>,
 }
 
 /// What puts a table back as it was before a change. A whole version keeps the delta shared,
@@ -484,9 +485,9 @@ impl Appended {
             name: name.to_string(),
             schema,
             order,
-            version: RefCell::default(),
-            full: Cell::new(BLOCK),
-            disk: RefCell::default(),
+            version: Locked::default(),
+            full: Word::new(BLOCK),
+            disk: Locked::default(),
         })
     }
 
@@ -512,8 +513,8 @@ impl Appended {
         match before {
             Before::Frozen(whole) => *version = whole,
             Before::Added(rows, parts) => {
-                Rc::make_mut(&mut version.delta).truncate(rows);
-                Rc::make_mut(&mut version.delta_parts).truncate(parts);
+                Arc::make_mut(&mut version.delta).truncate(rows);
+                Arc::make_mut(&mut version.delta_parts).truncate(parts);
             }
         }
     }
@@ -523,7 +524,7 @@ impl Appended {
     fn append(&self, rows: Vec<Row>) -> Result<()> {
         rows.iter().try_for_each(|row| self.follows(row))?;
         let mut version = self.version.borrow_mut();
-        Rc::make_mut(&mut version.delta).extend(rows);
+        Arc::make_mut(&mut version.delta).extend(rows);
         let full = version.delta.len() >= self.full.get();
         drop(version);
         if full {
@@ -568,22 +569,22 @@ impl Appended {
         disk.next.set(disk.next.get().max(last + 1));
         if !heads.is_empty() {
             // The commit that froze these blocks removed the delta there was.
-            version.delta = Rc::default();
-            version.delta_parts = Rc::default();
-            let frozen = Rc::make_mut(&mut version.frozen);
+            version.delta = Arc::default();
+            version.delta_parts = Arc::default();
+            let frozen = Arc::make_mut(&mut version.frozen);
             for (part, head) in &heads {
                 let mut blocks = Blocks::default();
                 blocks.push_stored(head, disk.source(*part))?;
-                frozen.push(Rc::new(blocks));
-                Rc::make_mut(&mut version.frozen_parts).push(*part);
+                frozen.push(Arc::new(blocks));
+                Arc::make_mut(&mut version.frozen_parts).push(*part);
             }
             if let (Some(at), Some(blocks)) = (self.order, frozen.last()) {
                 version.newest = Some(blocks.last(at)?);
             }
         }
         if !delta_parts.is_empty() {
-            Rc::make_mut(&mut version.delta_parts).extend(delta_parts);
-            let rows = Rc::make_mut(&mut version.delta);
+            Arc::make_mut(&mut version.delta_parts).extend(delta_parts);
+            let rows = Arc::make_mut(&mut version.delta);
             delta.visit(0, usize::MAX, &mut |record| {
                 rows.push((0..record.len()).map(|at| record.get(at).owned()).collect());
             });
@@ -593,7 +594,7 @@ impl Appended {
     }
 
     /// Begins an append.
-    pub fn adding(self: &Rc<Self>) -> Adding {
+    pub fn adding(self: &Arc<Self>) -> Adding {
         Adding {
             table: self.clone(),
             rows: Vec::new(),
@@ -652,13 +653,13 @@ impl Appended {
                 }
             };
             let mut version = self.version.borrow_mut();
-            Rc::make_mut(&mut version.frozen).push(Rc::new(blocks));
-            version.delta = Rc::default();
+            Arc::make_mut(&mut version.frozen).push(Arc::new(blocks));
+            version.delta = Arc::default();
             version.newest = Some(newest);
             return Ok(());
         }
         self.freeze()?;
-        Rc::make_mut(&mut self.version.borrow_mut().frozen).push(Rc::new(packed.blocks));
+        Arc::make_mut(&mut self.version.borrow_mut().frozen).push(Arc::new(packed.blocks));
         Ok(())
     }
 
@@ -695,8 +696,8 @@ impl Appended {
         if let Some(at) = self.order {
             version.newest = rows.last().map(|row| row[at].clone());
         }
-        Rc::make_mut(&mut version.frozen).push(Rc::new(blocks));
-        version.delta = Rc::default();
+        Arc::make_mut(&mut version.frozen).push(Arc::new(blocks));
+        version.delta = Arc::default();
         Ok(())
     }
 
@@ -758,7 +759,7 @@ mod tests {
     use crate::stage::testing::Gather;
 
     /// A table of `value` and `n`, ordered by `value` if `ordered`, that moves 8 rows into blocks.
-    fn table(ordered: bool, text: bool) -> Rc<Appended> {
+    fn table(ordered: bool, text: bool) -> Arc<Appended> {
         let kind = if text { Kind::Text } else { Kind::Integer };
         let schema = Schema {
             fields: vec![
@@ -769,7 +770,7 @@ mod tests {
         };
         let table = Appended::new("t", Arc::new(schema), ordered.then_some("value")).unwrap();
         table.full.set(8);
-        Rc::new(table)
+        Arc::new(table)
     }
 
     fn read(table: &Appended, version: &Version) -> Vec<Vec<Value<'static>>> {
@@ -845,7 +846,7 @@ mod tests {
         use crate::store::disk::Sim;
         use crate::store::{Durability, Options};
         type Rows = Vec<Vec<Value<'static>>>;
-        let open = |sim: &Arc<Sim>, ordered: bool| -> Result<(Store, Rc<Appended>)> {
+        let open = |sim: &Arc<Sim>, ordered: bool| -> Result<(Store, Arc<Appended>)> {
             let disk = Arc::new(sim.clone());
             let options = Options::new(Durability::Commit);
             let store = Store::open_on(disk, Some(std::path::Path::new("/shop")), options)?;

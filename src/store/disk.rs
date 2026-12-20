@@ -57,7 +57,7 @@ pub trait Disk: Send + Sync {
     fn sync_dir(&self, path: &Path) -> io::Result<()>;
     /// Locks the file at `path` against other processes until what it gives is dropped,
     /// or fails if one holds it.
-    fn lock(&self, path: &Path) -> io::Result<Box<dyn Any>>;
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn Any + Send + Sync>>;
     /// Whether a checkpoint is written on a thread of its own. If not, it is written when
     /// the store waits for it, so that the order of operations is a test's.
     fn threaded(&self) -> bool {
@@ -173,7 +173,7 @@ impl Disk for Real {
         File::open(path)?.sync_all()
     }
 
-    fn lock(&self, path: &Path) -> io::Result<Box<dyn Any>> {
+    fn lock(&self, path: &Path) -> io::Result<Box<dyn Any + Send + Sync>> {
         let file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
         file.try_lock().map_err(|_| io::Error::other("locked"))?;
         Ok(Box::new(file))
@@ -295,7 +295,7 @@ impl Disk for Memory {
         Ok(())
     }
 
-    fn lock(&self, _path: &Path) -> io::Result<Box<dyn Any>> {
+    fn lock(&self, _path: &Path) -> io::Result<Box<dyn Any + Send + Sync>> {
         Ok(Box::new(()))
     }
 }
@@ -600,7 +600,7 @@ mod sim {
             Ok(())
         }
 
-        fn lock(&self, _path: &Path) -> io::Result<Box<dyn Any>> {
+        fn lock(&self, _path: &Path) -> io::Result<Box<dyn Any + Send + Sync>> {
             Ok(Box::new(()))
         }
 

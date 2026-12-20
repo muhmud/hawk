@@ -200,7 +200,7 @@ impl Stream {
     }
 
     /// The rows of a store's table, as the table is when the stream runs.
-    pub fn stored(table: Rc<crate::store::Table>) -> Stream {
+    pub fn stored(table: Arc<crate::store::Table>) -> Stream {
         let parent = Source {
             format: Some(Format::Json),
             ..Default::default()

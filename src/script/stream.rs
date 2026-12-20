@@ -84,7 +84,7 @@ impl Stream {
     }
 
     /// The rows of the column table `table`, as it is when the stream runs.
-    pub fn appended(session: &Rc<Session>, table: Rc<crate::store::columns::Appended>) -> Self {
+    pub fn appended(session: &Rc<Session>, table: Arc<crate::store::columns::Appended>) -> Self {
         let parent = Source {
             format: Some(Format::Json),
             ..Default::default()
@@ -101,7 +101,7 @@ impl Stream {
     }
 
     /// The rows of `table`, as it is when the stream runs, found as `choice` asks.
-    pub fn stored(session: &Rc<Session>, table: Rc<crate::store::Table>, choice: crate::store::plan::Choice) -> Self {
+    pub fn stored(session: &Rc<Session>, table: Arc<crate::store::Table>, choice: crate::store::plan::Choice) -> Self {
         let parent = Source {
             format: Some(Format::Json),
             ..Default::default()

@@ -11754,3 +11754,168 @@ fn a_store_that_only_a_listener_or_a_schedule_needs_stays_open() {
     );
     assert_eq!((run.code, &*run.stderr), (Some(4), ""));
 }
+
+#[test]
+fn a_listener_in_one_part_hears_what_sql_peers_and_requests_write_in_others() {
+    let web = free_address();
+    let program = format!(
+        r#"
+-- hawk::listen
+local shop = store("shop", {{ keep = "1h" }})
+shop:table("orders", schema({{ id = types.integer, by = types.text }}, {{ key = "id" }}))
+local heard, last = {{}}, 0
+shop:on_commit(function(tx)
+    assert(tx.lsn > last, "out of order")
+    last = tx.lsn
+    for change in tx:changes {{ table = "orders" }} do
+        heard[change.after.by] = (heard[change.after.by] or 0) + 1
+    end
+end)
+serve("http://{web}"):get("/heard", function() return heard end)
+
+-- hawk::web
+workers(2)
+local shop = store("shop")
+local orders = shop:table("orders", schema({{ id = types.integer, by = types.text }}, {{ key = "id" }}))
+serve("http://{web}"):post("/orders/{{id}}", function(req)
+    return orders:insert {{ id = tonumber(req.params.id), by = "web" }}
+end)
+
+-- hawk::peers
+workers(2)
+local shop = store("shop")
+orders = shop:table("orders", schema({{ id = types.integer, by = types.text }}, {{ key = "id" }}))
+serve("hawk://127.0.0.1:0"):store("shop", shop)
+
+-- hawk::sql
+workers(2)
+local shop = store("shop")
+shop:table("orders", schema({{ id = types.integer, by = types.text }}, {{ key = "id" }}))
+serve("postgres://127.0.0.1:0", {{ token = "secret" }}):store("shop", shop)
+"#
+    );
+    let running = Running::start(&dir("parts_heard"), "serve.lua", &program);
+    let line = running.line("serving hawk://");
+    let peers = line.rsplit("hawk://").next().unwrap().to_string();
+    let line = running.line("serving postgres://");
+    let sql = line.rsplit("postgres://").next().unwrap().to_string();
+    const EACH: usize = 60;
+    std::thread::scope(|scope| {
+        for client in 0..2 {
+            let (web, peers, sql) = (&web, &peers, &sql);
+            let ids = move |from: usize| (0..EACH / 2).map(move |n| from + client * 1000 + n);
+            scope.spawn(move || {
+                for id in ids(10_000) {
+                    assert_eq!(request(web, &format!("POST /orders/{id} HTTP/1.1"), "").0, 200);
+                }
+            });
+            scope.spawn(move || {
+                let from = ids(20_000).next().unwrap();
+                let to = from + EACH / 2 - 1;
+                asked(
+                    peers,
+                    &format!("for id = {from}, {to} do orders:insert {{ id = id, by = 'peer' }} end"),
+                );
+            });
+            scope.spawn(move || {
+                let (mut postgres, _) = Postgres::connect(sql, "shop", "secret");
+                for id in ids(30_000) {
+                    let answers = postgres.query(&format!("insert into orders values ({id}, 'sql')"));
+                    assert!(answers[0].starts_with("INSERT 0 1"), "{answers:?}");
+                }
+                // What it reads next has what it wrote.
+                let mine = format!(
+                    "select count(*) from orders where id between {} and {}",
+                    30_000 + client * 1000,
+                    30_999 + client * 1000
+                );
+                assert_eq!(client_rows(&mut postgres, &mine), format!("= {}", EACH / 2));
+            });
+        }
+    });
+    let wanted = serde_json::json!({ "peer": EACH, "sql": EACH, "web": EACH });
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let heard = request(&web, "GET /heard HTTP/1.1", "").2;
+        let sorted: serde_json::Value = serde_json::from_str(&heard).unwrap();
+        if sorted == wanted {
+            break;
+        }
+        assert!(std::time::Instant::now() < end, "heard {heard}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    running.stop();
+}
+
+/// The one row that `query` gives.
+fn client_rows(client: &mut Postgres, query: &str) -> String {
+    client
+        .query(query)
+        .into_iter()
+        .find(|answer| answer.starts_with("= "))
+        .unwrap()
+}
+
+#[test]
+fn parts_share_a_mirror_and_make_transactions_of_two_stores() {
+    let dir = dir("parts_mirror");
+    let (primary, address) = kept(&dir, "data", "127.0.0.1:0", "");
+    let web = free_address();
+    let program = format!(
+        r#"
+-- hawk::one
+local copy = mirror("hawk://{address}/shop", "copy", {{ name = "parts" }})
+local orders = copy:table("orders", schema({{ id = types.integer, qty = types.integer }}, {{ key = "id" }}))
+serve("http://{web}"):get("/one", function()
+    return orders:rows():select {{ n = count() }}
+end)
+-- hawk::two
+workers(2)
+local copy = mirror("hawk://{address}/shop", "copy", {{ name = "parts" }})
+local orders = copy:table("orders", schema({{ id = types.integer, qty = types.integer }}, {{ key = "id" }}))
+serve("http://{web}"):get("/two", function()
+    return orders:rows():select {{ n = count() }}
+end)
+"#
+    );
+    let running = Running::start(&dir, "mirrors.lua", &program);
+    running.line("serving http://");
+    asked(&address, "for id = 1, 50 do orders:insert { id = id, qty = id } end");
+    for path in ["/one", "/two", "/two", "/two"] {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while request(&web, &format!("GET {path} HTTP/1.1"), "").2.trim() != r#"[{"n":50}]"# {
+            assert!(std::time::Instant::now() < end, "{path} is behind");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    running.stop();
+    primary.stop();
+    // Each copy moves from one store to the other, so that the sum stays as it is.
+    let program = r#"
+-- hawk::setup
+local s = schema({ id = types.integer, n = types.integer }, { key = "id" })
+store("left"):table("t", s):insert { id = 1, n = 1000 }
+store("right"):table("t", s):insert { id = 1, n = 0 }
+-- hawk::move
+workers(3)
+local s = schema({ id = types.integer, n = types.integer }, { key = "id" })
+local left, right = store("left"), store("right")
+local a, b = left:table("t", s), right:table("t", s)
+local tm = transactions(left, { right = right })
+local moved = 0
+while moved < 40 do
+    local done, why = pcall(tm.run, tm, function(tx)
+        a:update { id = 1, n = a:get(1).n - 1 }
+        tx:with("right", function() b:update { id = 1, n = b:get(1).n + 1 } end)
+    end)
+    if done then moved = moved + 1
+    elseif not tostring(why):find("prepared") and not tostring(why):find("deadlock") then error(why) end
+end
+-- hawk::sum
+local s = schema({ id = types.integer, n = types.integer }, { key = "id" })
+print(store("left"):table("t", s):get(1).n, store("right"):table("t", s):get(1).n)
+"#;
+    let (run, _) = run_parts("parts_two_stores", &[], &[("a.lua", program)]);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "880\t120\n", "{}", run.stderr);
+}

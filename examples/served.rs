@@ -197,7 +197,21 @@ impl Hawk {
 }
 
 impl System for Hawk {
+    /// An event undone by a deadlock, which a table divided into partitions can give, is tried
+    /// again with other ids, within the event's time.
     fn event(&mut self, work: Work, random: &mut Random, new: u64) -> Result<()> {
+        for _ in 0..10_000 {
+            match self.once(work, random, new) {
+                Err(error) if error.to_string().contains("deadlock:") => continue,
+                outcome => return outcome,
+            }
+        }
+        bail!("nearly every transaction was undone by a deadlock")
+    }
+}
+
+impl Hawk {
+    fn once(&mut self, work: Work, random: &mut Random, new: u64) -> Result<()> {
         let table = || "sbtest1".to_string();
         let mut range = || {
             let low = random.id();
@@ -318,7 +332,7 @@ impl Postgres {
     /// Runs `calls`, and gives whether they were committed.
     fn sent(&mut self, calls: Vec<Call>) -> Result<bool> {
         match self.run(calls) {
-            Err(error) if error.to_string().contains("C23505") => {
+            Err(error) if error.to_string().contains("C23505") || error.to_string().contains("deadlock:") => {
                 let mut out = Vec::new();
                 frame(&mut out, b'Q', |out| out.extend(b"rollback\0"));
                 self.stream.write_all(&out)?;

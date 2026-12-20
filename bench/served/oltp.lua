@@ -1,13 +1,19 @@
+-- hawk::oltp
 -- The server of hawk's side of `bench/served`: sysbench's table, over both protocols.
 --
---   DATA=DIRECTORY [ROWS=rows.csv] hawk -f oltp.lua
+--   DATA=DIRECTORY [ROWS=rows.csv] [WORKERS=4] [PARTS=1] hawk -f oltp.lua
 --
--- With ROWS it loads the table from that and ends.
+-- With ROWS it loads the table from that and ends. WORKERS is how many Luas answer, and
+-- PARTS divides the table into partitions by `id`, so that they write it at once.
 local directory, rows = env.DATA, env.ROWS
-local shop = store(directory, { sync = "commit" })
+local copies = tonumber(env.WORKERS or "1")
+if copies > 1 then
+  workers(copies)
+end
+local shop = store(directory, { sync = env.SYNC or "commit" })
 local sbtest1 = shop:table("sbtest1", schema({
   id = types.integer, k = types.integer, c = types.text, pad = types.text,
-}, { key = "id", index = { "k" } }))
+}, { key = "id", index = { "k" } }), env.PARTS and { partition = "id" } or nil)
 if rows then
   sbtest1:insert(source(rows))
 else

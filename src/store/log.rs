@@ -1169,6 +1169,11 @@ impl Log {
                 }),
             });
         }
+        // `begin()` may have failed before it synced the directory. A crash would then lose the
+        // segment, with every commit appended to it since.
+        if log.open.is_some() {
+            disk.sync_dir(directory)?;
+        }
         let last = log.placed().last().map_or(after, |placed| placed.last.0.max(after));
         log.tail.synced(last);
         log.tail.place(log.placed());
@@ -1926,6 +1931,32 @@ mod tests {
         assert_eq!(records.iter().map(|record| record.lsn).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(log.open.as_ref().unwrap().end, whole);
         assert_eq!(sim.read(&path).unwrap().len() as u64, whole);
+    }
+
+    /// A segment whose making failed is taken up when the log opens again, and keeps what is
+    /// then appended through a crash.
+    #[test]
+    fn a_segment_left_by_a_failure_keeps_what_is_appended_after_it() {
+        for seed in 0..20 {
+            for failing in 1..12 {
+                let (sim, mut log) = simulated();
+                sim.fail_after(failing);
+                let made = append(&mut log, 1).is_ok();
+                sim.clear_failure();
+                drop(log);
+                let (mut log, records) = open(&sim, Settings::default());
+                let next = records.len() as u64 + 1;
+                assert!(next == 2 || !made);
+                append(&mut log, next).unwrap();
+                let crashed = sim.crashed(&mut super::super::crash::generator(seed));
+                let kept = lsns(&crashed, Settings::default());
+                assert_eq!(
+                    kept,
+                    (1..=next).collect::<Vec<_>>(),
+                    "seed {seed}, operation {failing} fails"
+                );
+            }
+        }
     }
 
     #[test]

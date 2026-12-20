@@ -428,6 +428,16 @@ pub struct Schema {
     pub key: Vec<String>,
     pub indexes: Vec<Index>,
     pub description: Option<String>,
+    pub partition: Option<Partition>,
+}
+
+/// How a store divides the rows of a table; see `partition` in `store`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Partition {
+    /// One of the key's fields.
+    pub field: String,
+    /// How many partitions there are. 0 asks for as many as the store's other tables have.
+    pub count: usize,
 }
 
 /// An index of a store's table; see the glossary.

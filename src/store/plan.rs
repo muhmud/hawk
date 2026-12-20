@@ -14,14 +14,15 @@
 //!              the next, e.g. `region == "eu" and id >= 100` for the key `region, id`.
 //!              It is read a page at a time, from the page that holds the lower bound
 //!   share      the pages within bounds, over all the pages of the index or the rows,
-//!              which stands for the share of the rows the read takes
+//!              which stands for the share of the rows the read takes. Both are those of
+//!              one partition if the read takes one alone
 //!
 //! NOTE: an index or a range only finds the rows to read. The tests still run on each,
 //! so bounds may take in rows that fail them, but must not leave out a row that passes.
 
 use anyhow::{bail, Result};
 
-use super::{codec, Indexed, Table};
+use super::{codec, Indexed, Table, Tree};
 use crate::native::{Expr, Op};
 use crate::record::Record;
 use crate::scalar::{Kind as ScalarKind, Scalar};
@@ -51,17 +52,27 @@ pub enum Choice {
 /// How a read finds its rows.
 #[derive(Debug)]
 pub enum Plan {
-    /// Every row, in key order, and why.
-    Scan(String),
+    /// Every row, in key order, and why. With a partition, every row of that one.
+    Scan(String, Option<usize>),
     Index(Lookup),
     Range(Range),
 }
 
 impl Plan {
+    /// The partition whose rows alone the read takes, if a condition sets the field that
+    /// divides the table equal to a value.
+    pub fn only(&self) -> Option<usize> {
+        match self {
+            Plan::Scan(_, only) => *only,
+            Plan::Index(lookup) => lookup.only,
+            Plan::Range(range) => range.only,
+        }
+    }
+
     /// The share of the pages that a read by the plan takes; see the glossary.
     fn share(&self) -> f64 {
         let (pages, total) = match self {
-            Plan::Scan(_) => (1, 1),
+            Plan::Scan(..) => (1, 1),
             Plan::Index(lookup) => (lookup.pages, lookup.total),
             Plan::Range(range) => (range.pages, range.total),
         };
@@ -80,6 +91,8 @@ pub struct Range {
     /// The pages of the rows within the bounds, and all of them.
     pages: usize,
     total: usize,
+    /// See `Plan::only()`.
+    only: Option<usize>,
 }
 
 impl Range {
@@ -104,6 +117,8 @@ pub struct Lookup {
     /// The pages of the index within the bounds, and all of its pages.
     pages: usize,
     total: usize,
+    /// See `Plan::only()`.
+    only: Option<usize>,
 }
 
 /// A comparison of a field with a constant; see the glossary.
@@ -123,13 +138,15 @@ impl Table {
             joined(test, &mut conjuncts);
         }
         let conditions: Vec<Condition> = conjuncts.iter().flat_map(|test| self.conditions(test)).collect();
+        let only = self.only(&conditions);
         let usable = |at: usize| -> Option<Lookup> {
             let indexed = &self.indexes[at];
             if !filtered_in(indexed, &conjuncts, &conditions) {
                 return None;
             }
             let (lower, upper, used, whole) = bounds(indexed, &conditions)?;
-            let (pages, total) = indexed.tree.within(&lower, upper.as_deref());
+            let trees = self.taken(only).iter().map(|part| &part.indexes[at]);
+            let (pages, total) = within(trees, &lower, upper.as_deref());
             Some(Lookup {
                 index: at,
                 lower,
@@ -138,11 +155,12 @@ impl Table {
                 whole,
                 pages,
                 total,
+                only,
             })
         };
         let range = self.range(&conditions);
         match choice {
-            Choice::Scan => Ok(Plan::Scan("the read asks for every row".to_string())),
+            Choice::Scan => Ok(Plan::Scan("the read asks for every row".to_string(), only)),
             Choice::Index(name) => {
                 let Some(at) = self.indexes.iter().position(|indexed| indexed.index.name() == *name) else {
                     let names: Vec<String> = self.indexes.iter().map(|indexed| indexed.index.name()).collect();
@@ -189,16 +207,22 @@ impl Table {
                         Ok(Plan::Index(best))
                     }
                     (Some(range), _) => Ok(Plan::Range(range)),
-                    (None, Some(best)) => Ok(Plan::Scan(format!(
-                        "the index on {} would read about {} of its {} pages",
-                        self.indexes[best.index].index.name(),
-                        best.pages,
-                        best.total
-                    ))),
-                    (None, None) => Ok(Plan::Scan(match self.indexes.is_empty() {
-                        true => "no test it starts with narrows the key, and the table has no index".to_string(),
-                        false => "no test it starts with narrows the key or is of use to an index".to_string(),
-                    })),
+                    (None, Some(best)) => Ok(Plan::Scan(
+                        format!(
+                            "the index on {} would read about {} of its {} pages",
+                            self.indexes[best.index].index.name(),
+                            best.pages,
+                            best.total
+                        ),
+                        only,
+                    )),
+                    (None, None) => {
+                        let why = match self.indexes.is_empty() {
+                            true => "no test it starts with narrows the key, and the table has no index",
+                            false => "no test it starts with narrows the key or is of use to an index",
+                        };
+                        Ok(Plan::Scan(why.to_string(), only))
+                    }
                 }
             }
         }
@@ -220,7 +244,7 @@ impl Table {
                     .map(|(name, _)| &**name)
             })
             .collect();
-        let (_, total) = self.tree.within(&[], None);
+        let total = self.size(None);
         let (Some(fields), true) = (fields, (wanted.keys.len() / width) as f64 <= SHARE * total as f64) else {
             return Ok(None);
         };
@@ -236,7 +260,7 @@ impl Table {
             });
             let tests: Vec<Expr> = tests.iter().cloned().chain(equal).collect();
             let plan = self.plan(&tests, &Choice::Auto)?;
-            share += plan.share();
+            share += plan.share() * self.size(plan.only()) as f64 / total as f64;
             if share > SHARE {
                 return Ok(None);
             }
@@ -247,27 +271,47 @@ impl Table {
 
     /// About how many rows a read with `tests` takes.
     pub fn estimate(&self, tests: &[Expr], choice: &Choice) -> Result<usize> {
-        let (_, total) = self.tree.within(&[], None);
-        let rows = (total * PAGE_ROWS) as f64 * self.plan(tests, choice)?.share();
+        let plan = self.plan(tests, choice)?;
+        let rows = (self.size(plan.only()) * PAGE_ROWS) as f64 * plan.share();
         Ok(rows as usize)
+    }
+
+    /// How many pages of rows the partition `only` has, or all of them.
+    fn size(&self, only: Option<usize>) -> usize {
+        let trees = self.taken(only).iter().map(|part| &part.rows);
+        within(trees, &[], None).1
+    }
+
+    /// See `Plan::only()`.
+    fn only(&self, conditions: &[Condition]) -> Option<usize> {
+        let field = &self.schema.partition.as_ref()?.field;
+        let (_, kind) = self.schema.fields.iter().find(|(name, _)| name == field)?;
+        let equal = conditions
+            .iter()
+            .find(|condition| condition.field == *field && condition.op == Op::Eq)?;
+        let mut bytes = Vec::new();
+        codec::key(&mut bytes, &equal.value).ok()?;
+        comparable(&kind.kind, &equal.value).then(|| self.part_for(&bytes))
     }
 
     /// The plan as `explain()` gives it, e.g.
     /// `orders by the index on customer: customer == "ann", about 1 of its 40 pages`.
     pub fn explain(&self, plan: &Plan) -> String {
+        let name = match plan.only() {
+            Some(_) => format!("{}, 1 of {} partitions", self.name, self.parts.len()),
+            None => self.name.clone(),
+        };
         match plan {
-            Plan::Scan(why) => format!("{}, every row, as {why}", self.name),
+            Plan::Scan(why, _) => format!("{name}, every row, as {why}"),
             Plan::Index(lookup) => format!(
-                "{} by the index on {}: {}, about {} of its {} pages",
-                self.name,
+                "{name} by the index on {}: {}, about {} of its {} pages",
                 self.indexes[lookup.index].index.name(),
                 lookup.conditions.join(" and "),
                 lookup.pages,
                 lookup.total
             ),
             Plan::Range(range) => format!(
-                "{} by its key: {}, about {} of its {} pages",
-                self.name,
+                "{name} by its key: {}, about {} of its {} pages",
                 range.conditions.join(" and "),
                 range.pages,
                 range.total
@@ -305,7 +349,7 @@ impl Table {
                 ranged = true;
             }
             if ranged {
-                return Some(self.within(lower, upper, used));
+                return Some(self.within(lower, upper, used, self.only(conditions)));
             }
             break;
         }
@@ -313,18 +357,20 @@ impl Table {
             return None;
         }
         let upper = after(&prefix);
-        Some(self.within(prefix, upper, used))
+        Some(self.within(prefix, upper, used, self.only(conditions)))
     }
 
     /// The range from `lower` to `upper`, with how many pages it takes.
-    fn within(&self, lower: Vec<u8>, upper: Option<Vec<u8>>, conditions: Vec<String>) -> Range {
-        let (pages, total) = self.tree.within(&lower, upper.as_deref());
+    fn within(&self, lower: Vec<u8>, upper: Option<Vec<u8>>, conditions: Vec<String>, only: Option<usize>) -> Range {
+        let trees = self.taken(only).iter().map(|part| &part.rows);
+        let (pages, total) = within(trees, &lower, upper.as_deref());
         Range {
             lower,
             upper,
             conditions,
             pages,
             total,
+            only,
         }
     }
 
@@ -334,25 +380,32 @@ impl Table {
         let indexed = &self.indexes[lookup.index];
         // The versions of the index and of the rows are taken together, so that each
         // key the index gives is that of a row of the same version.
-        let entries = indexed.tree.pages.borrow().clone();
-        let rows = self.tree.pages.borrow().clone();
+        let parts = self.taken(lookup.only);
+        let held: Vec<_> = parts
+            .iter()
+            .map(|part| {
+                let entries = part.indexes[lookup.index].pages.borrow().clone();
+                (entries, part.rows.pages.borrow().clone())
+            })
+            .collect();
         let mut keys = Vec::new();
         let fields = indexed.index.fields.len();
-        indexed.tree.keys_from(&entries, &lookup.lower, |key| {
-            let within = lookup.upper.as_ref().is_none_or(|upper| key < upper.as_slice());
-            if within {
-                let mut at = 0;
-                for _ in 0..fields {
-                    at += codec::indexed_length(&key[at..])?;
+        for (part, (entries, _)) in held.iter().enumerate() {
+            parts[part].indexes[lookup.index].keys_from(entries, &lookup.lower, |key| {
+                let within = lookup.upper.as_ref().is_none_or(|upper| key < upper.as_slice());
+                if within {
+                    let mut at = 0;
+                    for _ in 0..fields {
+                        at += codec::indexed_length(&key[at..])?;
+                    }
+                    keys.push((key[at..].to_vec(), part));
                 }
-                keys.push(key[at..].to_vec());
-            }
-            Ok(within)
-        })?;
-        drop(entries);
+                Ok(within)
+            })?;
+        }
         keys.sort_unstable();
-        for key in keys {
-            let Some((page, at)) = self.tree.find(&rows, &key)? else {
+        for (key, part) in keys {
+            let Some((page, at)) = parts[part].rows.find(&held[part].1, &key)? else {
                 bail!(
                     "{}: the index on {} names a row the table lacks",
                     self.name,
@@ -431,6 +484,14 @@ impl Table {
         };
         (fits && matches!(op, Op::Eq | Op::Lt | Op::Le | Op::Gt | Op::Ge)).then_some((condition, &kind.kind))
     }
+}
+
+/// How many pages of `trees` hold keys from `lower` on, and before `upper` if there is one, and
+/// how many there are; see `Tree::within()`.
+fn within<'t>(trees: impl Iterator<Item = &'t Tree>, lower: &[u8], upper: Option<&[u8]>) -> (usize, usize) {
+    trees
+        .map(|tree| tree.within(lower, upper))
+        .fold((0, 0), |(pages, total), (some, all)| (pages + some, total + all))
 }
 
 /// Whether `codec::key()` orders `value` among the values of a field of `kind` as a test
@@ -876,7 +937,7 @@ mod tests {
                 let (lower, upper) = range.bounds();
                 let mut found: Vec<(Vec<u8>, Vec<Value<'static>>)> = Vec::new();
                 table
-                    .pages_within(lower, upper, |columns| {
+                    .pages_within(range.only, lower, upper, |columns| {
                         for row in 0..columns.rows() {
                             let record = columns.row(row);
                             let values: Vec<Value<'static>> = (0..2).map(|at| record.get(at).owned()).collect();

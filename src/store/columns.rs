@@ -120,7 +120,8 @@ impl Disk {
     }
 
     fn refresh(&self) {
-        *self.pages.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = self.data.tree.pages.borrow().clone();
+        *self.pages.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            self.data.parts[0].rows.pages.borrow().clone();
     }
 }
 

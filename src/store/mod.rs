@@ -26,6 +26,7 @@
 //!   catalog     each table's id, the fields its rows are logged with and its key
 //!               fields, e.g. `orders = { id = 3, fields = [id, total], key = [id] }`.
 //!               The manifest holds it, and the log's `Table` ops change it
+//!   partition   a share of a table's rows, which a hash of one field chooses; see `parts`
 //!   family      the versions of a table's schema that `Store::version()` declares,
 //!               each a table of its own: `orders` is version 1, `orders@2` version 2.
 //!               A read of one gives the others' rows too, converted by the `up` and
@@ -65,6 +66,7 @@ mod index;
 mod locked;
 pub mod log;
 pub mod mirror;
+mod parts;
 pub mod plan;
 pub mod prepared;
 pub mod published;
@@ -554,8 +556,9 @@ pub struct Table {
     /// The number the log names the table by; see `catalog` in the glossary.
     id: u64,
     pub schema: Arc<Schema>,
-    /// The rows, by key.
-    tree: Tree,
+    parts: Vec<parts::Part>,
+    /// The place in the key of the field that divides the table into `parts`.
+    divider: usize,
     /// The table's indexes, in the schema's order.
     indexes: Vec<Indexed>,
     /// The names of the schema's fields, by which an index's test reads a row.
@@ -579,10 +582,9 @@ pub struct Table {
 /// followed by the row's key.
 struct Indexed {
     index: crate::schema::Index,
-    tree: Tree,
     /// The positions of the index's fields in the schema.
     positions: Vec<usize>,
-    /// Whether the tree holds an entry for every row it should. It does once the table
+    /// Whether its trees hold an entry for every row they should. They do once the table
     /// is declared; see `Store::table()`.
     built: Word<bool>,
     /// Whether the entries were made from the rows as the table was declared. Then
@@ -591,9 +593,9 @@ struct Indexed {
 }
 
 impl Indexed {
-    /// The name of the index's pages in the manifest: the table's name, a NUL, then a
-    /// form of the index that changes whenever its entries would, so that an index
-    /// changed in the schema is built again.
+    /// The name of the index's pages in the manifest, to which `Table::stored_index()` adds
+    /// the partition: the table's name, a NUL, then a form of the index that changes whenever
+    /// its entries would, so that an index changed in the schema is built again.
     fn stored_name(&self, table: &str) -> String {
         let filter = self.index.filter.as_ref().map(ToString::to_string).unwrap_or_default();
         format!(
@@ -654,15 +656,16 @@ impl Table {
                 .map(position)
                 .collect::<Option<_>>()
                 .expect("a schema's index names its fields"),
-            tree: Tree::new(format!("{name}: the index on {}", index.name())),
             index: index.clone(),
             built: Word::new(false),
             fresh: Word::new(false),
         });
+        let (parts, divider) = parts::parts(name, &schema);
         Table {
             name: name.to_string(),
             id,
-            tree: Tree::new(name.to_string()),
+            parts,
+            divider,
             indexes: indexes.collect(),
             layout: Layout::named(schema.fields.iter().map(|(name, _)| name.clone())),
             upgraded: Word::new(false),
@@ -676,8 +679,9 @@ impl Table {
 
     /// The row whose key is `key`.
     pub fn get(&self, key: &[u8]) -> Result<Option<Row>> {
-        let pages = self.tree.pages.borrow().clone();
-        match self.tree.find(&pages, key)? {
+        let rows = &self.part(key)?.rows;
+        let pages = rows.pages.borrow().clone();
+        match rows.find(&pages, key)? {
             Some((page, at)) => Ok(Some(self.row(page.entry(at))?)),
             None => Ok(None),
         }
@@ -691,9 +695,16 @@ impl Table {
 
     /// `scan()` from the first row whose key is `from` or after it.
     fn scan_from(&self, from: &[u8], mut each: impl FnMut(&[u8], &[Value<'_>]) -> Result<bool>) -> Result<()> {
-        let pages = self.tree.pages.borrow().clone();
+        let [part] = &self.parts[..] else {
+            return self.entries_from(&self.parts, from, |entry| {
+                let mut values = Vec::with_capacity(self.schema.fields.len());
+                let key = self.values(entry, &mut values)?;
+                each(key, &values)
+            });
+        };
+        let pages = part.rows.pages.borrow().clone();
         for (_, slot) in pages.from(from) {
-            let page = self.tree.page(slot)?;
+            let page = part.rows.page(slot)?;
             let mut values = Vec::with_capacity(self.schema.fields.len());
             let first = page.find(from).unwrap_or_else(|at| at);
             for at in first..page.len() {
@@ -709,30 +720,36 @@ impl Table {
     /// Calls `each` with the rows of every page in key order, as columns, as the table
     /// is when the call begins.
     pub fn pages(&self, each: impl FnMut(&Columns<'_>) -> Result<bool>) -> Result<()> {
-        self.pages_within(&[], None, each)
+        self.pages_within(None, &[], None, each)
     }
 
     /// Calls `each` with the rows of the pages that hold keys from `lower` on, and
     /// before `upper` if there is one, as `pages()` does. The first and last pages may
-    /// hold rows outside the bounds.
+    /// hold rows outside the bounds. With `only`, it gives those of that partition.
     pub fn pages_within(
         &self,
+        only: Option<usize>,
         lower: &[u8],
         upper: Option<&[u8]>,
         mut each: impl FnMut(&Columns<'_>) -> Result<bool>,
     ) -> Result<()> {
-        let pages = self.tree.pages.borrow().clone();
+        let mut give = |page: &Page| {
+            let columns = Columns::new(self, page)?;
+            let more = each(&columns);
+            match columns.failure.take() {
+                Some(error) => Err(error),
+                None => more,
+            }
+        };
+        let [part] = self.taken(only) else {
+            return self.merged(&self.parts, lower, upper, give);
+        };
+        let pages = part.rows.pages.borrow().clone();
         for (first, slot) in pages.from(lower) {
             if upper.is_some_and(|upper| **first >= *upper) {
                 break;
             }
-            let page = self.tree.page(slot)?;
-            let columns = Columns::new(self, &page)?;
-            let more = each(&columns);
-            if let Some(error) = columns.failure.take() {
-                return Err(error);
-            }
-            if !more? {
+            if !give(&*part.rows.page(slot)?)? {
                 return Ok(());
             }
         }
@@ -784,26 +801,41 @@ impl Table {
     /// NOTE: undoing a change puts back the entry it replaced through here, which puts
     /// back the index entries of that row too.
     fn put(&self, key: Vec<u8>, entry: Vec<u8>, put: Put) -> Result<Option<Vec<u8>>> {
+        let part = self.part(&key)?;
         if self.indexes.is_empty() {
-            return self.tree.put(key, entry, put);
+            return part.rows.put(key, entry, put);
         }
         let new = self.indexed(&entry)?;
         if put != Put::Replay {
-            self.unique(&key, &new)?;
+            self.unique(part, &key, &new)?;
         }
-        let old = self.tree.put(key.clone(), entry, put)?;
+        let old = part.rows.put(key.clone(), entry, put)?;
         let old_keys = match &old {
             Some(old) => self.indexed(old)?,
             None => vec![None; self.indexes.len()],
         };
-        self.reindex(&key, &old_keys, &new)?;
+        self.reindex(part, &key, &old_keys, &new)?;
         Ok(old)
     }
 
     /// Removes the rows whose keys are in `keys`, which are in key order, a page at a
     /// time, and gives the key and entry of each row there was.
     fn remove_sorted(&self, keys: &[Vec<u8>]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let removed = self.tree.remove_sorted(keys)?;
+        let removed = match &self.parts[..] {
+            [part] => part.rows.remove_sorted(keys)?,
+            parts => {
+                let mut divided = vec![Vec::new(); parts.len()];
+                for key in keys {
+                    divided[self.part_of(key)?].push(key.clone());
+                }
+                let mut removed = Vec::with_capacity(keys.len());
+                for (part, keys) in parts.iter().zip(divided) {
+                    removed.extend(part.rows.remove_sorted(&keys)?);
+                }
+                removed.sort_unstable();
+                removed
+            }
+        };
         if !self.indexes.is_empty() {
             for (key, entry) in &removed {
                 self.unindex(key, entry)?;
@@ -814,16 +846,18 @@ impl Table {
 
     /// Puts each of `entries`, a key and its entry in key order, in place of the row
     /// with that key. Gives the entries replaced, in order, and the first key that has
-    /// no row, if one has none, which stops it. A table with indexes puts them one at a
-    /// time, as each may fail a unique index. Then those already put are put back.
+    /// no row, if one has none, which stops it. A table with indexes or partitions puts
+    /// them one at a time, as each may fail a unique index. Then those already put are put
+    /// back.
     fn replace_sorted(&self, entries: &[(Vec<u8>, Vec<u8>)]) -> Result<Replaced> {
-        if self.indexes.is_empty() {
-            return self.tree.replace_sorted(entries);
+        if let ([part], true) = (&self.parts[..], self.indexes.is_empty()) {
+            return part.rows.replace_sorted(entries);
         }
         let mut replaced = Vec::with_capacity(entries.len());
         for (key, entry) in entries {
-            let pages = self.tree.pages.borrow().clone();
-            let held = self.tree.find(&pages, key)?.is_some();
+            let rows = &self.part(key)?.rows;
+            let pages = rows.pages.borrow().clone();
+            let held = rows.find(&pages, key)?.is_some();
             drop(pages);
             if !held {
                 return Ok((replaced, Some(key.clone())));
@@ -843,27 +877,13 @@ impl Table {
 
     /// Removes the row whose key is `key`, and gives its entry.
     fn remove(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let old = self.tree.remove(key)?;
+        let old = self.part(key)?.rows.remove(key)?;
         if let Some(entry) = &old {
             if !self.indexes.is_empty() {
                 self.unindex(key, entry)?;
             }
         }
         Ok(old)
-    }
-
-    /// The trees of the table: its rows, then each index.
-    fn trees(&self) -> impl Iterator<Item = &Tree> {
-        std::iter::once(&self.tree).chain(self.indexes.iter().map(|indexed| &indexed.tree))
-    }
-
-    /// Each tree of the table, with its name and fields in the manifest.
-    fn manifested(&self) -> Vec<(String, Vec<String>, &Tree)> {
-        let mut trees = vec![(self.name.clone(), self.fields(), &self.tree)];
-        for indexed in &self.indexes {
-            trees.push((indexed.stored_name(&self.name), Vec::new(), &indexed.tree));
-        }
-        trees
     }
 
     /// The bytes of dirty pages.
@@ -906,18 +926,18 @@ impl Table {
     }
 
     /// Takes the entries `old` gives out of each index, and puts those `new` gives in,
-    /// for the row with `key`, where the two differ.
-    fn reindex(&self, key: &[u8], old: &[Option<Vec<u8>>], new: &[Option<Vec<u8>>]) -> Result<()> {
-        for ((indexed, old), new) in self.indexes.iter().zip(old).zip(new) {
+    /// for the row of `part` with `key`, where the two differ.
+    fn reindex(&self, part: &parts::Part, key: &[u8], old: &[Option<Vec<u8>>], new: &[Option<Vec<u8>>]) -> Result<()> {
+        for ((tree, old), new) in part.indexes.iter().zip(old).zip(new) {
             if old == new {
                 continue;
             }
             if let Some(old) = old {
-                indexed.tree.remove(&[old.as_slice(), key].concat())?;
+                tree.remove(&[old.as_slice(), key].concat())?;
             }
             if let Some(new) = new {
                 let full = [new.as_slice(), key].concat();
-                indexed.tree.put(full.clone(), entry(&full, &[]), Put::Upsert)?;
+                tree.put(full.clone(), entry(&full, &[]), Put::Upsert)?;
             }
         }
         Ok(())
@@ -926,19 +946,20 @@ impl Table {
     /// Takes the entries of the row with `key`, which `entry` holds, out of each index.
     fn unindex(&self, key: &[u8], entry: &[u8]) -> Result<()> {
         let old = self.indexed(entry)?;
-        self.reindex(key, &old, &vec![None; self.indexes.len()])
+        self.reindex(self.part(key)?, key, &old, &vec![None; self.indexes.len()])
     }
 
     /// Fails with `Taken` if a unique index holds the values that `new` gives it for a
-    /// row other than the one with `key`.
-    fn unique(&self, key: &[u8], new: &[Option<Vec<u8>>]) -> Result<()> {
-        for (indexed, new) in self.indexes.iter().zip(new) {
+    /// row other than the one with `key`, whose partition is `part`. The values have the
+    /// field that divides the table, so a row of another partition cannot have them.
+    fn unique(&self, part: &parts::Part, key: &[u8], new: &[Option<Vec<u8>>]) -> Result<()> {
+        for ((indexed, tree), new) in self.indexes.iter().zip(&part.indexes).zip(new) {
             let (true, Some(new)) = (indexed.index.unique, new) else {
                 continue;
             };
-            let pages = indexed.tree.pages.borrow().clone();
+            let pages = tree.pages.borrow().clone();
             let mut taken = false;
-            indexed.tree.keys_from(&pages, new, |found| {
+            tree.keys_from(&pages, new, |found| {
                 if !found.starts_with(new) {
                     return Ok(false);
                 }
@@ -1010,20 +1031,37 @@ impl Table {
 
     /// Whether the index at `at` holds an entry for a row with the values `new`.
     fn holds(&self, at: usize, new: &[u8]) -> Result<bool> {
-        let tree = &self.indexes[at].tree;
-        let pages = tree.pages.borrow().clone();
         let mut held = false;
-        tree.keys_from(&pages, new, |found| {
-            held = found.starts_with(new);
-            Ok(false)
-        })?;
+        for part in &self.parts {
+            let tree = &part.indexes[at];
+            let pages = tree.pages.borrow().clone();
+            tree.keys_from(&pages, new, |found| {
+                held = found.starts_with(new);
+                Ok(false)
+            })?;
+            if held {
+                break;
+            }
+        }
         Ok(held)
     }
 
-    /// Fails if an index holds entries other than those its rows give.
+    /// Fails if an index holds entries other than those its rows give, or a partition rows of
+    /// another.
     #[cfg(test)]
     pub fn check_indexes(&self) -> Result<()> {
-        for indexed in &self.indexes {
+        for (at, part) in self.parts.iter().enumerate() {
+            let pages = part.rows.pages.borrow().clone();
+            part.rows.keys_from(&pages, &[], |key| {
+                anyhow::ensure!(
+                    self.part_of(key)? == at,
+                    "{}: partition {at} holds a row of another",
+                    self.name
+                );
+                Ok(true)
+            })?;
+        }
+        for (at, indexed) in self.indexes.iter().enumerate() {
             let mut expected = Vec::new();
             self.scan(|key, values| {
                 if let Some(indexed_key) = self.index_key(indexed, &values.to_vec())? {
@@ -1033,11 +1071,14 @@ impl Table {
             })?;
             expected.sort();
             let mut held = Vec::new();
-            let pages = indexed.tree.pages.borrow().clone();
-            indexed.tree.keys_from(&pages, &[], |key| {
-                held.push(key.to_vec());
-                Ok(true)
-            })?;
+            for part in &self.parts {
+                let pages = part.indexes[at].pages.borrow().clone();
+                part.indexes[at].keys_from(&pages, &[], |key| {
+                    held.push(key.to_vec());
+                    Ok(true)
+                })?;
+            }
+            held.sort();
             if held != expected {
                 bail!(
                     "{}: the index on {} holds {} entries, where its rows give {}",
@@ -1054,11 +1095,15 @@ impl Table {
     /// Puts an entry for each row into the index at `at`. An entry it holds already is
     /// put again, as the log may have put it while the table was declared.
     fn build(&self, at: usize) -> Result<()> {
+        self.parts.iter().try_for_each(|part| self.build_in(part, at))
+    }
+
+    fn build_in(&self, part: &parts::Part, at: usize) -> Result<()> {
         let indexed = &self.indexes[at];
         let mut found = Vec::new();
-        let pages = self.tree.pages.borrow().clone();
+        let pages = part.rows.pages.borrow().clone();
         for slot in pages.values() {
-            let page = self.tree.page(slot)?;
+            let page = part.rows.page(slot)?;
             let mut values = Vec::with_capacity(self.schema.fields.len());
             for row in 0..page.len() {
                 let key = self.values(page.entry(row), &mut values)?;
@@ -1077,7 +1122,7 @@ impl Table {
         }
         for (indexed_key, key) in found {
             let full = [indexed_key, key].concat();
-            indexed.tree.put(full.clone(), entry(&full, &[]), Put::Upsert)?;
+            part.indexes[at].put(full.clone(), entry(&full, &[]), Put::Upsert)?;
         }
         Ok(())
     }
@@ -2249,6 +2294,14 @@ impl Store {
         if self.catalog.borrow().contains_key(&columns::parts_of(name)) || self.live_columns(name).is_some() {
             bail!("{name}: the store holds a column table of this name");
         }
+        let known = self.catalog.borrow().get(name).cloned();
+        let stored: Option<serde_json::Value> = match &known {
+            Some(known) => Some(
+                serde_json::from_str(&known.shape).with_context(|| format!("{name}: the stored schema is damaged"))?,
+            ),
+            None => None,
+        };
+        schema = self.divided(name, schema, stored.as_ref())?;
         let declaration = match self.options.shared {
             true => Some(Arc::new(Declaration::of(&schema, None, prints))),
             false => None,
@@ -2256,13 +2309,6 @@ impl Store {
         let live = match &declaration {
             Some(declaration) => self.shares(name, declaration, &mut schema)?,
             None => false,
-        };
-        let known = self.catalog.borrow().get(name).cloned();
-        let stored: Option<serde_json::Value> = match &known {
-            Some(known) => Some(
-                serde_json::from_str(&known.shape).with_context(|| format!("{name}: the stored schema is damaged"))?,
-            ),
-            None => None,
         };
         let declared = shape::of(&schema);
         let difference = stored
@@ -2272,7 +2318,10 @@ impl Store {
         if self.is_mirror() && (known.is_none() || !difference.is_empty()) {
             bail!("{name}: the primary has no table with this schema, and a mirror has the primary's tables alone");
         }
-        let rewritten = !difference.refused.is_empty() || !difference.added.is_empty() || !difference.filled.is_empty();
+        let rewritten = !difference.refused.is_empty()
+            || !difference.added.is_empty()
+            || !difference.filled.is_empty()
+            || difference.divided;
         // A bare table's pages are the declared one's, unless its rows have to be rewritten.
         let bare = match bare {
             Some(_) if rewritten => {
@@ -2321,15 +2370,21 @@ impl Store {
         // tables declared and those held for later.
         let prefix = format!("{name}\0");
         let kept = self.kept.borrow();
-        let rows = kept.get(name).cloned();
-        // The indexes stored for the table. Those that the schema no longer has are
-        // dropped with the rest, and their pages with the next compaction.
-        let stored_indexes: BTreeMap<String, Kept> = kept
-            .range::<String, _>(prefix.clone()..)
-            .take_while(|(known, _)| known.starts_with(&prefix))
+        // The trees stored for the table. Indexes that the schema no longer has are dropped
+        // with the rest, and their pages with the next compaction.
+        let stored_trees: BTreeMap<String, Kept> = kept
+            .range::<String, _>(name.to_string()..)
+            .take_while(|(known, _)| known.starts_with(name))
+            .filter(|(known, _)| *known == name || known.starts_with(&prefix))
             .map(|(known, pages)| (known.clone(), pages.clone()))
             .collect();
         drop(kept);
+        let mut stored_rows = stored_trees.iter().filter(|(tree, _)| parts::is_rows(name, tree));
+        let rows: Option<Kept> = stored_rows.next().map(|(_, first)| {
+            let mut rows = first.clone();
+            stored_rows.for_each(|(_, more)| rows.pages.extend(more.pages.iter().cloned()));
+            rows
+        });
         let pending = self.pending.borrow().get(name).cloned().unwrap_or_default();
         // The rows of a table being migrated, by their stored key.
         let mut moving: BTreeMap<Vec<u8>, Value<'static>> = BTreeMap::new();
@@ -2355,30 +2410,34 @@ impl Store {
             }
         } else {
             if let Some(bare) = &bare {
-                *table.tree.pages.borrow_mut() = bare.tree.pages.borrow().clone();
-                for indexed in &table.indexes {
-                    let held = bare.indexes.iter().find(|held| held.index == indexed.index);
-                    if let Some(held) = held.filter(|held| held.built.get()) {
-                        *indexed.tree.pages.borrow_mut() = held.tree.pages.borrow().clone();
+                let set = |tree: &Tree, held: &Tree| *tree.pages.borrow_mut() = held.pages.borrow().clone();
+                for (part, held) in table.parts.iter().zip(&bare.parts) {
+                    set(&part.rows, &held.rows);
+                }
+                for (at, indexed) in table.indexes.iter().enumerate() {
+                    let held = bare.indexes.iter().position(|held| held.index == indexed.index);
+                    if let Some(held) = held.filter(|held| bare.indexes[*held].built.get()) {
+                        for (part, bare) in table.parts.iter().zip(&bare.parts) {
+                            set(&part.indexes[at], &bare.indexes[held]);
+                        }
                         indexed.built.set(true);
                     }
                 }
             }
             if let Some(rows) = &rows {
-                table.tree.load(&rows.pages, &self.data());
-                if !fields.starts_with(&rows.fields) || !difference.filled.is_empty() {
+                let loaded = table.load_rows(&stored_trees, &self.data());
+                if !loaded || !fields.starts_with(&rows.fields) || !difference.filled.is_empty() {
                     // Every row is put again, which fills in each index.
-                    self.rewrite(&table, &rows.fields)?;
+                    self.rewrite(&table, rows)?;
                     table.indexes.iter().for_each(|indexed| {
                         indexed.built.set(true);
                         indexed.fresh.set(true);
                     });
                 }
             }
-            for indexed in table.indexes.iter().filter(|indexed| !indexed.built.get()) {
-                if let Some(pages) = stored_indexes.get(&indexed.stored_name(name)) {
-                    indexed.tree.load(&pages.pages, &self.data());
-                    indexed.built.set(true);
+            for at in 0..table.indexes.len() {
+                if !table.indexes[at].built.get() {
+                    table.load_index(at, &stored_trees, &self.data());
                 }
             }
             for change in pending {
@@ -2466,8 +2525,7 @@ impl Store {
             self.serials(&table)?;
         }
         let mut kept = self.kept.borrow_mut();
-        kept.remove(name);
-        for known in stored_indexes.keys() {
+        for known in stored_trees.keys() {
             kept.remove(known);
         }
         self.pending.borrow_mut().remove(name);
@@ -2556,17 +2614,12 @@ impl Store {
         data
     }
 
-    /// Rewrites every row of `table`, stored with `fields`, as its schema fills it.
-    fn rewrite(&self, table: &Table, fields: &[String]) -> Result<()> {
-        let pages: Vec<(Vec<u8>, Place)> = table
-            .tree
-            .pages
-            .borrow()
-            .iter()
-            .map(|(first, slot)| (first.to_vec(), slot.place().expect("a stored page has a place")))
-            .collect();
-        let rows = self.stored_rows(&pages, fields)?;
-        *table.tree.pages.borrow_mut() = Pages::default();
+    /// Puts the rows stored as `stored` in place of those of `table`, as its schema fills them.
+    fn rewrite(&self, table: &Table, stored: &Kept) -> Result<()> {
+        let rows = self.stored_rows(&stored.pages, &stored.fields)?;
+        for part in &table.parts {
+            *part.rows.pages.borrow_mut() = Pages::default();
+        }
         for row in rows {
             let row = self.filled(table, &row)?;
             let key = table.key(&row)?;
@@ -4078,6 +4131,7 @@ fn carried(previous: &Schema, schema: Arc<Schema>, dropped: &[String]) -> Result
         key: schema.key.clone(),
         indexes: schema.indexes.iter().cloned().chain(taken).collect(),
         description: schema.description.clone(),
+        partition: schema.partition.clone(),
     }))
 }
 
@@ -4142,6 +4196,7 @@ fn ordered(schema: Arc<Schema>, names: &[String]) -> Arc<Schema> {
         key: schema.key.clone(),
         indexes: schema.indexes.clone(),
         description: schema.description.clone(),
+        partition: schema.partition.clone(),
     })
 }
 
@@ -4340,6 +4395,7 @@ mod tests {
             key: vec!["id".to_string()],
             indexes: Vec::new(),
             description: None,
+            partition: None,
         })
     }
 
@@ -4429,6 +4485,7 @@ mod tests {
             key: vec!["id".to_string()],
             indexes: Vec::new(),
             description: None,
+            partition: None,
         });
         let sim = disk::Sim::new();
         let store = on(&sim);
@@ -4526,6 +4583,7 @@ mod tests {
                 filter: None,
             }],
             description: None,
+            partition: None,
         });
         let pair = |id: i64, v: i64| row(&[Value::Int(id), Value::Int(v)]);
         let sim = disk::Sim::new();
@@ -4846,7 +4904,7 @@ mod tests {
         };
         let named = || store.files.as_ref().unwrap().data.borrow().0.clone();
         fill("a");
-        let (version, file) = (t.tree.pages.borrow().clone(), named());
+        let (version, file) = (t.parts[0].rows.pages.borrow().clone(), named());
         shared(&version);
         ["b", "c", "d", "e"].into_iter().for_each(fill);
         assert_ne!(named(), file);
@@ -4855,7 +4913,7 @@ mod tests {
         for slot in version.values() {
             // Without the cache, the page is read from the file.
             cache::forget_page(slot.id);
-            let page = t.tree.page(slot).unwrap();
+            let page = t.parts[0].rows.page(slot).unwrap();
             for at in 0..page.len() {
                 assert_eq!(t.row(page.entry(at)).unwrap()[1].text(), "a".repeat(100));
                 rows += 1;

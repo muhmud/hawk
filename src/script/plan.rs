@@ -991,9 +991,9 @@ fn read_stored(
             });
         }
         crate::store::plan::Plan::Range(range) => range.bounds(),
-        crate::store::plan::Plan::Scan(_) => (&[][..], None),
+        crate::store::plan::Plan::Scan(..) => (&[][..], None),
     };
-    table.pages_within(lower, upper, |columns| {
+    table.pages_within(plan.only(), lower, upper, |columns| {
         let batch = Page {
             columns,
             cursor,

@@ -20,7 +20,7 @@ use super::plan::Session;
 use super::row::{from_lua, present, to_lua};
 use super::stream::Stream;
 use crate::bound::Bound;
-use crate::schema::Invalid;
+use crate::schema::{Invalid, Partition, Schema};
 use crate::store::log::Segment;
 use crate::store::mirror::Confirm;
 use crate::store::plan::Choice;
@@ -804,14 +804,15 @@ impl UserData for LuaStore {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         // `shop:table(name, schema, options)`: the table `name`, whose rows fit `schema`.
         // `{ engine = "columns", order = "ts" }` makes it a column table, whose rows are
-        // appended, ordered by `ts`; see `store::columns`. `{ migrate = true }` converts
+        // appended, ordered by `ts`; see `store::columns`. `{ partition = "customer" }` divides
+        // the rows by that field; see `store::parts`. `{ migrate = true }` converts
         // the stored rows to a schema they do not fit; see `Store::declare()`.
         methods.add_method(
             "table",
             |lua, this, (name, schema, options): (String, AnyUserData, Option<Table>)| {
                 let schema = super::schema::schema_of(&schema)
                     .ok_or_else(|| mlua::Error::runtime("table: expected a schema, as schema() makes"))?;
-                let (mut columns, mut order, mut migrate) = (false, None, false);
+                let (mut columns, mut order, mut migrate, mut partition) = (false, None, false, None);
                 let (mut version, mut up, mut down, mut dropped) = (1, None, None, Vec::new());
                 let mut prints = Vec::new();
                 let (mut reference, mut seed): (Option<Table>, Option<Table>) = (None, None);
@@ -845,6 +846,12 @@ impl UserData for LuaStore {
                                 "table: {name} is a function of a row"
                             )))
                         }
+                        (name, Value::String(field)) if name == "partition" => {
+                            partition = Some(field.to_str()?.to_string())
+                        }
+                        (name, _) if name == "partition" => {
+                            return Err(mlua::Error::runtime("table: partition is the name of a field"))
+                        }
                         (name, Value::Table(names)) if name == "drop" => {
                             dropped = names.sequence_values::<String>().collect::<mlua::Result<_>>()?
                         }
@@ -870,6 +877,16 @@ impl UserData for LuaStore {
                 if columns && (reference.is_some() || seed.is_some()) {
                     return Err(mlua::Error::runtime("table: rows and seed are for a table of rows"));
                 }
+                let schema = match partition {
+                    Some(_) if columns => {
+                        return Err(mlua::Error::runtime("table: partition is for a table of rows"));
+                    }
+                    Some(field) => Arc::new(Schema {
+                        partition: Some(Partition { field, count: 0 }),
+                        ..(*schema).clone()
+                    }),
+                    None => schema,
+                };
                 if store::hidden(&name) {
                     return Err(mlua::Error::runtime("table: a name that starts with \":\" is hawk's"));
                 }

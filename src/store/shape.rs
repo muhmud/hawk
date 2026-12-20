@@ -5,7 +5,8 @@
 //!   shape      a schema's fields and key as JSON, with each field's kind and the
 //!              constraints that have values, e.g.
 //!              `{ "fields": [{ "name": "qty", "kind": "integer", "min": 1 }], "key": ["id"] }`.
-//!              A field with a default or generated has `"filled": true`. Checks,
+//!              A field with a default or generated has `"filled": true`, and a table
+//!              in partitions `"partition": { "field": "id", "count": 16 }`. Checks,
 //!              defaults and generated fields are functions of the program, so a
 //!              shape holds none of them
 //!   filled     a field added with a default or generated, which the store fills in
@@ -15,6 +16,7 @@
 //!              applies once every stored row passes the new schema
 //!   refused    a change to what stored rows mean, e.g. a field's kind, which needs a
 //!              new version or `migrate`
+//!   divided    a change to how the rows are divided into partitions, which moves them
 //!
 //! A declaration's fields keep the stored order, with the fields it adds after them, so
 //! that a stored row reads without being rewritten; see `ordered()`.
@@ -24,7 +26,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value as Json};
 
-use crate::schema::{Kind, Schema, Type};
+use crate::schema::{Kind, Partition, Schema, Type};
 use crate::value::Value;
 
 /// The shape of `schema`; see the glossary.
@@ -38,7 +40,11 @@ pub fn of(schema: &Schema) -> Json {
             Json::Object(field)
         })
         .collect();
-    json!({ "fields": fields, "key": schema.key })
+    let mut shape = json!({ "fields": fields, "key": schema.key });
+    if let Some(Partition { field, count }) = &schema.partition {
+        shape["partition"] = json!({ "field": field, "count": count });
+    }
+    shape
 }
 
 fn typed(kind: &Type) -> Map<String, Json> {
@@ -83,7 +89,17 @@ pub fn schema(shape: &Json) -> Result<Schema> {
     Ok(Schema {
         fields: fields_of(&shape["fields"])?,
         key: key.iter().filter_map(Json::as_str).map(str::to_string).collect(),
+        partition: partition(shape),
         ..Schema::default()
+    })
+}
+
+/// How the rows of a table of `shape` are divided, if they are.
+pub fn partition(shape: &Json) -> Option<Partition> {
+    let partition = shape.get("partition")?;
+    Some(Partition {
+        field: partition["field"].as_str()?.to_string(),
+        count: partition["count"].as_u64()? as usize,
     })
 }
 
@@ -146,6 +162,7 @@ pub struct Difference {
     pub loosened: Vec<String>,
     pub tightened: Vec<String>,
     pub refused: Vec<String>,
+    pub divided: bool,
 }
 
 impl Difference {
@@ -155,12 +172,16 @@ impl Difference {
             && self.loosened.is_empty()
             && self.tightened.is_empty()
             && self.refused.is_empty()
+            && !self.divided
     }
 }
 
 /// How the shape `new` differs from the stored shape `old`.
 pub fn compare(old: &Json, new: &Json) -> Difference {
-    let mut difference = Difference::default();
+    let mut difference = Difference {
+        divided: partition(old) != partition(new),
+        ..Difference::default()
+    };
     if old["key"] != new["key"] {
         difference
             .refused

@@ -12,7 +12,7 @@ use anyhow::{bail, Result};
 use super::disk::Sim;
 use super::log::{Segment, Settings};
 use super::{Durability, Options, Put, Store, Table};
-use crate::schema::{Index, Kind, Schema, Type};
+use crate::schema::{Index, Kind, Partition, Schema, Type};
 use crate::value::Value;
 
 /// The rows of the table, by `id`.
@@ -25,7 +25,8 @@ enum Change {
     Delete(i64),
 }
 
-fn schema() -> Arc<Schema> {
+/// The schema of the table, divided into `parts` partitions unless that is 0.
+fn schema(parts: usize) -> Arc<Schema> {
     Arc::new(Schema {
         fields: vec![
             ("id".to_string(), Type::new(Kind::Integer)),
@@ -40,16 +41,20 @@ fn schema() -> Arc<Schema> {
             filter: None,
         }],
         description: None,
+        partition: (parts > 0).then(|| Partition {
+            field: "id".to_string(),
+            count: parts,
+        }),
     })
 }
 
-fn open(sim: &Arc<Sim>, settings: Settings) -> Result<(Store, Arc<Table>)> {
+fn open(sim: &Arc<Sim>, settings: Settings, parts: usize) -> Result<(Store, Arc<Table>)> {
     let options = Options {
         log: settings,
         ..Options::new(Durability::Commit)
     };
     let store = Store::open_on(Arc::new(sim.clone()), Some(Path::new("/store")), options)?;
-    let table = store.table("t", schema())?;
+    let table = store.table("t", schema(parts))?;
     Ok((store, table))
 }
 
@@ -132,6 +137,12 @@ pub fn generator(mut seed: u64) -> impl FnMut(u64) -> u64 {
     }
 }
 
+/// How many partitions the table is declared with, most often as many as before, so that some
+/// declarations move every row.
+fn divided(random: &mut impl FnMut(u64) -> u64) -> usize {
+    [3, 3, 3, 3, 5, 0][random(6) as usize]
+}
+
 /// Opens the store on a crashed copy of `sim`, failing an operation of the open at
 /// random, which a second open must recover from.
 fn recover(
@@ -141,16 +152,17 @@ fn recover(
     seed: u64,
 ) -> (Arc<Sim>, Store, Arc<Table>) {
     let crashed = sim.crashed(random);
+    let parts = divided(random);
     if random(3) == 0 {
         crashed.fail_after(1 + random(6));
-        let opened = open(&crashed, settings);
+        let opened = open(&crashed, settings, parts);
         crashed.clear_failure();
         if let Ok((store, table)) = opened {
             return (crashed, store, table);
         }
     }
-    let (store, table) =
-        open(&crashed, settings).unwrap_or_else(|error| panic!("seed {seed}: a store opens after a crash: {error:#}"));
+    let (store, table) = open(&crashed, settings, parts)
+        .unwrap_or_else(|error| panic!("seed {seed}: a store opens after a crash: {error:#}"));
     (crashed, store, table)
 }
 
@@ -186,7 +198,7 @@ fn a_store_keeps_what_it_acknowledged_through_failures_and_crashes() {
             archive: false,
         };
         let mut sim = Sim::new();
-        let (mut store, mut table) = open(&sim, settings).unwrap();
+        let (mut store, mut table) = open(&sim, settings, divided(&mut random)).unwrap();
         let mut model = Rows::new();
         for step in 0..120 {
             let changes: Vec<Change> = (0..1 + random(3) * random(3))
@@ -213,7 +225,7 @@ fn a_store_keeps_what_it_acknowledged_through_failures_and_crashes() {
                 1 => {
                     drop(table);
                     drop(store);
-                    (store, table) = open(&sim, settings).unwrap();
+                    (store, table) = open(&sim, settings, divided(&mut random)).unwrap();
                     same(&rows(&table), &model, &format!("reopened, {context}"));
                 }
                 2 | 3 => {

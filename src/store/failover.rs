@@ -17,7 +17,7 @@ use super::feed::Feed;
 use super::log::{Segment, Settings};
 use super::mirror::{next_term, Answer, Claim, Confirm, Incoming, Outcome, Seen, Start};
 use super::{Durability, Options, Put, Store};
-use crate::schema::{Index, Kind, Schema, Type};
+use crate::schema::{Index, Kind, Partition, Schema, Type};
 use crate::value::Value;
 
 type Ids = BTreeSet<i64>;
@@ -43,6 +43,10 @@ fn schema() -> Arc<Schema> {
             unique: false,
             filter: None,
         }],
+        partition: Some(Partition {
+            field: "id".to_string(),
+            count: 3,
+        }),
         ..Schema::default()
     })
 }

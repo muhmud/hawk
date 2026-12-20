@@ -15,7 +15,7 @@ use super::crash::{generator, runs};
 use super::disk::Sim;
 use super::log::{self, Segment, Settings};
 use super::{shared, Durability, Options, Put, Store, Table};
-use crate::schema::{Index, Kind, Schema, Type};
+use crate::schema::{Index, Kind, Partition, Schema, Type};
 use crate::value::Value;
 
 const ACCOUNTS: i64 = 8;
@@ -38,6 +38,10 @@ fn schema(value: &str) -> Arc<Schema> {
             unique: false,
             filter: None,
         }],
+        partition: Some(Partition {
+            field: "id".to_string(),
+            count: 3,
+        }),
         ..Schema::default()
     })
 }

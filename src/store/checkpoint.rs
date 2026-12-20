@@ -437,7 +437,7 @@ impl Store {
         out.extend_from_slice(&self.time.get().to_le_bytes());
         codec::text(&mut out, data);
         let kept = self.kept.borrow();
-        let trees: usize = tables.values().map(|table| 1 + table.indexes.len()).sum();
+        let trees: usize = tables.values().map(|table| table.trees().count()).sum();
         codec::varint(&mut out, (trees + kept.len()) as u64);
         let names = |out: &mut Vec<u8>, names: &[String]| {
             codec::varint(out, names.len() as u64);

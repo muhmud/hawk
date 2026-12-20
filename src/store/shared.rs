@@ -29,7 +29,8 @@ use super::columns::{Before, LiveColumns};
 use super::disk::{Disk, Real};
 use super::locked::Locked;
 use super::mirror::Wake;
-use super::{log, published, shape, turn, undo, Core, Options, Pages, Queue, Store, Table, Tree, Undo};
+use super::parts::Held;
+use super::{log, published, shape, turn, undo, Core, Options, Queue, Store, Table, Undo};
 use crate::schema::{Fill, Index, Schema};
 
 /// See the glossary.
@@ -103,9 +104,7 @@ struct Live {
     declaration: Option<Arc<Declaration>>,
     /// The counters of its serial fields.
     serials: Vec<(String, Arc<AtomicI64>)>,
-    rows: Pages,
-    /// The entries of each index, in the schema's order.
-    indexes: Vec<Pages>,
+    parts: Vec<Arc<Held>>,
 }
 
 /// How a Lua declared a table, which every other that declares it has to do too.
@@ -212,12 +211,7 @@ impl Live {
             plain: plain.is_some(),
             declaration: table.declaration.clone(),
             serials: serials.collect(),
-            rows: table.tree.pages.borrow().clone(),
-            indexes: table
-                .indexes
-                .iter()
-                .map(|indexed| indexed.tree.pages.borrow().clone())
-                .collect(),
+            parts: table.parts.iter().map(|part| Arc::new(part.held())).collect(),
         }
     }
 
@@ -225,29 +219,17 @@ impl Live {
     fn is(&self, table: &Table) -> bool {
         self.fits(table)
             && (self.declaration.is_some() || table.declaration.is_none())
-            && self.rows.same(&table.tree.pages.borrow())
-            && self
-                .indexes
-                .iter()
-                .zip(&table.indexes)
-                .all(|(pages, indexed)| pages.same(&indexed.tree.pages.borrow()))
+            && table.parts.iter().zip(&self.parts).all(|(part, held)| part.is(held))
     }
 
     /// Whether `table` can hold its pages.
     fn fits(&self, table: &Table) -> bool {
-        self.made == table.made && self.indexes.len() == table.indexes.len()
+        self.made == table.made
     }
 
     fn give(&self, table: &Table) {
-        let set = |tree: &Tree, pages: &Pages| {
-            let same = tree.pages.borrow().same(pages);
-            if !same {
-                tree.pages.set(pages.clone());
-            }
-        };
-        set(&table.tree, &self.rows);
-        for (indexed, pages) in table.indexes.iter().zip(&self.indexes) {
-            set(&indexed.tree, pages);
+        for (part, held) in table.parts.iter().zip(&self.parts) {
+            part.give(held);
         }
     }
 

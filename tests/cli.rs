@@ -11919,3 +11919,64 @@ print(store("left"):table("t", s):get(1).n, store("right"):table("t", s):get(1).
     assert!(run.success, "{}", run.stderr);
     assert_eq!(run.stdout, "880\t120\n", "{}", run.stderr);
 }
+
+#[test]
+fn a_table_divided_into_partitions_reads_as_before_and_can_be_divided_again() {
+    let dir = dir("partitions");
+    let run = |options: &str, rest: &str| {
+        let program = format!(
+            r#"
+            local shop = store("{}")
+            local s = schema({{ customer = types.text, id = types.integer, qty = types.integer }},
+                {{ key = {{ "customer", "id" }}, index = {{ "qty" }} }})
+            local orders = shop:table("orders", s, {options})
+            {rest}
+            "#,
+            dir.join("shop").display()
+        );
+        hawk(&["-o", "csv", &program], "")
+    };
+    let made = run(
+        "{ partition = \"customer\" }",
+        r#"
+        shop:transaction(function()
+            for id = 1, 300 do orders:insert { customer = "c" .. id % 7, id = id, qty = id % 10 } end
+        end)
+        print(orders:rows():where |customer == "c3" and id < 20|:explain())
+        "#,
+    );
+    assert!(made.success, "{}", made.stderr);
+    assert!(
+        made.stdout.contains("orders, 1 of 16 partitions"),
+        "{}{}",
+        made.stdout,
+        made.stderr
+    );
+    let read = r#"
+        orders:rows():where |id > 280|:write()
+        orders:rows():where |qty == 4 and customer == "c3"|:select { n = count(), least = min("id") }:write()
+        print(orders:get { customer = "c3", id = 3 }.qty)
+    "#;
+    let expected = run("{ partition = \"customer\" }", read);
+    assert!(expected.success, "{}", expected.stderr);
+    assert!(expected.stdout.contains("c0,287,7"), "{}", expected.stdout);
+    for options in ["{}", "{ partition = \"id\" }", "{ partition = \"customer\" }"] {
+        let again = run(options, read);
+        assert!(again.success, "{options}: {}", again.stderr);
+        assert_eq!(again.stdout, expected.stdout, "{options}");
+    }
+    let refused = run("{ partition = \"qty\" }", "");
+    assert!(
+        refused
+            .stderr
+            .contains("partition = \"qty\" needs qty in the key, which is customer, id"),
+        "{}",
+        refused.stderr
+    );
+    let refused = run("{ partition = \"customer\", engine = \"columns\" }", "");
+    assert!(
+        refused.stderr.contains("table: partition is for a table of rows"),
+        "{}",
+        refused.stderr
+    );
+}

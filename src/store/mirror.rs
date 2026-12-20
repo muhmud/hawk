@@ -970,26 +970,21 @@ impl Store {
                 continue;
             }
             let mut kept = self.kept.borrow_mut();
-            for (stored, _, tree) in table.manifested() {
+            for tree in table.trees() {
                 *tree.pages.borrow_mut() = Default::default();
-                if let Some(pages) = kept.remove(&stored) {
-                    tree.load(&pages.pages, &self.data());
-                    if let Some(indexed) = table
-                        .indexes
-                        .iter()
-                        .find(|indexed| indexed.stored_name(&name) == stored)
-                    {
-                        indexed.built.set(true);
-                    }
-                } else if let Some(indexed) = table
-                    .indexes
-                    .iter()
-                    .find(|indexed| indexed.stored_name(&name) == stored)
-                {
-                    indexed.built.set(false);
-                }
             }
-            kept.retain(|stored, _| !stored.starts_with(&format!("{name}\0")));
+            if !table.load_rows(&kept, &self.data()) {
+                drop(kept);
+                self.tables.borrow_mut().remove(&name);
+                self.bare.borrow_mut().remove(&name);
+                table.retired.set(true);
+                continue;
+            }
+            for (at, indexed) in table.indexes.iter().enumerate() {
+                indexed.built.set(false);
+                table.load_index(at, &kept, &self.data());
+            }
+            kept.retain(|stored, _| *stored != name && !stored.starts_with(&format!("{name}\0")));
             drop(kept);
             for (at, indexed) in table.indexes.iter().enumerate() {
                 if !indexed.built.get() {

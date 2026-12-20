@@ -13,6 +13,7 @@
 
 use std::sync::Arc;
 
+use super::parts::Held;
 use super::{Durability, Options, Pages, Store, Table};
 use crate::schema::{Fill, Kind, Schema, Type};
 
@@ -31,9 +32,7 @@ struct Shared {
     id: u64,
     /// The same one for as long as the table is declared, by which a `Reading` knows it.
     schema: Arc<Schema>,
-    rows: Pages,
-    /// The entries of each index, in the schema's order.
-    indexes: Vec<Pages>,
+    parts: Vec<Held>,
 }
 
 /// Whether a value of `kind` within a row calls a function as it is checked.
@@ -65,6 +64,7 @@ pub(super) fn plain(schema: &Schema) -> Option<Schema> {
         strict: schema.strict,
         key: schema.key.clone(),
         indexes: schema.indexes.clone(),
+        partition: schema.partition.clone(),
         ..Schema::default()
     })
 }
@@ -117,12 +117,7 @@ impl Store {
                         name: table.name.clone(),
                         id: table.id,
                         schema: schema.clone(),
-                        rows: table.tree.pages.borrow().clone(),
-                        indexes: table
-                            .indexes
-                            .iter()
-                            .map(|indexed| indexed.tree.pages.borrow().clone())
-                            .collect(),
+                        parts: table.parts.iter().map(|part| part.held()).collect(),
                     })
                 }))
             })
@@ -182,13 +177,7 @@ impl Published {
 impl Shared {
     /// Whether it holds what `table`, whose plain schema is `schema`, holds now.
     fn is(&self, schema: &Arc<Schema>, table: &Table) -> bool {
-        Arc::ptr_eq(&self.schema, schema)
-            && self.rows.same(&table.tree.pages.borrow())
-            && self
-                .indexes
-                .iter()
-                .zip(&table.indexes)
-                .all(|(pages, indexed)| pages.same(&indexed.tree.pages.borrow()))
+        Arc::ptr_eq(&self.schema, schema) && table.parts.iter().zip(&self.parts).all(|(part, held)| part.is(held))
     }
 
     /// A table of the calling thread, with no rows.
@@ -227,10 +216,11 @@ impl Reading {
             let tables = self.store.tables.borrow();
             for shared in &published.tables {
                 let table = &tables[&shared.name];
-                let pages = |pages: &Pages| if empty { Pages::default() } else { pages.clone() };
-                *table.tree.pages.borrow_mut() = pages(&shared.rows);
-                for (indexed, entries) in table.indexes.iter().zip(&shared.indexes) {
-                    *indexed.tree.pages.borrow_mut() = pages(entries);
+                for (part, held) in table.parts.iter().zip(&shared.parts) {
+                    match empty {
+                        true => part.trees().for_each(|tree| tree.pages.set(Pages::default())),
+                        false => part.give(held),
+                    }
                 }
             }
         };

@@ -1,6 +1,7 @@
 //! The runtime that keeps hawk up after its program, while the program serves: what
 //! wakes the thread that runs Lua, and the threads that wait on the network and on
-//! time to wake it.
+//! time to wake it. They are tasks of one runtime, `runtime()`, so that many wait on few
+//! threads.
 //!
 //! Glossary:
 //!   event    something for the Lua thread to do, sent over one channel: a request,
@@ -10,12 +11,14 @@
 //! NOTE: Lua runs on one thread, so events are handled one at a time, in the order
 //! they come. A long handler holds up those after it.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{bail, Result};
+use tokio::task::AbortHandle;
 
 use crate::{http, sql, wire};
 
@@ -101,27 +104,44 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// How often `wait()` looks for a cancelled entry of the REPL.
+const WOKEN: Duration = Duration::from_millis(100);
+
+/// Waits for `work` on this thread, until it ends or `io::check()` fails.
+///
+/// NOTE: a task of the runtime cannot call it.
+pub fn wait<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    runtime().block_on(async {
+        let mut work = std::pin::pin!(work);
+        loop {
+            match tokio::time::timeout(WOKEN, &mut work).await {
+                Ok(outcome) => return outcome,
+                Err(_) => crate::io::check()?,
+            }
+        }
+    })
+}
+
 /// Starts timer `number`, which is due every `interval`. A tick that comes while the
 /// one before is still waiting or running is left out, so runs never pile up. The
 /// flag it gives is set while a tick waits or runs, and the Lua thread clears it once
-/// it has run the timer. Setting `stopped` ends the timer.
-pub fn every(number: usize, interval: Duration, stopped: Arc<AtomicBool>) -> Arc<AtomicBool> {
+/// it has run the timer. The handle ends the timer.
+pub fn every(number: usize, interval: Duration) -> (Arc<AtomicBool>, AbortHandle) {
     let pending = Arc::new(AtomicBool::new(false));
     let events = events();
     let waiting = pending.clone();
-    std::thread::Builder::new()
-        .name(format!("hawk-every-{number}"))
-        .spawn(move || loop {
-            std::thread::sleep(interval);
-            if stopping() || stopped.load(Ordering::SeqCst) {
+    let timer = runtime().spawn(async move {
+        loop {
+            tokio::time::sleep(interval).await;
+            if stopping() {
                 return;
             }
             if !waiting.swap(true, Ordering::SeqCst) && events.send(Event::Tick(number)).is_err() {
                 return;
             }
-        })
-        .expect("a timer thread starts");
-    pending
+        }
+    });
+    (pending, timer.abort_handle())
 }
 
 /// The interval that `text` gives, e.g. `500ms`, `30s`, `5m`, `1h` or `1d`.

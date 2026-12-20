@@ -82,8 +82,9 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
             options.options.mirror = true;
             let mut first = None;
             if !made {
-                let mut link = mirror::link(&homes, &Claim::default()).map_err(failed("mirror"))?;
-                link.take_base(&directory).map_err(failed("mirror"))?;
+                let mut link =
+                    crate::server::wait(mirror::link(&homes, &Claim::default())).map_err(failed("mirror"))?;
+                crate::server::wait(link.take_base(&directory)).map_err(failed("mirror"))?;
                 first = Some(link);
             }
             let mirroring = Arc::new(Mirroring {

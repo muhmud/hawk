@@ -780,7 +780,7 @@ impl RemoteReader {
         let failed = failed("follow");
         let mut position = None;
         let outcome = (|| {
-            while let Some(txs) = feed.transactions()? {
+            while let Some(txs) = crate::server::wait(feed.transactions())? {
                 for tx in txs {
                     if !tx.changes.is_empty() {
                         handle(&tx)?;
@@ -829,7 +829,7 @@ impl UserData for RemoteReader {
                 }
             }
             let client = this.connection.client.borrow().again();
-            let open = |client| Feed::open(client, &this.name, !live);
+            let open = |client| crate::server::wait(Feed::open(client, &this.name, !live));
             let feed = client.and_then(open).map_err(failed("follow"))?;
             match live {
                 true => super::serve::follow(lua, feed, handler(lua, function), tries)?.into_lua(lua),

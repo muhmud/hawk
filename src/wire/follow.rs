@@ -1,5 +1,5 @@
 //! Following the log of a store that another hawk serves: the feed as it is sent, as it
-//! is received, and the thread that takes it for a program that serves.
+//! is received, and the task that takes it for a program that serves.
 //!
 //! Glossary:
 //!   feed      the frames that answer `Request::Follow`. The first whole payload is the
@@ -17,14 +17,17 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 
-use super::client::Client;
+use tokio::sync::{oneshot, watch};
+use tokio::task::{block_in_place, spawn_blocking};
+use tokio::time::timeout;
+
+use super::client::{Client, Socket};
 use super::{deflate, inflate, Frame, Kind, Request, LARGEST_BLOCK, LAST, WHOLE};
 use crate::http::Sending;
 use crate::server::{self, Event};
@@ -74,31 +77,44 @@ pub(super) fn payload(end: u64, records: &[Encoded], compress: bool) -> Result<V
 
 /// The payloads of a feed as they are received, over a connection of its own.
 pub(super) struct Payloads {
+    /// What made the connection, which `socket` has now.
     pub client: Client,
+    socket: Socket,
     id: u32,
     pieces: Vec<u8>,
     ended: bool,
 }
 
 impl Payloads {
-    /// Sends `request`, which a feed answers, over `client`.
-    pub fn start(mut client: Client, request: &Request) -> Result<Payloads> {
-        let id = client.start(request)?;
-        Ok(Payloads {
-            client,
-            id,
-            pieces: Vec::new(),
-            ended: false,
-        })
+    /// Sends `request`, which a feed answers, over what `connect` gives.
+    pub async fn start(
+        connect: impl FnOnce() -> Result<Client> + Send + 'static,
+        request: Request,
+    ) -> Result<Payloads> {
+        let started = spawn_blocking(move || {
+            let mut client = connect()?;
+            let id = client.start(&request)?;
+            Ok(Payloads {
+                socket: client.detach()?,
+                client,
+                id,
+                pieces: Vec::new(),
+                ended: false,
+            })
+        });
+        started.await?
     }
 
     /// The next whole payload, or `None` at the end of the feed.
-    pub fn next(&mut self) -> Result<Option<Vec<u8>>> {
+    pub async fn next(&mut self) -> Result<Option<Vec<u8>>> {
         if self.ended {
             return Ok(None);
         }
         loop {
-            let bytes = self.client.frame(Instant::now() + SILENCE)?;
+            let Ok(bytes) = timeout(SILENCE, self.socket.frame()).await else {
+                bail!("{} sent nothing for {}s", self.client.url(), SILENCE.as_secs());
+            };
+            let bytes = bytes?;
             let frame = Frame::read(&bytes)?;
             ensure!(frame.id == self.id, "{} sent a reply to no request", self.client.url());
             match frame.kind {
@@ -119,15 +135,24 @@ impl Payloads {
                 return Ok(None);
             }
             if frame.flags & WHOLE != 0 {
-                return inflate(&std::mem::take(&mut self.pieces)).map(Some);
+                let pieces = std::mem::take(&mut self.pieces);
+                return apart(pieces.len(), || inflate(&pieces)).map(Some);
             }
         }
     }
 
     /// Sends `frame`, which `make` makes for the id of the feed's request.
-    pub fn post(&mut self, make: impl FnOnce(u32) -> Vec<u8>) -> Result<()> {
-        let frame = make(self.id);
-        self.client.post(&frame)
+    pub async fn post(&mut self, make: impl FnOnce(u32) -> Vec<u8>) -> Result<()> {
+        self.socket.post(&make(self.id)).await
+    }
+}
+
+/// Runs `work` over `bytes` bytes, and if they are many, has other threads take the tasks that
+/// this one runs.
+pub(super) fn apart<T>(bytes: usize, work: impl FnOnce() -> T) -> T {
+    match bytes > 64 << 10 {
+        true => block_in_place(work),
+        false => work(),
     }
 }
 
@@ -161,8 +186,8 @@ pub struct Feed {
 impl Feed {
     /// Follows the store of `client`, which nothing else uses, from the position of
     /// `reader`. With `once`, the feed ends with the last commit there is now.
-    pub fn open(client: Client, reader: &str, once: bool) -> Result<Feed> {
-        let (payloads, header) = Feed::start(client, reader, None, once)?;
+    pub async fn open(client: Client, reader: &str, once: bool) -> Result<Feed> {
+        let (payloads, header) = Feed::start(move || Ok(client), reader, None, once).await?;
         Ok(Feed {
             payloads,
             reader: reader.to_string(),
@@ -173,22 +198,27 @@ impl Feed {
         })
     }
 
-    fn start(client: Client, reader: &str, from: Option<u64>, once: bool) -> Result<(Payloads, log::Header)> {
+    async fn start(
+        connect: impl FnOnce() -> Result<Client> + Send + 'static,
+        reader: &str,
+        from: Option<u64>,
+        once: bool,
+    ) -> Result<(Payloads, log::Header)> {
         let request = Request::Follow {
             reader: reader.to_string(),
             from,
             once,
         };
-        let mut payloads = Payloads::start(client, &request)?;
-        let payload = payloads.next()?.context("the feed has no header")?;
+        let mut payloads = Payloads::start(connect, request).await?;
+        let payload = payloads.next().await?.context("the feed has no header")?;
         let (header, _) = log::framed(&payload).context("the feed's header is damaged")?;
         Ok((payloads, log::header(header)?))
     }
 
     /// Connects again, and goes on after the last transaction that was handled.
-    fn reopen(&mut self) -> Result<()> {
-        let client = self.payloads.client.again()?;
-        let (payloads, header) = Feed::start(client, &self.reader, self.next, false)?;
+    async fn reopen(&mut self) -> Result<()> {
+        let connect = self.payloads.client.another();
+        let (payloads, header) = Feed::start(connect, &self.reader, self.next, false).await?;
         self.payloads = payloads;
         if self.store != header.store {
             bail!(Refused(format!(
@@ -201,22 +231,24 @@ impl Feed {
     }
 
     /// The next transactions, in order, or `None` at the end of the feed.
-    pub fn transactions(&mut self) -> Result<Option<VecDeque<Tx>>> {
-        let Some(payload) = self.payloads.next()? else {
+    pub async fn transactions(&mut self) -> Result<Option<VecDeque<Tx>>> {
+        let Some(payload) = self.payloads.next().await? else {
             return Ok(None);
         };
-        let (end, records) = marked(&payload)?;
-        self.end = end;
-        let txs = records
-            .into_iter()
-            .map(|record| Tx::of(log::decoded(record)?, &mut self.catalog));
-        txs.collect::<Result<_>>().map(Some)
+        apart(payload.len(), || {
+            let (end, records) = marked(&payload)?;
+            self.end = end;
+            let txs = records
+                .into_iter()
+                .map(|record| Tx::of(log::decoded(record)?, &mut self.catalog));
+            txs.collect::<Result<_>>().map(Some)
+        })
     }
 
     /// Says that the transactions up to `lsn` are handled.
-    pub fn handled(&mut self, lsn: u64) -> Result<()> {
+    pub async fn handled(&mut self, lsn: u64) -> Result<()> {
         self.next = Some(lsn + 1);
-        self.payloads.post(|id| super::handled(id, lsn))
+        self.payloads.post(|id| super::handled(id, lsn)).await
     }
 }
 
@@ -254,9 +286,9 @@ impl State {
     }
 }
 
-/// What the program and the thread of a follower share.
+/// What the program and the task of a follower share.
 pub struct Control {
-    stopped: AtomicBool,
+    stopped: watch::Sender<bool>,
     tries: u32,
     status: Mutex<Status>,
 }
@@ -266,7 +298,7 @@ impl Control {
     /// a row.
     pub fn new(tries: u32) -> Control {
         Control {
-            stopped: AtomicBool::new(false),
+            stopped: watch::Sender::new(false),
             tries,
             status: Mutex::new(Status {
                 state: State::Following,
@@ -287,12 +319,17 @@ impl Control {
     }
 
     pub fn stop(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
+        self.stopped.send_replace(true);
         self.lock().state = State::Stopped;
     }
 
     pub fn stopped(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst)
+        *self.stopped.borrow()
+    }
+
+    /// Waits until it is stopped.
+    pub(super) async fn stop_asked(&self) {
+        let _ = self.stopped.subscribe().wait_for(|stopped| *stopped).await;
     }
 
     /// Stops the follower for `error`.
@@ -309,7 +346,9 @@ impl Control {
         status.error = Some(error.to_string());
         let again = status.failures < self.tries;
         status.state = if again { State::Retrying } else { State::Stopped };
-        self.stopped.fetch_or(!again, Ordering::SeqCst);
+        if !again {
+            self.stopped.send_replace(true);
+        }
         again
     }
 
@@ -329,7 +368,7 @@ pub struct Followed {
 
 pub enum What {
     /// Transactions to handle in order, and where to say how that went.
-    Transactions(VecDeque<Tx>, Sender<Outcome>),
+    Transactions(VecDeque<Tx>, oneshot::Sender<Outcome>),
     /// A connection that was lost, and why.
     Lost(String),
     /// A follower that has stopped, as trying again would not help, and why.
@@ -346,7 +385,7 @@ pub struct Outcome {
     pub _sending: Sending,
 }
 
-/// Starts the thread that takes `feed` for follower `number`, until it is stopped. A
+/// Starts the task that takes `feed` for follower `number`, until it is stopped. A
 /// connection that is lost is made again, and a transaction whose handler fails is given
 /// to it again, so each is handled at least once and in order.
 pub fn follow(number: usize, feed: Feed, control: Arc<Control>) {
@@ -357,10 +396,7 @@ pub fn follow(number: usize, feed: Feed, control: Arc<Control>) {
         events: server::events(),
         wait: FIRST_WAIT,
     };
-    std::thread::Builder::new()
-        .name(format!("hawk-follow-{number}"))
-        .spawn(move || follower.run())
-        .expect("a follower's thread starts");
+    server::runtime().spawn(async move { follower.run().await });
 }
 
 struct Follower {
@@ -373,9 +409,9 @@ struct Follower {
 }
 
 impl Follower {
-    fn run(&mut self) {
+    async fn run(&mut self) {
         loop {
-            let Err(mut error) = self.take() else {
+            let Err(mut error) = self.take().await else {
                 return;
             };
             let mut told = false;
@@ -399,8 +435,15 @@ impl Follower {
                     self.tell(What::Lost(format!("hawk: follow: {error:#}; trying again")));
                     told = true;
                 }
-                self.pause();
-                match self.feed.reopen() {
+                self.pause().await;
+                if self.over() {
+                    return;
+                }
+                let reopened = tokio::select! {
+                    reopened = self.feed.reopen() => reopened,
+                    () = self.control.stop_asked() => return,
+                };
+                match reopened {
                     Ok(()) => {
                         self.wait = FIRST_WAIT;
                         self.control.lock().state = State::Following;
@@ -416,12 +459,9 @@ impl Follower {
         server::stopping() || self.control.stopped()
     }
 
-    fn pause(&mut self) {
-        let until = Instant::now() + self.wait;
+    async fn pause(&mut self) {
+        let _ = timeout(self.wait, self.control.stop_asked()).await;
         self.wait = (self.wait * 2).min(LONGEST_WAIT);
-        while Instant::now() < until && !self.over() {
-            std::thread::sleep(Duration::from_millis(50));
-        }
     }
 
     fn tell(&self, what: What) {
@@ -433,35 +473,41 @@ impl Follower {
 
     /// Gives the Lua thread the transactions as they come. It returns once the follower
     /// is over, and fails if the feed does.
-    fn take(&mut self) -> Result<()> {
-        while let Some(mut txs) = self.feed.transactions()? {
+    async fn take(&mut self) -> Result<()> {
+        loop {
+            let next = tokio::select! {
+                next = self.feed.transactions() => next?,
+                () = self.control.stop_asked() => None,
+            };
+            let Some(mut txs) = next else {
+                return Ok(());
+            };
             self.control.lock().end = self.feed.end;
             while !txs.is_empty() {
                 if self.over() {
                     return Ok(());
                 }
                 let given = txs.drain(..txs.len().min(MOST_AT_ONCE)).collect();
-                let (done, outcome) = mpsc::channel();
+                let (done, outcome) = oneshot::channel();
                 let sent = self.events.send(Event::Followed(Box::new(Followed {
                     number: self.number,
                     what: What::Transactions(given, done),
                 })));
                 // The Lua thread has ended, or has dropped a follower that was stopped.
-                let (Ok(()), Ok(outcome)) = (sent, outcome.recv()) else {
+                let (Ok(()), Ok(outcome)) = (sent, outcome.await) else {
                     return Ok(());
                 };
                 if let Some(lsn) = outcome.handled {
                     self.wait = FIRST_WAIT;
-                    self.feed.handled(lsn)?;
+                    self.feed.handled(lsn).await?;
                 }
                 let Outcome { left, _sending, .. } = outcome;
                 drop(_sending);
                 if !left.is_empty() {
                     left.into_iter().rev().for_each(|tx| txs.push_front(tx));
-                    self.pause();
+                    self.pause().await;
                 }
             }
         }
-        Ok(())
     }
 }

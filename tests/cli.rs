@@ -3344,6 +3344,49 @@ fn a_follower_takes_commits_as_they_are_made_and_outlives_its_server() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn many_followers_and_timers_share_a_few_threads() {
+    let dir = dir("follow_many");
+    let (server, address) = kept(&dir, "data", "127.0.0.1:0", "");
+    let program = format!(
+        r#"
+        local seen, ticked, told = {{}}, {{}}, false
+        local function tell()
+            if not told and #seen == 100 and #ticked == 200 then told = true print("all came") end
+        end
+        for i = 1, 100 do
+            connect("hawk://{address}/shop"):reader("r" .. i):follow(function(tx)
+                for change in tx:changes {{ table = "orders" }} do
+                    if change.op == "insert" then table.insert(seen, i) tell() end
+                end
+            end)
+        end
+        for i = 1, 200 do
+            local timer
+            timer = every("20ms", function() timer:stop() table.insert(ticked, i) tell() end)
+        end
+        every("1h", function() end)
+        print "following"
+        "#
+    );
+    let following = Running::start(&dir, "many.lua", &program);
+    following.line("following");
+    let run = hawk(
+        &[&format!(
+            "connect('hawk://{address}/shop'):table('orders'):insert {{ id = 1, qty = 1 }}"
+        )],
+        "",
+    );
+    assert!(run.success, "{}", run.stderr);
+    following.line("all came");
+    let threads = std::fs::read_dir(format!("/proc/{}/task", following.child.id())).unwrap();
+    let threads = threads.count();
+    assert!(threads < 50, "{threads} threads");
+    following.stop();
+    server.stop();
+}
+
 #[test]
 fn a_follower_stops_after_too_many_failures_and_says_how_it_is() {
     let dir = dir("follow_status");

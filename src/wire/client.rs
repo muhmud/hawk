@@ -15,6 +15,8 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::timeout;
 
 use super::{
     unpack, Frame, Kind, Request, Texts, COUNTED, HEAD, LARGEST_BLOCK, LARGEST_FRAME, LAST, MOST_WAITING, WHOLE, WINDOW,
@@ -76,11 +78,7 @@ pub struct Client {
     compress: bool,
     timeout: Duration,
     stream: Option<TcpStream>,
-    /// Bytes received that are not yet read, from `taken` on.
-    received: Vec<u8>,
-    taken: usize,
-    /// The bytes of the window that were read and not given back.
-    read: usize,
+    received: Received,
     texts: Texts,
     /// The ticket of the next request.
     next: u32,
@@ -106,9 +104,7 @@ impl Client {
             compress,
             timeout,
             stream: None,
-            received: Vec::new(),
-            taken: 0,
-            read: 0,
+            received: Received::default(),
             texts: Texts::default(),
             next: 0,
             slots: BTreeMap::new(),
@@ -122,7 +118,27 @@ impl Client {
 
     /// Another connection to the same store.
     pub fn again(&self) -> Result<Client> {
-        Client::connect(&self.url, &self.token, self.timeout, self.compress)
+        self.another()()
+    }
+
+    /// What `again()` does, for another thread.
+    pub(super) fn another(&self) -> impl FnOnce() -> Result<Client> + Send + 'static {
+        let (url, token, timeout, compress) = (self.url.clone(), self.token.clone(), self.timeout, self.compress);
+        move || Client::connect(&url, &token, timeout, compress)
+    }
+
+    /// Takes the connection, for a feed whose request was started.
+    ///
+    /// NOTE: it has to be called within the runtime of the network.
+    pub(super) fn detach(&mut self) -> Result<Socket> {
+        let stream = self.stream.take().context("the connection is closed")?;
+        stream.set_nonblocking(true)?;
+        Ok(Socket {
+            url: self.url.clone(),
+            stream: tokio::net::TcpStream::from_std(stream)?,
+            received: std::mem::take(&mut self.received),
+            patience: self.timeout,
+        })
     }
 
     pub fn url(&self) -> &str {
@@ -143,9 +159,7 @@ impl Client {
         stream.set_read_timeout(Some(WOKEN))?;
         stream.set_write_timeout(Some(self.timeout))?;
         self.stream = Some(stream);
-        self.received.clear();
-        self.taken = 0;
-        self.read = 0;
+        self.received = Received::default();
         self.texts = Texts::default();
         let hello = Request::Hello {
             token: self.token.clone(),
@@ -343,36 +357,39 @@ impl Client {
         taken
     }
 
-    /// The next frame without its length. The bytes of the window that it took are given
-    /// back once there are enough of them.
-    pub(super) fn frame(&mut self, deadline: Instant) -> Result<Vec<u8>> {
-        self.fill(4, deadline)?;
-        let head = &self.received[self.taken..self.taken + 4];
-        let length = Reader::new(head).u32()? as usize;
-        if !(HEAD..=LARGEST_FRAME).contains(&length) {
-            self.stream = None;
-            bail!("{} sent something that is not a reply", self.url);
-        }
-        self.fill(4 + length, deadline)?;
-        let start = self.taken + 4;
-        let bytes = self.received[start..start + length].to_vec();
-        self.taken = start + length;
-        if self.taken == self.received.len() {
-            self.received.clear();
-            self.taken = 0;
-        }
-        if bytes[HEAD - 1] & COUNTED != 0 {
-            self.read += length - HEAD;
-            if self.read >= WINDOW / 2 {
-                let more = super::more(std::mem::take(&mut self.read));
-                self.post(&more)?;
+    /// The next frame without its length. If it does not come by `deadline`, the bytes of it
+    /// that did are kept, so that the next call goes on from them.
+    fn frame(&mut self, deadline: Instant) -> Result<Vec<u8>> {
+        let mut chunk = [0; 64 << 10];
+        let mut late = false;
+        loop {
+            match self.received.frame(&self.url) {
+                Ok(Some(bytes)) => {
+                    if let Some(more) = self.received.given_back() {
+                        self.post(&more)?;
+                    }
+                    return Ok(bytes);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.stream = None;
+                    return Err(error);
+                }
             }
+            ensure!(
+                !late,
+                "{} did not reply within {}s, so the request was cancelled; it may have run",
+                self.url,
+                self.timeout.as_secs_f64()
+            );
+            self.read_some(&mut chunk)?;
+            crate::io::check()?;
+            late = Instant::now() >= deadline;
         }
-        Ok(bytes)
     }
 
     /// Sends `frame`, which has no reply.
-    pub(super) fn post(&mut self, frame: &[u8]) -> Result<()> {
+    fn post(&mut self, frame: &[u8]) -> Result<()> {
         let stream = self.stream.as_mut().context("the connection is closed")?;
         let sent = stream.write_all(frame);
         if sent.is_err() {
@@ -428,36 +445,106 @@ impl Client {
         Ok(frame.id)
     }
 
-    /// Receives until `count` bytes are unread. If they do not come by `deadline`, those
-    /// that did are kept, so that the next call goes on from them.
-    fn fill(&mut self, count: usize, deadline: Instant) -> Result<()> {
-        let mut chunk = [0; 64 << 10];
-        while self.received.len() - self.taken < count {
-            let stream = self.stream.as_mut().context("the connection is closed")?;
-            match stream.read(&mut chunk) {
-                Ok(0) => {
-                    self.stream = None;
-                    bail!("{} closed the connection", self.url);
-                }
-                Ok(read) => self.received.extend_from_slice(&chunk[..read]),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                    ) => {}
-                Err(error) => {
-                    self.stream = None;
-                    return Err(error).with_context(|| format!("the connection to {} broke", self.url));
-                }
+    /// Receives what there is, and waits for it for at most `WOKEN`.
+    fn read_some(&mut self, chunk: &mut [u8]) -> Result<()> {
+        let stream = self.stream.as_mut().context("the connection is closed")?;
+        match stream.read(chunk) {
+            Ok(0) => {
+                self.stream = None;
+                bail!("{} closed the connection", self.url);
             }
-            crate::io::check()?;
-            ensure!(
-                Instant::now() < deadline || self.received.len() - self.taken >= count,
-                "{} did not reply within {}s, so the request was cancelled; it may have run",
-                self.url,
-                self.timeout.as_secs_f64()
-            );
+            Ok(read) => self.received.bytes.extend_from_slice(&chunk[..read]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Err(error) => {
+                self.stream = None;
+                return Err(error).with_context(|| format!("the connection to {} broke", self.url));
+            }
         }
         Ok(())
+    }
+}
+
+/// What a connection has received, as it is cut into frames.
+#[derive(Default)]
+struct Received {
+    bytes: Vec<u8>,
+    /// Where the bytes that are not yet read start.
+    taken: usize,
+    /// The bytes of the window that were read and not given back.
+    read: usize,
+}
+
+impl Received {
+    /// The next frame without its length, if the whole of it has come from `url`.
+    fn frame(&mut self, url: &str) -> Result<Option<Vec<u8>>> {
+        let unread = &self.bytes[self.taken..];
+        let length = match unread.first_chunk::<4>() {
+            Some(head) => u32::from_le_bytes(*head) as usize,
+            None => return Ok(self.wait()),
+        };
+        ensure!(
+            (HEAD..=LARGEST_FRAME).contains(&length),
+            "{url} sent something that is not a reply"
+        );
+        let Some(bytes) = unread.get(4..4 + length).map(<[u8]>::to_vec) else {
+            return Ok(self.wait());
+        };
+        self.taken += 4 + length;
+        if bytes[HEAD - 1] & COUNTED != 0 {
+            self.read += length - HEAD;
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Drops the bytes that were read, as more are to come.
+    fn wait(&mut self) -> Option<Vec<u8>> {
+        self.bytes.drain(..self.taken);
+        self.taken = 0;
+        None
+    }
+
+    /// The frame that gives back the bytes of the window that were read, once there are enough
+    /// of them.
+    fn given_back(&mut self) -> Option<Vec<u8>> {
+        (self.read >= WINDOW / 2).then(|| super::more(std::mem::take(&mut self.read)))
+    }
+}
+
+/// A connection that a feed has to itself, for a task of the network's runtime.
+pub(super) struct Socket {
+    url: String,
+    stream: tokio::net::TcpStream,
+    received: Received,
+    /// How long a frame may take to send.
+    patience: Duration,
+}
+
+impl Socket {
+    /// The next frame without its length. If the future is dropped, the next goes on from the
+    /// bytes that came.
+    pub async fn frame(&mut self) -> Result<Vec<u8>> {
+        loop {
+            if let Some(bytes) = self.received.frame(&self.url)? {
+                if let Some(more) = self.received.given_back() {
+                    self.post(&more).await?;
+                }
+                return Ok(bytes);
+            }
+            self.received.bytes.reserve(64 << 10);
+            let read = self.stream.read_buf(&mut self.received.bytes).await;
+            let read = read.with_context(|| format!("the connection to {} broke", self.url))?;
+            ensure!(read > 0, "{} closed the connection", self.url);
+        }
+    }
+
+    /// Sends `frame`, which has no reply.
+    pub async fn post(&mut self, frame: &[u8]) -> Result<()> {
+        let broke = || format!("the connection to {} broke", self.url);
+        let sent = timeout(self.patience, self.stream.write_all(frame)).await;
+        sent.with_context(broke)?.with_context(broke)
     }
 }

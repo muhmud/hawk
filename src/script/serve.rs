@@ -271,9 +271,9 @@ pub(super) fn define(lua: &Lua, env: &Table) -> mlua::Result<()> {
                 ));
             }
             let stopped = Arc::new(AtomicBool::new(false));
-            let pending = server::every(serving.timers.len(), interval, stopped.clone());
+            let (pending, timer) = server::every(serving.timers.len(), interval);
             serving.timers.push((function, pending, stopped.clone()));
-            Ok(Timer(stopped))
+            Ok(Timer(stopped, timer))
         })?,
     )?;
     env.set(
@@ -426,12 +426,13 @@ impl UserData for Databases {
 }
 
 /// What `every()` gives: `timer:stop()` ends the timer.
-pub(super) struct Timer(Arc<AtomicBool>);
+pub(super) struct Timer(Arc<AtomicBool>, tokio::task::AbortHandle);
 
 impl UserData for Timer {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("stop", |_, this, ()| {
             this.0.store(true, Ordering::SeqCst);
+            this.1.abort();
             Ok(())
         });
     }
@@ -1087,7 +1088,7 @@ enum Handled {
     /// The answer to a client that speaks SQL, which says itself what failed.
     Sql(super::sql::Answer),
     /// The primary's records that a mirror has logged, and where to say so.
-    Mirrored(Rc<Store>, std::sync::mpsc::Sender<Kept>),
+    Mirrored(Rc<Store>, tokio::sync::oneshot::Sender<Kept>),
 }
 
 /// What `readers::synced()` gave, for each of the replies that one sync covers.
@@ -1286,7 +1287,7 @@ fn confirmable(told: &Arc<AtomicBool>) {
     }));
 }
 
-/// Does what the thread of a mirror asks, and gives what is left to say once the log is
+/// Does what the task of a mirror asks, and gives what is left to say once the log is
 /// synced.
 fn mirrored(serving: &Shared, mirrored: Mirrored) -> Option<Handled> {
     use crate::wire::mirror::What;
@@ -1296,7 +1297,7 @@ fn mirrored(serving: &Shared, mirrored: Mirrored) -> Option<Handled> {
             note(serving, Note::Failed(why));
             return None;
         }
-        // NOTE: a sender that is dropped ends the thread.
+        // NOTE: a sender that is dropped ends the task.
         _ if !store.is_mirror() => return None,
         What::Claim(done) => {
             let _ = done.send(store.claim());

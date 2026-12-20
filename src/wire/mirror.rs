@@ -1,4 +1,4 @@
-//! Mirroring a store that another hawk serves: the feed as a mirror receives it, the thread
+//! Mirroring a store that another hawk serves: the feed as a mirror receives it, the task
 //! that keeps the mirror connected, and promoting it. See `store::mirror` for the terms.
 //!
 //! Glossary:
@@ -11,15 +11,19 @@
 //!          the primary's Lua thread to learn of it
 //!   home   an address where the primary may be. The mirror tries each in turn
 //!
-//! NOTE: the store belongs to the Lua thread, which the mirror's thread asks for each
-//! change. A base is the exception: it is written beside the store by the mirror's thread.
+//! NOTE: the store belongs to the Lua thread, which the mirror's task asks for each
+//! change. A base is the exception: it is written beside the store by the mirror's task.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use tokio::sync::oneshot;
+use tokio::task::block_in_place;
+use tokio::time::timeout;
 
 use super::client::{self, Client};
 use super::follow::{marked, Control, Payloads, State, FIRST_WAIT, LONGEST_WAIT};
@@ -51,14 +55,15 @@ pub struct Link {
 }
 
 impl Link {
-    fn open(url: &str, homes: &Homes, claim: &Claim) -> Result<Link> {
-        let client = Client::connect(url, &homes.token, PATIENCE, false)?;
+    async fn open(url: &str, homes: &Homes, claim: &Claim) -> Result<Link> {
+        let (url, token) = (url.to_string(), homes.token.clone());
         let request = Request::Mirror {
             name: homes.name.clone(),
             claim: claim.clone(),
         };
-        let mut payloads = Payloads::start(client, &request)?;
-        let answer = Answer::decoded(&payloads.next()?.context("the primary gave no answer")?)?;
+        let connect = move || Client::connect(&url, &token, PATIENCE, false);
+        let mut payloads = Payloads::start(connect, request).await?;
+        let answer = Answer::decoded(&payloads.next().await?.context("the primary gave no answer")?)?;
         Ok(Link { payloads, answer })
     }
 
@@ -67,36 +72,36 @@ impl Link {
     }
 
     /// Writes the base that follows the answer, for the mirror in `directory`.
-    pub fn take_base(&mut self, directory: &Path) -> Result<()> {
+    pub async fn take_base(&mut self, directory: &Path) -> Result<()> {
         let Start::Base { size, .. } = self.answer.start else {
             return Ok(());
         };
         let disk: Arc<dyn Disk> = Arc::new(Real);
         disk.create_dir_all(directory)
             .with_context(|| format!("cannot make {}", directory.display()))?;
-        let manifest = self.payloads.next()?.context("the base has no manifest")?;
+        let manifest = self.payloads.next().await?.context("the base has no manifest")?;
         let mut incoming = Incoming::begin(disk, directory, manifest)?;
         let mut left = size;
         while left > 0 {
-            let part = self.payloads.next()?.context("the base ends early")?;
-            incoming.write(&part)?;
+            let part = self.payloads.next().await?.context("the base ends early")?;
+            block_in_place(|| incoming.write(&part))?;
             left = left
                 .checked_sub(part.len() as u64)
                 .context("the base is larger than the primary said")?;
         }
-        incoming.finish()
+        block_in_place(|| incoming.finish())
     }
 
     /// The next records, which are none for a beat, and the LSN that is confirmed.
-    pub fn records(&mut self) -> Result<(Vec<Encoded>, u64)> {
-        let payload = self.payloads.next()?.context("the primary ended the feed")?;
+    pub async fn records(&mut self) -> Result<(Vec<Encoded>, u64)> {
+        let payload = self.payloads.next().await?.context("the primary ended the feed")?;
         let (confirmed, records) = marked(&payload)?;
         Ok((records.into_iter().map(Encoded::from).collect(), confirmed))
     }
 
     /// Says what the mirror has; see `kept` in the glossary.
-    pub fn kept(&mut self, logged: u64, applied: u64) -> Result<()> {
-        self.payloads.post(|id| super::kept(id, logged, applied))
+    pub async fn kept(&mut self, logged: u64, applied: u64) -> Result<()> {
+        self.payloads.post(|id| super::kept(id, logged, applied)).await
     }
 }
 
@@ -113,10 +118,10 @@ impl std::fmt::Display for Final {
 impl std::error::Error for Final {}
 
 /// Links a mirror that has `claim` to the first of its homes that takes it.
-pub fn link(homes: &Homes, claim: &Claim) -> Result<Link> {
+pub async fn link(homes: &Homes, claim: &Claim) -> Result<Link> {
     let mut errors = Vec::new();
     for url in &homes.urls {
-        let link = match Link::open(url, homes, claim) {
+        let link = match Link::open(url, homes, claim).await {
             Ok(link) => link,
             Err(error) => {
                 errors.push(format!("{url}: {error:#}"));
@@ -137,19 +142,19 @@ pub fn link(homes: &Homes, claim: &Claim) -> Result<Link> {
     Err(anyhow!(errors.join("; ")))
 }
 
-/// Something that the thread of mirror `number` has the Lua thread do.
+/// Something that the task of mirror `number` has the Lua thread do.
 pub struct Mirrored {
     pub number: usize,
     pub what: What,
 }
 
 /// What is done with the store, each with where to say how it went. A sender that is
-/// dropped ends the thread, as the store is no longer a mirror.
+/// dropped ends the task, as the store is no longer a mirror.
 pub enum What {
-    Claim(Sender<Claim>),
+    Claim(oneshot::Sender<Claim>),
     /// Take the primary's answer: cut the log after it, or take the base that was written.
-    Join(Answer, Sender<Kept>),
-    Records(Vec<Encoded>, u64, Sender<Kept>),
+    Join(Answer, oneshot::Sender<Kept>),
+    Records(Vec<Encoded>, u64, oneshot::Sender<Kept>),
     /// The connection was lost, or the mirror has stopped, and why.
     Lost(String),
 }
@@ -165,7 +170,7 @@ pub struct Mirroring {
     pub url: Mutex<Option<String>>,
 }
 
-/// Starts the thread that keeps mirror `number`, whose store is in `directory`, linked to
+/// Starts the task that keeps mirror `number`, whose store is in `directory`, linked to
 /// its primary until `mirroring` is stopped.
 pub fn start(number: usize, mirroring: Arc<Mirroring>, directory: PathBuf) {
     let keeper = Keeper {
@@ -174,10 +179,7 @@ pub fn start(number: usize, mirroring: Arc<Mirroring>, directory: PathBuf) {
         directory,
         events: server::events(),
     };
-    std::thread::Builder::new()
-        .name(format!("hawk-mirror-{number}"))
-        .spawn(move || keeper.run())
-        .expect("a mirror's thread starts");
+    server::runtime().spawn(async move { keeper.run().await });
 }
 
 struct Keeper {
@@ -187,7 +189,7 @@ struct Keeper {
     events: Sender<Event>,
 }
 
-/// Why the thread ends without an error: hawk stops, or the store is a mirror no more.
+/// Why the task ends without an error: hawk stops, or the store is a mirror no more.
 #[derive(Debug)]
 struct Over;
 
@@ -200,13 +202,13 @@ impl std::fmt::Display for Over {
 impl std::error::Error for Over {}
 
 impl Keeper {
-    fn run(&self) {
+    async fn run(&self) {
         let control = &self.mirroring.control;
         let (mut wait, mut told) = (FIRST_WAIT, false);
         control.lock().state = State::Reconnecting;
         loop {
             let mut linked = false;
-            let Err(error) = self.mirror(&mut linked) else {
+            let Err(error) = self.mirror(&mut linked).await else {
                 return;
             };
             if linked {
@@ -229,11 +231,8 @@ impl Keeper {
                 self.tell(What::Lost(format!("hawk: mirror: {error:#}; trying again")));
                 told = true;
             }
-            let until = Instant::now() + wait;
+            let _ = timeout(wait, control.stop_asked()).await;
             wait = (wait * 2).min(LONGEST_WAIT);
-            while Instant::now() < until && !self.over() {
-                std::thread::sleep(Duration::from_millis(50));
-            }
         }
     }
 
@@ -241,14 +240,22 @@ impl Keeper {
         server::stopping() || self.mirroring.control.stopped()
     }
 
+    /// Waits for `work`, or fails with `Over` once the mirror is stopped.
+    async fn unless_stopped<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        tokio::select! {
+            outcome = work => outcome,
+            () = self.mirroring.control.stop_asked() => Err(anyhow!(Over)),
+        }
+    }
+
     /// Links to the primary and takes its records until the link is lost. `linked` is set
     /// once the primary has taken the mirror.
-    fn mirror(&self, linked: &mut bool) -> Result<()> {
-        let claim = self.ask(What::Claim)?;
-        let mut link = link(&self.mirroring.homes, &claim)?;
-        link.take_base(&self.directory)?;
+    async fn mirror(&self, linked: &mut bool) -> Result<()> {
+        let claim = self.ask(What::Claim).await?;
+        let mut link = self.unless_stopped(link(&self.mirroring.homes, &claim)).await?;
+        self.unless_stopped(link.take_base(&self.directory)).await?;
         let answer = link.answer.clone();
-        self.keep(&mut link, |done| What::Join(answer, done))?;
+        self.keep(&mut link, |done| What::Join(answer, done)).await?;
         *linked = true;
         *self
             .mirroring
@@ -261,24 +268,25 @@ impl Keeper {
             status.error = None;
         }
         loop {
-            let (records, confirmed) = link.records()?;
+            let (records, confirmed) = self.unless_stopped(link.records()).await?;
             self.mirroring.control.lock().end = confirmed;
-            self.keep(&mut link, |done| What::Records(records, confirmed, done))?;
+            self.keep(&mut link, |done| What::Records(records, confirmed, done))
+                .await?;
         }
     }
 
     /// Has the Lua thread do what `what` makes, and tells the primary what the mirror then
     /// has.
-    fn keep(&self, link: &mut Link, what: impl FnOnce(Sender<Kept>) -> What) -> Result<()> {
-        let (logged, applied) = self.ask(what)?.map_err(Final)?;
+    async fn keep(&self, link: &mut Link, what: impl FnOnce(oneshot::Sender<Kept>) -> What) -> Result<()> {
+        let (logged, applied) = self.ask(what).await?.map_err(Final)?;
         self.mirroring.control.lock().lsn = Some(applied);
-        link.kept(logged, applied)
+        link.kept(logged, applied).await
     }
 
-    fn ask<T>(&self, what: impl FnOnce(Sender<T>) -> What) -> Result<T> {
-        let (done, outcome) = mpsc::channel();
+    async fn ask<T>(&self, what: impl FnOnce(oneshot::Sender<T>) -> What) -> Result<T> {
+        let (done, outcome) = oneshot::channel();
         self.tell(what(done));
-        outcome.recv().map_err(|_| anyhow!(Over))
+        outcome.await.map_err(|_| anyhow!(Over))
     }
 
     fn tell(&self, what: What) {
@@ -287,13 +295,14 @@ impl Keeper {
     }
 }
 
-/// Copies what the primary has now to `store`, a mirror, with no thread of its own.
+/// Copies what the primary has now to `store`, a mirror, with no task of its own.
 pub fn catch_up(store: &Store, homes: &Homes, directory: &Path, first: Option<Link>) -> Result<()> {
     let mut link = match first {
         Some(link) => link,
         None => {
-            let mut link = link(homes, &store.claim())?;
-            link.take_base(directory)?;
+            let claim = store.claim();
+            let mut link = server::wait(link(homes, &claim))?;
+            server::wait(link.take_base(directory))?;
             join(store, &link.answer)?;
             link
         }
@@ -305,15 +314,15 @@ pub fn catch_up(store: &Store, homes: &Homes, directory: &Path, first: Option<Li
         if store.logged() >= last && Instant::now() > until {
             break;
         }
-        let (records, confirmed) = link.records()?;
+        let (records, confirmed) = server::wait(link.records())?;
         store.receive(&records, confirmed)?;
         crate::store::log::sync_pending()?;
-        link.kept(store.logged(), store.lsn())?;
+        server::wait(link.kept(store.logged(), store.lsn()))?;
     }
     Ok(())
 }
 
-/// Whether `error` is one that the mirror's thread would give up for.
+/// Whether `error` is one that the mirror's task would give up for.
 pub fn is_final(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Final>().is_some()
 }

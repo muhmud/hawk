@@ -614,9 +614,32 @@ struct Shared {
     /// The LSN of the last record written to the file.
     written: AtomicU64,
     tail: Arc<Tail>,
+    /// Held while `sync_to()` syncs.
+    syncing: Mutex<()>,
 }
 
 impl Shared {
+    fn new(file: Arc<dyn Handle>, written: u64, tail: &Arc<Tail>) -> Arc<Shared> {
+        Arc::new(Shared {
+            file,
+            pending: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            written: AtomicU64::new(written),
+            tail: tail.clone(),
+            syncing: Mutex::new(()),
+        })
+    }
+
+    /// Syncs the file if the record `lsn` is not on disk. Of the threads that wait for this at
+    /// once, one syncs for all whose records were written when it began.
+    fn sync_to(&self, lsn: u64) -> std::io::Result<()> {
+        let _syncing = self.syncing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match self.tail.on_disk() >= lsn {
+            true => Ok(()),
+            false => self.sync(),
+        }
+    }
+
     /// Syncs the file, and gives its records to the feeds of the log. If it fails, the log
     /// has failed, and each sync after it fails.
     ///
@@ -636,6 +659,29 @@ impl Shared {
             }
         }
         Ok(())
+    }
+}
+
+/// When a record that is appended is synced.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sync {
+    /// The system writes it when it likes.
+    Never,
+    /// Before `append()` returns, or by `sync_pending()` while syncs are deferred.
+    Now,
+    /// By the caller, with the `Unsynced` that `Log::unsynced()` gives.
+    After,
+}
+
+/// The records of a log up to one that its caller has yet to sync.
+pub struct Unsynced {
+    shared: Arc<Shared>,
+    lsn: u64,
+}
+
+impl Unsynced {
+    pub fn sync(&self) -> std::io::Result<()> {
+        self.shared.sync_to(self.lsn)
     }
 }
 
@@ -1160,13 +1206,7 @@ impl Log {
                 placed,
                 end: end as u64,
                 size: if reserved { bytes.len() as u64 } else { end as u64 },
-                shared: Arc::new(Shared {
-                    file,
-                    pending: AtomicBool::new(false),
-                    failed: AtomicBool::new(false),
-                    written: AtomicU64::new(placed_last),
-                    tail: log.tail.clone(),
-                }),
+                shared: Shared::new(file, placed_last, &log.tail),
             });
         }
         // `begin()` may have failed before it synced the directory. A crash would then lose the
@@ -1185,6 +1225,7 @@ impl Log {
     /// segment is begun with `catalog()` in its header when the open one is full; see
     /// `Settings`.
     pub fn append(&mut self, record: &Record, sync: bool, catalog: &dyn Fn() -> Catalog) -> Result<()> {
+        let sync = if sync { Sync::Now } else { Sync::Never };
         self.append_encoded(record.lsn, record.at, &encoded(record), sync, catalog)
     }
 
@@ -1195,7 +1236,7 @@ impl Log {
         lsn: u64,
         at: i64,
         payload: &[u8],
-        sync: bool,
+        sync: Sync,
         catalog: &dyn Fn() -> Catalog,
     ) -> Result<()> {
         anyhow::ensure!(
@@ -1232,11 +1273,12 @@ impl Log {
         self.tail.append(lsn, payload);
         self.since += framed.len() as u64;
         match (sync, DEFERRING.get()) {
-            (false, _) => self.tail.synced(lsn),
-            (true, false) => {
+            (Sync::After, _) => {}
+            (Sync::Never, _) => self.tail.synced(lsn),
+            (Sync::Now, false) => {
                 open.shared.sync().context("cannot sync the store's log")?;
             }
-            (true, true) => {
+            (Sync::Now, true) => {
                 if !open.shared.pending.swap(true, Ordering::SeqCst) {
                     PENDING
                         .lock()
@@ -1246,6 +1288,14 @@ impl Log {
             }
         }
         Ok(())
+    }
+
+    /// The records that are appended, to be synced without the log being held.
+    pub fn unsynced(&self) -> Option<Unsynced> {
+        self.open.as_ref().map(|open| Unsynced {
+            shared: open.shared.clone(),
+            lsn: open.placed.last.0,
+        })
     }
 
     /// Makes a segment whose first record is of `lsn` and `at`, with `catalog` in its
@@ -1276,13 +1326,7 @@ impl Log {
             },
             end: framed.len() as u64,
             size: framed.len() as u64,
-            shared: Arc::new(Shared {
-                file,
-                pending: AtomicBool::new(false),
-                failed: AtomicBool::new(false),
-                written: AtomicU64::new(lsn - 1),
-                tail: self.tail.clone(),
-            }),
+            shared: Shared::new(file, lsn - 1, &self.tail),
         });
         self.tail.place(self.placed());
         Ok(())
@@ -1457,13 +1501,7 @@ impl Log {
                     placed,
                     end,
                     size: end,
-                    shared: Arc::new(Shared {
-                        file,
-                        pending: AtomicBool::new(false),
-                        failed: AtomicBool::new(false),
-                        written: AtomicU64::new(last),
-                        tail: self.tail.clone(),
-                    }),
+                    shared: Shared::new(file, last, &self.tail),
                 });
             }
         }
@@ -1700,7 +1738,14 @@ fn read_entry(reader: &mut Reader<'_>) -> Result<Entry> {
     })
 }
 
-fn encoded(record: &Record) -> Vec<u8> {
+/// Puts the LSN and the time of a record into `payload`, encoded with 0 for both and for
+/// `confirmed`. The record is then confirmed itself.
+pub(super) fn place(payload: &mut [u8], lsn: u64, at: i64) {
+    payload[..8].copy_from_slice(&lsn.to_le_bytes());
+    payload[8..16].copy_from_slice(&at.to_le_bytes());
+}
+
+pub(super) fn encoded(record: &Record) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.extend_from_slice(&record.lsn.to_le_bytes());
     payload.extend_from_slice(&record.at.to_le_bytes());
@@ -2086,17 +2131,15 @@ mod tests {
         let (gate, let_through) = mpsc::channel();
         let (begun, begins) = mpsc::channel();
         let open = log.open.as_mut().unwrap();
-        open.shared = Arc::new(Shared {
-            file: Arc::new(Gated {
+        open.shared = Shared::new(
+            Arc::new(Gated {
                 file: open.shared.file.clone(),
                 begun,
                 let_through: Mutex::new(let_through),
             }),
-            pending: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-            written: AtomicU64::new(open.placed.last.0),
-            tail: log.tail.clone(),
-        });
+            open.placed.last.0,
+            &log.tail,
+        );
         (open.shared.clone(), begins, gate)
     }
 

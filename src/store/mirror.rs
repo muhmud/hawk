@@ -780,9 +780,13 @@ impl Store {
             );
             let sync = self.sync == Durability::Commit;
             let catalog = || self.catalog_ahead();
-            self.log()?
-                .borrow_mut()
-                .append_encoded(record.lsn, record.at, bytes, sync, &catalog)?;
+            self.log()?.borrow_mut().append_encoded(
+                record.lsn,
+                record.at,
+                bytes,
+                if sync { log::Sync::Now } else { log::Sync::Never },
+                &catalog,
+            )?;
             self.unapplied.borrow_mut().push_back(record);
         }
         self.apply(confirmed)

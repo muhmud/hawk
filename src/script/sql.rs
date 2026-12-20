@@ -1218,11 +1218,12 @@ impl Running<'_> {
             }
             _ => None,
         };
-        let _turn = self.store().turn()?;
+        let rows = rows.into_iter().map(|row| lua.filled(object(row), None));
+        let rows = rows.collect::<mlua::Result<Vec<_>>>()?;
+        let _turn = self.store().turn_for(table, &rows)?;
         // The keys written, where a row may be changed.
         let mut written = std::collections::HashSet::new();
         for row in rows {
-            let row = lua.filled(object(row), None)?;
             let key = table.key(&row)?;
             let stored = match conflict {
                 Conflict::Fail => None,
@@ -1317,7 +1318,7 @@ impl Running<'_> {
             .iter()
             .map(|(at, value)| Ok((*at, self.resolved(value)?)))
             .collect::<Result<Vec<_>>>()?;
-        let _turn = self.store().turn()?;
+        let _turn = self.store().turn_on(table, &[])?;
         let (mut keys, mut rows) = (Vec::new(), Vec::new());
         for (key, stored) in self.passing(table, test)? {
             rows.push(self.changed(&lua, &stored, &set, &stored)?);
@@ -1351,7 +1352,7 @@ impl Running<'_> {
         test: Option<&Expr>,
         returning: Option<&[Expr]>,
     ) -> Result<(usize, Option<Vec<Vec<Value<'static>>>>)> {
-        let _turn = self.store().turn()?;
+        let _turn = self.store().turn_on(table, &[])?;
         let rows = self.passing(table, test)?;
         let returned = self.returned(returning, rows.iter().map(|(_, row)| row))?;
         let keys: Vec<Vec<u8>> = rows.into_iter().map(|(key, _)| key).collect();

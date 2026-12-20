@@ -11980,3 +11980,72 @@ fn a_table_divided_into_partitions_reads_as_before_and_can_be_divided_again() {
         refused.stderr
     );
 }
+
+#[test]
+fn parts_write_partitions_at_once_and_each_transaction_is_whole() {
+    let program = r#"
+local N, EACH = 12, 60
+local shop = store("shop")
+local divided = { partition = "customer" }
+local accounts = shop:table("accounts", schema({ customer = types.text, amount = types.integer }, { key = "customer" }), divided)
+local moves = shop:table("moves", schema({ customer = types.text, id = types.integer { serial = true }, amount = types.integer },
+    { key = { "customer", "id" }, index = { "amount" } }), divided)
+local totals = shop:table("totals", schema({ id = types.integer, n = types.integer }, { key = "id" }))
+local ended = store("memory:ended"):table("ended", schema({ id = types.integer { serial = true } }, { key = "id" }))
+shop:once("accounts", function()
+    for i = 0, N - 1 do accounts:insert { customer = "c" .. i, amount = 0 } end
+end)
+local function total(rows)
+    local sum = 0
+    rows:each(function(row) sum = sum + row.amount end)
+    return sum
+end
+local function add(customer, amount)
+    local account = accounts:get(customer)
+    accounts:update { customer = customer, amount = account.amount + amount }
+    moves:insert { customer = customer, amount = amount }
+end
+local timer
+timer = every("1ms", function()
+    timer:stop()
+    for i = 1, EACH do
+        local from, to = "c" .. i * 7 % N, "c" .. (i * 5 + 1) % N
+        if from ~= to then
+            shop:transaction(function()
+                add(from, -i)
+                add(to, i)
+                local moved = total(moves:rows():where |customer == from|)
+                assert(moved == accounts:get(from).amount, "an account differs from its moves")
+            end, { partitions = { from, to } })
+        end
+        if i % 20 == 0 then
+            accounts:update(|amount ~= 0|, { amount = |amount + 0| })
+            shop:transaction(function()
+                local counted = totals:get(1)
+                totals:upsert { id = 1, n = (counted and counted.n or 0) + 1 }
+                local sum = total(accounts:rows())
+                assert(sum == 0, "the accounts add up to " .. sum)
+            end)
+            moves:insert { { customer = "x" .. i, amount = 1 }, { customer = "y" .. i, amount = 1 }, { customer = "z" .. i, amount = 1 } }
+        end
+    end
+    if ended:insert {}.id < 3 then return end
+    print(totals:get(1).n, total(moves:rows():where |amount == 1 and customer >= "x"|))
+    for _, why in ipairs { { partitions = 5 }, { partitions = { {} } } } do
+        local _, refused = pcall(shop.transaction, shop, function() end, why)
+        print(refused)
+    end
+    exit()
+end)
+"#;
+    let (run, _) = run_parts(
+        "parts_partitions",
+        &[],
+        &[("a.lua", program), ("b.lua", program), ("c.lua", program)],
+    );
+    assert_eq!((run.code, &*run.stderr), (Some(0), ""), "{}", run.stdout);
+    assert!(run.stdout.starts_with("9\t27\n"), "{}", run.stdout);
+    for refusal in ["transaction: partitions is a list of values", "accounts: customer: "] {
+        assert!(run.stdout.contains(refusal), "{refusal}: {}", run.stdout);
+    }
+}

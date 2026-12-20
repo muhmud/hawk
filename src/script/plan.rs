@@ -817,6 +817,7 @@ impl Session {
                 }
                 Node::Appended { table, .. } => {
                     stage.start(&Layout::named(table.fields()))?;
+                    crate::store::shared::reads_columns(table)?;
                     table.read(&table.version(), &mut *stage)?;
                     stage.finish()?;
                 }
@@ -970,12 +971,13 @@ fn read_by(node: &Rc<Node>) -> Vec<PathBuf> {
 /// Gives `stage` the rows of `table` that `plan` finds, or of those the ones that have the
 /// values of `key` in the columns at its positions.
 fn read_stored(
-    table: &crate::store::Table,
+    table: &std::sync::Arc<crate::store::Table>,
     plan: &crate::store::plan::Plan,
     stage: &mut dyn Stage,
     cursor: &Cursor,
     key: Option<(&[usize], &[i64])>,
 ) -> Result<()> {
+    crate::store::shared::reads(table, plan.only())?;
     let has = |record: &dyn Record| {
         let equal = |(place, value): (&usize, &i64)| record.get(*place) == crate::value::Value::Int(*value);
         key.is_none_or(|(places, values)| places.iter().zip(values).all(equal))

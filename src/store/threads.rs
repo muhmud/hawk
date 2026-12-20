@@ -82,6 +82,8 @@ impl Books {
     /// Makes a transaction of the thread `by`, and gives its number.
     fn enter(&self, by: i64, random: &mut impl FnMut(u64) -> u64, failing: bool) -> Result<i64> {
         self.store.transaction(|| {
+            self.store.reads(&self.entries, None)?;
+            self.store.reads(&self.accounts, None)?;
             let number = pairs(&self.entries)?.len() as i64 + 1;
             let accounts = pairs(&self.accounts)?;
             let amount = |id: i64| {
@@ -282,6 +284,262 @@ fn a_deadlock_of_two_stores_undoes_one_transaction_and_the_other_commits() {
         assert!(format!("{:#}", failed[0]).contains("deadlock: "), "{:#}", failed[0]);
         for books in &kept {
             assert_eq!(books.check("after a deadlock"), round);
+        }
+    }
+}
+
+/// Transactions that each move an amount between two accounts, of which those that meet no other
+/// in a partition run at once. `moves` has a row for each side of one: the account, the thread,
+/// its number there and the amount. `totals`, which is not divided, counts some of them.
+struct Ledger {
+    store: Arc<Store>,
+    accounts: Arc<Table>,
+    moves: Arc<Table>,
+    totals: Arc<Table>,
+}
+
+const WRITERS: i64 = 3;
+
+impl Ledger {
+    fn open(sim: &Arc<Sim>, directory: &Path, settings: Settings) -> Result<Ledger> {
+        let books = open(sim, directory, settings)?;
+        let number = |name: &str| (name.to_string(), Type::new(Kind::Integer));
+        let moves = Schema {
+            fields: ["account", "by", "number", "amount"].map(number).into(),
+            key: ["by", "number", "account"].map(str::to_string).into(),
+            partition: Some(Partition {
+                field: "account".to_string(),
+                count: 3,
+            }),
+            ..Schema::default()
+        };
+        let totals = Schema {
+            partition: None,
+            ..(*schema("count")).clone()
+        };
+        Ok(Ledger {
+            moves: books.store.table("moves", Arc::new(moves))?,
+            totals: books.store.table("totals", Arc::new(totals))?,
+            accounts: books.accounts,
+            store: books.store,
+        })
+    }
+
+    fn change(&self, table: &Arc<Table>, id: i64, by: i64) -> Result<()> {
+        let row = self.store.get(table, &table.key(&[Value::Int(id), Value::Null])?)?;
+        let was = match row.as_deref() {
+            Some([_, Value::Int(was)]) => *was,
+            _ => 0,
+        };
+        let row = vec![Value::Int(id), Value::Int(was + by)];
+        self.store.put(table, row.into(), Put::Upsert)
+    }
+
+    /// Makes the transaction `number` of the thread `by`, again for as long as it is the one that
+    /// a deadlock undoes.
+    fn transfer(&self, by: i64, number: i64, random: &mut impl FnMut(u64) -> u64) -> Result<()> {
+        let (from, amount) = (random(ACCOUNTS as u64) as i64, 1 + random(9) as i64);
+        let to = (from + 1 + random(ACCOUNTS as u64 - 1) as i64) % ACCOUNTS;
+        let (counted, fails) = (random(10) == 0, random(5) == 0);
+        loop {
+            let run = |fails: bool| {
+                self.store.transaction(|| {
+                    for (account, amount) in [(from, -amount), (to, amount)] {
+                        self.change(&self.accounts, account, amount)?;
+                        let row = [account, by, number, amount].map(Value::Int);
+                        self.store.put(&self.moves, row.to_vec().into(), Put::Insert)?;
+                    }
+                    if counted {
+                        self.change(&self.totals, by, 1)?;
+                    }
+                    ensure!(!fails, "the transaction fails");
+                    Ok(())
+                })
+            };
+            if fails {
+                run(true).unwrap_err();
+            }
+            match run(false) {
+                Err(error) if format!("{error:#}").contains("deadlock: ") => continue,
+                ended => return ended,
+            }
+        }
+    }
+
+    /// How many transactions of each thread the tables hold, which have to be whole ones and the
+    /// first that it made.
+    fn check(&self, context: &str) -> Vec<i64> {
+        let (accounts, moves) = shared::reading(|| {
+            self.store.refresh();
+            let mut moves = Vec::new();
+            let read = self.moves.scan(|_, row| {
+                let [Value::Int(account), Value::Int(by), Value::Int(number), Value::Int(amount)] = row else {
+                    bail!("a move is four numbers");
+                };
+                moves.push((*account, *by, *number, *amount));
+                Ok(true)
+            });
+            read.unwrap();
+            (pairs(&self.accounts).unwrap(), moves)
+        });
+        for (id, amount) in &accounts {
+            let moved = moves.iter().filter(|(account, ..)| account == id);
+            let moved: i64 = moved.map(|(.., amount)| amount).sum();
+            assert_eq!(moved, *amount, "{context}: account {id} does not have what was moved");
+        }
+        let sum: i64 = accounts.iter().map(|(_, amount)| amount).sum();
+        assert_eq!(sum, 0, "{context}: the accounts do not add up");
+        let of = |by: i64| {
+            let numbers: Vec<i64> = moves
+                .iter()
+                .filter(|(_, maker, ..)| *maker == by)
+                .map(|(_, _, number, _)| *number)
+                .collect();
+            let count = numbers.len() as i64 / 2;
+            let whole = (1..=count).flat_map(|number| [number, number]);
+            assert!(
+                whole.eq(numbers),
+                "{context}: a transaction of {by} is missing or in part"
+            );
+            count
+        };
+        (0..WRITERS).map(of).collect()
+    }
+
+    fn check_indexes(&self) {
+        for table in [&self.accounts, &self.moves, &self.totals] {
+            table.check_indexes().unwrap();
+        }
+    }
+}
+
+#[test]
+fn threads_that_write_partitions_at_once_see_whole_commits_in_one_order() {
+    shared::several();
+    for seed in runs(10) {
+        let (sim, directory) = (Sim::new(), PathBuf::from(format!("/portions-{seed}")));
+        let settings = Settings {
+            keep: None,
+            segment: Segment::Bytes(1 << 14),
+            archive: false,
+        };
+        let first = Ledger::open(&sim, &directory, settings).unwrap();
+        let ended = AtomicBool::new(false);
+        let (begun, heard) = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let ledger = Ledger::open(&sim, &directory, settings).unwrap();
+                let begun = ledger.store.lsn();
+                let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let hears = heard.clone();
+                ledger.store.on_commit(Arc::new(move |tx| {
+                    hears.lock().unwrap().push(tx.lsn);
+                    Ok(())
+                }));
+                let mut last = vec![0; WRITERS as usize];
+                while !ended.load(Ordering::SeqCst) {
+                    let counts = ledger.check("while others write");
+                    assert!(
+                        last.iter().zip(&counts).all(|(last, now)| last <= now),
+                        "a commit was seen, and then not"
+                    );
+                    last = counts;
+                    ledger.store.dispatch().unwrap();
+                }
+                ledger.store.dispatch().unwrap();
+                let heard = std::mem::take(&mut *heard.lock().unwrap());
+                (begun, heard)
+            });
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|by| {
+                    let (sim, directory) = (&sim, &directory);
+                    scope.spawn(move || {
+                        let ledger = Ledger::open(sim, directory, settings).unwrap();
+                        let mut random = generator(seed * 10 + by as u64);
+                        for number in 1..=150 {
+                            ledger.transfer(by, number, &mut random).unwrap();
+                            match random(40) {
+                                0 => ledger.store.checkpoint().unwrap(),
+                                1 => ledger.store.begin_checkpoint().unwrap(),
+                                2 => drop(ledger.check("after a commit")),
+                                _ => {}
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let ran: Vec<_> = writers.into_iter().map(|writer| writer.join()).collect();
+            ended.store(true, Ordering::SeqCst);
+            ran.into_iter().for_each(|ran| ran.unwrap());
+            reader.join().unwrap()
+        });
+        assert!(heard.is_sorted_by(|a, b| a + 1 == *b), "seed {seed}: {heard:?}");
+        assert_eq!(heard.last(), Some(&first.store.lsn()));
+        assert!(heard[0] > begun, "seed {seed}: {heard:?}");
+        assert_eq!(first.check("in the end"), vec![150; WRITERS as usize]);
+        first.check_indexes();
+        drop(first);
+        let again = Ledger::open(&sim, &directory, settings).unwrap();
+        assert_eq!(again.check("opened again"), vec![150; WRITERS as usize]);
+    }
+}
+
+#[test]
+fn what_threads_commit_to_partitions_at_once_outlives_a_crash() {
+    shared::several();
+    for seed in runs(40) {
+        let mut random = generator(seed);
+        let settings = Settings {
+            keep: [None, Some(1), Some(i64::MAX / 4)][random(3) as usize],
+            segment: Segment::Bytes(1 << (10 + random(6))),
+            archive: false,
+        };
+        let directory = PathBuf::from(format!("/portions-crash-{seed}"));
+        let sim = Sim::new();
+        let first = Ledger::open(&sim, &directory, settings).unwrap();
+        let fails = random(3) == 0;
+        let (told, ended) = ([const { AtomicI64::new(0) }; WRITERS as usize], AtomicBool::new(false));
+        let copies = std::thread::scope(|scope| {
+            for by in 0..WRITERS {
+                let (sim, directory, told, ended) = (&sim, &directory, &told[by as usize], &ended);
+                let mut random = generator(seed * 10 + by as u64);
+                scope.spawn(move || {
+                    let Ok(ledger) = Ledger::open(sim, directory, settings) else {
+                        return;
+                    };
+                    let mut number = 1;
+                    // A number whose commit failed may be in the tables all the same.
+                    while !ended.load(Ordering::SeqCst) && ledger.transfer(by, number, &mut random).is_ok() {
+                        told.store(number, Ordering::SeqCst);
+                        number += 1;
+                        if random(30) == 0 {
+                            let _ = ledger.store.begin_checkpoint();
+                        }
+                    }
+                });
+            }
+            let mut copies = Vec::new();
+            for at in 0..6 {
+                std::thread::sleep(std::time::Duration::from_micros(200 + random(3000)));
+                if fails && at == 3 {
+                    sim.fail_after(1 + random(20));
+                }
+                let before: Vec<i64> = told.iter().map(|told| told.load(Ordering::SeqCst)).collect();
+                copies.push((before, sim.crashed(&mut random)));
+            }
+            ended.store(true, Ordering::SeqCst);
+            copies
+        });
+        drop(first);
+        for (at, (before, crashed)) in copies.into_iter().enumerate() {
+            let context = format!("seed {seed}, crash {at}");
+            let ledger =
+                Ledger::open(&crashed, &directory, settings).unwrap_or_else(|error| panic!("{context}: {error:#}"));
+            let counts = ledger.check(&context);
+            assert!(
+                before.iter().zip(&counts).all(|(told, there)| told <= there),
+                "{context}: {before:?} were told of, and {counts:?} are there"
+            );
+            ledger.check_indexes();
         }
     }
 }

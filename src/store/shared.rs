@@ -14,6 +14,9 @@
 //! committed or undone. A Lua that only reads pulls before it does, unless a stream is being
 //! run. So each sees whole commits, and never a transaction that another runs.
 //!
+//! In a store that has tables divided into partitions, a Lua may take the turns of some
+//! partitions alone; see `portions`.
+//!
 //! A table that only another Lua has declared is a bare one in this Lua, as those of a mirror
 //! are; see `bare` in `mirror`. It is written to disk with the rest by whichever Lua does so.
 
@@ -49,6 +52,14 @@ pub fn are_several() -> bool {
 /// What the Luas that have a store share of its tables, and what each of them waits for.
 pub(super) struct Sharing {
     turn: Arc<turn::Turn>,
+    /// The turns of the store's partitions, or none while no table is divided. A Lua that has
+    /// the store's turn has these too.
+    pub(super) portions: Locked<Arc<Vec<Arc<turn::Turn>>>>,
+    /// Held for the part of a commit that gives it its place among the others: its LSN, its
+    /// record in the log, and its pages in `current`.
+    ///
+    /// NOTE: it is taken after any turn, and before the lock of the log.
+    pub(super) section: parking_lot::Mutex<()>,
     /// The number of `current`.
     number: AtomicU64,
     current: Locked<Arc<Current>>,
@@ -72,9 +83,16 @@ struct Joined {
 }
 
 impl Sharing {
+    /// The store, as errors name it.
+    pub(super) fn called(&self) -> String {
+        self.turn.store()
+    }
+
     pub(super) fn new(store: String) -> Sharing {
         Sharing {
             turn: turn::Turn::new(store),
+            portions: Locked::default(),
+            section: Default::default(),
             number: AtomicU64::new(0),
             current: Locked::default(),
             luas: Locked::default(),
@@ -93,6 +111,7 @@ pub(super) struct Current {
     adopted: u64,
 }
 
+#[derive(Clone)]
 struct Live {
     made: u64,
     id: u64,
@@ -233,6 +252,18 @@ impl Live {
         }
     }
 
+    /// `give()` where this differs from `was`, whose pages the table has, and but for the
+    /// partitions `kept` if the table is divided.
+    fn renew(&self, table: &Table, was: Option<&Live>, kept: &[usize]) {
+        let was = was.filter(|was| was.made == self.made);
+        for (at, (part, held)) in table.parts.iter().zip(&self.parts).enumerate() {
+            let same = was.is_some_and(|was| Arc::ptr_eq(&was.parts[at], held));
+            if !same && !(table.schema.partition.is_some() && kept.contains(&at)) {
+                part.give(held);
+            }
+        }
+    }
+
     /// The table of a Lua that has not declared it.
     fn bare(&self, name: &str) -> Arc<Table> {
         let table = Table::new(name, self.id, self.schema.clone(), None, self.made);
@@ -274,6 +305,42 @@ pub fn reading<T>(body: impl FnOnce() -> T) -> T {
     RUNNING.set(RUNNING.get() + 1);
     let _ends = Ends;
     body()
+}
+
+/// Takes the turns that a read of `table` needs, if a transaction runs; see `Store::reads()`.
+pub fn reads(table: &Arc<Table>, only: Option<usize>) -> Result<()> {
+    let has = |store: &&Arc<Store>| {
+        store
+            .tables
+            .borrow()
+            .get(&table.name)
+            .is_some_and(|own| Arc::ptr_eq(own, table))
+    };
+    if !are_several() {
+        return Ok(());
+    }
+    match mine().iter().filter(|store| store.in_portions()).find(has) {
+        Some(store) => store.reads(table, only),
+        None => Ok(()),
+    }
+}
+
+/// `reads()` of a column table.
+pub fn reads_columns(table: &Arc<super::columns::Appended>) -> Result<()> {
+    if !are_several() {
+        return Ok(());
+    }
+    let stores = mine();
+    let mut stores = stores.iter().filter(|store| store.in_portions());
+    let has = |store: &&Arc<Store>| {
+        store
+            .column_table(&table.name)
+            .is_some_and(|own| Arc::ptr_eq(&own, table))
+    };
+    match stores.find(has) {
+        Some(store) => store.turn().map(drop),
+        None => Ok(()),
+    }
 }
 
 /// Has `wake` called, on any thread, when another Lua has made a commit that this one has
@@ -459,12 +526,70 @@ impl Store {
         if !self.options.shared {
             return Ok(Having(None));
         }
-        if self.turns.get() == 0 {
-            self.sharing.turn.take()?;
-            self.pull();
+        if !self.holding.borrow().whole {
+            self.take_all()?;
         }
+        Ok(self.holds_on())
+    }
+
+    /// Counts one more `Having` of this Lua.
+    pub(super) fn holds_on(&self) -> Having<'_> {
         self.turns.set(self.turns.get() + 1);
-        Ok(Having(Some(self)))
+        Having(Some(self))
+    }
+
+    /// Takes the turns that this Lua lacks of the store and its partitions.
+    fn take_all(&self) -> Result<()> {
+        let kept = self.holding.borrow().portions.clone();
+        loop {
+            let portions = self.sharing.portions.borrow().clone();
+            let lacks = portions.iter().enumerate().filter(|(at, _)| !kept.contains(at));
+            let turns = std::iter::once(&self.sharing.turn).chain(lacks.map(|(_, turn)| turn));
+            let had = self.take_turns(&turns.collect::<Vec<_>>())?;
+            // Another Lua may have made them while this one waited for the store's turn.
+            if Arc::ptr_eq(&portions, &self.sharing.portions.borrow()) {
+                break;
+            }
+            self.pass_from(had);
+        }
+        self.holding.borrow_mut().whole = true;
+        self.pull_but(&kept);
+        Ok(())
+    }
+
+    /// Takes `turns`, all or none, and gives how many this Lua had.
+    ///
+    /// One that has none has read nothing yet, so if it would be in a deadlock by those it has
+    /// just taken, it passes them on and begins again, with the turn that it has to wait for.
+    pub(super) fn take_turns(&self, turns: &[&Arc<turn::Turn>]) -> Result<usize> {
+        let had = self.holding.borrow().taken.len();
+        let mut first = None;
+        'again: loop {
+            let rest = turns
+                .iter()
+                .filter(|turn| !first.is_some_and(|first| Arc::ptr_eq(first, turn)));
+            for turn in first.iter().chain(rest) {
+                let Err(error) = turn.take() else {
+                    self.holding.borrow_mut().taken.push((*turn).clone());
+                    continue;
+                };
+                let took = self.pass_from(had);
+                if had == 0 && took && error.is::<turn::Deadlock>() {
+                    first = Some(turn);
+                    continue 'again;
+                }
+                return Err(error);
+            }
+            return Ok(had);
+        }
+    }
+
+    /// Passes on the turns that this Lua took after its first `had`, and gives whether there
+    /// were any.
+    fn pass_from(&self, had: usize) -> bool {
+        let taken = self.holding.borrow_mut().taken.split_off(had);
+        taken.iter().for_each(|turn| turn.pass());
+        !taken.is_empty()
     }
 
     /// Has the tables hold the last commit, before a read. Does nothing while this Lua has
@@ -484,11 +609,29 @@ impl Store {
     }
 
     /// See the glossary.
-    fn pull(&self) {
+    pub(super) fn pull(&self) {
+        self.pull_but(&[]);
+    }
+
+    /// Pulls the partition `at` of each divided table.
+    pub(super) fn pull_portion(&self, at: usize) {
+        let current = self.sharing.current.borrow().clone();
+        let tables = self.tables.borrow();
+        for (name, table) in tables.iter().filter(|(_, table)| table.schema.partition.is_some()) {
+            if let Some(live) = current.tables.get(name).filter(|live| live.fits(table)) {
+                table.parts[at].give(&live.parts[at]);
+            }
+        }
+    }
+
+    /// Pulls, but for the partitions `kept`, which this Lua has the turns of and may have
+    /// changed.
+    fn pull_but(&self, kept: &[usize]) {
         if self.view.borrow().number == self.sharing.number.load(Ordering::Acquire) {
             return;
         }
         let current = self.sharing.current.borrow().clone();
+        let view = self.view.borrow().clone();
         let mut changed = false;
         let mut tables = self.tables.borrow_mut();
         let mut bare = self.bare.borrow_mut();
@@ -509,7 +652,10 @@ impl Store {
         for (name, live) in &current.tables {
             if let Some(table) = tables.get(name) {
                 if live.fits(table) {
-                    live.give(table);
+                    let was = view.tables.get(name);
+                    if !was.is_some_and(|was| Arc::ptr_eq(was, live)) {
+                        live.renew(table, was.map(|was| &**was), kept);
+                    }
                     continue;
                 }
                 table.retired.set(true);
@@ -523,7 +669,7 @@ impl Store {
             // Another Lua may have declared a version that this one has not.
             self.whole.borrow_mut().clear();
         }
-        let again = self.view.borrow().adopted != current.adopted;
+        let again = view.adopted != current.adopted;
         for table in self.column_tables() {
             match current.columns.get(&table.name) {
                 _ if self.is_mirror() => {
@@ -598,6 +744,34 @@ impl Store {
         self.sharing.current.set(current);
         self.sharing.number.store(number, Ordering::Release);
         true
+    }
+
+    /// Puts `portions`, pages of a commit with the LSN `lsn`, in `current`, beside what it has
+    /// of the other partitions.
+    ///
+    /// NOTE: the caller has the turns of those partitions, and the commits' section.
+    pub(super) fn push_portions(&self, lsn: u64, portions: Vec<Portion>) {
+        let was = self.sharing.current.borrow().clone();
+        let mut next = Current {
+            number: was.number + 1,
+            lsn,
+            ..Current::clone(&was)
+        };
+        for portion in portions {
+            let live = next.tables.get_mut(&portion.table.name);
+            let live = live.expect("a table is in `current` from when it is declared");
+            let mut changed = Live::clone(live);
+            changed.parts[portion.at] = portion.held;
+            *live = Arc::new(changed);
+        }
+        let next = Arc::new(next);
+        // Otherwise the tables lack a commit of another Lua, which the next pull gives them.
+        if self.view.borrow().number == was.number {
+            self.view.set(next.clone());
+        }
+        let number = next.number;
+        self.sharing.current.set(next);
+        self.sharing.number.store(number, Ordering::Release);
     }
 
     /// What another Lua has of the table `name` that this one is about to declare by
@@ -718,7 +892,7 @@ impl Store {
 
     /// Gives the commits made in this turn to the others, and wakes those with something to
     /// do for them.
-    fn tell_others(&self) {
+    pub(super) fn tell_others(&self) {
         let told = std::mem::take(&mut *self.told.borrow_mut());
         let log = self.files.as_ref().and_then(|files| files.log.as_ref());
         let archivable = || log.is_some_and(|log| !log.borrow().unarchived().is_empty());
@@ -760,7 +934,24 @@ impl Store {
     }
 }
 
-/// The turn of a Lua, which it passes on once the first of these that it got is dropped.
+/// The pages of the partition `at` of a table.
+pub(super) struct Portion {
+    pub table: Arc<Table>,
+    pub at: usize,
+    pub held: Arc<Held>,
+}
+
+/// The turns that a Lua has.
+#[derive(Default)]
+pub(super) struct Holding {
+    /// Whether it has the store's turn, and so every other.
+    pub whole: bool,
+    /// The partitions whose turns it took by themselves.
+    pub portions: Vec<usize>,
+    pub taken: Vec<Arc<turn::Turn>>,
+}
+
+/// The turns of a Lua, which it passes on once the first of these that it got is dropped.
 pub struct Having<'s>(Option<&'s Store>);
 
 impl Drop for Having<'_> {
@@ -774,13 +965,16 @@ impl Drop for Having<'_> {
             if let Some(left) = store.transaction.borrow_mut().take() {
                 undo(left.undo);
             }
-            if store.push() {
+            // Commits made with the turns of partitions alone are pushed as they are made.
+            if store.holding.borrow().whole && store.push() {
                 store.tell_others();
             }
         }
         store.turns.set(turns);
         if turns == 0 {
-            store.sharing.turn.pass();
+            let holding = std::mem::take(&mut *store.holding.borrow_mut());
+            holding.taken.iter().for_each(|turn| turn.pass());
+            store.catch_up();
         }
     }
 }

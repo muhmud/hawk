@@ -68,6 +68,7 @@ pub mod log;
 pub mod mirror;
 mod parts;
 pub mod plan;
+mod portions;
 pub mod prepared;
 pub mod published;
 pub mod remote;
@@ -1708,6 +1709,12 @@ pub struct Store {
     /// The commits made in the turn, for the listeners of other Luas.
     told: Locked<Vec<Arc<log::Tx>>>,
     foreign: Locked<shared::Foreign>,
+    holding: Locked<shared::Holding>,
+    /// Whether `keep_up()` is to be called once the turns of portions are passed on, and with
+    /// what.
+    late: Word<Option<bool>>,
+    /// Whether the transaction that runs has moved a reader, which its commit then logs.
+    sought: Word<bool>,
 }
 
 /// What the Luas that have a store share of it.
@@ -1894,6 +1901,9 @@ impl Store {
             turns: Word::new(0),
             told: Locked::default(),
             foreign: Locked::default(),
+            holding: Locked::default(),
+            late: Word::new(None),
+            sought: Word::new(false),
         }
     }
 
@@ -2302,6 +2312,9 @@ impl Store {
             None => None,
         };
         schema = self.divided(name, schema, stored.as_ref())?;
+        if let Some(partition) = &schema.partition {
+            self.divide_turn(partition.count);
+        }
         let declaration = match self.options.shared {
             true => Some(Arc::new(Declaration::of(&schema, None, prints))),
             false => None,
@@ -2690,7 +2703,7 @@ impl Store {
     /// versions, so that a key is in one version at most, and an insert fails if one
     /// has it; see `family` in the glossary.
     pub fn put(&self, table: &Arc<Table>, row: Row, put: Put) -> Result<()> {
-        let _turn = self.turn()?;
+        let _turn = self.turn_for(table, std::slice::from_ref(&row))?;
         self.writable()?;
         self.whole(table)?;
         if self.is_bare(table) {
@@ -2747,7 +2760,7 @@ impl Store {
     /// It is removed from the versions whose key is the same too; see `family` in the
     /// glossary.
     pub fn delete(&self, table: &Arc<Table>, key: Vec<u8>) -> Result<bool> {
-        let _turn = self.turn()?;
+        let _turn = self.turn_on(table, std::slice::from_ref(&key))?;
         self.writable()?;
         self.whole(table)?;
         let others = self.same_keys(table);
@@ -2779,7 +2792,7 @@ impl Store {
     /// were. Keys in key order, as a scan gives them, are removed a page at a time.
     /// Outside a transaction each is its own commit.
     pub fn delete_sorted(&self, table: &Arc<Table>, mut keys: Vec<Vec<u8>>) -> Result<usize> {
-        let _turn = self.turn()?;
+        let _turn = self.turn_on(table, &keys)?;
         self.writable()?;
         self.whole(table)?;
         if !keys.is_sorted() {
@@ -2810,7 +2823,7 @@ impl Store {
     /// The row of `table` whose key is `key`, or else that of a version whose key is
     /// the same, converted to `table`'s; see `family` in the glossary.
     pub fn get(&self, table: &Arc<Table>, key: &[u8]) -> Result<Option<Row>> {
-        self.refresh();
+        self.reads_row(table, key)?;
         self.whole(table)?;
         if let Some(row) = table.get(key)? {
             return Ok(Some(row));
@@ -2992,7 +3005,7 @@ impl Store {
     ///
     /// NOTE: the rows are held in memory, as a conversion may give a row any key.
     pub fn versions_rows(&self, table: &Arc<Table>, each: &mut dyn FnMut(Row) -> Result<bool>) -> Result<()> {
-        self.refresh();
+        self.reads(table, None)?;
         self.whole(table)?;
         let mut rows: BTreeMap<Vec<u8>, Row> = BTreeMap::new();
         table.scan(|key, values| {
@@ -3105,7 +3118,7 @@ impl Store {
     /// with its key, and fails if one has none. Keys in key order, as a scan gives
     /// them, are put a page at a time. Outside a transaction each is its own commit.
     pub fn update_sorted(&self, table: &Arc<Table>, keys: Vec<Vec<u8>>, rows: Vec<Row>) -> Result<()> {
-        let _turn = self.turn()?;
+        let _turn = self.turn_on(table, &keys)?;
         self.writable()?;
         if self.transaction.borrow().is_none() || !keys.is_sorted() || self.versioned(table)? {
             for row in rows {
@@ -3174,15 +3187,19 @@ impl Store {
 
     fn changed(&self, table: &Arc<Table>, key: Vec<u8>, old: Option<Vec<u8>>, op: Op) -> Result<()> {
         let undone = Undo::Row(table.clone(), key, old);
-        if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
+        let mut running = self.transaction.borrow_mut();
+        if let Some(transaction) = running.as_mut() {
             transaction.ops.push(op);
             transaction.undo.push(undone);
             let spilling = self.files.as_ref().is_some_and(|files| files.memory);
             if spilling && transaction.undo.len().is_multiple_of(1024) && self.dirty() > dirty_limit() {
+                drop(running);
+                let _turn = self.turn()?;
                 self.write_pages(false)?;
             }
             return Ok(());
         }
+        drop(running);
         let mut undone = vec![undone];
         let committed = self.commit(vec![op], &mut undone, None, None);
         if committed.is_err() {
@@ -3219,6 +3236,10 @@ impl Store {
     fn commit(&self, ops: Vec<Op>, undo: &mut Vec<Undo>, tag: Option<String>, confirm: Option<usize>) -> Result<()> {
         let mut ops = net(ops, undo, self.options.log.keep.is_some())?;
         self.held(&ops)?;
+        let portions = match self.in_portions() {
+            true => Some(self.changed_portions(undo)?),
+            false => None,
+        };
         // The tables dropped leave the catalog once the record is logged and given to
         // the listeners, which name their deletes by it, and before a checkpoint.
         let dropped: Vec<u64> = ops
@@ -3244,7 +3265,12 @@ impl Store {
         let running = self.running.borrow().clone();
         let readers = self.readers.borrow();
         let mut saved: Vec<(String, u64)> = Vec::new();
-        for name in self.unsaved.borrow().iter() {
+        // NOTE: two commits at once could log the positions in the wrong order.
+        let unsaved = match portions.is_some() {
+            true => BTreeSet::new(),
+            false => self.unsaved.borrow().clone(),
+        };
+        for name in &unsaved {
             saved.push((name.clone(), readers.get(name).copied().unwrap_or(0)));
             let own = changed
                 && running
@@ -3257,7 +3283,7 @@ impl Store {
             });
         }
         if let Some((_, Some(name))) = &running {
-            if changed && !self.unsaved.borrow().contains(name) {
+            if changed && !unsaved.contains(name) {
                 ops.push(Op::Reader {
                     name: name.clone(),
                     lsn: readers.get(name).copied().unwrap_or(0),
@@ -3270,6 +3296,10 @@ impl Store {
             return Ok(());
         }
         let Some(files) = &self.files else {
+            if let Some(portions) = portions {
+                let _section = self.sharing.section.lock();
+                self.push_portions(self.lsn.get(), portions);
+            }
             drop_tables();
             return Ok(());
         };
@@ -3281,6 +3311,17 @@ impl Store {
             }
         }
         self.stands()?;
+        let count = confirm.unwrap_or(self.options.confirm.count);
+        let mut record = Record {
+            lsn: 0,
+            at: 0,
+            term: self.standing.get().term,
+            confirmed: 0,
+            tag,
+            ops,
+        };
+        let mut payload = files.log.as_ref().map(|_| log::encoded(&record));
+        let section = self.sharing.section.lock();
         let (now, last) = (now(), self.time.get());
         if now < last - BEHIND && !self.warned.replace(true) {
             eprintln!(
@@ -3293,27 +3334,35 @@ impl Store {
         let at = now.max(last);
         let listened = changed && (!self.listeners.borrow().is_empty() || self.awaits());
         let told = changed && self.others_listen();
-        let count = confirm.unwrap_or(self.options.confirm.count);
-        let record = Record {
-            lsn,
-            at,
-            term: self.standing.get().term,
-            confirmed: match (self.waits_from(false), count) {
-                (Some(from), _) => from - 1,
-                (None, 0) => lsn,
-                (None, _) => lsn - 1,
-            },
-            tag,
-            ops,
+        (record.lsn, record.at) = (lsn, at);
+        record.confirmed = match (self.waits_from(false), count) {
+            (Some(from), _) => from - 1,
+            (None, 0) => lsn,
+            (None, _) => lsn - 1,
         };
-        if let Some(log) = &files.log {
+        let sync = match self.sync == Durability::Commit && !files.memory {
+            // Others may then commit while it waits.
+            true if portions.is_some() && !log::deferring() => log::Sync::After,
+            true => log::Sync::Now,
+            false => log::Sync::Never,
+        };
+        let mut unsynced = None;
+        if let (Some(log), Some(payload)) = (&files.log, &mut payload) {
+            match record.confirmed == lsn {
+                true => log::place(payload, lsn, at),
+                false => *payload = log::encoded(&record),
+            }
             // NOTE: it waits before it is written, as a sync at once tells the feeds of it.
             let waits = count > 0;
             if waits {
                 log.borrow().tail().waits(lsn, lsn, count, self.options.confirm.applied);
             }
-            let sync = self.sync == Durability::Commit && !files.memory;
-            let appended = log.borrow_mut().append(&record, sync, &|| self.named());
+            let mut log_held = log.borrow_mut();
+            let appended = log_held.append_encoded(lsn, at, payload, sync, &|| self.named());
+            if sync == log::Sync::After {
+                unsynced = log_held.unsynced();
+            }
+            drop(log_held);
             if let Err(error) = appended {
                 if waits {
                     log.borrow().tail().forgets(lsn);
@@ -3358,6 +3407,23 @@ impl Store {
                 self.queue.borrow_mut().push_back((tx, origin));
             }
         }
+        if let Some(portions) = portions {
+            self.push_portions(lsn, portions);
+            self.tell_others();
+            drop(section);
+            let measured = lsn.is_multiple_of(1024);
+            if self.is_behind(measured) {
+                self.late.set(Some(measured));
+            }
+            let synced = unsynced.map_or(Ok(()), |unsynced| unsynced.sync());
+            if synced.is_err() {
+                // Others may have read the commit, so it stays until the store is opened again,
+                // as one whose deferred sync fails does.
+                undo.clear();
+            }
+            return synced.context("cannot sync the store's log");
+        }
+        drop(section);
         drop_tables();
         // NOTE: a logged commit is replayed when the store opens, so it must succeed even
         // when a checkpoint fails, and a later commit tries it again.
@@ -3378,7 +3444,7 @@ impl Store {
     /// Runs `body` as `transaction()` does, with its commit confirmed by `confirm` mirrors
     /// if that is given. One within another takes what the outer one was given.
     pub fn transaction_confirmed<T>(&self, confirm: Option<usize>, body: impl FnOnce() -> Result<T>) -> Result<T> {
-        let _turn = self.turn()?;
+        let _turn = self.turn_as_it_goes()?;
         let mark = self
             .transaction
             .borrow()
@@ -3400,7 +3466,11 @@ impl Store {
             undo: Vec::new(),
             confirm,
         });
-        let result = body();
+        self.sought.set(false);
+        let result = body().and_then(|value| match self.sought.replace(false) {
+            true => self.turn().map(|_| value),
+            false => Ok(value),
+        });
         let mut transaction = self
             .transaction
             .borrow_mut()
@@ -3557,7 +3627,7 @@ impl Store {
                 table.name
             );
         }
-        self.refresh();
+        self.reads(table, None)?;
         let now = self.viewed();
         // The row each key had at `target`, from the first change to it after `target`,
         // or none for a key that change inserted.
@@ -3971,6 +4041,7 @@ impl Store {
 
     /// Moves the reader `name` to `lsn`, which the next commit logs.
     pub fn seek(&self, name: &str, lsn: u64) {
+        self.sought.set(self.in_transaction());
         self.readers.borrow_mut().insert(name.to_string(), lsn);
         self.unsaved.borrow_mut().insert(name.to_string());
     }

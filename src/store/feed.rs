@@ -133,7 +133,6 @@ impl Tail {
     }
 
     /// The LSN up to which the log is on disk.
-    #[cfg(test)]
     pub fn on_disk(&self) -> u64 {
         self.progress.borrow().synced
     }

@@ -222,6 +222,20 @@ impl Store {
         }
     }
 
+    /// Whether `keep_up()` has something to do.
+    pub(super) fn is_behind(&self, measured: bool) -> bool {
+        let logged = match self.files.as_ref().and_then(|files| files.log.as_ref()) {
+            Some(log) => log.borrow().since(),
+            None => 0,
+        };
+        let dirty = if measured { self.dirty() } else { 0 };
+        match self.checkpointing.borrow().as_ref() {
+            Some((_, Doing::Thread(thread))) if thread.is_finished() => true,
+            Some(_) => logged > 2 * LOG_BYTES || dirty > dirty_most(),
+            None => logged > LOG_BYTES || dirty > dirty_limit(),
+        }
+    }
+
     /// Whether a checkpoint may begin; see `checkpoint()`.
     fn can_checkpoint(&self) -> Result<bool> {
         let Some(files) = self.files.as_ref().filter(|files| !files.read_only) else {

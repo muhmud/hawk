@@ -997,12 +997,24 @@ impl UserData for LuaStore {
         });
         // `shop:transaction(fn, { tag = "checkout", confirm = 0 })`: calls `fn`, whose writes
         // are one commit if it returns and are undone if it fails. Gives what `fn` gives. The
-        // tag names the commit in the log, and `confirm` is how many mirrors confirm it, in
+        // tag names the commit in the log, `partitions` has the values of the partition field
+        // whose rows it will touch, so that it takes their turns first and in order, and `confirm` is how many mirrors confirm it, in
         // place of what the store's `mirrors` option says.
         methods.add_method("transaction", |_, this, (body, options): (Function, Option<Table>)| {
-            let (mut tag, mut confirm) = (None, None);
+            let (mut tag, mut confirm, mut partitions) = (None, None, None);
             for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
                 match pair? {
+                    (name, Value::Table(values)) if name == "partitions" => {
+                        let values = values.sequence_values::<Value>().map(|value| {
+                            from_lua(value?, 1).map_err(|error| mlua::Error::runtime(format!("transaction: {error}")))
+                        });
+                        partitions = Some(values.collect::<mlua::Result<Vec<_>>>()?);
+                    }
+                    (name, _) if name == "partitions" => {
+                        return Err(mlua::Error::runtime(
+                            "transaction: partitions is a list of values, e.g. { \"ann\", \"bob\" }",
+                        ))
+                    }
                     (name, Value::String(text)) if name == "tag" => tag = Some(text.to_str()?.to_string()),
                     (name, _) if name == "tag" => return Err(mlua::Error::runtime("transaction: tag is a name")),
                     (name, Value::Integer(count)) if name == "confirm" && (0..=64).contains(&count) => {
@@ -1022,6 +1034,9 @@ impl UserData for LuaStore {
             let result = this.store.transaction_confirmed(confirm, || {
                 if let Some(tag) = &tag {
                     this.store.tag(tag)?;
+                }
+                if let Some(partitions) = &partitions {
+                    this.store.touch_values(partitions)?;
                 }
                 body.call::<MultiValue>(()).map_err(|error| {
                     *raised.borrow_mut() = Some(error);
@@ -1397,7 +1412,10 @@ impl LuaTable {
                 .map(|count| Value::Integer(count as i64));
         }
         let key = self.key(row.clone())?;
-        let _turn = self.store.turn().map_err(failed(&self.table.name))?;
+        let _turn = self
+            .store
+            .turn_on(&self.table, std::slice::from_ref(&key))
+            .map_err(failed(&self.table.name))?;
         let row = self.changed(&key, |stored| self.row(row, Some(stored)))?;
         self.put(lua, row, Put::Update)
     }
@@ -1565,9 +1583,14 @@ impl LuaTable {
     fn put_all(&self, rows: Value, put: Put) -> mlua::Result<usize> {
         if let Value::Table(list) = &rows {
             let count = list.raw_len();
+            let rows = list.sequence_values::<Value>();
+            let rows = rows.map(|row| self.row(row?, None)).collect::<mlua::Result<Vec<_>>>()?;
+            let _turn = self
+                .store
+                .turn_for(&self.table, &rows)
+                .map_err(failed(&self.table.name))?;
             return self.atomically(|| {
-                for row in list.sequence_values::<Value>() {
-                    let row = self.row(row?, None)?;
+                for row in rows {
                     self.store
                         .put(&self.table, row, put)
                         .map_err(failed(&self.table.name))?;
@@ -1581,9 +1604,14 @@ impl LuaTable {
     /// `put_all()` of rows that are each an object.
     pub(super) fn put_rows(&self, rows: Vec<Field<'static>>, put: Put) -> mlua::Result<usize> {
         let count = rows.len();
+        let rows = rows.into_iter().map(|row| self.filled(row, None));
+        let rows = rows.collect::<mlua::Result<Vec<_>>>()?;
+        let _turn = self
+            .store
+            .turn_for(&self.table, &rows)
+            .map_err(failed(&self.table.name))?;
         self.atomically(|| {
             for row in rows {
-                let row = self.filled(row, None)?;
                 self.store
                     .put(&self.table, row, put)
                     .map_err(failed(&self.table.name))?;
@@ -1636,9 +1664,15 @@ impl LuaTable {
             }
             news.push(row);
         }
+        let by_table_key = names == self.table.schema.key;
+        let known = if by_table_key { &order[..] } else { &[] };
+        let _turn = self
+            .store
+            .turn_on(&self.table, known)
+            .map_err(failed(&self.table.name))?;
         self.atomically(|| {
             let mut written = 0;
-            if names == self.table.schema.key {
+            if by_table_key {
                 for key in &order {
                     let stored = self.store.get(&self.table, key).map_err(failed(&self.table.name))?;
                     let news = by_key.remove(key).expect("each key has its rows");
@@ -1658,6 +1692,7 @@ impl LuaTable {
                 })
                 .collect();
             let mut found = Vec::new();
+            self.store.reads(&self.table, None).map_err(failed(&self.table.name))?;
             self.table
                 .scan(|_, row| {
                     let mut key = Vec::new();
@@ -1783,7 +1818,7 @@ impl LuaTable {
     }
 
     fn delete_where(&self, lua: &Lua, filter: Value) -> mlua::Result<usize> {
-        let _turn = self.store.turn().map_err(failed(&self.table.name))?;
+        let _turn = self.store.turn_on(&self.table, &[]).map_err(failed(&self.table.name))?;
         let rows = self.passing(lua, filter, false)?;
         let keys = rows.into_iter().map(|(key, _)| key).collect();
         self.atomically(|| {
@@ -1795,7 +1830,7 @@ impl LuaTable {
 
     fn update_where(&self, lua: &Lua, filter: Value, changes: Value) -> mlua::Result<usize> {
         let changes = Changes::new(lua, self, changes)?;
-        let _turn = self.store.turn().map_err(failed(&self.table.name))?;
+        let _turn = self.store.turn_on(&self.table, &[]).map_err(failed(&self.table.name))?;
         let rows = self.passing(lua, filter, true)?;
         self.atomically(|| {
             let mut keys = Vec::with_capacity(rows.len());

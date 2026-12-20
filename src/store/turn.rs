@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 
 /// A thread that takes turns.
 #[derive(Clone)]
@@ -43,6 +43,18 @@ pub fn call_me(name: &str) {
 pub fn my_name() -> Arc<str> {
     ME.with_borrow(|me| me.name.clone())
 }
+
+/// Why a thread that would be in a cycle does not wait.
+#[derive(Debug)]
+pub struct Deadlock(String);
+
+impl std::fmt::Display for Deadlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Deadlock {}
 
 /// What each thread that waits is waiting for, by its number.
 static WAITS: Mutex<Option<HashMap<u64, Arc<Turn>>>> = Mutex::new(None);
@@ -79,7 +91,7 @@ impl Turn {
         *self.store.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = store.to_string();
     }
 
-    fn store(&self) -> String {
+    pub fn store(&self) -> String {
         self.store
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -94,7 +106,8 @@ impl Turn {
         self.state().owner.clone()
     }
 
-    /// Waits for the turn. Fails if that would make a cycle, or as `io::check()` does.
+    /// Waits for the turn. Fails with a `Deadlock` if that would make a cycle, or as `io::check()`
+    /// does.
     ///
     /// NOTE: a thread that has the turn cannot take it again.
     pub fn take(self: &Arc<Self>) -> Result<()> {
@@ -150,11 +163,11 @@ impl Turn {
                 // A first owner that is `me` was passed the turn since it asked.
                 return match told.is_empty() {
                     true => Ok(()),
-                    false => Err(anyhow!(
+                    false => Err(anyhow::Error::new(Deadlock(format!(
                         "deadlock: {} waits for {}, so its transaction is undone and may be run again",
                         me.name,
                         told.join(", ")
-                    )),
+                    )))),
                 };
             }
             let Some(next) = waits.get(&owner.number).filter(|next| !Arc::ptr_eq(next, &turn)) else {

@@ -30,6 +30,9 @@ orders:rows():where |qty > 2|:write()
 - `shop:table(name, schema)` declares a table. Its rows fit the schema, which fills
   them in and checks them as [Schemas](schemas.md) says. A `serial` field goes on from
   the largest value stored or written.
+- `shop:table(name, schema, { partition = "customer" })` divides the rows by a field of
+  the key, so that several [parts](parts.md#partitions) can write the store at once.
+  Declaring a table again without it, or by another field, moves its rows.
 - The store keeps each table's schema: each field's type and the constraints that
   have values, such as `min` and `matches`, and its key. Checks, defaults and
   generated fields are functions of the program, so the store does not keep them. A

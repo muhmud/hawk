@@ -50,14 +50,20 @@ impl Table {
 }
 
 impl Store {
-    /// Makes the turns of `count` portions, as this Lua declares a divided table.
+    /// Makes the turns of `count` portions that the store lacks, as this Lua declares a table
+    /// divided into as many.
+    ///
+    /// NOTE: the caller has the whole, so no Lua has a turn of the portions there were.
     pub(super) fn divide_turn(&self, count: usize) {
-        if !self.options.shared || !self.sharing.portions.borrow().is_empty() {
+        let had = self.sharing.portions.borrow().clone();
+        if !self.options.shared || had.len() >= count {
             return;
         }
         let store = self.sharing.turn.name();
-        let turns = (0..count).map(|at| Turn::new(format!("partition {at} of {store}")));
-        self.sharing.portions.set(Arc::new(turns.collect()));
+        let more = (had.len()..count).map(|at| Turn::new(format!("partition {at} of {store}")));
+        self.sharing
+            .portions
+            .set(Arc::new(had.iter().cloned().chain(more).collect()));
     }
 
     /// Whether this Lua may commit with the turns of portions alone.

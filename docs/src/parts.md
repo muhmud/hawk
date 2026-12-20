@@ -85,14 +85,62 @@ end)
 - `on_commit()` hears the commits of every part. It has heard those of its own part by the
   time the write returns, and those of others soon after.
 
+## Partitions
+
+A table divided into partitions lets several parts write one store at once:
+
+```lua
+local shop = store("data/shop")
+local orders = shop:table("orders", order, { partition = "customer" })
+local items  = shop:table("items", item, { partition = "customer" })
+local rates  = shop:table("rates", rate)
+```
+
+- The rows of one customer are in one partition, in every table divided by a field of
+  the same type. hawk picks how many partitions there are, 16, the same for every table
+  of the store, and keeps it.
+- The partition field has to be in the key and in every unique index, as a partition
+  knows its own rows alone. Keep values that are unique across customers, such as
+  emails, in a table without partitions.
+- A transaction takes the turn of a partition as it first reads or writes one of its
+  rows, and keeps it until it ends. Transactions about different customers run at once.
+  One that meets another waits for it, so each has the effect it would have if they ran
+  one after another.
+- A read that names the partition field, such as `orders:get { customer = "ann", id = 3 }`
+  or `orders:rows():where |customer == "ann"|`, takes one partition. Any other read of the
+  table takes them all.
+- A table without partitions in such a store, such as `rates`, has a turn of its own.
+  Transactions that read it have it together. One that writes it has it alone.
+- Everything else takes the whole store, and waits for the transactions that run:
+  declaring a table, a checkpoint, column tables, tables with versions, prepared
+  transactions and the handlers of `follow()`.
+- Two transactions that take the same turns in different orders may be in a deadlock,
+  as may one that reads a table and then writes it while another does the same. hawk
+  gives one of them a `deadlock` error, as above. Take the turns first, in order:
+
+```lua
+shop:transaction(function()
+  move(from, to, amount)
+end, { partitions = { from, to }, tables = { totals } })
+```
+
+  `partitions` are values of the partition field, and `tables` are tables to write.
+- Commits keep one order, which the log, `on_commit()`, followers and mirrors see.
+- A read in key order, or by an index without the partition field, reads every
+  partition, which costs more than reading a table that has none.
+
 ## What gets faster
 
 - Handlers that compute: with 4 copies about 3.5 times as many requests, and with 8 about 5,
   on 8 cores that the client shares.
 - Handlers that only look up a row: about 1.4 times with 4 copies, and no more with 8.
 - Transactions that write different stores, with `sync = "none"`: 2.7 times with 4 stores.
-- Writes to one store do not get faster. Single inserts from 8 copies are about a quarter
-  slower than from one.
+- Writes to one store do not get faster, unless its tables have partitions. Single
+  inserts from 8 copies are about a quarter slower than from one.
+- Writes to the partitions of one store, with 4 copies and checkpoints running:
+  transactions of 200 rows about 2.4 times as many, synced or not, and single inserts
+  1.45 times with `sync = "none"`. A transaction that also reads a table without
+  partitions, 2.6 times.
 - Commits that wait for the disk are limited by it. Writes spread over 4 stores on one disk
   are slower than to one, as each store has a log of its own to sync.
 

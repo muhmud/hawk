@@ -85,6 +85,17 @@ end)
 - `on_commit()` hears the commits of every part. It has heard those of its own part by the
   time the write returns, and those of others soon after.
 
+## What gets faster
+
+- Handlers that compute: with 4 copies about 3.5 times as many requests, and with 8 about 5,
+  on 8 cores that the client shares.
+- Handlers that only look up a row: about 1.4 times with 4 copies, and no more with 8.
+- Transactions that write different stores, with `sync = "none"`: 2.7 times with 4 stores.
+- Writes to one store do not get faster. Single inserts from 8 copies are about a quarter
+  slower than from one.
+- Commits that wait for the disk are limited by it. Writes spread over 4 stores on one disk
+  are slower than to one, as each store has a log of its own to sync.
+
 ## What has to run once
 
 - `every()`, `on_commit()`, `follow()`, `schedule()`, `mcp()` and a store's `archive` and

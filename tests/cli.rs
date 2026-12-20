@@ -11965,6 +11965,38 @@ fn a_table_divided_into_partitions_reads_as_before_and_can_be_divided_again() {
         assert!(again.success, "{options}: {}", again.stderr);
         assert_eq!(again.stdout, expected.stdout, "{options}");
     }
+    let moved = run(
+        "{ partition = \"customer\" }",
+        &format!("print(orders:rows():where |customer == \"c3\"|:explain())\n{read}"),
+    );
+    assert!(moved.stdout.contains("1 of 16 partitions"), "{}", moved.stdout);
+    let program = format!(
+        r#"
+        local shop = store("{}")
+        shop:repartition(64)
+        local s = schema({{ customer = types.text, id = types.integer, qty = types.integer }},
+            {{ key = {{ "customer", "id" }}, index = {{ "qty" }} }})
+        local orders = shop:table("orders", s, {{ partition = "customer" }})
+        print(orders:rows():where |customer == "c3"|:explain())
+        print(pcall(shop.repartition, shop, 8))
+        {read}
+        "#,
+        dir.join("shop").display()
+    );
+    let moved = hawk(&["-o", "csv", &program], "");
+    assert!(moved.success, "{}", moved.stderr);
+    assert!(moved.stdout.contains("1 of 64 partitions"), "{}", moved.stdout);
+    assert!(
+        moved.stdout.contains("orders has partitions already"),
+        "{}",
+        moved.stdout
+    );
+    assert!(moved.stdout.ends_with(&expected.stdout), "{}", moved.stdout);
+    let kept = run(
+        "{ partition = \"customer\" }",
+        "print(orders:rows():where |customer == \"c3\"|:explain())",
+    );
+    assert!(kept.stdout.contains("1 of 64 partitions"), "{}", kept.stdout);
     let refused = run("{ partition = \"qty\" }", "");
     assert!(
         refused

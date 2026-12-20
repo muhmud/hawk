@@ -98,7 +98,9 @@ local rates  = shop:table("rates", rate)
 
 - The rows of one customer are in one partition, in every table divided by a field of
   the same type. hawk picks how many partitions there are, 16, the same for every table
-  of the store, and keeps it.
+  of the store, and keeps it. `shop:repartition(64)` before the tables are declared
+  changes it. Each divided table then moves its rows as it is declared, in this run or a
+  later one.
 - The partition field has to be in the key and in every unique index, as a partition
   knows its own rows alone. Keep values that are unique across customers, such as
   emails, in a table without partitions.

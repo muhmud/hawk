@@ -23,6 +23,9 @@ use crate::schema::{Partition, Schema};
 /// The count of a store whose first divided table this is.
 const COUNT: usize = 16;
 
+/// The reader whose position is the count that `Store::repartition()` set, if it was.
+const PARTITIONS: &str = ":partitions";
+
 pub(super) struct Part {
     /// The rows, by key.
     pub rows: Tree,
@@ -124,7 +127,8 @@ impl Core {
         };
         check(name, &schema, field)?;
         let count = |shape: &serde_json::Value| shape::partition(shape).map(|partition| partition.count);
-        let count = match stored.and_then(count) {
+        let set = self.readers.borrow().get(PARTITIONS).map(|count| *count as usize);
+        let count = match set.or_else(|| stored.and_then(count)) {
             Some(count) => count,
             None => {
                 let catalog = self.catalog.borrow();
@@ -140,6 +144,28 @@ impl Core {
             partition: Some(Partition { field, count }),
             ..(*schema).clone()
         }))
+    }
+}
+
+impl super::Store {
+    /// Has the divided tables of the store declared from now on, in this run and later ones, have
+    /// `count` partitions. Each moves its rows as it is declared. Fails once a divided table is
+    /// declared, as the Luas that have it would have to declare it again.
+    pub fn repartition(&self, count: usize) -> Result<()> {
+        let _turn = self.turn()?;
+        if !(1..=4096).contains(&count) {
+            bail!("repartition: a store has from 1 to 4096 partitions");
+        }
+        let tables = self.tables.borrow();
+        if let Some(table) = tables.values().find(|table| table.schema.partition.is_some()) {
+            bail!(
+                "repartition: {} has partitions already; call repartition() before the tables are declared",
+                table.name
+            );
+        }
+        drop(tables);
+        self.seek(PARTITIONS, count as u64);
+        self.save()
     }
 }
 

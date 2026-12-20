@@ -988,6 +988,11 @@ impl UserData for LuaStore {
                 .map_err(failed("once"));
             dispatched(&this.store, ran)
         });
+        // `shop:repartition(64)`: the number of partitions of the divided tables declared from
+        // now on; see `Store::repartition()`.
+        methods.add_method("repartition", |_, this, count: usize| {
+            this.store.repartition(count).map_err(failed("repartition"))
+        });
         // `shop:upgrade("people")`: upgrades the lowest version of `people` declared, as
         // `v1:upgrade()` does, until only the newest is left; see
         // `Store::upgrade_family()`.

@@ -127,6 +127,7 @@ fn threads_that_write_a_store_lose_no_write_and_see_whole_commits() {
     let settings = Settings {
         keep: None,
         segment: Segment::Bytes(1 << 14),
+        checkpoint: 64 << 20,
         archive: false,
     };
     let first = open(&sim, &directory, settings).unwrap();
@@ -183,6 +184,7 @@ fn what_threads_were_told_is_committed_outlives_a_crash() {
         let settings = Settings {
             keep: [None, Some(1), Some(i64::MAX / 4)][random(3) as usize],
             segment: Segment::Bytes(1 << (10 + random(6))),
+            checkpoint: 64 << 20,
             archive: false,
         };
         let (sim, directory) = (Sim::new(), PathBuf::from(format!("/crash-{seed}")));
@@ -251,6 +253,7 @@ fn a_deadlock_of_two_stores_undoes_one_transaction_and_the_other_commits() {
     let settings = Settings {
         keep: None,
         segment: Segment::Bytes(1 << 20),
+        checkpoint: 64 << 20,
         archive: false,
     };
     let places = [PathBuf::from("/deadlock-a"), PathBuf::from("/deadlock-b")];
@@ -421,6 +424,7 @@ fn threads_that_write_partitions_at_once_see_whole_commits_in_one_order() {
         let settings = Settings {
             keep: None,
             segment: Segment::Bytes(1 << 14),
+            checkpoint: 64 << 20,
             archive: false,
         };
         let first = Ledger::open(&sim, &directory, settings).unwrap();
@@ -491,6 +495,7 @@ fn what_threads_commit_to_partitions_at_once_outlives_a_crash() {
         let settings = Settings {
             keep: [None, Some(1), Some(i64::MAX / 4)][random(3) as usize],
             segment: Segment::Bytes(1 << (10 + random(6))),
+            checkpoint: 64 << 20,
             archive: false,
         };
         let directory = PathBuf::from(format!("/portions-crash-{seed}"));

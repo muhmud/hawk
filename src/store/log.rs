@@ -452,6 +452,9 @@ pub struct Settings {
     /// See `keep` in the glossary, in microseconds.
     pub keep: Option<i64>,
     pub segment: Segment,
+    /// The bytes of log past which a commit begins a checkpoint. It bounds what an open after
+    /// a crash replays: this, or twice it while a checkpoint runs.
+    pub checkpoint: u64,
     /// Whether the store archives its closed segments; see `Log::archived`.
     pub archive: bool,
 }
@@ -461,6 +464,7 @@ impl Default for Settings {
         Settings {
             keep: None,
             segment: Segment::Bytes(64 << 20),
+            checkpoint: 64 << 20,
             archive: false,
         }
     }
@@ -2244,6 +2248,7 @@ mod tests {
         let settings = Settings {
             keep: None,
             segment: Segment::Bytes(200),
+            checkpoint: 64 << 20,
             archive: false,
         };
         let (mut log, _) = open(&sim, settings);
@@ -2278,6 +2283,7 @@ mod tests {
         let settings = Settings {
             keep: None,
             segment: Segment::Bytes(200),
+            checkpoint: 64 << 20,
             archive: false,
         };
         for torn in [false, true] {
@@ -2320,6 +2326,7 @@ mod tests {
         let settings = Settings {
             keep: Some(5_000_000),
             segment: Segment::Period(3_000_000),
+            checkpoint: 64 << 20,
             archive: false,
         };
         let (mut log, _) = open(&sim, settings);

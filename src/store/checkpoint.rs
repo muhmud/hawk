@@ -27,7 +27,7 @@ use std::thread::JoinHandle;
 use anyhow::{anyhow, Context, Result};
 
 use super::disk::{Disk, Handle};
-use super::{codec, dirty_limit, log, now, Files, Page, Place, Slot, Store, Table, LOG_BYTES, MAGIC};
+use super::{codec, dirty_limit, log, now, Files, Page, Place, Slot, Store, Table, MAGIC};
 use crate::blocks::cache;
 
 /// The bytes of a data file that a compaction would save, besides as many as it keeps,
@@ -205,15 +205,15 @@ impl Store {
         let logged = files.log.as_ref().map_or(0, |log| log.borrow().since());
         let dirty = if measured { self.dirty() } else { 0 };
         if self.checkpointing.borrow().is_some() {
-            return match logged > 2 * LOG_BYTES || dirty > dirty_most() {
+            return match logged > 2 * self.options.log.checkpoint || dirty > dirty_most() {
                 true => self.land(true),
                 false => Ok(()),
             };
         }
-        if logged <= LOG_BYTES && dirty <= dirty_limit() {
+        if logged <= self.options.log.checkpoint && dirty <= dirty_limit() {
             return Ok(());
         }
-        if logged > 2 * LOG_BYTES {
+        if logged > 2 * self.options.log.checkpoint {
             self.settle()?;
         }
         match files.memory {
@@ -231,8 +231,8 @@ impl Store {
         let dirty = if measured { self.dirty() } else { 0 };
         match self.checkpointing.borrow().as_ref() {
             Some((_, Doing::Thread(thread))) if thread.is_finished() => true,
-            Some(_) => logged > 2 * LOG_BYTES || dirty > dirty_most(),
-            None => logged > LOG_BYTES || dirty > dirty_limit(),
+            Some(_) => logged > 2 * self.options.log.checkpoint || dirty > dirty_most(),
+            None => logged > self.options.log.checkpoint || dirty > dirty_limit(),
         }
     }
 

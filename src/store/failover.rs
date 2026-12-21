@@ -334,6 +334,7 @@ fn no_confirmed_commit_is_lost_through_crashes_and_promotions() {
         let settings = Settings {
             keep: Some([1, i64::MAX / 4][random(2) as usize]),
             segment: Segment::Bytes(1 << (8 + random(5))),
+            checkpoint: 64 << 20,
             archive: false,
         };
         let mut cluster = Cluster::new(confirm, settings);

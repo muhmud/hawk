@@ -285,6 +285,9 @@ orders:rows():where |qty > 2|:write()
     or once it is that old, e.g. `"1d"`. Segments are removed whole, so the log keeps
     `keep` and at most one segment more. With a size, a segment is also closed once
     its first record is older than `keep`.
+  - `checkpoint` is how much log begins a checkpoint, e.g. `"1GB"`, from `"64MB"`, the
+    default. More writes changed pages less often, and leaves more for an open after a
+    crash to replay: up to twice it.
   - A commit logs one change for each row it touched, from the row it found to the
     row it left. A row it added and removed again is not logged.
   - Each commit has a time, which is never before the last commit's. A clock set

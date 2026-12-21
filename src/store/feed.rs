@@ -511,6 +511,7 @@ mod tests {
         let settings = Settings {
             keep: Some(i64::MAX / 2),
             segment: Segment::Bytes(200),
+            checkpoint: 64 << 20,
             archive: false,
         };
         let (log, _) = Log::open(Arc::new(Sim::new()), Path::new("/log"), STORE, settings, 0).unwrap();

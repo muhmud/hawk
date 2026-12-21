@@ -615,6 +615,11 @@ pub(super) fn store_options(table: &Table) -> Result<Opened, String> {
                     None => Segment::Period(duration(text)?),
                 }
             }
+            ("checkpoint", Some(text)) => match bytes(text) {
+                Some(bytes) if bytes > 0 => options.log.checkpoint = bytes,
+                _ => return Err("\"checkpoint\" is a size, e.g. \"1GB\"".to_string()),
+            },
+            ("checkpoint", _) => return Err("\"checkpoint\" is a size, e.g. \"1GB\"".to_string()),
             ("segment", _) => {
                 return Err("\"segment\" is a size, e.g. \"64MB\", or a duration, e.g. \"1d\"".to_string())
             }

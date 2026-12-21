@@ -195,6 +195,8 @@ fn a_store_keeps_what_it_acknowledged_through_failures_and_crashes() {
         let settings = Settings {
             keep: [None, Some(1), Some(i64::MAX / 4)][random(3) as usize],
             segment: Segment::Bytes(1 << (10 + random(6))),
+            // Small enough that commits begin checkpoints, and outrun them.
+            checkpoint: 1 << (9 + random(8)),
             archive: false,
         };
         let mut sim = Sim::new();

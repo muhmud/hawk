@@ -108,10 +108,6 @@ pub type Row = Arc<[Value<'static>]>;
 /// The most bytes of entries a page holds before it is split.
 const PAGE_BYTES: usize = 32 << 10;
 
-/// The size of the log past which a commit begins a checkpoint, which bounds how long an open
-/// after a crash replays it.
-const LOG_BYTES: u64 = 64 << 20;
-
 /// The dirty pages past which they are written, which bounds the memory they take: an eighth of
 /// `--memory`, from 64 MB to 1 GB, or half of it if that is less. They are measured every 1024
 /// commits, and every 1024 changes of a transaction of a store in memory.

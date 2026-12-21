@@ -22,10 +22,14 @@ pub trait Handle: Send + Sync {
     fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<()>;
     fn size(&self) -> io::Result<u64>;
     fn set_len(&self, length: u64) -> io::Result<()>;
-    /// Gives the file blocks for its first `length` bytes, which grows it with zeros,
-    /// so that a sync of a write within them need not also record a new size. It does
+    /// Gives the file blocks for its first `length` bytes, which grows it with zeros. It does
     /// nothing off Linux.
     fn allocate(&self, length: u64) -> io::Result<()>;
+    /// Writes zeros from `start` to `end`, so that a sync of a later write there need not also
+    /// record new blocks or a new size.
+    fn write_zeros(&self, start: u64, end: u64) -> io::Result<()> {
+        self.write_at(&vec![0; end.saturating_sub(start) as usize], start)
+    }
     /// Waits until the bytes are synced. With `size`, the file's size is synced too.
     fn sync(&self, size: bool) -> io::Result<()>;
 }
@@ -181,7 +185,7 @@ impl Disk for Real {
 }
 
 /// Files held in memory, which last as long as it does, for the log of a store in
-/// memory. A sync does nothing, and `allocate()` does not grow a file.
+/// memory. A sync does nothing, and `allocate()` and `write_zeros()` do not grow a file.
 #[derive(Default)]
 pub struct Memory {
     files: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, Arc<MemoryFile>>>,
@@ -234,6 +238,10 @@ impl Handle for MemoryFile {
     }
 
     fn allocate(&self, _length: u64) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn write_zeros(&self, _start: u64, _end: u64) -> io::Result<()> {
         Ok(())
     }
 

@@ -40,8 +40,8 @@
 //!            segment whose header is torn is removed, as `Log::begin()` syncs the
 //!            header before a record is written
 //!   reserved the bytes of the open segment past the records, zeros that `reserve()`
-//!            allocates ahead, so that the sync of an append need not also record a new
-//!            size. They start where a length is 0, as no record is empty
+//!            puts there ahead, so that the sync of an append writes the record alone. They
+//!            start where a length is 0, as no record is empty
 //!   keep     how long records are kept once a checkpoint holds them; see `Settings`.
 //!            Without it, a checkpoint removes every segment
 //!   pending  a log whose last records are written but not yet synced, while syncs are
@@ -1259,7 +1259,7 @@ impl Log {
         }
         let framed = frame(payload);
         let open = self.open.as_mut().expect("a segment is open");
-        reserve(open, open.end + framed.len() as u64)?;
+        reserve(open, open.end + framed.len() as u64, sync != Sync::Never)?;
         if let Err(error) = open.shared.file.write_at(&framed, open.end) {
             cut_off(open);
             return Err(error).context("cannot write to the store's log");
@@ -1640,14 +1640,22 @@ fn cut_off(open: &mut Open) {
     }
 }
 
-/// Grows the file by `RESERVED` at a time until it holds `bytes`; see `reserved` in the
-/// glossary.
-fn reserve(open: &mut Open, bytes: u64) -> Result<()> {
+/// Grows the file by `RESERVED` at a time until it holds `bytes`, up to which the caller
+/// writes; see `reserved` in the glossary.
+///
+/// With `synced`, the zeros are written. The first write to blocks that are only allocated
+/// changes the file system's metadata, which makes its sync about three times as slow on ext4.
+fn reserve(open: &mut Open, bytes: u64, synced: bool) -> Result<()> {
     if bytes <= open.size {
         return Ok(());
     }
     let size = bytes.div_ceil(RESERVED) * RESERVED;
-    open.shared.file.allocate(size).context("cannot grow the log")?;
+    let file = &open.shared.file;
+    match synced {
+        true => file.write_zeros(bytes, size),
+        false => file.allocate(size),
+    }
+    .context("cannot grow the log")?;
     open.size = size;
     Ok(())
 }
@@ -2014,6 +2022,24 @@ mod tests {
         append(&mut log, 2).unwrap();
         drop(log);
         assert_eq!(lsns(&sim, Settings::default()), [1, 2]);
+    }
+
+    /// The zeros after a record that is larger than `RESERVED` leave it whole, and end the log.
+    #[test]
+    fn a_record_larger_than_the_reserved_bytes_is_kept() {
+        for sync in [true, false] {
+            let (sim, mut log) = simulated();
+            append(&mut log, 1).unwrap();
+            let mut large = record(2);
+            large.tag = Some("x".repeat(RESERVED as usize * 2));
+            log.append(&large, sync, &Catalog::new).unwrap();
+            append(&mut log, 3).unwrap();
+            let open = log.open.as_ref().unwrap();
+            assert_eq!((open.size % RESERVED, open.size > open.end), (0, true));
+            assert_eq!(sim.read(&open.placed.path).unwrap().len() as u64, open.size);
+            drop(log);
+            assert_eq!(lsns(&sim, Settings::default()), [1, 2, 3]);
+        }
     }
 
     #[test]

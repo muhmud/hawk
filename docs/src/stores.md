@@ -428,4 +428,5 @@ orders:rows():where |qty > 2|:write()
     ago, as while no program had the store open, is skipped, and the schedule runs at
     its next time. `{ catch_up = true }` runs it once instead.
 - A table can be larger than memory. Its rows are kept in pages, and pages that have
-  not changed since they were written share `--memory` with snapshots.
+  not changed since they were written share `--memory` with snapshots. Changed pages
+  wait in memory for the next checkpoint, up to an eighth of `--memory` or 1 GB.

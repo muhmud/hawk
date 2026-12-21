@@ -27,7 +27,7 @@ use std::thread::JoinHandle;
 use anyhow::{anyhow, Context, Result};
 
 use super::disk::{Disk, Handle};
-use super::{codec, dirty_limit, log, now, Files, Page, Place, Slot, Store, Table, DIRTY_BYTES, LOG_BYTES, MAGIC};
+use super::{codec, dirty_limit, log, now, Files, Page, Place, Slot, Store, Table, LOG_BYTES, MAGIC};
 use crate::blocks::cache;
 
 /// The bytes of a data file that a compaction would save, besides as many as it keeps,
@@ -41,7 +41,7 @@ const SYNCED: u64 = 4 << 20;
 /// The dirty pages past which a commit waits for the checkpoint that runs: twice
 /// `dirty_limit()`, or three quarters of `--memory` if that is less.
 fn dirty_most() -> usize {
-    (2 * DIRTY_BYTES).min(cache::held().1 / 4 * 3)
+    (2 * dirty_limit()).min(cache::held().1 / 4 * 3)
 }
 
 /// A checkpoint that has begun and not landed.
@@ -573,5 +573,17 @@ impl<'f> Writer<'f> {
         }
         self.buffer.clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::dirty_limit_of;
+
+    #[test]
+    fn dirty_pages_take_a_part_of_the_memory() {
+        let mb = 1 << 20;
+        let limits = [32, 512, 1024, 4096, 16384].map(|memory| dirty_limit_of(memory * mb) / mb);
+        assert_eq!(limits, [16, 64, 128, 512, 1024]);
     }
 }

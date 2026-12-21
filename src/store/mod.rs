@@ -108,15 +108,22 @@ pub type Row = Arc<[Value<'static>]>;
 /// The most bytes of entries a page holds before it is split.
 const PAGE_BYTES: usize = 32 << 10;
 
-/// The size of the log, and of the dirty pages, past which a commit begins a checkpoint. The dirty pages are measured every 1024 commits, and every 1024 changes
-/// of a transaction of a store in memory; see `dirty_limit()`.
+/// The size of the log past which a commit begins a checkpoint, which bounds how long an open
+/// after a crash replays it.
 const LOG_BYTES: u64 = 64 << 20;
-const DIRTY_BYTES: usize = 64 << 20;
 
-/// The dirty pages past which they are written: `DIRTY_BYTES`, or half of `--memory`
-/// if that is less.
+/// The dirty pages past which they are written, which bounds the memory they take: an eighth of
+/// `--memory`, from 64 MB to 1 GB, or half of it if that is less. They are measured every 1024
+/// commits, and every 1024 changes of a transaction of a store in memory.
+///
+/// A change to one row makes a page of `PAGE_BYTES` dirty, so with a low limit, changes to
+/// random rows write a page each.
 fn dirty_limit() -> usize {
-    DIRTY_BYTES.min(cache::held().1 / 2)
+    dirty_limit_of(cache::held().1)
+}
+
+fn dirty_limit_of(memory: usize) -> usize {
+    (memory / 8).clamp(64 << 20, 1 << 30).min(memory / 2)
 }
 
 /// What a manifest starts with: `HAWKST` and the version of the store's files.

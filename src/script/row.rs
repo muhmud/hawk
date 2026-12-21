@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::os::raw::c_int;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -17,13 +17,16 @@ use crate::value::Value;
 
 /// A Lua function that is called once per row, with the row it reads from.
 ///
-/// The row is passed to Lua as a single userdata, `handle`, that is reused for every
+/// The row is passed to Lua as a single userdata, `handle()`, that is reused for every
 /// call. It reads from whichever row is in `slot` at the time.
+///
+/// NOTE: the handle and the scope are made when first called for, as a lambda that hawk works
+/// out itself is never called.
 #[derive(Clone)]
 pub struct RowFunction {
     lua: Lua,
     function: Function,
-    handle: AnyUserData,
+    handle: OnceCell<AnyUserData>,
     slot: Rc<RowSlot>,
     /// False for a function compiled by `expression()`, which reads the row through its
     /// environment and takes no argument.
@@ -39,9 +42,10 @@ pub struct RowFunction {
     /// The names of the last row a `map` or `update` was given whose layout names its columns,
     /// which the rows after it share; see `Nulls::Every`.
     names: Rc<RefCell<Option<Rc<[String]>>>>,
-    /// For a lambda written without parameters, such as `|qty > 1|`, the table it is
-    /// called with in place of the row; see `scope()`.
-    scope: Option<Table>,
+    /// Whether the function is a lambda written without parameters, such as `|qty > 1|`,
+    /// which is called with `scope` in place of the row; see `scope()`.
+    scoped: bool,
+    scope: OnceCell<Table>,
     /// The text of a function compiled by `expression()`.
     text: Option<String>,
     /// Set for a lambda whose body is assignments, such as `|qty = 2|`, which gives no
@@ -77,27 +81,41 @@ impl Emitter {
 impl RowFunction {
     pub fn new(lua: &Lua, function: Function) -> mlua::Result<Self> {
         let slot = Rc::new(RowSlot::default());
-        let handle = lua.create_userdata(RowHandle(slot.clone()))?;
-        let scope = match scoped(lua, &function)? {
-            true => Some(scope(lua, &slot)?),
-            false => None,
-        };
+        let scoped = scoped(lua, &function)?;
         let assigns = assigns(lua, &function)?;
         Ok(RowFunction {
             lua: lua.clone(),
             function,
-            handle,
+            handle: OnceCell::new(),
             slot,
             takes_row: true,
             state: None,
             emitter: None,
             copy_metas: Default::default(),
             names: Default::default(),
-            scope,
+            scoped,
+            scope: OnceCell::new(),
             text: None,
             globals: None,
             assigns,
         })
+    }
+
+    fn handle(&self) -> mlua::Result<&AnyUserData> {
+        if let Some(handle) = self.handle.get() {
+            return Ok(handle);
+        }
+        let handle = self.lua.create_userdata(RowHandle(self.slot.clone()))?;
+        Ok(self.handle.get_or_init(|| handle))
+    }
+
+    /// The table that a lambda without parameters is called with; see `scope()`.
+    fn scope(&self) -> mlua::Result<&Table> {
+        if let Some(scope) = self.scope.get() {
+            return Ok(scope);
+        }
+        let scope = scope(&self.lua, &self.slot)?;
+        Ok(self.scope.get_or_init(|| scope))
     }
 
     pub(super) fn function(&self) -> &Function {
@@ -156,7 +174,7 @@ impl RowFunction {
         let meta = lua.create_table()?;
         meta.set("__index", index)?;
         let env = lua.create_table()?;
-        env.raw_set("r", &function.handle)?;
+        env.raw_set("r", function.handle()?)?;
         env.raw_set("at", at)?;
         env.set_metatable(Some(meta))?;
         function.function = lua
@@ -174,9 +192,9 @@ impl RowFunction {
             let result = match self.takes_row {
                 true => {
                     let (state, emit) = self.extras();
-                    match &self.scope {
-                        Some(scope) => self.function.call((scope, state, emit)),
-                        None => self.function.call((&self.handle, state, emit)),
+                    match self.scoped {
+                        true => self.function.call((self.scope()?, state, emit)),
+                        false => self.function.call((self.handle()?, state, emit)),
                     }
                 }
                 false => self.function.call(()),
@@ -189,9 +207,9 @@ impl RowFunction {
     /// function of the program, e.g. `date("2024-03-01")` for a row with a column `date`.
     /// It must be called while the slot holds the row.
     fn hiding(&self, error: &mlua::Error) -> Option<mlua::Error> {
-        let globals = match &self.scope {
-            Some(_) => self.lua.named_registry_value::<Table>(GLOBALS).ok()?,
-            None => self.globals.clone()?,
+        let globals = match self.scoped {
+            true => self.lua.named_registry_value::<Table>(GLOBALS).ok()?,
+            false => self.globals.clone()?,
         };
         let error = error.to_string();
         let error = error.split("\nstack traceback:").next()?;
@@ -347,9 +365,9 @@ impl RowFunction {
             meta.raw_set(ARRAY, true)?;
         }
         let slot = self.slot.clone();
-        let globals: Option<Table> = match self.scope {
-            Some(_) => Some(self.lua.named_registry_value(GLOBALS)?),
-            None => None,
+        let globals: Option<Table> = match self.scoped {
+            true => Some(self.lua.named_registry_value(GLOBALS)?),
+            false => None,
         };
         let index = self
             .lua
@@ -375,7 +393,7 @@ impl RowFunction {
     /// with what it returns.
     pub fn reduce(&self, row: Row<'_>, value: &State) -> Result<()> {
         let held = value.borrow().clone();
-        let next = self.slot.with(row, || self.function.call((held, &self.handle)))?;
+        let next = self.slot.with(row, || self.function.call((held, self.handle()?)))?;
         *value.borrow_mut() = next;
         Ok(())
     }

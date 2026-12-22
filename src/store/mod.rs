@@ -1670,6 +1670,9 @@ struct Transaction {
     confirm: Option<usize>,
 }
 
+/// The hasher of maps by a table's or family's name, which each read and write looks up.
+type Named = foldhash::fast::FixedState;
+
 /// What one Lua has of a store: the tables it has declared, whose schemas hold its functions,
 /// and its listeners. The rest is the `Core`, which every Lua of the program shares.
 pub struct Store {
@@ -1693,12 +1696,12 @@ pub struct Store {
     scheduling: Word<bool>,
     /// The versions declared of each family, by its name; see `family` in the
     /// glossary.
-    versions: Locked<HashMap<String, BTreeMap<u32, Version>>>,
+    versions: Locked<HashMap<String, BTreeMap<u32, Version>, Named>>,
     /// The family and version of each table declared, by the table's name.
-    families: Locked<HashMap<String, (String, u32)>>,
+    families: Locked<HashMap<String, (String, u32), Named>>,
     /// The families whose stored versions the program has each declared; see
     /// `whole()`.
-    whole: Locked<HashSet<String>>,
+    whole: Locked<HashSet<String, Named>>,
     bare: Locked<BTreeSet<String>>,
     /// Set for the store of a `published::Reading`, which takes no writes and has no log:
     /// whether it was asked for either.

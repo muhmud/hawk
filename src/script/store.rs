@@ -79,6 +79,31 @@ pub(super) struct LuaTable {
     names: std::cell::OnceCell<Table>,
 }
 
+/// The names tables of `names_of()`, each with the table it names the fields of, kept in the
+/// Lua's app data.
+#[derive(Default)]
+struct Names(RefCell<Vec<(std::sync::Weak<store::Table>, Table)>>);
+
+/// The names of the fields of `table` as a Lua array, which the Lua keeps from one
+/// `LuaTable` of the table to the next, as a request makes one of each.
+fn names_of(lua: &Lua, table: &Arc<store::Table>) -> mlua::Result<Table> {
+    if lua.app_data_ref::<Names>().is_none() {
+        lua.set_app_data(Names::default());
+    }
+    let kept = lua.app_data_ref::<Names>().expect("set above");
+    let mut kept = kept.0.borrow_mut();
+    if let Some((_, names)) = kept
+        .iter()
+        .find(|(named, _)| std::ptr::eq(named.as_ptr(), Arc::as_ptr(table)))
+    {
+        return Ok(names.clone());
+    }
+    kept.retain(|(named, _)| named.strong_count() > 0);
+    let names = lua.create_sequence_from(table.schema.fields.iter().map(|(name, _)| name.as_str()))?;
+    kept.push((Arc::downgrade(table), names.clone()));
+    Ok(names)
+}
+
 pub(super) fn failed(name: &str) -> impl Fn(anyhow::Error) -> mlua::Error + '_ {
     move |error| mlua::Error::runtime(format!("{name}: {error:#}"))
 }
@@ -1476,7 +1501,7 @@ impl LuaTable {
         let names = match self.names.get() {
             Some(names) => names,
             None => {
-                let names = lua.create_sequence_from(self.table.schema.fields.iter().map(|(name, _)| name.as_str()))?;
+                let names = names_of(lua, &self.table)?;
                 self.names.get_or_init(|| names)
             }
         };

@@ -317,9 +317,9 @@ impl Store {
             Ok(part)
         };
         let fresh = &after.frozen[frozen..];
-        let mut added = &after.delta[..];
+        let mut added = 0;
         if fresh.is_empty() {
-            added = &after.delta[delta..];
+            added = delta;
         } else {
             for part in after.delta_parts.iter() {
                 let key = disk.parts.key_of(|_| Value::Int(*part))?;
@@ -338,9 +338,9 @@ impl Store {
                 }
             }
         }
-        if !added.is_empty() {
+        if added < after.delta.len() {
             let mut blocks = Blocks::default();
-            added.iter().try_for_each(|row| blocks.push(row))?;
+            after.delta.iter_from(added).try_for_each(|row| blocks.push(row))?;
             blocks.finish()?;
             for place in 0..blocks.count() {
                 let part = put_part(false, blocks.packed(place)?)?;
@@ -509,18 +509,134 @@ impl Adding {
 #[derive(Clone, Default)]
 pub struct Version {
     frozen: Arc<Vec<Arc<Blocks>>>,
-    delta: Arc<Vec<Row>>,
+    delta: Arc<Delta>,
     newest: Option<Value<'static>>,
     /// The parts that hold the frozen blocks, and those that hold the delta, on disk.
     frozen_parts: Arc<Vec<i64>>,
     delta_parts: Arc<Vec<i64>>,
+    /// Whether a row of the delta came after one with a greater `order` value.
+    unsorted: bool,
+    /// The delta sorted, once an append or a read has made it.
+    sorted: Arc<OnceLock<Arc<Delta>>>,
+}
+
+/// The rows of a delta, in chunks of `CHUNK`, so that an append to a delta that a version
+/// read holds copies one chunk. Every chunk but the last is full.
+#[derive(Clone, Default)]
+pub(super) struct Delta {
+    chunks: Vec<Arc<Chunk>>,
+    len: usize,
+}
+
+#[derive(Clone, Default)]
+struct Chunk {
+    rows: Vec<Row>,
+    /// The rows as a block, once a read has needed them so. Only a full chunk has one.
+    blocks: OnceLock<Arc<Blocks>>,
+}
+
+#[cfg(not(test))]
+const CHUNK: usize = 1024;
+/// Small, so that the tests' deltas span chunks.
+#[cfg(test)]
+const CHUNK: usize = 4;
+
+impl Delta {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn get(&self, place: usize) -> &Row {
+        &self.chunks[place / CHUNK].rows[place % CHUNK]
+    }
+
+    fn last(&self) -> Option<&Row> {
+        self.len.checked_sub(1).map(|place| self.get(place))
+    }
+
+    fn iter_from(&self, from: usize) -> impl Iterator<Item = &Row> {
+        let chunks = self.chunks.iter().skip(from / CHUNK);
+        chunks.flat_map(|chunk| chunk.rows.iter()).skip(from % CHUNK)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Row> {
+        self.iter_from(0)
+    }
+
+    fn push(&mut self, row: Row) {
+        match self.chunks.last_mut().filter(|chunk| chunk.rows.len() < CHUNK) {
+            Some(chunk) => Arc::make_mut(chunk).rows.push(row),
+            None => self.chunks.push(Arc::new(Chunk {
+                rows: vec![row],
+                blocks: OnceLock::new(),
+            })),
+        }
+        self.len += 1;
+    }
+
+    fn truncate(&mut self, len: usize) {
+        if len >= self.len {
+            return;
+        }
+        self.chunks.truncate(len.div_ceil(CHUNK));
+        if let Some(chunk) = self.chunks.last_mut().filter(|_| !len.is_multiple_of(CHUNK)) {
+            let chunk = Arc::make_mut(chunk);
+            chunk.rows.truncate(len % CHUNK);
+            chunk.blocks = OnceLock::new();
+        }
+        self.len = len;
+    }
+}
+
+impl Delta {
+    /// Gives the rows to `stage`, those of full chunks as blocks.
+    fn read(&self, stage: &mut dyn Stage, layout: &Layout) -> Result<()> {
+        for chunk in &self.chunks {
+            if stage.done() {
+                break;
+            }
+            if chunk.rows.len() < CHUNK {
+                for row in &chunk.rows {
+                    stage.push(row)?;
+                    if stage.done() {
+                        break;
+                    }
+                }
+                continue;
+            }
+            let blocks = match chunk.blocks.get() {
+                Some(blocks) => blocks,
+                None => {
+                    let mut blocks = Blocks::default();
+                    chunk.rows.iter().try_for_each(|row| blocks.push(row))?;
+                    blocks.finish()?;
+                    chunk.blocks.get_or_init(|| Arc::new(blocks))
+                }
+            };
+            blocks.replay_on(stage, layout, 1)?;
+        }
+        Ok(())
+    }
+}
+
+impl FromIterator<Row> for Delta {
+    fn from_iter<I: IntoIterator<Item = Row>>(rows: I) -> Delta {
+        let mut delta = Delta::default();
+        rows.into_iter().for_each(|row| delta.push(row));
+        delta
+    }
 }
 
 /// What puts a table back as it was before a change. A whole version keeps the delta shared,
-/// which has the next append copy it, so it is held only by a change that replaces the delta.
+/// which has the next append copy its last chunk, so it is held only by a change that replaces
+/// the delta.
 pub(super) enum Before {
-    /// How many rows and parts the delta had.
-    Added(usize, usize),
+    /// How many rows and parts the delta had, and whether it was unsorted.
+    Added(usize, usize, bool),
     Frozen(Version),
 }
 
@@ -541,12 +657,20 @@ impl Version {
             && Arc::ptr_eq(&self.delta_parts, &other.delta_parts)
     }
 
+    fn clear_delta(&mut self) {
+        self.delta = Arc::default();
+        self.unsorted = false;
+        self.sorted = Arc::default();
+    }
+
     fn restore(&mut self, before: Before) {
         match before {
             Before::Frozen(whole) => *self = whole,
-            Before::Added(rows, parts) => {
+            Before::Added(rows, parts, unsorted) => {
                 Arc::make_mut(&mut self.delta).truncate(rows);
                 Arc::make_mut(&mut self.delta_parts).truncate(parts);
+                self.unsorted = unsorted;
+                self.sorted = Arc::default();
             }
         }
     }
@@ -622,7 +746,7 @@ impl Appended {
         let version = self.version.borrow();
         match freezes {
             true => Before::Frozen(version.clone()),
-            false => Before::Added(version.delta.len(), version.delta_parts.len()),
+            false => Before::Added(version.delta.len(), version.delta_parts.len(), version.unsorted),
         }
     }
 
@@ -658,7 +782,18 @@ impl Appended {
     fn append(&self, rows: Vec<Row>) -> Result<()> {
         rows.iter().try_for_each(|row| self.follows(row))?;
         let mut version = self.version.borrow_mut();
-        Arc::make_mut(&mut version.delta).extend(rows);
+        let sorted = match version.unsorted {
+            true => version.sorted.get().cloned(),
+            false => Some(version.delta.clone()),
+        };
+        let from = version.delta.len();
+        let held = Arc::make_mut(&mut version.delta);
+        rows.iter().for_each(|row| held.push(row.clone()));
+        self.note_order(&mut version, from)?;
+        if let (Some(at), Some(sorted), true) = (self.order, sorted, version.unsorted) {
+            let merged = self.merged(&sorted, rows, at)?;
+            version.sorted = Arc::new(OnceLock::from(Arc::new(merged)));
+        }
         let full = version.delta.len() >= self.full.get();
         drop(version);
         if full {
@@ -703,7 +838,7 @@ impl Appended {
         disk.next.set(disk.next.get().max(last + 1));
         if !heads.is_empty() {
             // The commit that froze these blocks removed the delta there was.
-            version.delta = Arc::default();
+            version.clear_delta();
             version.delta_parts = Arc::default();
             let frozen = Arc::make_mut(&mut version.frozen);
             for (part, head) in &heads {
@@ -718,10 +853,12 @@ impl Appended {
         }
         if !delta_parts.is_empty() {
             Arc::make_mut(&mut version.delta_parts).extend(delta_parts);
+            let from = version.delta.len();
             let rows = Arc::make_mut(&mut version.delta);
             delta.visit(0, usize::MAX, &mut |record| {
                 rows.push((0..record.len()).map(|at| record.get(at).owned()).collect());
             });
+            self.note_order(&mut version, from)?;
         }
         *self.version.borrow_mut() = version;
         Ok(())
@@ -788,7 +925,7 @@ impl Appended {
             };
             let mut version = self.version.borrow_mut();
             Arc::make_mut(&mut version.frozen).push(Arc::new(blocks));
-            version.delta = Arc::default();
+            version.clear_delta();
             version.newest = Some(newest);
             return Ok(());
         }
@@ -799,7 +936,7 @@ impl Appended {
 
     /// The rows of `delta` and then those of `blocks`, in blocks sorted by the field at `at`,
     /// as `sorted()` sorts them.
-    fn sorted_blocks(&self, at: usize, delta: &[Row], blocks: &Blocks) -> Result<Blocks> {
+    fn sorted_blocks(&self, at: usize, delta: &Delta, blocks: &Blocks) -> Result<Blocks> {
         let made = Rc::new(RefCell::new(Blocks::default()));
         let key = SortKey {
             expr: Expr::Position(at),
@@ -821,9 +958,9 @@ impl Appended {
         if version.delta.is_empty() {
             return Ok(());
         }
-        let rows = self.sorted(&version.delta)?;
+        let rows = self.delta(&version)?;
         let mut blocks = Blocks::default();
-        for row in &rows {
+        for row in rows.iter() {
             blocks.push(row)?;
         }
         blocks.finish()?;
@@ -831,7 +968,7 @@ impl Appended {
             version.newest = rows.last().map(|row| row[at].clone());
         }
         Arc::make_mut(&mut version.frozen).push(Arc::new(blocks));
-        version.delta = Arc::default();
+        version.clear_delta();
         Ok(())
     }
 
@@ -851,32 +988,92 @@ impl Appended {
             }
             blocks.replay(stage, &layout)?;
         }
-        for row in self.sorted(&version.delta)? {
-            if stage.done() {
-                break;
-            }
-            stage.push(&row)?;
-        }
-        Ok(())
+        self.delta(version)?.read(stage, &layout)
     }
 
-    /// `rows`, sorted by the `order` field if there is one. A sort keeps the order rows
+    /// The delta of `version` in the order it is read in: sorted by the `order` field if
+    /// there is one, and otherwise as the rows were appended. A sort keeps the order rows
     /// were appended in among those with the same value.
-    fn sorted(&self, rows: &[Row]) -> Result<Vec<Row>> {
-        let mut rows = rows.to_vec();
-        if let Some(at) = self.order {
-            let mut failed = None;
-            rows.sort_by(|a, b| {
-                self.compare(&a[at], &b[at]).unwrap_or_else(|error| {
-                    failed.get_or_insert(error);
-                    Ordering::Equal
-                })
-            });
-            if let Some(error) = failed {
-                return Err(error);
+    fn delta(&self, version: &Version) -> Result<Arc<Delta>> {
+        let Some(at) = self.order.filter(|_| version.unsorted) else {
+            return Ok(version.delta.clone());
+        };
+        if let Some(sorted) = version.sorted.get() {
+            return Ok(sorted.clone());
+        }
+        let mut rows: Vec<Row> = version.delta.iter().cloned().collect();
+        self.sort(&mut rows, at)?;
+        Ok(version
+            .sorted
+            .get_or_init(|| Arc::new(rows.into_iter().collect()))
+            .clone())
+    }
+
+    /// Sorts `rows` by the field at `at`, keeping the order of those with the same value.
+    fn sort(&self, rows: &mut [Row], at: usize) -> Result<()> {
+        let mut failed = None;
+        rows.sort_by(|a, b| {
+            self.compare(&a[at], &b[at]).unwrap_or_else(|error| {
+                failed.get_or_insert(error);
+                Ordering::Equal
+            })
+        });
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// `sorted`, a sorted delta, with `rows` after it, as `delta()` would sort them. The
+    /// chunks before the first place a row goes are kept, with their blocks.
+    fn merged(&self, sorted: &Delta, mut rows: Vec<Row>, at: usize) -> Result<Delta> {
+        self.sort(&mut rows, at)?;
+        let Some(first) = rows.first() else {
+            return Ok(sorted.clone());
+        };
+        // The first place whose row is after `first`, as rows with the same value stay
+        // in the order they came.
+        let (mut low, mut high) = (0, sorted.len());
+        while low < high {
+            let middle = (low + high) / 2;
+            match self.compare(&sorted.get(middle)[at], &first[at])? {
+                Ordering::Greater => high = middle,
+                _ => low = middle + 1,
             }
         }
-        Ok(rows)
+        let kept = low / CHUNK;
+        let mut merged = Delta {
+            chunks: sorted.chunks[..kept].to_vec(),
+            len: kept * CHUNK,
+        };
+        let mut held = sorted.iter_from(kept * CHUNK).peekable();
+        let mut given = rows.into_iter().peekable();
+        loop {
+            let take_held = match (held.peek(), given.peek()) {
+                (Some(old), Some(new)) => self.compare(&new[at], &old[at])? != Ordering::Less,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            match take_held {
+                true => merged.push(held.next().expect("peeked").clone()),
+                false => merged.push(given.next().expect("peeked")),
+            }
+        }
+        Ok(merged)
+    }
+
+    /// Notes whether the rows of the delta from `from` on keep it sorted.
+    fn note_order(&self, version: &mut Version, from: usize) -> Result<()> {
+        version.sorted = Arc::default();
+        let Some(at) = self.order.filter(|_| !version.unsorted) else {
+            return Ok(());
+        };
+        for place in from.max(1)..version.delta.len() {
+            let (before, row) = (version.delta.get(place - 1), version.delta.get(place));
+            if self.compare(&row[at], &before[at])? == Ordering::Less {
+                version.unsorted = true;
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn compare(&self, a: &Value<'_>, b: &Value<'_>) -> Result<Ordering> {
@@ -892,7 +1089,7 @@ mod tests {
     use crate::schema::Type;
     use crate::stage::testing::Gather;
 
-    /// A table of `value` and `n`, ordered by `value` if `ordered`, that moves 8 rows into blocks.
+    /// A table of `value` and `n`, ordered by `value` if `ordered`, that moves 20 rows into blocks.
     fn table(ordered: bool, text: bool) -> Arc<Appended> {
         let kind = if text { Kind::Text } else { Kind::Integer };
         let schema = Schema {
@@ -903,7 +1100,7 @@ mod tests {
             ..Schema::default()
         };
         let table = Appended::new("t", Arc::new(schema), ordered.then_some("value")).unwrap();
-        table.full.set(8);
+        table.full.set(20);
         Arc::new(table)
     }
 
@@ -919,6 +1116,37 @@ mod tests {
     }
 
     proptest! {
+        /// A delta gives the rows a list would, through pushes and truncations of any size,
+        /// and a copy taken before them keeps its rows.
+        #[test]
+        fn a_delta_holds_what_a_list_would(steps in prop::collection::vec((any::<bool>(), 0usize..30), 1..20)) {
+            let (mut delta, mut list, mut n) = (Delta::default(), Vec::new(), 0i64);
+            let mut copies = Vec::new();
+            for (pushes, count) in steps {
+                copies.push((delta.clone(), list.clone()));
+                match pushes {
+                    true => (0..count).for_each(|_| {
+                        n += 1;
+                        let row: Row = vec![Value::Int(n)].into();
+                        delta.push(row.clone());
+                        list.push(row);
+                    }),
+                    false => {
+                        let len = count.min(list.len());
+                        delta.truncate(len);
+                        list.truncate(len);
+                    }
+                }
+                prop_assert_eq!(delta.len(), list.len());
+                let from = count.min(list.len());
+                prop_assert!(delta.iter_from(from).eq(list[from..].iter()));
+                prop_assert_eq!(delta.last(), list.last());
+            }
+            for (delta, list) in copies {
+                prop_assert!(delta.iter().eq(list.iter()));
+            }
+        }
+
         /// Whatever the sizes of the appends and the order of their rows, a table gives every row
         /// of those it took, sorted by its order and then as they came. It refuses an append with
         /// a row before its newest whole, and a version read later is as it was.
@@ -986,7 +1214,7 @@ mod tests {
             let store = Store::open_on(disk, Some(std::path::Path::new("/shop")), options)?;
             let made = table(ordered, false);
             let table = store.columns("t", made.schema.clone(), ordered.then_some("value"))?;
-            table.full.set(8);
+            table.full.set(20);
             Ok((store, table))
         };
         for seed in runs(60) {

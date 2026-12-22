@@ -56,10 +56,8 @@ shop:table("orders"):insert { id = 7, qty = 1 }
 print(shop:table("orders"):get(7).qty)   -- 1, read from the mirror
 ```
 
-- `insert`, `update`, `upsert`, `delete`, `settle` and a prepared `run` go to the primary at once.
-  Another `run` is tried on the mirror first. If it tries to write, it is run again, whole, on
-  the primary. Its first run is undone, so only what it does outside the store, e.g. `print()`,
-  happens twice.
+- `insert`, `update`, `upsert`, `delete`, `transaction`, `prepare`, `commit` and `rollback` go
+  to the primary. `run()` only reads, so the mirror answers it itself.
 - The requests that the peer sent after a write wait until the mirror has it.
 - The answer is the primary's, including its errors. The write is the primary's commit, with
   its `confirm`: the mirror answers only once the primary confirms it and the mirror has

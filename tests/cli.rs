@@ -2927,8 +2927,8 @@ fn a_peer_sends_a_function_to_run() {
                 if n > 1 then error("too many") end
                 return log:rows():select { n = count() }
             end
-            shop:run(add, 1):write()
-            local _, failed = pcall(function() return shop:run(add, 2) end)
+            shop:transaction(add, 1):write()
+            local _, failed = pcall(function() return shop:transaction(add, 2) end)
             print((tostring(failed):gsub("\nstack.*", "")))
             print(shop:run("log:get(2)"))
             "##,
@@ -3519,7 +3519,7 @@ fn a_peer_sends_requests_without_waiting() {
             for id = 100, 299 do sent:insert { id = id, customer = "many", qty = 0 } end
             for _ = 1, 3 do
                 for id = 100, 299 do
-                    later:run(function(id) orders:update { id = id, qty = orders:get(id).qty + 1 } end, id)
+                    later:transaction(function(id) orders:update { id = id, qty = orders:get(id).qty + 1 } end, id)
                 end
             end
             local count = later:run(function()
@@ -7615,7 +7615,7 @@ fn a_mirror_keeps_a_copy_of_column_tables() {
         let printed = asked(
             address,
             &format!(
-                "shop:run(function(from, to)
+                "shop:transaction(function(from, to)
                     local rows = {{}}
                     for i = from, to do rows[#rows + 1] = {{ ts = i, name = 'n' .. i }} end
                     events:append(rows)
@@ -7633,10 +7633,10 @@ fn a_mirror_keeps_a_copy_of_column_tables() {
     until(&copy, total, "{\"n\":70010,\"s\":2450735055}");
     append(&address, 70011, 70011);
     until(&copy, total, "{\"n\":70011,\"s\":2450805066}");
-    assert_eq!(asked(&address, "shop:run(function() events:freeze() end)"), "");
+    assert_eq!(asked(&address, "shop:transaction(function() events:freeze() end)"), "");
     append(&address, 70012, 70012);
     until(&copy, total, "{\"n\":70012,\"s\":2450875078}");
-    let appended = format!("shop:run(function() events:append {{ ts = 80000, name = 'x' }} end) {total}");
+    let appended = format!("shop:transaction(function() events:append {{ ts = 80000, name = 'x' }} end) {total}");
     assert_eq!(asked(&copy, &appended), "{\"n\":70013,\"s\":2450955078}\n");
     mirror.stop();
     append(&address, 70013, 70013);
@@ -10271,8 +10271,10 @@ fn writes_through_a_mirror(name: &str, options: &str) {
     let program = r#"
         print(orders:insert { id = 1, qty = 1 }.qty, orders:get(1).qty)
         print(orders:delete(1), orders:get(1))
-        print(shop:run(function(qty) orders:insert { id = 2, qty = qty } return orders:get(2).qty end, 5), orders:get(2).qty)
-        print(shop:run(function() orders:delete(2) return 1 end), orders:get(2))
+        print(shop:transaction(function(qty) orders:insert { id = 2, qty = qty } return orders:get(2).qty end, 5), orders:get(2).qty)
+        print(shop:transaction(function() orders:delete(2) return 1 end), orders:get(2))
+        local _, failed = pcall(function() return shop:run(function() orders:delete(2) end) end)
+        print((tostring(failed):gsub("\nstack.*", "")))
         orders:insert { id = 3, qty = 3 }
         print((pcall(orders.insert, orders, { id = 3, qty = 4 })))
         print(shop:run(function() return orders:get(3).qty end))
@@ -10292,7 +10294,11 @@ fn writes_through_a_mirror(name: &str, options: &str) {
     let printed = asked(&copy, program);
     let lines: Vec<_> = printed.lines().collect();
     assert_eq!(lines[..4], ["1\t1", "true\tnil", "5\t5", "1\tnil"], "{printed}");
-    assert_eq!(lines[4..], ["false", "3", "100"], "{printed}");
+    assert!(
+        lines[4].ends_with("run() only reads; write in transaction()"),
+        "{printed}"
+    );
+    assert_eq!(lines[5..], ["false", "3", "100"], "{printed}");
     assert_eq!(asked(&address, COUNT), "{\"n\":51}\n");
 }
 
@@ -11089,12 +11095,12 @@ fn a_peer_gets_rows_while_the_program_is_busy() {
             assert(after:wait().n == n, "a get misses an earlier write")
             assert(t:get(1).n == n, "a get misses a write that was answered")
         end
-        -- Whether this program writes depends on the row, so a reader may have to give it up.
+        -- A program that writes, between reads of the same connection.
         local odd = "local r = t:get(1) if r.n % 2 == 1 then t:update { id = 1, n = r.n + 1 } end return t:get(1).n"
         local read = "return t:get(1).n"
         for n = 301, 400 do
             sent:update { id = 1, n = n }
-            local before, made = later:run(read), later:run(odd .. " -- " .. n)
+            local before, made = later:run(read), later:transaction(odd .. " -- " .. n)
             local after, got = later:run(read), sent:get(1)
             local even = n + n % 2
             assert(before:wait() == n, "a program misses an earlier write")
@@ -11408,7 +11414,7 @@ fn a_peers_function_reads_the_tables_in_columns() {
     let address = line.rsplit("hawk://").next().unwrap();
     let program = format!(
         "shop = connect('hawk://{address}/shop')
-        shop:run(function() events:append {{ {{ ts = 3, n = 1 }} }} end)
+        shop:transaction(function() events:append {{ {{ ts = 3, n = 1 }} }} end)
         shop:run(function() return events:rows():where(|ts > 1|):select {{ n = sum('n') }} end):write()"
     );
     let run = hawk(&[&program], "");

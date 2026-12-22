@@ -229,9 +229,8 @@ impl Mirroring {
     }
 }
 
-/// Sends `request`, a write that the mirror cannot make, on to the primary, and
-/// answers `reply` with what the primary gave once the mirror has the commit. The requests of
-/// `line` that came after it wait until then.
+/// Sends `request`, a write, on to the primary, and answers `reply` with what the primary gave
+/// once the mirror has the commit. The requests of `line` that came after it wait until then.
 ///
 /// NOTE: the primary is asked for its last LSN right after the write, on the same connection,
 /// and that reply comes once the commit may be shown. The mirror waits for that LSN, which is
@@ -239,7 +238,6 @@ impl Mirroring {
 pub fn forward(mirroring: Arc<Mirroring>, request: Request, mut reply: Reply, line: Arc<Line>) {
     line.forward();
     server::runtime().spawn_blocking(move || {
-        reply.frames.clear();
         if let Err(error) = forwarded(&mirroring, &request, &mut reply.frames) {
             reply.frames.fail(&format!("{error:#}"));
         }

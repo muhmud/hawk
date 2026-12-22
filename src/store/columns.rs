@@ -260,6 +260,7 @@ impl Store {
     /// Runs `body`, which appends to `table`, and freezes its delta only if `freezes` is set,
     /// and stores what it did. Undoes it if either fails.
     fn change(&self, table: &Arc<Appended>, freezes: bool, body: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.writable()?;
         let held = {
             let version = table.version.borrow();
             (version.frozen.len(), version.delta.len())
@@ -276,7 +277,6 @@ impl Store {
             }
             return Ok(());
         };
-        self.writable()?;
         let disk = match self.is_bare(&disk.parts) || self.is_bare(&disk.data) {
             // The tables were made as a mirror, which has since been promoted.
             true => {

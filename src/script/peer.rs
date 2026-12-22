@@ -227,7 +227,8 @@ impl Offered {
                 program,
                 params,
                 prepare,
-            } => self.run(lua, session, program, params, prepare, cancel, reply),
+                writes,
+            } => self.run(lua, session, program, params, (prepare, writes), cancel, reply),
             Request::Settle { id, commit } => {
                 let found = match commit {
                     true => self.store.commit_prepared(&id)?,
@@ -262,8 +263,8 @@ impl Offered {
     }
 
     /// Runs `program` as one transaction, which is prepared as `prepare` if that is given,
-    /// and writes what it returns. A stream is run before the transaction ends, so it sees
-    /// what the program wrote.
+    /// and writes what it returns. Its writes fail unless `writes` is set. A stream is run
+    /// before the transaction ends, so it sees what the program wrote.
     #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
@@ -271,7 +272,7 @@ impl Offered {
         session: &Rc<Session>,
         program: Program,
         params: Vec<Param>,
-        prepare: Option<String>,
+        (prepare, writes): (Option<String>, bool),
         cancel: &Cancel,
         reply: &mut Frames,
     ) -> Result<()> {
@@ -330,9 +331,10 @@ impl Offered {
                 }
             }
         };
-        let outcome = match prepare {
-            Some(id) => self.store.prepare(&id, body),
-            None => self.store.transaction(body),
+        let outcome = match (prepare, writes) {
+            (Some(id), _) => self.store.prepare(&id, body),
+            (None, true) => self.store.transaction(body),
+            (None, false) => self.store.reading(|| self.store.transaction(body)),
         };
         outcome.map_err(|error| match crate::schema::invalid(&error) {
             Some(invalid) => anyhow::anyhow!("{invalid}"),
@@ -621,15 +623,20 @@ impl Drop for Pending {
 }
 
 impl Remote {
-    /// `remote:run(program, ...)`, or with `prepare`, `remote:prepare(id, program, ...)`.
+    /// `remote:run(program, ...)`, with `writes`, `remote:transaction(program, ...)`, and with
+    /// `prepare`, `remote:prepare(id, program, ...)`.
     fn run(
         &self,
         lua: &Lua,
-        prepare: Option<String>,
+        (prepare, writes): (Option<String>, bool),
         program: Value,
         arguments: Variadic<Value>,
     ) -> mlua::Result<MultiValue> {
-        let method = if prepare.is_some() { "prepare" } else { "run" };
+        let method = match (&prepare, writes) {
+            (Some(_), _) => "prepare",
+            (None, true) => "transaction",
+            (None, false) => "run",
+        };
         if prepare.as_deref() == Some("") {
             return Err(mlua::Error::runtime("prepare: a prepared transaction needs an id"));
         }
@@ -661,6 +668,7 @@ impl Remote {
             })
             .collect::<mlua::Result<_>>()?;
         let request = Request::Run {
+            writes: writes || prepare.is_some(),
             program,
             params,
             prepare,
@@ -680,20 +688,26 @@ impl UserData for Remote {
             })
         });
         // `remote:run(function(lo) return orders:rows():where |id >= lo| end, 5)`: runs
-        // the function on the server as one transaction, and gives what it returns. A
-        // stream comes back whole, as a stream of this program. The locals the function
-        // reads are sent with it, and it sees the store's tables by name. Text runs as a
-        // program, with the arguments as `...`.
+        // the function on the server as one transaction that only reads, and gives what it
+        // returns. A stream comes back whole, as a stream of this program. The locals the
+        // function reads are sent with it, and it sees the store's tables by name. Text runs
+        // as a program, with the arguments as `...`.
         methods.add_method("run", |lua, this, (program, arguments): (Value, Variadic<Value>)| {
-            this.run(lua, None, program, arguments)
+            this.run(lua, (None, false), program, arguments)
         });
-        // `remote:prepare(id, fn, ...)`: as `run()`, but what the function writes is not seen
-        // until `remote:commit(id)`. These and `remote:rollback(id)` and `remote:prepared()`
+        // `remote:transaction(fn, ...)`: as `run()`, but the function may write. A mirror
+        // sends it on to its primary.
+        methods.add_method(
+            "transaction",
+            |lua, this, (program, arguments): (Value, Variadic<Value>)| this.run(lua, (None, true), program, arguments),
+        );
+        // `remote:prepare(id, fn, ...)`: as `transaction()`, but what the function writes is
+        // not seen until `remote:commit(id)`. These and `remote:rollback(id)` and `remote:prepared()`
         // do on the server what those of a store do.
         methods.add_method(
             "prepare",
             |lua, this, (id, program, arguments): (String, Value, Variadic<Value>)| {
-                this.run(lua, Some(id), program, arguments)
+                this.run(lua, (Some(id), true), program, arguments)
             },
         );
         for (method, commit) in [("commit", true), ("rollback", false)] {

@@ -1264,36 +1264,25 @@ fn peer(lua: &Lua, session: &Rc<Session>, serving: &Shared, peer: crate::wire::s
     if reply.cancel.cancelled() {
         return Some(Handled::Peer(reply, Err(anyhow::anyhow!(super::model::CANCELLED))));
     }
-    let mirroring = offered.mirroring().cloned();
-    if let Some(mirroring) = &mirroring {
-        if writes(&request) {
-            crate::wire::mirror::forward(mirroring.clone(), request, reply, line);
-            return None;
-        }
+    if let Some(mirroring) = offered.mirroring().filter(|_| writes(&request)) {
+        crate::wire::mirror::forward(mirroring.clone(), request, reply, line);
+        return None;
     }
-    let kept = mirroring.as_ref().map(|_| request.clone());
-    offered.store.turned_away();
     let outcome = offered.answer(lua, session, request, &reply.cancel, &mut reply.frames);
     if let Err(error) = offered.store.dispatch() {
         note(serving, Note::Failed(format!("hawk: on_commit: {error:#}")));
     }
-    if let (Some(mirroring), Some(request)) = (mirroring, kept) {
-        if offered.store.turned_away() {
-            crate::wire::mirror::forward(mirroring, request, reply, line);
-            return None;
-        }
-    }
     Some(Handled::Peer(reply, outcome))
 }
 
-/// Whether `request` always writes, so that a mirror forwards it without trying it.
+/// Whether `request` may write, so that a mirror forwards it.
 fn writes(request: &crate::wire::Request) -> bool {
     matches!(
         request,
         crate::wire::Request::Put { .. }
             | crate::wire::Request::Delete { .. }
             | crate::wire::Request::Settle { .. }
-            | crate::wire::Request::Run { prepare: Some(_), .. }
+            | crate::wire::Request::Run { writes: true, .. }
     )
 }
 

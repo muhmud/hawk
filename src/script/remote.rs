@@ -176,6 +176,7 @@ impl Source {
             program: Program::Function(text.into(), held),
             params: Vec::new(),
             prepare: None,
+            writes: false,
         }
     }
 

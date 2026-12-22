@@ -1772,8 +1772,8 @@ pub struct Core {
     prepared: prepared::Held,
     /// Whether the program answers others; see `Store::serves()`.
     serving: Word<bool>,
-    /// Whether a write was refused as the store is a mirror; see `Store::turned_away()`.
-    turned: Word<bool>,
+    /// Whether writes are refused, as they are in a peer's `run()`; see `Store::reading()`.
+    reading: Word<bool>,
     /// The checkpoint that runs.
     checkpointing: Locked<Option<(checkpoint::Checkpoint, checkpoint::Doing)>>,
     /// Whether a table is being declared, which no checkpoint is begun in, as the pages it
@@ -1829,6 +1829,9 @@ pub type Archiver = Arc<dyn Fn(&log::Described) -> Result<()> + Send + Sync>;
 /// hawk's are: this one, and `:schedule:<name>`, whose position is the time of the
 /// schedule's last run, in microseconds since 1970; see `Store::schedule()`.
 pub const ARCHIVED: &str = ":archive";
+
+/// Why a write fails in `Store::reading()`.
+pub const READING: &str = "run() only reads; write in transaction()";
 
 impl Store {
     /// The store in `directory`, made if there is none, or one in memory for `None`.
@@ -1887,7 +1890,7 @@ impl Store {
             unapplied: Locked::default(),
             prepared: Arc::default(),
             serving: Word::new(false),
-            turned: Word::new(false),
+            reading: Word::new(false),
             checkpointing: Locked::default(),
             declaring: Word::new(false),
             sharing: Sharing::new(called.to_string()),
@@ -3190,14 +3193,19 @@ impl Store {
         refused
     }
 
-    /// Whether a write was refused since this was last called, as the store is a mirror.
-    /// It stays set if the program caught the failure.
-    pub fn turned_away(&self) -> bool {
-        self.turned.replace(false)
+    /// Calls `body`, in which any write fails.
+    pub fn reading<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
+        let before = self.reading.replace(true);
+        let result = body();
+        self.reading.set(before);
+        result
     }
 
     /// Fails if the store is open read-only, before a write changes a table.
     fn writable(&self) -> Result<()> {
+        if self.reading.get() {
+            bail!(READING);
+        }
         self.own()?;
         match &self.files {
             Some(files) if files.read_only => bail!("{}: the store is open read-only", files.directory.display()),

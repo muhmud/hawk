@@ -356,7 +356,7 @@ pub fn offer(mut batch: Batch) -> Option<Batch> {
 pub fn offer_peer(mut peer: Box<Peer>, line: &Arc<Line>) -> Taken {
     if !matches!(
         peer.request,
-        Request::Hello { .. } | Request::Get { .. } | Request::Run { prepare: None, .. }
+        Request::Hello { .. } | Request::Get { .. } | Request::Run { writes: false, .. }
     ) {
         return Taken::No(peer);
     }

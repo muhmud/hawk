@@ -195,7 +195,7 @@ orders:get(5)
 orders:upsert { id = 5, customer = "ann", qty = 3 }
 
 local least = 5
-shop:run(function(who)
+shop:transaction(function(who)
   orders:update { id = 5, qty = least }
   return orders:rows():where(|customer == who and qty >= least|)
 end, "ann")
@@ -230,16 +230,19 @@ end, "ann")
     it reads. An error in a step is found when the stream runs.
   - The other stream of a `join`, `merge`, `concat`, `union`, `intersect` or `except` has to
     be of the same server. For one of your program, use `snapshot()` and join here.
-- `shop:run(function, ...)` runs the function on the server as one transaction, which is
-  undone if it fails, and gives what the function returns. A stream comes back as a stream
-  of your program, whose rows are held here, and written to files past `--memory`.
+- `shop:run(function, ...)` runs the function on the server as one transaction that only
+  reads, and gives what the function returns. A write in it fails. A stream comes back as a
+  stream of your program, whose rows are held here, and written to files past `--memory`.
+- `shop:transaction(function, ...)` does the same, but the function may write. It is undone
+  if it fails. The rest of what is said of `run()` here holds for it too.
   - The function's text is sent with the values of the locals it reads. A local that
     holds a remote table, as `orders` does above, is the table itself on the server.
   - It cannot read a local that a function assigns, or that holds a table or a function.
     Give those as arguments, where a table is copied. A global is not sent.
   - It sees the store's tables by name, and otherwise what a model's query sees: no
     files, network or process.
-- `shop:run("orders:get(...)", 5)` runs text, whose arguments are `...`.
+- `shop:run("orders:get(...)", 5)` runs text, whose arguments are `...`, as
+  `shop:transaction()` does.
 - `shop:reader(name)` is a named reader of the server's log, whose position the server's
   store keeps. It needs a store that keeps its log, with `keep`.
 

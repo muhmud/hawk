@@ -298,12 +298,14 @@ pub enum Request {
         /// Whether the server compresses rows.
         compress: bool,
     },
-    /// Replies with what the program returns. With `prepare`, what it writes is prepared by
-    /// that id; see `store::prepared`.
+    /// Replies with what the program returns. It may write only with `writes`, which
+    /// `prepare` needs. With `prepare`, what it writes is prepared by that id; see
+    /// `store::prepared`.
     Run {
         program: Program,
         params: Vec<Param>,
         prepare: Option<String>,
+        writes: bool,
     },
     /// Commits the transaction prepared as `id`, or rolls it back. Replies with whether there
     /// was one.
@@ -388,8 +390,10 @@ impl Request {
                 program,
                 params,
                 prepare,
+                writes,
             } => {
                 codec::text(&mut out, prepare.as_deref().unwrap_or(""));
+                out.push(*writes as u8);
                 match program {
                     Program::Text(text) => {
                         out.push(0);
@@ -476,6 +480,8 @@ impl Request {
             }
             Kind::Run => {
                 let prepare = Some(reader.text()?.to_string()).filter(|id| !id.is_empty());
+                let writes = reader.byte()? != 0;
+                ensure!(writes || prepare.is_none(), "a prepared program writes");
                 let program = match reader.byte()? {
                     0 => Program::Text(texts.read(reader)?),
                     1 => {
@@ -494,6 +500,7 @@ impl Request {
                     program,
                     params,
                     prepare,
+                    writes,
                 }
             }
             Kind::Follow => Request::Follow {
@@ -728,11 +735,13 @@ mod tests {
                 program: Program::Text("orders:get(...)".into()),
                 params: vec![Param::Value(Value::Float(1.5)), Param::Table("orders".to_string())],
                 prepare: Some("a-1".to_string()),
+                writes: true,
             },
             Request::Run {
                 program: Program::Function("function() end".into(), vec![("shop".to_string(), Param::Store)]),
                 params: Vec::new(),
                 prepare: None,
+                writes: false,
             },
             Request::Settle {
                 id: "a-1".to_string(),
@@ -804,6 +813,7 @@ mod tests {
                 program: Program::Text(text.into()),
                 params: Vec::new(),
                 prepare: None,
+                writes: false,
             };
             let bytes = request.frame(1, &mut sending).unwrap();
             let read = Request::read(&Frame::read(&bytes[4..]).unwrap(), &mut reading).unwrap();

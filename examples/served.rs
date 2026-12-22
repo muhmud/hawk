@@ -188,11 +188,14 @@ fn object(fields: &[(&str, Value<'static>)]) -> Value<'static> {
 }
 
 impl Hawk {
+    /// Runs `text`. Only the programs that write are sent as writing, so that the server's
+    /// reader threads answer the rest.
     fn run(&mut self, text: &str, params: Vec<Value<'static>>) -> Result<Reply> {
         self.0.send(&Request::Run {
             program: Program::Text(text.into()),
             params: params.into_iter().map(Param::Value).collect(),
             prepare: None,
+            writes: text == HAWK_INDEX || text == HAWK_READ_WRITE,
         })
     }
 }

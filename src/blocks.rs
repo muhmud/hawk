@@ -87,9 +87,8 @@ pub enum Block {
 }
 
 impl Blocks {
-    /// Adds a copy of `record`.
-    pub fn push(&mut self, record: &dyn Record) -> Result<()> {
-        let shape = Shape::of(record);
+    /// Starts building a block of `shape`, which differs from the one being built, if any.
+    fn refit(&mut self, shape: Shape) -> Result<()> {
         match &mut self.building {
             Some(Building::Columns(building)) if building.shape != shape => {
                 let rows = building.rows;
@@ -115,7 +114,20 @@ impl Blocks {
             Some(_) => {}
             None => self.building = Some(Building::Columns(Builder::new(shape))),
         }
-        let rows = match self.building.as_mut().expect("set above") {
+        Ok(())
+    }
+
+    /// Adds a copy of `record`.
+    pub fn push(&mut self, record: &dyn Record) -> Result<()> {
+        let refit = match &self.building {
+            Some(Building::Columns(building)) => !building.shape.fits(record),
+            Some(Building::Rows(_)) => false,
+            None => true,
+        };
+        if refit {
+            self.refit(Shape::of(record))?;
+        }
+        let rows = match self.building.as_mut().expect("set by refit()") {
             Building::Columns(building) => {
                 building.push(record);
                 building.rows
@@ -570,6 +582,23 @@ struct Shape {
 }
 
 impl Shape {
+    /// Whether `record` has this shape, as `of()` would give it.
+    fn fits(&self, record: &dyn Record) -> bool {
+        let width = record.len();
+        let names = match &self.names {
+            None => !record.named(),
+            Some(names) => {
+                record.named()
+                    && names.len() == width
+                    && names
+                        .iter()
+                        .enumerate()
+                        .all(|(position, name)| record.name(position).unwrap_or_default() == name.as_str())
+            }
+        };
+        self.width == width && names && self.lined == record.line().is_some()
+    }
+
     fn of(record: &dyn Record) -> Shape {
         let width = record.len();
         Shape {

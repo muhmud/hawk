@@ -728,8 +728,8 @@ impl Table {
     }
 
     /// Calls `each` with the rows of the pages that hold keys from `lower` on, and
-    /// before `upper` if there is one, as `pages()` does. The first and last pages may
-    /// hold rows outside the bounds. With `only`, it gives those of that partition.
+    /// before `upper` if there is one, as `pages()` does, but for the rows of each page
+    /// outside the bounds. With `only`, it gives those of that partition.
     pub fn pages_within(
         &self,
         only: Option<usize>,
@@ -738,7 +738,12 @@ impl Table {
         mut each: impl FnMut(&Columns<'_>) -> Result<bool>,
     ) -> Result<()> {
         let mut give = |page: &Page| {
-            let columns = Columns::new(self, page)?;
+            let from = match lower.is_empty() {
+                true => 0,
+                false => page.find(lower).unwrap_or_else(|at| at),
+            };
+            let to = upper.map_or(page.len(), |upper| page.find(upper).unwrap_or_else(|at| at));
+            let columns = Columns::new(self, page, from..to.max(from))?;
             let more = each(&columns);
             match columns.failure.take() {
                 Some(error) => Err(error),
@@ -1431,6 +1436,8 @@ pub struct Columns<'p> {
     /// The fields of the schema, which every row has, though an entry written before
     /// a field was added holds fewer.
     width: usize,
+    /// The rows, which may be some of the page's.
+    count: usize,
     /// Where each field of each row starts in `page.data`, `width` to a row, with
     /// `u32::MAX` for a field the entry does not hold.
     starts: Vec<u32>,
@@ -1461,10 +1468,12 @@ fn present<'a, T: Copy>(values: &'a [T], nulls: &Option<Bits>) -> Cow<'a, [T]> {
 }
 
 impl<'p> Columns<'p> {
-    fn new(table: &'p Table, page: &'p Page) -> Result<Columns<'p>> {
+    /// The rows `within` of `page`.
+    fn new(table: &'p Table, page: &'p Page, within: std::ops::Range<usize>) -> Result<Columns<'p>> {
         let width = table.schema.fields.len();
-        let mut starts = Vec::with_capacity(page.len() * width);
-        for at in 0..page.len() {
+        let count = within.len();
+        let mut starts = Vec::with_capacity(count * width);
+        for at in within {
             let (start, _) = page.slots[at];
             let entry = page.entry(at);
             let mut reader = Reader::new(entry);
@@ -1483,6 +1492,7 @@ impl<'p> Columns<'p> {
             table,
             page,
             width,
+            count,
             starts,
             numbers: (0..width).map(|_| OnceCell::new()).collect(),
             failure: RefCell::new(None),
@@ -1490,7 +1500,7 @@ impl<'p> Columns<'p> {
     }
 
     pub fn rows(&self) -> usize {
-        self.page.len()
+        self.count
     }
 
     /// The value of `field` in row `row`, or null, with the failure kept, if it cannot

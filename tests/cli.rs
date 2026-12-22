@@ -7702,6 +7702,12 @@ fn a_mirror_keeps_a_copy_of_column_tables() {
     append(&address, 70013, 70013);
     let (_mirror, copy) = start("copy", &copied, "127.0.0.1:0");
     until(&copy, total, "{\"n\":70014,\"s\":2451025091}");
+    // A drop rewrites the frozen blocks, which the mirror loads again.
+    let dropped = "print(shop:transaction(function() return events:drop { before = 70005 } end))";
+    assert_eq!(asked(&address, dropped), "70004\n");
+    until(&copy, total, "{\"n\":10,\"s\":710081}");
+    append(&address, 70014, 70014);
+    until(&copy, total, "{\"n\":11,\"s\":780095}");
     drop(primary);
 }
 

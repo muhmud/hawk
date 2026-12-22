@@ -214,7 +214,12 @@ orders:rows():where |qty > 2|:write()
     `events: a row's ts of 69000 is before 70000, of rows held in blocks already`.
     Without `order`, rows are read as they were appended.
   - `t:freeze()` moves the rows held since the last block into a block, and `#t` is
-    how many rows there are.
+    how many rows there are. Blocks made by freezes of a few rows are merged as more
+    come, so that freezing often leaves few blocks.
+  - `t:drop { before = value }` drops the rows whose `order` value is before `value`,
+    and `t:drop()` drops every row. Each gives how many. What to keep is yours to
+    decide, e.g. `events:drop { before = timestamp("2026-12-01") }`, which `every()` can run.
+    A read that has begun still gives the rows it began with.
 - `shop:view(name, fn)` declares a view: a named stream that `fn` makes each time
   the view is read. `v:rows()` gives it, which `where`, `select` and the rest take
   further, as they do a table's rows, and an index serves it as it would the stream

@@ -7416,6 +7416,66 @@ fn an_index_added_to_a_schema_is_built_from_the_rows() {
 }
 
 #[test]
+fn a_column_table_drops_its_rows_before_a_time_and_keeps_that_on_disk() {
+    let dir = dir("column-drop");
+    let declared = r#"
+        local shop = store(DIR)
+        local events = shop:table("events", schema { ts = types.timestamp, n = types.integer }, { engine = "columns", order = "ts" })
+        local function failed(f)
+          local _, message = pcall(f)
+          print((tostring(message):match "[^\n]*"))
+        end
+        local function ns()
+          local seen = {}
+          events:rows():each(function(r) seen[#seen + 1] = r.n end)
+          print(table.concat(seen, " "))
+        end
+    "#;
+    let program = format!(
+        r#"{declared}
+        for day = 1, 9 do
+          events:append {{ ts = string.format("2026-12-%02dT12:00:00Z", day), n = day }}
+          events:freeze()
+        end
+        events:append {{ ts = "2026-12-10T12:00:00Z", n = 10 }}
+        print(#events, events:drop {{ before = "2026-12-04T00:00:00Z" }}, #events)
+        print(events:drop {{ before = "2026-12-01T00:00:00Z" }})
+        failed(function() events:drop {{ after = 1 }} end)
+        failed(function() events:drop {{ before = "soon" }} end)
+        local lines = shop:table("lines", schema {{ line = types.text }}, {{ engine = "columns" }})
+        lines:append {{ {{ line = "a" }}, {{ line = "b" }} }}
+        failed(function() lines:drop {{ before = "a" }} end)
+        print(lines:drop(), #lines)
+        ns()
+        "#
+    );
+    let run = stored(&dir, &program);
+    assert!(run.success, "{}", run.stderr);
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "10\t3\t7",
+            "0",
+            "runtime error: events: drop takes { before = value }, or nothing to drop every row",
+            "runtime error: events: \"soon\" is not a timestamp",
+            "runtime error: lines: rows are dropped by their order, and the table has none",
+            "2\t0",
+            "4 5 6 7 8 9 10",
+        ]
+    );
+    let run = stored(
+        &dir,
+        &format!("{declared}\nns()\nprint(events:drop {{ before = \"2026-12-09T13:00:00Z\" }})\nns()"),
+    );
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "4 5 6 7 8 9 10\n6\n10\n");
+    let run = stored(&dir, &format!("{declared}\nns()\nprint(events:drop(), #events)"));
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout, "10\n1\t0\n");
+}
+
+#[test]
 fn a_column_table_gives_its_rows_in_order_and_refuses_one_too_late() {
     let program = r#"
         local event = schema { ts = types.integer, host = types.text, ms = types.number }

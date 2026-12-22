@@ -1327,6 +1327,34 @@ impl UserData for LuaColumns {
                 frozen.map_err(|error| mlua::Error::runtime(format!("{error:#}"))),
             )
         });
+        // `t:drop { before = value }`: drops the rows whose `order` value is before
+        // `value`, and `t:drop()` every row. Each gives how many.
+        methods.add_method("drop", |_, this, options: Option<Table>| {
+            let name = &this.table.name;
+            let fail = |message: String| mlua::Error::runtime(format!("{name}: {message}"));
+            let before = match options {
+                None => None,
+                Some(options) => {
+                    let value: Value = options.get("before")?;
+                    if value.is_nil() {
+                        return Err(fail(
+                            "drop takes { before = value }, or nothing to drop every row".to_string(),
+                        ));
+                    }
+                    let value = from_lua(value, 0).map_err(|error| fail(error.to_string()))?;
+                    let kind = this
+                        .table
+                        .order_type()
+                        .ok_or_else(|| fail("rows are dropped by their order, and the table has none".to_string()))?;
+                    Some(kind.converted(value).map_err(fail)?)
+                }
+            };
+            let dropped = this.store.drop_rows(&this.table, before);
+            dispatched(
+                &this.store,
+                dropped.map_err(|error| mlua::Error::runtime(format!("{error:#}"))),
+            )
+        });
         methods.add_meta_method(mlua::MetaMethod::Len, |_, this, ()| {
             this.store.refresh();
             Ok(this.table.version().len())

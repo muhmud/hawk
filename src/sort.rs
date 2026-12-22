@@ -886,12 +886,13 @@ pub mod bytes {
         match (value, class.number) {
             (Plain::Text(text), _) => {
                 key.push(2);
-                for byte in text.bytes() {
-                    match byte {
-                        0 | 1 => key.extend_from_slice(&[1, byte + 1]),
-                        byte => key.push(byte),
-                    }
+                let mut rest = text.as_bytes();
+                while let Some(at) = memchr::memchr2(0, 1, rest) {
+                    key.extend_from_slice(&rest[..at]);
+                    key.extend_from_slice(&[1, rest[at] + 1]);
+                    rest = &rest[at + 1..];
                 }
+                key.extend_from_slice(rest);
                 key.push(0);
             }
             (Plain::Truth(truth), _) => key.extend_from_slice(&[3, u8::from(*truth)]),

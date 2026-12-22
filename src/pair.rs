@@ -7,7 +7,8 @@
 //!            join of two named sides gives objects, and any other gives arrays of the
 //!            left row's values followed by the right's.
 //!
-//! NOTE: both sides are held in memory until the last of them ends.
+//! NOTE: both sides are held in memory until the last of them ends, but for a `Combine`
+//! that `passes_left()`.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -207,6 +208,12 @@ impl Finder {
 /// What a `Pair` does with its two sides once both have ended.
 pub trait Combine {
     fn combine(&mut self, left: Side, right: Side, next: &mut dyn Stage) -> Result<()>;
+
+    /// Whether the rows pass on unchanged as they come, the left's first, so that only
+    /// the right's that come before the left ends are held.
+    fn passes_left(&self) -> bool {
+        false
+    }
 }
 
 /// Holds the rows of two sides and combines them when both have ended.
@@ -215,6 +222,39 @@ pub struct Pair {
     ended: [bool; 2],
     combine: Box<dyn Combine>,
     next: Box<dyn Stage>,
+    /// Whether `next` has started, which a `Combine` that `passes_left()` does at the
+    /// first row it passes on.
+    started: bool,
+    /// The names that each side's rows are passed on with; see `Emitter`.
+    names: [Option<Vec<String>>; 2],
+}
+
+impl Pair {
+    fn start(&mut self) -> Result<()> {
+        if !self.started {
+            self.started = true;
+            self.next.start(&Layout::in_records())?;
+        }
+        Ok(())
+    }
+
+    /// Passes on `record`, a row of `side`, for a `Combine` that `passes_left()`.
+    fn pass(&mut self, side: usize, record: &dyn Record) -> Result<()> {
+        self.start()?;
+        match (&self.names[side], record.named()) {
+            (Some(names), false) => self.next.push(&Named { names, record }),
+            _ => self.next.push(record),
+        }
+    }
+
+    /// Passes on the rows that the right side gave before the left ended.
+    fn pass_held(&mut self) -> Result<()> {
+        let held = std::mem::take(&mut self.sides[1].rows);
+        for row in held.iter() {
+            self.pass(1, &row)?;
+        }
+        Ok(())
+    }
 }
 
 impl Pair {
@@ -224,6 +264,8 @@ impl Pair {
             ended: [false, false],
             combine,
             next,
+            started: false,
+            names: [None, None],
         }))
     }
 }
@@ -252,19 +294,34 @@ impl Port {
 
 impl Stage for Port {
     fn start(&mut self, layout: &Layout) -> Result<()> {
-        self.pair.borrow_mut().sides[self.side].layout = layout.clone();
+        let pair = &mut *self.pair.borrow_mut();
+        pair.names[self.side] = stage::names(layout);
+        pair.sides[self.side].layout = layout.clone();
         Ok(())
     }
 
     fn push(&mut self, record: &dyn Record) -> Result<()> {
-        let side = &mut self.pair.borrow_mut().sides[self.side];
-        side.rows.push(record);
+        let pair = &mut *self.pair.borrow_mut();
+        if pair.combine.passes_left() && (self.side == 0 || pair.ended[0]) {
+            return pair.pass(self.side, record);
+        }
+        pair.sides[self.side].rows.push(record);
         Ok(())
     }
 
     fn finish(&mut self) -> Result<()> {
         let pair = &mut *self.pair.borrow_mut();
         pair.ended[self.side] = true;
+        if pair.combine.passes_left() {
+            if self.side == 0 {
+                pair.pass_held()?;
+            }
+            if pair.ended != [true, true] {
+                return Ok(());
+            }
+            pair.start()?;
+            return pair.next.finish();
+        }
         if pair.ended != [true, true] {
             return Ok(());
         }
@@ -486,15 +543,11 @@ pub enum SetOp {
 }
 
 impl Combine for SetOp {
+    fn passes_left(&self) -> bool {
+        *self == SetOp::Concat
+    }
+
     fn combine(&mut self, left: Side, right: Side, next: &mut dyn Stage) -> Result<()> {
-        if *self == SetOp::Concat {
-            for (side, rows) in [(&left, Emitter::new(&left)), (&right, Emitter::new(&right))] {
-                for row in side.rows.iter() {
-                    rows.push(&row, next)?;
-                }
-            }
-            return Ok(());
-        }
         let (mut known, mut names) = (Keys::default(), Keys::default());
         let right_keys = right.whole_keys(&mut known, &mut names);
         let left_keys = left.whole_keys(&mut known, &mut names);
@@ -524,6 +577,58 @@ impl Combine for SetOp {
                 emitter.push(&row, next)?;
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Keeps the first field of each row it is given.
+    struct Firsts(Rc<RefCell<Vec<Value<'static>>>>);
+
+    impl Stage for Firsts {
+        fn start(&mut self, _: &Layout) -> Result<()> {
+            Ok(())
+        }
+
+        fn push(&mut self, record: &dyn Record) -> Result<()> {
+            self.0.borrow_mut().push(record.get(0).owned());
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Gives `steps` to a concat, each a side and a row or, without one, its end, and
+    /// gives the first field of each row it passes on.
+    fn concat(steps: &[(usize, Option<i64>)]) -> Result<Vec<Value<'static>>> {
+        let firsts = Rc::default();
+        let pair = Pair::new(Box::new(SetOp::Concat), Box::new(Firsts(Rc::clone(&firsts))));
+        let mut ports = [Port::left(&pair), Port::right(&pair)];
+        for port in &mut ports {
+            port.start(&Layout::named(["x"]))?;
+        }
+        for (side, row) in steps {
+            match row {
+                Some(value) => ports[*side].push(&vec![Value::Int(*value)])?,
+                None => ports[*side].finish()?,
+            }
+        }
+        Ok(firsts.take())
+    }
+
+    #[test]
+    fn concat_gives_the_left_rows_before_the_right_ones() -> Result<()> {
+        let ints = |values: &[i64]| values.iter().map(|value| Value::Int(*value)).collect::<Vec<_>>();
+        // The right's 3 comes before the left ends, so it waits for the end.
+        let steps = [(1, Some(3)), (0, Some(1)), (0, None), (1, Some(4)), (1, None)];
+        assert_eq!(concat(&steps)?, ints(&[1, 3, 4]));
+        let steps = [(1, Some(3)), (1, None), (0, Some(1)), (0, Some(2)), (0, None)];
+        assert_eq!(concat(&steps)?, ints(&[1, 2, 3]));
         Ok(())
     }
 }

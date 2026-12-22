@@ -1865,8 +1865,12 @@ impl Stage for Distinct {
         for reader in &mut self.readers {
             values.push(reader.read(row)?);
         }
-        if self.readers.is_empty() {
-            values.push(row.fields());
+        // Without columns the key is the whole row. Where the layout names the columns,
+        // every row has the same names, so its values alone are its key.
+        match (self.readers.is_empty(), self.layout.columns()) {
+            (true, Some(_)) => values.extend((0..record.len()).map(|position| row.at(position))),
+            (true, None) => values.push(row.fields()),
+            (false, _) => {}
         }
         match self.seen.number(&values) {
             (_, true) => self.next.push(record),

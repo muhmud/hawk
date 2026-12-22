@@ -13,6 +13,7 @@
 
 use std::sync::Arc;
 
+use super::columns::Appended;
 use super::parts::Held;
 use super::{Durability, Options, Pages, Store, Table};
 use crate::schema::{Fill, Kind, Schema, Type};
@@ -22,6 +23,8 @@ pub struct Published {
     lsn: u64,
     /// The tables, by name.
     tables: Vec<Arc<Shared>>,
+    /// The column tables, by name, as `Appended::published()` gives them.
+    columns: Vec<Arc<Appended>>,
     /// Whether it has every table that the program declared.
     whole: bool,
 }
@@ -122,16 +125,30 @@ impl Store {
                 }))
             })
             .collect();
-        let whole = shared.len() == tables.len() && self.columns.borrow().is_empty() && !self.lacks_columns();
+        let declared = self.columns.borrow();
+        let columns: Vec<Arc<Appended>> = declared
+            .values()
+            .filter_map(|table| {
+                let before = last.and_then(|last| last.find_columns(&table.name));
+                match before.filter(|before| table.holds_now(before)) {
+                    Some(before) => Some(before.clone()),
+                    None => table.published().map(Arc::new),
+                }
+            })
+            .collect();
+        let whole = shared.len() == tables.len() && columns.len() == declared.len() && !self.lacks_columns();
         let unchanged = last.filter(|last| {
             last.whole == whole
                 && last.tables.len() == shared.len()
                 && last.tables.iter().zip(&shared).all(|(a, b)| Arc::ptr_eq(a, b))
+                && last.columns.len() == columns.len()
+                && last.columns.iter().zip(&columns).all(|(a, b)| Arc::ptr_eq(a, b))
         });
         Some(unchanged.cloned().unwrap_or_else(|| {
             Arc::new(Published {
                 lsn: self.viewed(),
                 tables: shared,
+                columns,
                 whole,
             })
         }))
@@ -171,6 +188,11 @@ impl Published {
     fn find(&self, name: &str) -> Option<&Arc<Shared>> {
         let at = self.tables.binary_search_by(|table| (*table.name).cmp(name)).ok()?;
         Some(&self.tables[at])
+    }
+
+    fn find_columns(&self, name: &str) -> Option<&Arc<Appended>> {
+        let at = self.columns.binary_search_by(|table| (*table.name).cmp(name)).ok()?;
+        Some(&self.columns[at])
     }
 }
 
@@ -225,8 +247,14 @@ impl Reading {
             }
         };
         set(false);
+        *self.store.columns.borrow_mut() = published
+            .columns
+            .iter()
+            .map(|table| (table.name.clone(), table.clone()))
+            .collect();
         let result = body(&self.store);
         set(true);
+        self.store.columns.borrow_mut().clear();
         result
     }
 
@@ -453,5 +481,44 @@ mod tests {
         let names: Vec<&str> = published.tables.iter().map(|table| &*table.name).collect();
         // A check of a field itself runs only as a row is written.
         assert_eq!(names, ["field", "plain"]);
+    }
+
+    /// A thread reads a column table as it was published, while appends and freezes go on,
+    /// and cannot append to it.
+    #[test]
+    fn threads_read_column_tables_as_published() {
+        let directory = std::env::temp_dir().join(format!("hawk-published-columns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let store = Store::open(Some(&directory), Durability::None).unwrap();
+        let schema = Arc::new(Schema {
+            fields: vec![("n".to_string(), Type::new(Kind::Integer))],
+            ..Schema::default()
+        });
+        let events = store.columns("events", schema, Some("n")).unwrap();
+        let append = |from: i64, to: i64| {
+            let mut adding = events.adding();
+            (from..to).for_each(|n| adding.push(vec![Value::Int(n)].into()).unwrap());
+            store.append(adding).unwrap();
+        };
+        append(0, 10);
+        let first = store.publish(None).unwrap();
+        assert!(first.whole());
+        assert!(Arc::ptr_eq(&first, &store.publish(Some(&first)).unwrap()));
+        append(10, 20);
+        store.freeze(&events).unwrap();
+        let second = store.publish(Some(&first)).unwrap();
+        let mut reading = Reading::default();
+        for (published, count) in [(&first, 10), (&second, 20), (&first, 10)] {
+            reading.of(published, |store| {
+                let table = store.column_table("events").unwrap();
+                assert_eq!(table.version().len(), count);
+                let mut adding = table.adding();
+                adding.push(vec![Value::Int(99)].into()).unwrap();
+                assert!(store.append(adding).is_err());
+            });
+        }
+        assert!(reading.store.column_tables().is_empty());
+        drop(store);
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 }

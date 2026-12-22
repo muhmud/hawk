@@ -27,7 +27,7 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{bail, ensure, Context, Result};
 
@@ -56,6 +56,8 @@ pub struct Appended {
     disk: Locked<Option<Disk>>,
     /// How this Lua declared the table, if others may too.
     declaration: Option<Arc<Declaration>>,
+    /// The schema without its functions, for the threads that read; see `published`.
+    plain: OnceLock<Option<Arc<Schema>>>,
 }
 
 /// A column table as the Luas of a store share it; see `shared`.
@@ -583,7 +585,31 @@ impl Appended {
             full: Word::new(BLOCK),
             disk: Locked::default(),
             declaration: None,
+            plain: OnceLock::new(),
         })
+    }
+
+    /// The table as it is now, for the threads that read, or none if its schema calls the
+    /// program's functions as rows are read. Nothing changes the table it gives.
+    pub(super) fn published(&self) -> Option<Appended> {
+        let plain = self
+            .plain
+            .get_or_init(|| super::published::plain(&self.schema).map(Arc::new));
+        Some(Appended {
+            name: self.name.clone(),
+            schema: plain.clone()?,
+            order: self.order,
+            version: Locked::new(self.version()),
+            full: Word::new(self.full.get()),
+            disk: Locked::default(),
+            declaration: None,
+            plain: OnceLock::new(),
+        })
+    }
+
+    /// Whether `published` holds the rows this table has now.
+    pub(super) fn holds_now(&self, published: &Appended) -> bool {
+        self.version.borrow().same(&published.version.borrow())
     }
 
     /// The rows as they are now, which later appends do not change.

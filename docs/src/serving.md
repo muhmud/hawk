@@ -155,7 +155,8 @@ a thread of its own; see [Parts and workers](parts.md).
 - Handlers and timers run one at a time, on the thread that runs the program, so a
   slow one holds up the rest. [SQL](sql.md) that only reads goes on meanwhile, for the tables
   named there, and so do `get()` and the programs of [other hawks](#other-hawks):
-  - A program does where every table of the store is one that SQL reads so.
+  - A program does where every table of the store is one that SQL reads so. Column
+    tables are read so too.
   - A program that turns out to write, or that fails, is run again on the program's thread.
 - A server keeps one client from holding up the others:
   - A request body is read whole, up to 64 MB. Larger is 413.

@@ -2,9 +2,11 @@
 //! them in the order the peer sent them.
 //!
 //! Glossary:
-//!   behind   of a request that came while a program of the connection was with a reader. The
-//!            program may turn out to write, and then goes to the thread that runs Lua, so
-//!            what came after it waits
+//!   behind     of a request that came while a program of the connection was with a reader, or
+//!              while a request of it was forwarded. The program may turn out to write, and
+//!              then goes to the thread that runs Lua, so what came after it waits
+//!   forwarded  of a write that a mirror sent on to its primary. What came after it waits until
+//!              the mirror has the commit, so that it reads what the write wrote
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -27,10 +29,14 @@ pub struct Line {
 struct Requests {
     /// Held by each reply that the Lua thread has yet to send.
     lua: Arc<()>,
-    /// Whether a program is with a reader.
+    /// Whether a program is with a reader, or a request is forwarded.
     running: bool,
+    /// Whether a request is forwarded.
+    forwarding: bool,
     /// See the glossary.
     behind: VecDeque<Event>,
+    /// How many of `behind` the Lua thread gave back; see `defer()`.
+    deferred: usize,
 }
 
 impl Line {
@@ -64,6 +70,39 @@ impl Line {
             };
             let _ = self.route(&mut requests, event);
         }
+    }
+
+    /// Holds what comes after a request that is forwarded, until `forwarded()`.
+    pub fn forward(&self) {
+        let mut requests = self.lock();
+        requests.running = true;
+        requests.forwarding = true;
+    }
+
+    /// Whether a request is forwarded, so that the Lua thread gives `defer()` what it has
+    /// of the connection.
+    pub fn forwarding(&self) -> bool {
+        self.lock().forwarding
+    }
+
+    /// Takes back `peer`, which the Lua thread had before `forward()`. It goes ahead of
+    /// what came after `forward()`, as it was sent before that.
+    pub fn defer(&self, mut peer: Box<Peer>) {
+        peer.reply.lua = None;
+        let mut requests = self.lock();
+        let at = requests.deferred;
+        requests.behind.insert(at, Event::Peer(peer));
+        requests.deferred += 1;
+    }
+
+    /// Says that the forwarded request is answered, and sends on what is behind it.
+    pub fn forwarded(self: &Arc<Self>) {
+        {
+            let mut requests = self.lock();
+            requests.forwarding = false;
+            requests.deferred = 0;
+        }
+        self.ran(None);
     }
 
     /// NOTE: a reader may answer before the Lua thread does, so it is given nothing that was

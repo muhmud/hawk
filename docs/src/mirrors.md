@@ -18,6 +18,8 @@ serve("hawk://:7071"):store("shop", shop)
 - `mirror(url, dir)` copies the store at `url` into `dir` the first time, and afterwards goes
   on from where it was. It gives a store, as `store()` does, which refuses writes. The program
   then goes on until Ctrl-C.
+- A peer that writes to a served mirror has its write made by the primary; see Writing through
+  a mirror below.
 - The primary has to keep its log, with `keep`. A mirror that was away for longer than that
   is copied again.
 - A mirror has the tables that the primary has. Declare those that the program uses, with the
@@ -41,6 +43,31 @@ serve("hawk://:7071"):store("shop", shop)
   with its `name`, whether it is `connected`, what it has `logged` and `applied`, and its `lag`.
 - NOTE: a mirror's log is written by the thread that runs the program, so a long handler on a
   mirror holds up the records after it.
+
+## Writing through a mirror
+
+A peer connected to a mirror can write as it would to the primary. The mirror sends the write
+on to its primary, and answers once it has the commit itself, so what the peer reads next
+from the mirror shows it.
+
+```lua
+local shop = connect("hawk://db2:7071/shop")
+shop:table("orders"):insert { id = 7, qty = 1 }
+print(shop:table("orders"):get(7).qty)   -- 1, read from the mirror
+```
+
+- `insert`, `update`, `upsert`, `delete`, `settle` and a prepared `run` go to the primary at once.
+  Another `run` is tried on the mirror first. If it tries to write, it is run again, whole, on
+  the primary. Its first run is undone, so only what it does outside the store, e.g. `print()`,
+  happens twice.
+- The requests that the peer sent after a write wait until the mirror has it.
+- The answer is the primary's, including its errors. The write is the primary's commit, with
+  its `confirm`: the mirror answers only once the primary confirms it and the mirror has
+  applied it.
+- If the mirror has not applied the commit within a minute, the peer is told so. The write
+  stands on the primary all the same.
+- A mirror forwards only hawk's own protocol. Writes over HTTP or SQL to a mirror are refused.
+- The mirror connects to the primary at the address it mirrors, with its `token`.
 
 ## Waiting for mirrors
 

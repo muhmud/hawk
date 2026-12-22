@@ -982,7 +982,7 @@ enum Handled {
     /// The answer to a client that speaks SQL, which says itself what failed.
     Sql(super::sql::Answer),
     /// The primary's records that a mirror has logged, and where to say so.
-    Mirrored(Arc<Store>, tokio::sync::oneshot::Sender<Kept>),
+    Mirrored(Arc<Store>, Arc<Mirroring>, tokio::sync::oneshot::Sender<Kept>),
 }
 
 /// What `readers::synced()` gave, for each of the replies that one sync covers.
@@ -1007,9 +1007,12 @@ impl Handled {
                 Ok(()) => answer.send(),
                 Err(error) => answer.undone(&error).send(),
             },
-            Handled::Mirrored(store, done) => {
+            Handled::Mirrored(store, mirroring, done) => {
                 let kept = match synced {
-                    Ok(()) => Ok((store.logged(), store.lsn())),
+                    Ok(()) => {
+                        mirroring.applied(store.lsn());
+                        Ok((store.logged(), store.lsn()))
+                    }
                     Err(error) => Err(format!("cannot sync the mirror: {error}")),
                 };
                 let _ = done.send(kept);
@@ -1207,7 +1210,7 @@ fn committed(session: &Rc<Session>, serving: &Shared) {
 /// synced.
 fn mirrored(serving: &Shared, mirrored: Mirrored) -> Option<Handled> {
     use crate::wire::mirror::What;
-    let store = serving.borrow().mirrors[mirrored.number].0.clone();
+    let (store, mirroring) = serving.borrow().mirrors[mirrored.number].clone();
     let (outcome, done) = match mirrored.what {
         What::Lost(why) => {
             note(serving, Note::Failed(why));
@@ -1226,7 +1229,7 @@ fn mirrored(serving: &Shared, mirrored: Mirrored) -> Option<Handled> {
         note(serving, Note::Failed(format!("hawk: on_commit: {error:#}")));
     }
     match outcome {
-        Ok(()) => Some(Handled::Mirrored(store, done)),
+        Ok(()) => Some(Handled::Mirrored(store, mirroring, done)),
         Err(error) => {
             let _ = done.send(Err(format!("{error:#}")));
             None
@@ -1234,26 +1237,64 @@ fn mirrored(serving: &Shared, mirrored: Mirrored) -> Option<Handled> {
     }
 }
 
-/// Handles `peer`, a request over hawk's own protocol.
-fn peer(lua: &Lua, session: &Rc<Session>, serving: &Shared, peer: crate::wire::server::Peer) -> Handled {
+/// Handles `peer`, a request over hawk's own protocol. Gives nothing if another thread
+/// answers it: a write to a mirror is forwarded to its primary, and the requests that came
+/// after it wait; see `wire::line`.
+fn peer(lua: &Lua, session: &Rc<Session>, serving: &Shared, peer: crate::wire::server::Peer) -> Option<Handled> {
+    if peer.line.forwarding() {
+        peer.line.clone().defer(Box::new(peer));
+        return None;
+    }
     let offered = {
         let serving = serving.borrow();
         let stores = serving.peers.get(&peer.server);
         stores.and_then(|stores| stores.get(&*peer.store)).cloned()
     };
-    let mut reply = peer.reply;
+    let crate::wire::server::Peer {
+        store,
+        request,
+        mut reply,
+        line,
+        ..
+    } = peer;
     let Some(offered) = offered else {
-        let error = anyhow::anyhow!("the server has no store called \"{}\"", peer.store);
-        return Handled::Peer(reply, Err(error));
+        let error = anyhow::anyhow!("the server has no store called \"{store}\"");
+        return Some(Handled::Peer(reply, Err(error)));
     };
     if reply.cancel.cancelled() {
-        return Handled::Peer(reply, Err(anyhow::anyhow!(super::model::CANCELLED)));
+        return Some(Handled::Peer(reply, Err(anyhow::anyhow!(super::model::CANCELLED))));
     }
-    let outcome = offered.answer(lua, session, peer.request, &reply.cancel, &mut reply.frames);
+    let mirroring = offered.mirroring().cloned();
+    if let Some(mirroring) = &mirroring {
+        if writes(&request) {
+            crate::wire::mirror::forward(mirroring.clone(), request, reply, line);
+            return None;
+        }
+    }
+    let kept = mirroring.as_ref().map(|_| request.clone());
+    offered.store.turned_away();
+    let outcome = offered.answer(lua, session, request, &reply.cancel, &mut reply.frames);
     if let Err(error) = offered.store.dispatch() {
         note(serving, Note::Failed(format!("hawk: on_commit: {error:#}")));
     }
-    Handled::Peer(reply, outcome)
+    if let (Some(mirroring), Some(request)) = (mirroring, kept) {
+        if offered.store.turned_away() {
+            crate::wire::mirror::forward(mirroring, request, reply, line);
+            return None;
+        }
+    }
+    Some(Handled::Peer(reply, outcome))
+}
+
+/// Whether `request` always writes, so that a mirror forwards it without trying it.
+fn writes(request: &crate::wire::Request) -> bool {
+    matches!(
+        request,
+        crate::wire::Request::Put { .. }
+            | crate::wire::Request::Delete { .. }
+            | crate::wire::Request::Settle { .. }
+            | crate::wire::Request::Run { prepare: Some(_), .. }
+    )
 }
 
 /// Answers `batch`, from a client that speaks SQL. One without messages needs no answer, or
@@ -1388,7 +1429,8 @@ pub(super) fn run(lua: &Lua, session: &Rc<Session>, mut left: Option<Left>) -> R
             }
             Event::Peer(request) => {
                 let shows = request.request.shows();
-                waiting.hold(peer(lua, session, &serving, *request), shows);
+                let handled = peer(lua, session, &serving, *request);
+                handled.into_iter().for_each(|handled| waiting.hold(handled, shows));
             }
             Event::Sql(from) => {
                 let handled = batch(session, &serving, *from);
@@ -1607,8 +1649,15 @@ pub(super) fn between(lua: &Lua, session: &Rc<Session>, event: Event) {
             let outcome = answer(lua, session, &serving, &request);
             settled(Handled::Http(request, outcome));
         }
-        Event::Peer(request) if request.request.shows() => settled(peer(lua, session, &serving, *request)),
-        Event::Peer(request) => peer(lua, session, &serving, *request).conclude(&serving, &synced()),
+        Event::Peer(request) if request.request.shows() => {
+            peer(lua, session, &serving, *request).into_iter().for_each(settled)
+        }
+        Event::Peer(request) => {
+            let handled = peer(lua, session, &serving, *request);
+            handled
+                .into_iter()
+                .for_each(|handled| handled.conclude(&serving, &synced()));
+        }
         Event::Sql(from) => {
             if let Some(handled) = batch(session, &serving, *from) {
                 settled(handled);

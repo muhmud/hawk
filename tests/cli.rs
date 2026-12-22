@@ -7636,15 +7636,12 @@ fn a_mirror_keeps_a_copy_of_column_tables() {
     assert_eq!(asked(&address, "shop:run(function() events:freeze() end)"), "");
     append(&address, 70012, 70012);
     until(&copy, total, "{\"n\":70012,\"s\":2450875078}");
-    let refused = asked(
-        &copy,
-        "shop:run(function() events:append { ts = 80000, name = 'x' } end)",
-    );
-    assert!(refused.contains("a mirror, which takes no writes"), "{refused}");
+    let appended = format!("shop:run(function() events:append {{ ts = 80000, name = 'x' }} end) {total}");
+    assert_eq!(asked(&copy, &appended), "{\"n\":70013,\"s\":2450955078}\n");
     mirror.stop();
     append(&address, 70013, 70013);
     let (_mirror, copy) = start("copy", &copied, "127.0.0.1:0");
-    until(&copy, total, "{\"n\":70013,\"s\":2450945091}");
+    until(&copy, total, "{\"n\":70014,\"s\":2451025091}");
     drop(primary);
 }
 
@@ -10185,8 +10182,10 @@ fn a_mirror_copies_a_store_and_keeps_up_with_it() {
         "print(orders:get(500).qty, orders:get(1), orders:get(501) and 1)",
         "1\tnil\t1",
     );
-    let refused = asked(&copy, "orders:delete(2)");
-    assert!(refused.contains("a mirror, which takes no writes"), "{refused}");
+    assert_eq!(
+        asked(&copy, "orders:upsert { id = 500, qty = 2 } print(orders:get(500).qty)"),
+        "2\n"
+    );
     let refused = asked(&copy, "shop:reader('x'):follow(print, { live = false })");
     assert!(refused.contains("follow the primary"), "{refused}");
     assert_eq!(
@@ -10260,6 +10259,51 @@ fn a_commit_that_mirrors_do_not_confirm_is_undone() {
         "print(orders:get(1) and 1, orders:get(2), orders:get(3) and 1)",
         "1\tnil\t1",
     );
+}
+
+/// Writes through the mirror of a primary kept with `options`, and reads each write back
+/// from the mirror at once.
+fn writes_through_a_mirror(name: &str, options: &str) {
+    let dir = dir(name);
+    let (_primary, address) = kept(&dir, "data", "127.0.0.1:0", options);
+    let (_mirror, copy) = mirrored(&dir, "copy", &[&address], "127.0.0.1:0", "");
+    until(&copy, COUNT, "{\"n\":0}");
+    let program = r#"
+        print(orders:insert { id = 1, qty = 1 }.qty, orders:get(1).qty)
+        print(orders:delete(1), orders:get(1))
+        print(shop:run(function(qty) orders:insert { id = 2, qty = qty } return orders:get(2).qty end, 5), orders:get(2).qty)
+        print(shop:run(function() orders:delete(2) return 1 end), orders:get(2))
+        orders:insert { id = 3, qty = 3 }
+        print((pcall(orders.insert, orders, { id = 3, qty = 4 })))
+        print(shop:run(function() return orders:get(3).qty end))
+        local later = shop:pipelined()
+        local sent, reads = later:table("orders"), {}
+        for id = 10, 59 do
+            sent:insert { id = id, qty = id }
+            reads[#reads + 1] = later:run(function(id) return orders:get(id).qty end, id)
+            reads[#reads + 1] = sent:get(id)
+        end
+        local seen = 0
+        for _, read in ipairs(reads) do
+            if read:wait() then seen = seen + 1 end
+        end
+        print(seen)
+    "#;
+    let printed = asked(&copy, program);
+    let lines: Vec<_> = printed.lines().collect();
+    assert_eq!(lines[..4], ["1\t1", "true\tnil", "5\t5", "1\tnil"], "{printed}");
+    assert_eq!(lines[4..], ["false", "3", "100"], "{printed}");
+    assert_eq!(asked(&address, COUNT), "{\"n\":51}\n");
+}
+
+#[test]
+fn a_write_to_a_mirror_is_made_by_its_primary_and_read_from_the_mirror_at_once() {
+    writes_through_a_mirror("mirror_write", "");
+}
+
+#[test]
+fn a_write_to_a_mirror_waits_for_the_primary_to_confirm_it() {
+    writes_through_a_mirror("mirror_write_confirm", ", mirrors = { confirm = 1 }");
 }
 
 #[test]

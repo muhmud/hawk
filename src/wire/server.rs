@@ -60,6 +60,8 @@ pub struct Peer {
     pub store: Arc<str>,
     pub request: Request,
     pub reply: Reply,
+    /// The requests of its connection, which wait while this one is forwarded; see `line`.
+    pub line: Arc<Line>,
     /// The bytes of the request, until it is dropped.
     _held: Held,
 }
@@ -470,6 +472,7 @@ async fn read(
             store: opened,
             request,
             reply,
+            line: line.clone(),
             _held: held,
         };
         line.add(Event::Peer(Box::new(peer)))?;

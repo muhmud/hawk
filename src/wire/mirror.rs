@@ -1,5 +1,6 @@
 //! Mirroring a store that another hawk serves: the feed as a mirror receives it, the task
-//! that keeps the mirror connected, and promoting it. See `store::mirror` for the terms.
+//! that keeps the mirror connected, the writes it forwards, and promoting it. See
+//! `store::mirror` for the terms.
 //!
 //! Glossary:
 //!   link   a mirror's connection to its primary. The feed that answers `Request::Mirror`
@@ -17,7 +18,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -27,6 +28,8 @@ use tokio::time::timeout;
 
 use super::client::{self, Client};
 use super::follow::{marked, Control, Payloads, State, FIRST_WAIT, LONGEST_WAIT};
+use super::line::Line;
+use super::server::{Frames, Reply};
 use super::Request;
 use crate::server::{self, Event};
 use crate::store::disk::{Disk, Real};
@@ -168,6 +171,113 @@ pub struct Mirroring {
     pub control: Arc<Control>,
     /// The address of the primary it is linked to, or was last.
     pub url: Mutex<Option<String>>,
+    /// The last LSN that the mirror has applied and may show, as of the last records it took.
+    applied: Mutex<u64>,
+    caught_up: Condvar,
+    /// The connections to the primary that no forwarded request uses now.
+    idle: Mutex<Vec<Client>>,
+}
+
+impl Mirroring {
+    pub fn new(homes: Homes, url: Option<String>) -> Mirroring {
+        Mirroring {
+            homes,
+            control: Arc::new(Control::new(1)),
+            url: Mutex::new(url),
+            applied: Mutex::default(),
+            caught_up: Condvar::new(),
+            idle: Mutex::default(),
+        }
+    }
+
+    /// Says that the mirror has applied the commits up to `lsn`, and that readers may be shown
+    /// them.
+    pub fn applied(&self, lsn: u64) {
+        let mut applied = self.applied.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if lsn > *applied {
+            *applied = lsn;
+            self.caught_up.notify_all();
+        }
+    }
+
+    /// Waits until the mirror has applied the commits up to `lsn`, for up to `patience`.
+    fn wait_for(&self, lsn: u64, patience: Duration) -> Result<()> {
+        let applied = self.applied.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (applied, _) = self
+            .caught_up
+            .wait_timeout_while(applied, patience, |applied| *applied < lsn)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ensure!(
+            *applied >= lsn,
+            "the primary took the write, but the mirror did not have it within {}s",
+            patience.as_secs()
+        );
+        Ok(())
+    }
+
+    /// A connection to the primary at `url`, idle or new.
+    fn connection(&self, url: &str) -> Result<Client> {
+        let mut idle = self.idle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        idle.retain(|client| client.url() == url);
+        match idle.pop() {
+            Some(client) => Ok(client),
+            None => {
+                drop(idle);
+                Client::connect(url, &self.homes.token, client::TIMEOUT, false)
+            }
+        }
+    }
+}
+
+/// Sends `request`, a write that the mirror cannot make, on to the primary, and
+/// answers `reply` with what the primary gave once the mirror has the commit. The requests of
+/// `line` that came after it wait until then.
+///
+/// NOTE: the primary is asked for its last LSN right after the write, on the same connection,
+/// and that reply comes once the commit may be shown. The mirror waits for that LSN, which is
+/// the write's or a later one, so that what the peer reads next shows the write.
+pub fn forward(mirroring: Arc<Mirroring>, request: Request, mut reply: Reply, line: Arc<Line>) {
+    line.forward();
+    server::runtime().spawn_blocking(move || {
+        reply.frames.clear();
+        if let Err(error) = forwarded(&mirroring, &request, &mut reply.frames) {
+            reply.frames.fail(&format!("{error:#}"));
+        }
+        reply.send();
+        line.forwarded();
+    });
+}
+
+fn forwarded(mirroring: &Mirroring, request: &Request, frames: &mut Frames) -> Result<()> {
+    let url = mirroring
+        .url
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let url = url.context("the store is a mirror that has not yet reached its primary")?;
+    let mut primary = mirroring.connection(&url)?;
+    let write = primary.start(request)?;
+    let last = primary.start(&Request::Lsn)?;
+    let written = primary.finish(write);
+    let lsn = primary.finish(last);
+    mirroring
+        .idle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(primary);
+    let written = written?;
+    let lsn = match lsn? {
+        client::Reply::Values(values) => match values.first() {
+            Some(Value::Int(lsn)) => *lsn as u64,
+            _ => bail!("the primary gave no LSN"),
+        },
+        client::Reply::Rows(..) => bail!("the primary gave no LSN"),
+    };
+    mirroring.wait_for(lsn, client::TIMEOUT)?;
+    match written {
+        client::Reply::Values(values) => frames.values(&values),
+        client::Reply::Rows(layout, rows) => frames.rows(&layout, *rows),
+    }
 }
 
 /// Starts the task that keeps mirror `number`, whose store is in `directory`, linked to

@@ -97,6 +97,7 @@ enum Kind {
     Promote,
     Settle,
     Prepared,
+    Lsn,
     Values = 32,
     Columns,
     Rows,
@@ -109,7 +110,7 @@ impl Kind {
         use Kind::*;
         [
             Hello, Run, Get, Put, Delete, Cancel, More, Follow, Handled, Reader, Mirror, Kept, Promise, Promote,
-            Settle, Prepared, Values, Columns, Rows, Failed, Log,
+            Settle, Prepared, Lsn, Values, Columns, Rows, Failed, Log,
         ]
         .into_iter()
         .find(|kind| *kind as u8 == byte)
@@ -338,6 +339,8 @@ pub enum Request {
     Promote { others: Vec<String>, force: bool },
     /// Replies with whether there was a row to delete.
     Delete { table: String, key: Value<'static> },
+    /// Replies with the LSN of the store's last commit, once that commit may be shown.
+    Lsn,
 }
 
 impl Request {
@@ -370,6 +373,7 @@ impl Request {
             Request::Promote { .. } => Kind::Promote,
             Request::Settle { .. } => Kind::Settle,
             Request::Prepared => Kind::Prepared,
+            Request::Lsn => Kind::Lsn,
         };
         let mut out = Vec::new();
         let start = begin(&mut out, kind, id);
@@ -422,7 +426,7 @@ impl Request {
                 codec::text(&mut out, id);
                 out.push(*commit as u8);
             }
-            Request::Prepared => {}
+            Request::Prepared | Request::Lsn => {}
             Request::Promote { others, force } => {
                 out.push(*force as u8);
                 codec::varint(&mut out, others.len() as u64);
@@ -519,6 +523,7 @@ impl Request {
                 commit: reader.byte()? != 0,
             },
             Kind::Prepared => Request::Prepared,
+            Kind::Lsn => Request::Lsn,
             Kind::Get => Request::Get {
                 table: reader.text()?.to_string(),
                 key: reader.value()?,

@@ -126,6 +126,11 @@ impl Offered {
         Ok(())
     }
 
+    /// What links the store to its primary, if it is a mirror.
+    pub fn mirroring(&self) -> Option<&Arc<Mirroring>> {
+        self.mirroring.as_ref().filter(|_| self.store.is_mirror())
+    }
+
     /// The store as the threads that read have it, for a server that calls it `name`.
     pub fn shown(&self, name: &str) -> Arc<Shown> {
         Shown::new(name, self.limits.timeout, self.limits.memory)
@@ -231,6 +236,7 @@ impl Offered {
                 reply.values(&[Field::Bool(found)])
             }
             Request::Prepared => reply.values(&prepared_values(&self.store)),
+            Request::Lsn => reply.values(&[Field::Int(self.store.lsn() as i64)]),
         })
     }
 

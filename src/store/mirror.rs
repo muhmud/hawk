@@ -504,6 +504,7 @@ impl Store {
     pub(super) fn stands(&self) -> Result<()> {
         let standing = self.standing.get();
         if standing.mirror {
+            self.turned.set(true);
             bail!("the store is a mirror, which takes no writes until it is promoted");
         }
         if standing.promised > standing.term {

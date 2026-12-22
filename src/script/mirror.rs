@@ -12,7 +12,6 @@ use super::store::{failed, opened, store_options, LuaStore};
 use crate::store::disk::{Disk, Real};
 use crate::store::mirror::{Claim, Standing, Start};
 use crate::store::{shared, Options, Store};
-use crate::wire::follow::Control;
 use crate::wire::mirror::{self, Homes, Mirroring, Peer};
 
 /// How long a mirror's log keeps its records when the program does not say.
@@ -94,11 +93,8 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>) -> mlua::Res
                 crate::server::wait(link.take_base(&directory)).map_err(failed("mirror"))?;
                 first = Some(link);
             }
-            let mirroring = Arc::new(Mirroring {
-                url: Mutex::new(first.as_ref().map(|link| link.url().to_string())),
-                homes,
-                control: Arc::new(Control::new(1)),
-            });
+            let url = first.as_ref().map(|link| link.url().to_string());
+            let mirroring = Arc::new(Mirroring::new(homes, url));
             let shop = opened(lua, &session, Some(&directory), options, Some(mirroring.clone()))?;
             keep(&directory, &mirroring);
             if let Some(link) = &mut first {

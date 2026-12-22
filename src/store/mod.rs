@@ -1772,6 +1772,8 @@ pub struct Core {
     prepared: prepared::Held,
     /// Whether the program answers others; see `Store::serves()`.
     serving: Word<bool>,
+    /// Whether a write was refused as the store is a mirror; see `Store::turned_away()`.
+    turned: Word<bool>,
     /// The checkpoint that runs.
     checkpointing: Locked<Option<(checkpoint::Checkpoint, checkpoint::Doing)>>,
     /// Whether a table is being declared, which no checkpoint is begun in, as the pages it
@@ -1885,6 +1887,7 @@ impl Store {
             unapplied: Locked::default(),
             prepared: Arc::default(),
             serving: Word::new(false),
+            turned: Word::new(false),
             checkpointing: Locked::default(),
             declaring: Word::new(false),
             sharing: Sharing::new(called.to_string()),
@@ -3185,6 +3188,12 @@ impl Store {
         let refused = self.refusing.get() == Some(true);
         self.refusing.set(self.refusing.get().map(|_| false));
         refused
+    }
+
+    /// Whether a write was refused since this was last called, as the store is a mirror.
+    /// It stays set if the program caught the failure.
+    pub fn turned_away(&self) -> bool {
+        self.turned.replace(false)
     }
 
     /// Fails if the store is open read-only, before a write changes a table.

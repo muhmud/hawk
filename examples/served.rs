@@ -160,21 +160,22 @@ const HAWK_SUM: &str =
     "local lo, hi = ... return sbtest1:rows():where(|id >= lo and id <= hi|):select { s = sum('k') }";
 const HAWK_INDEX: &str =
     "local id = ... local r = sbtest1:get(id) if r then sbtest1:update { id = id, k = r.k + 1 } end";
+/// sysbench's transaction. hawk runs only the stream a program returns, so the four ranges
+/// are returned as one, which runs after the writes.
 const HAWK_READ_WRITE: &str = r#"
 local points, lows, a, b, c, d, pad, k, RANGE = ...
 local t = sbtest1
 for _, id in ipairs(points) do local r = t:get(id); local _ = r and r.c end
 local function ranged(i) local lo = lows[i]; local hi = lo + RANGE; return t:rows():where(|id >= lo and id < hi|) end
-local function read(rows) return rows:reduce(0, function(n, r) return n + 1 end) end
-read(ranged(1))
-read(ranged(2):select { s = sum("k") })
-read(ranged(3):select { "c" }:sort { "c" })
-read(ranged(4):select { "c" }:distinct():sort { "c" })
 local r = t:get(a)
 if r then t:update { id = a, k = r.k + 1 } end
 if t:get(b) then t:update { id = b, c = d } end
 t:delete(c)
 t:insert { id = c, k = k, c = d, pad = pad }
+return ranged(1):select { "c" }
+  :concat(ranged(2):select { c = sum("k") })
+  :concat(ranged(3):select { "c" }:sort { "c" })
+  :concat(ranged(4):select { "c" }:distinct():sort { "c" })
 "#;
 
 fn int(value: u64) -> Value<'static> {
@@ -259,7 +260,12 @@ impl Hawk {
                     int(random.id()),
                     int(RANGE),
                 ];
-                self.run(HAWK_READ_WRITE, params)?
+                // The four ranges give about 300 rows. Fewer would mean that they did not run.
+                match self.run(HAWK_READ_WRITE, params)? {
+                    Reply::Rows(_, rows) if rows.len() >= 200 => Reply::Values(Vec::new()),
+                    Reply::Rows(_, rows) => bail!("read_write gave {} rows", rows.len()),
+                    Reply::Values(_) => bail!("read_write gave no rows"),
+                }
             }
         };
         Ok(())

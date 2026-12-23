@@ -352,6 +352,24 @@ orders:rows():where |qty > 2|:write()
   `tx` has `lsn`, `at`, `tag` and `changes`, which gives the changes of every table,
   or of one with `{ table = name }`. A change has `table`, `op`, `key`, `before` and
   `after`, as `shop:log()` gives them. Appends to column tables are not given yet.
+
+  `tx:rows { table = name }` gives the commit's changes to one table as a stream of
+  ledger rows: the table's fields, then `sign`. An insert is its new row with
+  `sign = 1`, a delete its old row with `sign = -1`, and an update both, old first.
+  So a sum of `x * sign` over every commit is the sum of `x` over the table, and a
+  total can be kept from the changes alone:
+
+  ```lua
+  local totals = {}
+  shop:on_commit(function(tx)
+    tx:rows { table = "orders" }:each(function(row)
+      totals[row.customer] = (totals[row.customer] or 0) + row.qty * row.price * row.sign
+    end)
+  end)
+  ```
+
+  A commit that migrates the table fails `rows`, as a migration logs the rows again as
+  inserts, with no deletes of the rows it replaced.
 - `shop:reader(name)` is a named reader, whose position, the LSN it has handled, the
   store keeps. `reader:follow(fn)` gives `fn` each transaction after the position,
   then each later commit, as `on_commit` does, so a program that stops and starts

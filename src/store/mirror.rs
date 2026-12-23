@@ -830,7 +830,7 @@ impl Store {
     fn take(&self, record: Record) -> Result<()> {
         let listened = !self.listeners.borrow().is_empty() || self.awaits();
         if listened || self.others_listen() {
-            let tx = log::Tx::of(record.clone(), &mut self.named())?;
+            let tx = log::Tx::of(record.clone(), &mut Arc::new(self.named()))?;
             if !tx.changes.is_empty() {
                 let tx = Arc::new(tx);
                 self.told.borrow_mut().push(tx.clone());

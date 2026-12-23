@@ -3183,6 +3183,93 @@ fn kept(dir: &Path, name: &str, address: &str, options: &str) -> (Running, Strin
 }
 
 #[test]
+fn a_commits_rows_are_a_ledger_whose_signed_sums_are_the_tables() {
+    let dir = dir("ledger");
+    let data = dir.join("data");
+    let data = data.to_str().unwrap();
+    let declare = |qty: &str, options: &str| {
+        format!(
+            "shop = store('{data}', {{ keep = '1d' }})\n\
+             lines = shop:table('lines', schema({{ id = types.integer, sku = types.text, qty = {qty} }}, {{ key = 'id' }}), {options})\n\
+             other = shop:table('other', schema({{ id = types.integer }}, {{ key = 'id' }}))\n"
+        )
+    };
+    let run = |program: String| {
+        let run = hawk(&[&program], "");
+        assert!(run.success, "{}", run.stderr);
+        run.stdout
+    };
+    // The signed sums of every commit's rows are those of the table, through inserts,
+    // updates, deletes, commits of other tables, and an update that changes nothing.
+    let kept = run(declare("types.integer", "{}")
+        + r#"
+        local n, total, seen = 0, 0, {}
+        shop:on_commit(function(tx)
+            local rows = tx:rows { table = "lines" }:select { "sku", "sign", worth = |qty * sign| }
+            rows:each(function(row) n, total = n + row.sign, total + row.worth end)
+            seen[#seen + 1] = tx.lsn
+        end)
+        shop:transaction(function()
+            for i = 1, 5 do lines:insert { id = i, sku = "s" .. i, qty = i * 10 } end
+        end)
+        lines:update { id = 1, qty = 7 }
+        lines:update { id = 2, qty = 20 }
+        lines:delete(3)
+        other:insert { id = 1 }
+        shop:transaction(function() lines:delete(4) lines:insert { id = 6, sku = "s6", qty = 1 } end)
+        local count, sum = 0, 0
+        lines:rows():each(function(row) count, sum = count + 1, sum + row.qty end)
+        print(n, total, count, sum, #seen)
+    "#);
+    assert_eq!(kept, "4\t78\t4\t78\t6\n");
+    // An update is its old row, then its new one.
+    let update = run(declare("types.integer", "{}")
+        + r#"
+        shop:on_commit(function(tx)
+            tx:rows { table = "lines" }:each(function(row) print(row.id, row.qty, row.sign) end)
+        end)
+        lines:update { id = 1, qty = 9 }
+    "#);
+    assert_eq!(update, "1\t7\t-1\n1\t9\t1\n");
+    for (id, (option, expected)) in [
+        ("", "rows: name the table, e.g. tx:rows { table = \"orders\" }"),
+        ("{ table = 'nope' }", "rows: the store has no table called \"nope\""),
+        ("{ table = 1 }", "rows: table is a table's name"),
+        (
+            "{ tables = 'lines' }",
+            "rows: no option is called \"tables\"; there is table",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let program = declare("types.integer", "{}")
+            + &format!(
+                "shop:on_commit(function(tx) tx:rows({option}) end) other:insert {{ id = {} }}",
+                id + 2
+            );
+        let run = hawk(&[&program], "");
+        assert!(
+            !run.success && run.stderr.contains(expected),
+            "{option}: {}",
+            run.stderr
+        );
+    }
+    // A migration logs the rows again as inserts, with nothing to say the old ones went.
+    run(declare("types.text", "{ migrate = true }"));
+    let follow = declare("types.text", "{}") + "shop:reader('r'):follow(function(tx) tx:rows { table = 'lines' } end)";
+    let refused = hawk(&[&follow], "");
+    assert!(
+        !refused.success
+            && refused
+                .stderr
+                .contains("rows: the commit migrated \"lines\", which a ledger cannot follow"),
+        "{}",
+        refused.stderr
+    );
+}
+
+#[test]
 fn a_remote_reader_gives_the_transactions_after_its_position() {
     let dir = dir("follow_once");
     let (server, address) = kept(&dir, "data", "127.0.0.1:0", ", segment = \"1KB\"");

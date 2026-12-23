@@ -775,7 +775,7 @@ impl RemoteReader {
     /// `reader:follow(fn, { live = false })`: calls `function` with each transaction from
     /// the reader's position to the last commit.
     fn caught_up(&self, lua: &Lua, mut feed: Feed, function: Function) -> mlua::Result<()> {
-        let handle = handler(lua, function);
+        let handle = handler(lua, &self.connection.session, function);
         let failed = failed("follow");
         let mut position = None;
         let outcome = (|| {
@@ -832,7 +832,8 @@ impl UserData for RemoteReader {
             let open = |client| crate::server::wait(Feed::open(client, &this.name, !live));
             let feed = client.and_then(open).map_err(failed("follow"))?;
             match live {
-                true => super::serve::follow(lua, feed, handler(lua, function), tries)?.into_lua(lua),
+                true => super::serve::follow(lua, feed, handler(lua, &this.connection.session, function), tries)?
+                    .into_lua(lua),
                 false => this.caught_up(lua, feed, function).map(|()| Value::Nil),
             }
         });

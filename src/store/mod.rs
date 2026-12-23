@@ -3429,8 +3429,7 @@ impl Store {
         }
         drop((readers, unsaved));
         if listened || told {
-            let mut catalog = self.named();
-            let tx = log::Tx::of(record, &mut catalog)?;
+            let tx = log::Tx::of(record, &mut Arc::new(self.named()))?;
             let tx = Arc::new(tx);
             if told {
                 self.told.borrow_mut().push(tx.clone());

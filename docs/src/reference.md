@@ -2811,6 +2811,23 @@ end)
 stock:update { item = "pen", qty = 100 }
 ```
 
+### rows
+
+```lua
+tx:rows { table = name } --> stream
+```
+
+The commit's changes to one table as ledger rows: the table's fields, then `sign`. An
+added row has `sign = 1`, a removed row `sign = -1`, and an update gives both. A sum of
+`x * sign` over every commit is the sum of `x` over the table. See [Stores](stores.md).
+
+```lua
+shop:on_commit(function(tx)
+  tx:rows { table = "stock" }:each(function(row) print(row.item, row.qty, row.sign) end)
+end)
+stock:update { item = "pen", qty = 100 }
+```
+
 ## What archived logs do {#logs}
 
 ### describe

@@ -161,7 +161,7 @@ pub fn transactions(
         }
         let (path, bytes) = bytes_of(disk, placed)?;
         let read = read(&path, &bytes, 0)?;
-        let mut catalog = read.header.catalog;
+        let mut catalog = Arc::new(read.header.catalog);
         for record in read.records {
             let lsn = record.lsn;
             if lsn > to {
@@ -196,7 +196,7 @@ pub fn records(disk: &dyn Disk, placed: &Placed, from: u64, to: u64) -> Result<(
     let (path, bytes) = bytes_of(disk, placed)?;
     let damaged = || format!("{}: the segment's header is damaged", path.display());
     let (payload, size) = framed(&bytes).with_context(damaged)?;
-    let mut catalog = header(payload).with_context(damaged)?.catalog;
+    let mut catalog = Arc::new(header(payload).with_context(damaged)?.catalog);
     let held;
     let (bytes, mut at) = match is_compressed(&path) {
         true => {
@@ -220,7 +220,7 @@ pub fn records(disk: &dyn Disk, placed: &Placed, from: u64, to: u64) -> Result<(
             false => drop(Tx::of(decoded(payload)?, &mut catalog)?),
         }
     }
-    Ok((catalog, records))
+    Ok((Arc::unwrap_or_clone(catalog), records))
 }
 
 /// A record as a reader of the log sees it: its changes to rows, and the readers whose
@@ -233,18 +233,22 @@ pub struct Tx {
     pub tag: Option<String>,
     pub changes: Vec<Change>,
     pub own: Vec<String>,
+    /// The tables as the record leaves them, shared with the catalog it was read by
+    /// until a later record changes a table.
+    pub tables: Arc<Catalog>,
 }
 
 impl Tx {
     /// The transaction `record` is, with its tables named by `catalog`, which takes
-    /// its `Table` ops.
-    pub fn of(record: Record, catalog: &mut Catalog) -> Result<Tx> {
+    /// its `Table` and `Drop` ops.
+    pub fn of(record: Record, catalog: &mut Arc<Catalog>) -> Result<Tx> {
         let mut tx = Tx {
             lsn: record.lsn,
             at: record.at,
             tag: record.tag,
             changes: Vec::new(),
             own: Vec::new(),
+            tables: catalog.clone(),
         };
         for op in record.ops {
             let (id, kind, key, before, after) = match op {
@@ -252,12 +256,17 @@ impl Tx {
                     if !super::hidden(&table.name) {
                         tx.changes.push(Change::table(&tx, id, &table, catalog));
                     }
-                    catalog.retain(|_, entry| entry.name != table.name);
-                    catalog.insert(id, table);
+                    let tables = Arc::make_mut(catalog);
+                    tables.retain(|_, entry| entry.name != table.name);
+                    tables.insert(id, table);
                     continue;
                 }
                 Op::Drop { id } => {
-                    if let Some(entry) = catalog.remove(&id) {
+                    let entry = match catalog.contains_key(&id) {
+                        true => Arc::make_mut(catalog).remove(&id),
+                        false => None,
+                    };
+                    if let Some(entry) = entry {
                         tx.changes.push(Change::dropped(&tx, id, &entry));
                     }
                     continue;
@@ -313,6 +322,7 @@ impl Tx {
                 declared: None,
             });
         }
+        tx.tables = catalog.clone();
         Ok(tx)
     }
 }

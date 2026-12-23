@@ -176,7 +176,7 @@ pub struct Feed {
     reader: String,
     /// The store the feed is of, whose LSNs mean nothing in another.
     store: u128,
-    catalog: Catalog,
+    catalog: Arc<Catalog>,
     /// The LSN after the last that was handled, from which a new connection goes on.
     next: Option<u64>,
     /// See `end` in the glossary.
@@ -192,7 +192,7 @@ impl Feed {
             payloads,
             reader: reader.to_string(),
             store: header.store,
-            catalog: header.catalog,
+            catalog: Arc::new(header.catalog),
             next: None,
             end: 0,
         })
@@ -226,7 +226,7 @@ impl Feed {
                 self.payloads.client.url()
             )));
         }
-        self.catalog = header.catalog;
+        self.catalog = Arc::new(header.catalog);
         Ok(())
     }
 

@@ -135,6 +135,7 @@ pub(super) const MIRRORS_NO_READER: &str =
 struct LuaReader {
     store: Arc<Store>,
     name: String,
+    session: Rc<Session>,
 }
 
 impl UserData for LuaReader {
@@ -149,15 +150,15 @@ impl UserData for LuaReader {
                 return Err(mlua::Error::runtime(MIRRORS_NO_READER));
             }
             keep(lua, &this.store)?;
-            let result =
-                this.store
-                    .follow(&this.name, handler(lua, function))
-                    .map_err(|error| match this.store.keeps_log() {
-                        true => failed("follow")(error),
-                        false => failed("follow")(
-                            error.context("a reader needs a store that keeps its log, e.g. keep = \"7d\""),
-                        ),
-                    });
+            let result = this
+                .store
+                .follow(&this.name, handler(lua, &this.session, function))
+                .map_err(|error| match this.store.keeps_log() {
+                    true => failed("follow")(error),
+                    false => {
+                        failed("follow")(error.context("a reader needs a store that keeps its log, e.g. keep = \"7d\""))
+                    }
+                });
             dispatched(&this.store, result)
         });
         // `r:lsn()`: the LSN of the last transaction the reader has handled, or nil.
@@ -195,21 +196,22 @@ fn keep(lua: &Lua, store: &Arc<Store>) -> mlua::Result<()> {
 }
 
 /// The handler that calls `function` with each commit, as `tx_to_lua()` gives it.
-pub(super) fn handler(lua: &Lua, function: Function) -> store::Handler {
-    let own = Bound::new((lua.weak(), function));
+pub(super) fn handler(lua: &Lua, session: &Rc<Session>, function: Function) -> store::Handler {
+    let own = Bound::new((lua.weak(), session.clone(), function));
     Arc::new(move |tx| {
         let own = own.get()?;
-        let (lua, function) = &*own;
+        let (lua, session, function) = &*own;
         let lua = lua.upgrade();
-        let tx = tx_to_lua(&lua, tx).map_err(|error| anyhow::anyhow!("{error}"))?;
+        let tx = tx_to_lua(&lua, session, tx).map_err(|error| anyhow::anyhow!("{error}"))?;
         function.call::<()>(tx).map_err(|error| anyhow::anyhow!("{error}"))
     })
 }
 
-/// The Lua table for a commit: `lsn`, `at`, `tag`, and `changes`, a method that gives
-/// an iterator of its changes, of every table or of `{ table = name }`. A change has
-/// `table`, `op`, `key`, `before` and `after`, as `shop:log()` gives them.
-fn tx_to_lua(lua: &Lua, tx: &store::log::Tx) -> mlua::Result<Table> {
+/// The Lua table for a commit: `lsn`, `at`, `tag`, and two methods. `changes` gives an
+/// iterator of its changes, of every table or of `{ table = name }`. A change has
+/// `table`, `op`, `key`, `before` and `after`, as `shop:log()` gives them. `rows` gives
+/// a table's changes as a stream of ledger rows; see `ledger()`.
+fn tx_to_lua(lua: &Lua, session: &Rc<Session>, tx: &store::log::Tx) -> mlua::Result<Table> {
     let table = lua.create_table()?;
     table.set("lsn", tx.lsn)?;
     table.set("at", super::row::to_lua(lua, timestamp(tx.at))?)?;
@@ -245,7 +247,93 @@ fn tx_to_lua(lua: &Lua, tx: &store::log::Tx) -> mlua::Result<Table> {
         })
     })?;
     table.set("changes", each)?;
+    let (session, held) = (session.clone(), Rc::new(tx.clone()));
+    let rows = lua.create_function(move |_, (_, options): (Table, Option<Table>)| {
+        let failed = |error: String| mlua::Error::runtime(format!("rows: {error}"));
+        let mut name = None;
+        for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
+            match pair? {
+                (option, Value::String(table)) if option == "table" => name = Some(table.to_str()?.to_string()),
+                (option, _) if option == "table" => return Err(failed("table is a table's name".into())),
+                (option, _) => return Err(failed(format!("no option is called \"{option}\"; there is table"))),
+            }
+        }
+        let name = name.ok_or_else(|| failed("name the table, e.g. tx:rows { table = \"orders\" }".into()))?;
+        let (fields, rows) = ledger(&held, &name).map_err(failed)?;
+        let rows = Rc::new(rows);
+        let generator: super::plan::Generator = Rc::new(move |give| {
+            for row in rows.iter() {
+                if !give(row.clone())? {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        Ok(Stream::generated(&session, fields, generator))
+    })?;
+    table.set("rows", rows)?;
     Ok(table)
+}
+
+/// The changes `tx` makes to the table `name` as ledger rows, and their fields: the
+/// table's fields, then `sign`. An insert is its new row with `sign = 1`, a delete its
+/// old row with `sign = -1`, and an update both, old first. So a sum of `x * sign`
+/// over every commit's rows is the sum of `x` over the table.
+///
+/// NOTE: a migration logs the table's rows again as inserts, with no deletes of the
+/// rows it replaced, so a ledger cannot take it and this is an error.
+fn ledger(tx: &store::log::Tx, name: &str) -> Result<(Vec<String>, Vec<Vec<Field<'static>>>), String> {
+    let changed = || tx.changes.iter().filter(|change| change.table == name);
+    let row_fields = |row: &Vec<(String, Field<'static>)>| row.iter().map(|(field, _)| field.clone()).collect();
+    let mut fields: Vec<String> = match tx.tables.values().find(|entry| entry.name == name) {
+        Some(entry) => entry.fields.clone(),
+        None => changed()
+            .find_map(|change| {
+                change
+                    .before
+                    .as_ref()
+                    .or(change.after.as_ref())
+                    .filter(|_| change.of_row())
+            })
+            .map(row_fields)
+            .ok_or_else(|| format!("the store has no table called \"{name}\""))?,
+    };
+    if fields.iter().any(|field| field == "sign") {
+        return Err(format!(
+            "the table \"{name}\" has a field called sign, which a ledger row adds"
+        ));
+    }
+    let signed = |row: &Vec<(String, Field<'static>)>, sign: i64| {
+        let value = |field: &String| {
+            row.iter()
+                .find(|(name, _)| name == field)
+                .map(|(_, value)| value.clone())
+        };
+        let mut values: Vec<Field<'static>> = fields.iter().map(|field| value(field).unwrap_or(Field::Null)).collect();
+        values.push(Field::Int(sign));
+        values
+    };
+    let unlogged =
+        || format!("the store did not log the row a change to \"{name}\" replaced; it needs keep, e.g. keep = \"7d\"");
+    let mut rows = Vec::new();
+    for change in changed() {
+        if change.kind == store::log::Kind::Migrate {
+            return Err(format!(
+                "the commit migrated \"{name}\", which a ledger cannot follow; use tx:changes()"
+            ));
+        }
+        if !change.of_row() {
+            continue;
+        }
+        if change.kind != store::log::Kind::Insert {
+            rows.push(signed(change.before.as_ref().ok_or_else(unlogged)?, -1));
+        }
+        if let Some(after) = &change.after {
+            rows.push(signed(after, 1));
+        }
+    }
+    fields.push("sign".to_string());
+    Ok((fields, rows))
 }
 
 /// The store's prepared transactions, as `shop:prepared()` gives them.
@@ -1205,7 +1293,7 @@ impl UserData for LuaStore {
         methods.add_method("on_commit", |lua, this, function: Function| {
             super::parts::alone("on_commit")?;
             keep(lua, &this.store)?;
-            this.store.on_commit(handler(lua, function));
+            this.store.on_commit(handler(lua, &this.session, function));
             Ok(())
         });
         // `shop:readers()`: a list of the program's readers, each with its `name`, the `lsn`
@@ -1240,6 +1328,7 @@ impl UserData for LuaStore {
             Ok(LuaReader {
                 store: this.store.clone(),
                 name,
+                session: this.session.clone(),
             })
         });
         // `shop:lsn()`: the LSN of the last commit.

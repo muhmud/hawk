@@ -3500,6 +3500,82 @@ fn a_dimension_with_history_keeps_each_version_and_a_fact_takes_the_one_of_its_t
 }
 
 #[test]
+fn a_star_query_gives_the_measures_by_its_levels() {
+    let program = r#"
+        shop = store(nil, { keep = "1d" })
+        customers = shop:table("customers", schema({ id = types.integer, city = types.text }, { key = "id" }))
+        lines = shop:table("order_lines", schema({ id = types.integer, at = types.timestamp, customer_id = types.integer, qty = types.integer, price = types.decimal }, { key = "id" }))
+        customers:insert { { id = 1, city = "leeds" }, { id = 2, city = "york" } }
+        sales = star(store(), {
+          name = "sales", from = shop,
+          fact = {
+            table = "order_lines", order = "at",
+            keys = { customer = "customer_id", day = |date(at)| },
+            measures = { qty = sum("qty"), amount = sum(|qty * price|), lines = count(), most = max("qty") },
+          },
+          dimensions = {
+            customer = { table = "customers", columns = { "city" } },
+            day = { calendar = { from = "2025-01-01", to = "2026-12-31" } },
+          },
+        })
+        lines:insert {
+          { id = 1, at = timestamp("2025-03-01T10:00:00Z"), customer_id = 1, qty = 2, price = decimal("1.50") },
+          { id = 2, at = timestamp("2026-03-01T10:00:00Z"), customer_id = 1, qty = 1, price = decimal("4.00") },
+          { id = 3, at = timestamp("2026-04-01T10:00:00Z"), customer_id = 2, qty = 5, price = decimal("1.00") },
+          { id = 4, at = timestamp("2026-07-01T10:00:00Z"), customer_id = 9, qty = 3, price = decimal("2.00") },
+        }
+        local function show(stream)
+          stream:each(function(r)
+            local cells = {}
+            for _, name in ipairs { "customer.city", "day.year", "day.quarter", "customer", "qty", "amount", "lines", "most" } do
+              if r[name] ~= nil then cells[#cells + 1] = name .. "=" .. tostring(r[name]) end
+            end
+            print(table.concat(cells, " "))
+          end)
+          print("--")
+        end
+        show(sales:query { rows = { "customer.city" }, columns = { "day.year" }, measures = { "qty", "amount", "lines" } })
+        show(sales:query { rows = { "day.quarter" }, measures = { "most" }, where = { ["day.year"] = 2026, ["customer.city"] = { "leeds", "york" } } })
+        show(sales:query { rows = { "customer" }, measures = { "lines" } })
+        show(sales:query { measures = { "qty" } })
+        for _, spec in ipairs {
+          { rows = { "shop.city" }, measures = { "qty" } },
+          { rows = { "customer.name" }, measures = { "qty" } },
+          { measures = { "price" } },
+          { rows = { "customer.city" } },
+          { rows = { "customer.city" }, measures = { "qty" }, having = {} },
+        } do
+          local ok, message = pcall(sales.query, sales, spec)
+          print(message)
+        end
+    "#;
+    let run = hawk(&[program], "");
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "customer.city=leeds day.year=2025 qty=2 amount=3.00 lines=1\n\
+         customer.city=leeds day.year=2026 qty=1 amount=4.00 lines=1\n\
+         customer.city=york day.year=2026 qty=5 amount=5.00 lines=1\n\
+         day.year=2026 qty=3 amount=6.00 lines=1\n\
+         --\n\
+         day.quarter=1 most=1\n\
+         day.quarter=2 most=5\n\
+         --\n\
+         customer=1 lines=2\n\
+         customer=2 lines=1\n\
+         customer=9 lines=1\n\
+         --\n\
+         qty=11\n\
+         --\n\
+         sales: query: no dimension is called shop\n\
+         sales: query: the dimension customer has no column called name\n\
+         sales: query: no measure is called price\n\
+         sales: query: name a measure, e.g. measures = { \"qty\" }\n\
+         sales: query: no option is called \"having\"; there are rows, columns, measures and where\n"
+    );
+}
+
+#[test]
 fn readers_of_the_log_are_given_the_rows_of_column_tables() {
     let dir = dir("columns_logged");
     let declare = "olap = store('olap', { keep = '1d' })\n\

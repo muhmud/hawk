@@ -2800,6 +2800,29 @@ sales = star(store(), {
 sales:rows():select { "day", "day_quarter", "qty" }:write()
 ```
 
+### query
+
+```lua
+star:query { rows = { level, ... }, columns = { level, ... }, measures = { name, ... }, where = { [level] = value } } --> stream
+```
+
+The measures of the facts that `where` passes, for each tuple of the levels of `rows`
+and then `columns`, as a stream sorted by the levels. A level is a dimension's column,
+e.g. `"customer.city"`, or a dimension's name for its key. A fact whose dimension lacks
+its row is under the null member. See [Stores](stores.md).
+
+```lua
+lines = shop:table("lines", schema({ id = types.integer, at = types.timestamp, qty = types.integer }, { key = "id" }))
+lines:insert { { id = 1, at = timestamp("2026-03-02T09:00:00Z"), qty = 3 }, { id = 2, at = timestamp("2026-07-01T09:00:00Z"), qty = 2 } }
+sales = star(store(), {
+  name = "sales",
+  from = shop,
+  fact = { table = "lines", keys = { day = |date(at)| }, measures = { qty = sum("qty"), lines = count() } },
+  dimensions = { day = { calendar = { from = "2026-01-01", to = "2026-12-31" } } },
+})
+sales:query { rows = { "day.quarter" }, measures = { "qty", "lines" }, where = { ["day.year"] = 2026 } }:write()
+```
+
 ## What a view does {#view}
 
 ### rows

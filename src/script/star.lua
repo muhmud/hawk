@@ -214,29 +214,143 @@ end
 local Star = {}
 Star.__index = Star
 
+-- The fact with the columns of the dimensions of `plan` that `wanted` names, or of
+-- every one if it is nil, as a stream; see `Star:rows()`.
+local function joined(plan, wanted)
+  local rows = plan.fact.target:rows()
+  for _, part in ipairs(plan.dimensions) do
+    if wanted == nil or wanted[part.name] then
+      if part.current then
+        local find, columns = version_at(part), {}
+        for _, column in ipairs(part.columns) do
+          columns[part.name .. "_" .. column] = function(row)
+            local version = find(row)
+            return version and version[column]
+          end
+        end
+        rows = rows:update(columns)
+      else
+        local renamed = { [part.name] = part.key }
+        for _, column in ipairs(part.columns) do
+          renamed[part.name .. "_" .. column] = column
+        end
+        rows = rows:join(part.target:rows():select(renamed), { part.name, kind = "left" })
+      end
+    end
+  end
+  return rows
+end
+
 -- `sales:rows()`: the fact with the columns of each dimension, named `DIMENSION_COLUMN`,
 -- as a stream. A fact whose dimension lacks its row has nulls for that dimension's
 -- columns, and a dimension with history gives the version valid at the fact's time.
 function Star:rows()
-  local plan = self.plan
-  local rows = plan.fact.target:rows()
+  return joined(self.plan)
+end
+
+-- The column of `Star:rows()` that the level `name` is, e.g. "customer.city" is
+-- `customer_city`, and the dimension's name. A dimension's name alone, or with its
+-- key, is the fact's key.
+local function level_of(plan, name)
+  local dimension, column = string.match(name, "^([^.]+)%.(.+)$")
+  dimension = dimension or name
   for _, part in ipairs(plan.dimensions) do
-    if part.current then
-      local find, columns = version_at(part), {}
-      for _, column in ipairs(part.columns) do
-        columns[part.name .. "_" .. column] = function(row)
-          local version = find(row)
-          return version and version[column]
+    if part.name == dimension then
+      if column == nil or column == part.key then
+        return dimension, dimension
+      end
+      for _, known in ipairs(part.columns) do
+        if known == column then
+          return dimension .. "_" .. column, dimension
         end
       end
-      rows = rows:update(columns)
-    else
-      local renamed = { [part.name] = part.key }
-      for _, column in ipairs(part.columns) do
-        renamed[part.name .. "_" .. column] = column
-      end
-      rows = rows:join(part.target:rows():select(renamed), { part.name, kind = "left" })
+      error(plan.name .. ": query: the dimension " .. dimension .. " has no column called " .. column, 0)
     end
+  end
+  error(plan.name .. ": query: no dimension is called " .. dimension, 0)
+end
+
+local function list(value, option, plan)
+  if value == nil then
+    return {}
+  end
+  if type(value) ~= "table" then
+    error(plan.name .. ": query: " .. option .. " is a list of names", 0)
+  end
+  return value
+end
+
+-- `sales:query { rows = { level, ... }, columns = { level, ... }, measures = { name, ... },
+-- where = { [level] = value or { value, ... } } }`: the measures of the facts that
+-- `where` passes, for each tuple of the levels of `rows` and then `columns`, in their
+-- order, as a stream with a column for each level, by its name, and each measure. A
+-- fact whose dimension lacks its row is under the level's null member, the unknown one.
+function Star:query(spec)
+  local plan = self.plan
+  if type(spec) ~= "table" then
+    error(plan.name .. ": query takes a table of rows, columns, measures and where", 0)
+  end
+  for option in pairs(spec) do
+    if option ~= "rows" and option ~= "columns" and option ~= "measures" and option ~= "where" then
+      error(plan.name .. ': query: no option is called "' .. tostring(option) .. '"; there are rows, columns, measures and where', 0)
+    end
+  end
+  local wanted, select, order, filters = {}, {}, {}, {}
+  for _, option in ipairs { "rows", "columns" } do
+    for _, name in ipairs(list(spec[option], option, plan)) do
+      local column, dimension = level_of(plan, name)
+      wanted[dimension] = true
+      if select[name] == nil then
+        select[name] = column
+        order[#order + 1] = name
+      end
+    end
+  end
+  for name, value in pairs(spec.where or {}) do
+    local column, dimension = level_of(plan, name)
+    wanted[dimension] = true
+    local values = value
+    if type(value) ~= "table" then
+      values = { value }
+    end
+    filters[#filters + 1] = { column = column, values = values }
+  end
+  local measures = list(spec.measures, "measures", plan)
+  if #measures == 0 then
+    error(plan.name .. ": query: name a measure, e.g. measures = { \"qty\" }", 0)
+  end
+  for _, name in ipairs(measures) do
+    local kind = plan.measures[name]
+    if kind == nil then
+      error(plan.name .. ": query: no measure is called " .. tostring(name), 0)
+    end
+    if plan.fact.select[name] == nil then
+      select[name] = _ENV[kind]()
+    else
+      select[name] = _ENV[kind](name)
+    end
+  end
+  local rows = joined(plan, wanted)
+  if #filters > 0 then
+    rows = rows:where(function(row)
+      for _, filter in ipairs(filters) do
+        local value, found = row[filter.column], false
+        for _, wanted_value in ipairs(filter.values) do
+          if value == wanted_value then
+            found = true
+            break
+          end
+        end
+        if not found then
+          return false
+        end
+      end
+      return true
+    end)
+  end
+  rows = rows:select(select)
+  if #order > 0 then
+    rows = rows:sort(order)
   end
   return rows
 end

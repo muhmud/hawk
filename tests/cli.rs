@@ -3417,6 +3417,89 @@ fn a_star_keeps_its_fact_and_dimensions_from_the_source_through_runs_and_a_migra
 }
 
 #[test]
+fn a_dimension_with_history_keeps_each_version_and_a_fact_takes_the_one_of_its_time() {
+    let dir = dir("star_history");
+    let run = |program: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_hawk"))
+            .arg(program)
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        );
+        (output.status.success(), stdout, stderr)
+    };
+    let ok = |program: &str| {
+        let (success, stdout, stderr) = run(program);
+        assert!(success, "{stderr}");
+        stdout
+    };
+    let source = "shop = store('shop', { keep = '7d' })\n\
+                  products = shop:table('products', schema({ sku = types.text, name = types.text, category = types.text }, { key = 'sku' }))\n\
+                  lines = shop:table('order_lines', schema({ id = types.integer, at = types.timestamp, sku = types.text, qty = types.integer }, { key = 'id' }))\n";
+    let star = r#"olap = store("olap")
+        sales = star(olap, {
+          name = "sales", from = shop,
+          fact = { table = "order_lines", order = "at", keys = { product = "sku" }, measures = { qty = sum("qty") } },
+          dimensions = { product = { table = "products", columns = { "name", "category" }, history = true } },
+        })
+        sales.dimensions.product:rows():each(function(v)
+          print(v.sku, v.version, v.valid_from == nil, v.valid_to == nil, v.name, v.category)
+        end)
+        sales:rows():each(function(r) print(r.id, r.product, r.product_name, r.product_category) end)"#;
+    ok(&format!(
+        "{source}products:upsert {{ {{ sku = 'pen', name = 'Pen', category = 'office' }}, {{ sku = 'ink', name = 'Ink', category = 'office' }} }}\n\
+         lines:upsert {{ {{ id = 1, at = timestamp('2000-01-01T00:00:00Z'), sku = 'pen', qty = 1 }}, {{ id = 2, at = timestamp('2000-01-01T00:00:00Z'), sku = 'cap', qty = 1 }} }}"
+    ));
+    // The base gives each key its first version, valid from the beginning of time.
+    assert_eq!(
+        ok(&format!("{source}{star}")),
+        "ink\t1\ttrue\ttrue\tInk\toffice\npen\t1\ttrue\ttrue\tPen\toffice\n1\tpen\tPen\toffice\n2\tcap\tnil\tnil\n"
+    );
+    // A change to a chosen column closes the version and starts the next, a change to
+    // none does not, a delete closes the version, and the key's return starts another.
+    // The changes made as the star runs are applied as those made while it was not.
+    ok(&format!(
+        "{source}products:update {{ sku = 'pen', category = 'school' }}\n\
+         products:update {{ sku = 'pen', name = 'Pen' }}\n\
+         lines:upsert {{ id = 3, at = timestamp('2099-01-01T00:00:00Z'), sku = 'pen', qty = 1 }}"
+    ));
+    assert_eq!(
+        ok(&format!(
+            "{source}{star}\nproducts:delete('ink')\nproducts:upsert {{ sku = 'ink', name = 'Ink 2', category = 'art' }}\n\
+             products:upsert {{ sku = 'cap', name = 'Cap', category = 'art' }}\n\
+             lines:upsert {{ id = 4, at = timestamp('2099-01-01T00:00:00Z'), sku = 'ink', qty = 1 }}\n\
+             print('--')\n\
+             sales.dimensions.product:rows():each(function(v)\n\
+               print(v.sku, v.version, v.valid_from == nil, v.valid_to == nil, v.name, v.category)\n\
+             end)\n\
+             sales:rows():each(function(r) print(r.id, r.product, r.product_name, r.product_category) end)"
+        )),
+        "ink\t1\ttrue\ttrue\tInk\toffice\n\
+         pen\t1\ttrue\tfalse\tPen\toffice\n\
+         pen\t2\tfalse\ttrue\tPen\tschool\n\
+         1\tpen\tPen\toffice\n2\tcap\tnil\tnil\n3\tpen\tPen\tschool\n\
+         --\n\
+         pen\t1\ttrue\tfalse\tPen\toffice\n\
+         pen\t2\tfalse\ttrue\tPen\tschool\n\
+         ink\t1\ttrue\tfalse\tInk\toffice\n\
+         ink\t2\tfalse\ttrue\tInk 2\tart\n\
+         cap\t1\ttrue\ttrue\tCap\tart\n\
+         1\tpen\tPen\toffice\n2\tcap\tCap\tart\n3\tpen\tPen\tschool\n4\tink\tInk 2\tart\n"
+    );
+    // A dimension with history needs the fact's order to be a timestamp.
+    let (success, _, stderr) = run(&format!("{source}{}", star.replace("order = \"at\", ", "")));
+    assert!(!success);
+    assert_eq!(
+        stderr.lines().next().unwrap_or_default(),
+        "hawk: runtime error: star: dimension product: a dimension with history needs the fact's order to be a timestamp, by which a fact takes a version"
+    );
+}
+
+#[test]
 fn readers_of_the_log_are_given_the_rows_of_column_tables() {
     let dir = dir("columns_logged");
     let declare = "olap = store('olap', { keep = '1d' })\n\

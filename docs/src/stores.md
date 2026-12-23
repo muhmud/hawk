@@ -447,9 +447,18 @@ orders:rows():where |qty > 2|:write()
     plain aggregate of the source's fields or of a function of its row, and `count()`
     holds no value.
   - A dimension is a keyed table named `NAME_DIMENSION`, e.g. `sales_customer`, with the
-    key of its source table and the `columns` chosen. A `calendar` has a row for each
+    key of its source table and the `columns` chosen, which each commit upserts. A `calendar` has a row for each
     date from `from` to `to`, by `date`, with `year`, `quarter`, `month`, `day` and
     `weekday`, from 1 for Monday.
+  - With `history = true`, a dimension keeps each version of a source row. It is a
+    column table keyed by the key and `version`, from 1, with `valid_from` and
+    `valid_to`. The first version of a key is valid from the beginning of time, null,
+    so the facts before it take it too, and the current one until null. A commit that
+    changes one of the chosen `columns` closes the current version at the commit's
+    time and starts the next; a change to other fields makes none. A delete closes the
+    version, and the key's return starts another. A fact takes the version valid at its
+    `order`, which has to be a timestamp. `sales_product_current` holds each key's last
+    version. A migration of the source starts the versions again from 1.
   - `star()` checks the definition against the source's tables, which need not be
     declared, before it declares anything: that each table and field is there, that
     each key of the fact names a dimension and each dimension has a key, and that a

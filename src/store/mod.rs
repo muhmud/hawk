@@ -3775,7 +3775,7 @@ impl Store {
                 });
                 continue;
             }
-            let table = match self.find(name) {
+            let table = match self.readable(name)? {
                 Some(table) if !hidden(name) => table,
                 _ => bail!("the store has no table called {name:?}"),
             };
@@ -3807,6 +3807,22 @@ impl Store {
             tag: None,
             ops,
         })
+    }
+
+    /// The table `name`, declared or not, or none if the store lacks it. A table the
+    /// program has not declared is made bare, as `complete()` makes one; see `bare`.
+    fn readable(&self, name: &str) -> Result<Option<Arc<Table>>> {
+        if let Some(table) = self.find(name) {
+            return Ok(Some(table));
+        }
+        let Some(text) = self.catalog.borrow().get(name).map(|known| known.shape.clone()) else {
+            return Ok(None);
+        };
+        let _turn = self.turn()?;
+        let schema = shape::schema(&serde_json::from_str(&text)?).with_context(|| name.to_string())?;
+        let table = self.declared_as(name, Arc::new(schema), false, &[])?;
+        self.bare.borrow_mut().insert(name.to_string());
+        Ok(Some(table))
     }
 
     /// The base of `tables`, as `base_record()` gives it, as a transaction.

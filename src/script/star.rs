@@ -14,9 +14,17 @@
 //!   measure    a plain aggregate of the fact, e.g. `sum("qty")` or `sum(|qty * price|)`.
 //!              The fact holds the value it aggregates under the measure's name, and a
 //!              `count()` holds none
-//!   dimension  a keyed row table of `olap` named `STAR_DIMENSION`, e.g. `sales_customer`,
-//!              which holds the key and the chosen columns of a source table, or is a
-//!              calendar
+//!   dimension  a table of `olap` named `STAR_DIMENSION`, e.g. `sales_customer`, which
+//!              holds the key and the chosen columns of a source table, or is a calendar.
+//!              Without history it is a keyed row table, upserted
+//!   history    of a dimension, that it keeps each version of a source row: a column
+//!              table keyed by the key and `version`, from 1, each valid from
+//!              `valid_from` until `valid_to`. The first is valid from the beginning of
+//!              time, which is null, and the current one until null. A commit that
+//!              changes a chosen column closes the current version at its time, and
+//!              starts the next. A fact takes the version valid at its `order`
+//!   current    of a dimension with history, the keyed row table `STAR_DIMENSION_current`
+//!              of each key's last version, and whether its row is deleted
 //!   calendar   a dimension of the dates `from` to `to` by `date`, with `year`, `quarter`,
 //!              `month`, `day` and `weekday`, from 1 for Monday. It has no source
 
@@ -99,7 +107,12 @@ struct Dimension {
     columns: Vec<(String, Type)>,
     /// A calendar's first and last dates.
     dates: Option<(jiff::civil::Date, jiff::civil::Date)>,
+    /// See the glossary.
+    history: bool,
 }
+
+/// The fields a dimension with history adds to the key and chosen columns of its source.
+const VERSIONED: [&str; 4] = ["version", "valid_from", "valid_to", "deleted"];
 
 /// A date that `value` gives, as text such as `"2020-01-01"` or as a date.
 fn date(what: &str, value: Value) -> mlua::Result<jiff::civil::Date> {
@@ -132,16 +145,15 @@ fn dimension(from: &crate::store::Store, name: &str, spec: Value) -> mlua::Resul
         ));
     };
     let (mut table, mut key, mut columns, mut calendar) = (None, None, None, None);
+    let mut history = false;
     for pair in spec.pairs::<String, Value>() {
         match pair? {
             (option, Value::String(text)) if option == "table" => table = Some(text.to_str()?.to_string()),
             (option, Value::String(text)) if option == "key" => key = Some(text.to_str()?.to_string()),
             (option, value) if option == "columns" => columns = Some(names(&format!("{what}: columns"), value)?),
             (option, Value::Table(range)) if option == "calendar" => calendar = Some(range),
-            (option, Value::Boolean(false)) if option == "history" => {}
-            (option, Value::Boolean(true)) if option == "history" => {
-                return fail(format!("{what}: a dimension with history is not supported yet"))
-            }
+            (option, Value::Boolean(on)) if option == "history" => history = on,
+            (option, _) if option == "history" => return fail(format!("{what}: history is true or false")),
             (option, _) if option == "table" || option == "key" => return fail(format!("{what}: {option} is a name")),
             (option, _) if option == "calendar" => {
                 return fail(format!(
@@ -156,8 +168,8 @@ fn dimension(from: &crate::store::Store, name: &str, spec: Value) -> mlua::Resul
         }
     }
     if let Some(range) = calendar {
-        if table.is_some() || key.is_some() || columns.is_some() {
-            return fail(format!("{what}: a calendar has no table, key or columns"));
+        if table.is_some() || key.is_some() || columns.is_some() || history {
+            return fail(format!("{what}: a calendar has no table, key, columns or history"));
         }
         let first = date(&format!("{what}: calendar from"), range.get("from")?)?;
         let last = date(&format!("{what}: calendar to"), range.get("to")?)?;
@@ -176,6 +188,7 @@ fn dimension(from: &crate::store::Store, name: &str, spec: Value) -> mlua::Resul
             key_type: Type::new(Kind::Scalar(scalar::Kind::Date)),
             columns: ["year", "quarter", "month", "day", "weekday"].map(integer).to_vec(),
             dates: Some((first, last)),
+            history: false,
         });
     }
     let Some(table) = table else {
@@ -198,6 +211,11 @@ fn dimension(from: &crate::store::Store, name: &str, spec: Value) -> mlua::Resul
         if column == key || chosen.iter().any(|(name, _)| name == &column) {
             return fail(format!("{what}: columns names {column} twice, or names the key"));
         }
+        if history && VERSIONED.contains(&column.as_str()) {
+            return fail(format!(
+                "{what}: a dimension with history has a field called {column} of its own, so columns cannot name it"
+            ));
+        }
         chosen.push((column, plain(kind, true)));
     }
     Ok(Dimension {
@@ -207,6 +225,7 @@ fn dimension(from: &crate::store::Store, name: &str, spec: Value) -> mlua::Resul
         key_type,
         columns: chosen,
         dates: None,
+        history,
     })
 }
 
@@ -363,10 +382,21 @@ fn plan(lua: &Lua, olap: Value, spec: Value) -> mlua::Result<Table> {
         add(&key, kind, column)?;
         named.push(key);
     }
+    let timestamp = Kind::Scalar(scalar::Kind::Timestamp);
+    let timed = order
+        .as_ref()
+        .and_then(|order| field(&schema, order))
+        .is_some_and(|kind| joins(&kind.kind, &timestamp));
     for dimension in &dimensions {
         if !named.contains(&dimension.name) {
             return fail(format!(
                 "dimension {}: the fact has no key that names it",
+                dimension.name
+            ));
+        }
+        if dimension.history && !timed {
+            return fail(format!(
+                "dimension {}: a dimension with history needs the fact's order to be a timestamp, by which a fact takes a version",
                 dimension.name
             ));
         }
@@ -442,20 +472,59 @@ fn plan(lua: &Lua, olap: Value, spec: Value) -> mlua::Result<Table> {
     let facts = declare(&name, fact_schema, fact_options)?;
     let source_fields = |schema: &Schema| lua.create_sequence_from(schema.fields.iter().map(|(name, _)| name.as_str()));
     let parts = lua.create_table()?;
+    let optional = |kind: Kind| Type {
+        optional: true,
+        ..Type::new(kind)
+    };
     for dimension in &dimensions {
-        let mut fields = vec![(dimension.key.clone(), dimension.key_type.clone())];
-        fields.extend(dimension.columns.iter().cloned());
-        let schema = Schema {
-            fields,
-            key: vec![dimension.key.clone()],
-            ..Schema::default()
+        let table_name = format!("{name}_{}", dimension.name);
+        let key = (dimension.key.clone(), dimension.key_type.clone());
+        let version = ("version".to_string(), Type::new(Kind::Integer));
+        let valid_from = ("valid_from".to_string(), optional(timestamp.clone()));
+        let (schema, options, current) = match dimension.history {
+            false => {
+                let mut fields = vec![key];
+                fields.extend(dimension.columns.iter().cloned());
+                let schema = Schema {
+                    fields,
+                    key: vec![dimension.key.clone()],
+                    ..Schema::default()
+                };
+                let options = lua.create_table()?;
+                if let Some((first, last)) = dimension.dates {
+                    options.set("rows", calendar(lua, first, last)?)?;
+                }
+                (schema, options, None)
+            }
+            true => {
+                let mut fields = vec![key.clone(), version.clone(), valid_from.clone()];
+                fields.push(("valid_to".to_string(), optional(timestamp.clone())));
+                fields.extend(dimension.columns.iter().cloned());
+                let schema = Schema {
+                    fields,
+                    key: vec![dimension.key.clone(), "version".to_string()],
+                    ..Schema::default()
+                };
+                let options = lua.create_table()?;
+                options.set("engine", "columns")?;
+                let mut fields = vec![key, version, valid_from];
+                fields.push(("deleted".to_string(), Type::new(Kind::Boolean)));
+                fields.extend(dimension.columns.iter().cloned());
+                let current = Schema {
+                    fields,
+                    key: vec![dimension.key.clone()],
+                    ..Schema::default()
+                };
+                let current = declare(&format!("{table_name}_current"), current, lua.create_table()?)?;
+                (schema, options, Some(current))
+            }
         };
-        let options = lua.create_table()?;
-        if let Some((first, last)) = dimension.dates {
-            options.set("rows", calendar(lua, first, last)?)?;
-        }
-        let target = declare(&format!("{name}_{}", dimension.name), schema, options)?;
+        let target = declare(&table_name, schema, options)?;
         let part = lua.create_table()?;
+        if let Some(current) = current {
+            part.set("current", current)?;
+            part.set("time", order.as_deref())?;
+        }
         part.set("name", dimension.name.as_str())?;
         part.set("target", target)?;
         part.set("key", dimension.key.as_str())?;

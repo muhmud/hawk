@@ -1998,8 +1998,8 @@ star(olap, { name =, from =, fact = { table =, order =, keys =, measures = }, di
 
 A star schema in `olap`, kept from the tables of `from` by a follower: a keyed column
 table of the fact named `name`, and a keyed table of each dimension named
-`name_dimension`. `star:rows()` is the fact with each dimension's columns. See
-[Stores](stores.md).
+`name_dimension`. A dimension with `history = true` keeps each version of its rows.
+`star:rows()` is the fact with each dimension's columns. See [Stores](stores.md).
 
 ```lua
 lines = shop:table("lines", schema({ id = types.integer, at = types.timestamp, item = types.text, qty = types.integer }, { key = "id" }))
@@ -2785,7 +2785,8 @@ star:rows() --> stream
 ```
 
 The fact with the columns of each dimension, named `DIMENSION_COLUMN`. A fact whose
-dimension lacks its row has nulls for that dimension's columns. See [Stores](stores.md).
+dimension lacks its row has nulls for that dimension's columns, and a dimension with
+history gives the version valid at the fact's `order`. See [Stores](stores.md).
 
 ```lua
 lines = shop:table("lines", schema({ id = types.integer, at = types.timestamp, qty = types.integer }, { key = "id" }))

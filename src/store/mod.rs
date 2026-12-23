@@ -179,6 +179,29 @@ pub fn hidden(name: &str) -> bool {
     name.starts_with(':')
 }
 
+/// Ends the process at once, with no destructors run, when the variable `HAWK_CRASH`
+/// names `point`, for tests of what a crash there leaves. E.g. `HAWK_CRASH=applied:3`
+/// ends it the third time the point `applied` is passed, with the status 70.
+pub fn crash_point(point: &str) {
+    static PASSED: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
+    let Ok(wanted) = std::env::var("HAWK_CRASH") else {
+        return;
+    };
+    let (name, count) = wanted.split_once(':').unwrap_or((&wanted, "1"));
+    if name != point {
+        return;
+    }
+    let mut passed = PASSED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let index = passed.iter().position(|(name, _)| name == point).unwrap_or_else(|| {
+        passed.push((point.to_string(), 0));
+        passed.len() - 1
+    });
+    passed[index].1 += 1;
+    if count.parse() == Ok(passed[index].1) {
+        std::process::exit(70);
+    }
+}
+
 /// The time now; see `time` in `log`.
 pub fn now() -> i64 {
     jiff::Timestamp::now().as_microsecond()
@@ -3725,6 +3748,64 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// A record of every row of `tables` as an insert, as they were at the last
+    /// confirmed commit, whose LSN it has. A follower takes it as its first transaction,
+    /// then the commits after it; see `script::followed`.
+    pub fn base_record(&self, tables: &[String]) -> Result<log::Record> {
+        let lsn = self.confirmed();
+        let mut ops = Vec::new();
+        for name in tables {
+            if self.column_table(name).is_some() {
+                bail!("{name} is a column table, whose appends are not followed");
+            }
+            let table = match self.find(name) {
+                Some(table) if !hidden(name) => table,
+                _ => bail!("the store has no table called {name:?}"),
+            };
+            let fields = self
+                .catalog
+                .borrow()
+                .get(name)
+                .map(|known| known.fields.clone())
+                .unwrap_or_default();
+            let places: Vec<usize> = fields
+                .iter()
+                .filter_map(|field| table.schema.fields.iter().position(|(name, _)| name == field))
+                .collect();
+            self.at(&table, Position::Lsn(lsn), &mut |row| {
+                let values = places.iter().map(|at| row[*at].clone()).collect();
+                ops.push(Op::Put {
+                    id: table.id,
+                    values,
+                    before: log::Before::Nothing,
+                });
+                Ok(true)
+            })?;
+        }
+        Ok(log::Record {
+            lsn,
+            at: now(),
+            term: 0,
+            confirmed: lsn,
+            tag: None,
+            ops,
+        })
+    }
+
+    /// The base of `tables`, as `base_record()` gives it, as a transaction.
+    pub fn base_transaction(&self, tables: &[String]) -> Result<log::Tx> {
+        log::Tx::of(self.base_record(tables)?, &mut Arc::new(self.named()))
+    }
+
+    /// A feed whose first record is the base of `tables`, as `base_record()` gives it,
+    /// followed by the log's records after it.
+    pub fn feed_with_base(&self, tables: &[String], once: bool) -> Result<feed::Feed> {
+        let record = self.base_record(tables)?;
+        let mut feed = self.feed(Some(record.lsn + 1), once)?;
+        feed.first(log::encoded(&record).into());
+        Ok(feed)
     }
 
     /// The log's records from LSN `from`, or from the first it holds, for another hawk to

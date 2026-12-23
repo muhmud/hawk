@@ -349,6 +349,12 @@ impl Feed {
         feed
     }
 
+    /// Gives `record` before every other, e.g. the base that `Store::feed_with_base()`
+    /// makes, whose LSN is the one before the feed's first.
+    pub fn first(&mut self, record: Encoded) {
+        self.read.push_front(record);
+    }
+
     /// The header that says which store the feed is of and what its tables are before
     /// its first record, as a segment's does.
     pub async fn header(&mut self) -> Result<Vec<u8>> {

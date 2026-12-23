@@ -179,35 +179,48 @@ pub struct Feed {
     catalog: Arc<Catalog>,
     /// The LSN after the last that was handled, from which a new connection goes on.
     next: Option<u64>,
+    /// The tables of the base the feed began with, which a new connection asks for again
+    /// until a transaction has been handled.
+    base: Vec<String>,
     /// See `end` in the glossary.
     end: u64,
 }
 
 impl Feed {
-    /// Follows the store of `client`, which nothing else uses, from the position of
-    /// `reader`. With `once`, the feed ends with the last commit there is now.
-    pub async fn open(client: Client, reader: &str, once: bool) -> Result<Feed> {
-        let (payloads, header) = Feed::start(move || Ok(client), reader, None, once).await?;
+    /// Follows the store of `client`, which nothing else uses, from LSN `from`, or from
+    /// the position of `reader`. With tables in `base`, the first transaction is their
+    /// rows; see `Request::Follow`. With `once`, the feed ends with the last commit there
+    /// is now.
+    pub async fn open(client: Client, reader: &str, from: Option<u64>, base: Vec<String>, once: bool) -> Result<Feed> {
+        let (payloads, header) = Feed::start(move || Ok(client), reader, from, base.clone(), once).await?;
         Ok(Feed {
             payloads,
             reader: reader.to_string(),
             store: header.store,
             catalog: Arc::new(header.catalog),
-            next: None,
+            next: from,
+            base,
             end: 0,
         })
+    }
+
+    /// See `store` in `store::log`.
+    pub fn store(&self) -> u128 {
+        self.store
     }
 
     async fn start(
         connect: impl FnOnce() -> Result<Client> + Send + 'static,
         reader: &str,
         from: Option<u64>,
+        base: Vec<String>,
         once: bool,
     ) -> Result<(Payloads, log::Header)> {
         let request = Request::Follow {
             reader: reader.to_string(),
             from,
             once,
+            base,
         };
         let mut payloads = Payloads::start(connect, request).await?;
         let payload = payloads.next().await?.context("the feed has no header")?;
@@ -218,7 +231,11 @@ impl Feed {
     /// Connects again, and goes on after the last transaction that was handled.
     async fn reopen(&mut self) -> Result<()> {
         let connect = self.payloads.client.another();
-        let (payloads, header) = Feed::start(connect, &self.reader, self.next, false).await?;
+        let base = match self.next {
+            Some(_) => Vec::new(),
+            None => self.base.clone(),
+        };
+        let (payloads, header) = Feed::start(connect, &self.reader, self.next, base, false).await?;
         self.payloads = payloads;
         if self.store != header.store {
             bail!(Refused(format!(

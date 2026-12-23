@@ -3182,6 +3182,152 @@ fn kept(dir: &Path, name: &str, address: &str, options: &str) -> (Running, Strin
     (running, address)
 }
 
+/// Runs `program` with `HAWK_CRASH` set to `crash`, and gives whether it ended there.
+fn crashed(dir: &Path, program: &str, crash: &str) -> bool {
+    let output = Command::new(env!("CARGO_BIN_EXE_hawk"))
+        .arg(program)
+        .current_dir(dir)
+        .env("HAWK_CRASH", crash)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    output.status.code() == Some(70)
+}
+
+/// What a follower that keeps totals of `lines` by `sku` in `olap` declares and runs.
+const TOTALS: &str = r#"
+    olap = store("olap")
+    totals = olap:table("totals", schema({ sku = types.text, qty = types.integer, n = types.integer }, { key = "sku" }))
+    function apply(tx)
+        tx:rows { table = "lines" }:each(function(row)
+            local was = totals:get(row.sku) or { qty = 0, n = 0 }
+            totals:upsert { sku = row.sku, qty = was.qty + row.qty * row.sign, n = was.n + row.sign }
+        end)
+    end
+    function report()
+        local qty, n = 0, 0
+        totals:rows():each(function(row) qty, n = qty + row.qty, n + row.n end)
+        print(qty, n)
+    end
+"#;
+
+#[test]
+fn a_follower_into_a_store_applies_each_transaction_once_through_crashes() {
+    let dir = dir("follow_into");
+    let source = "shop = store('shop', { keep = '1d' })\n\
+                  lines = shop:table('lines', schema({ id = types.integer, sku = types.text, qty = types.integer }, { key = 'id' }))\n";
+    let run = |program: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_hawk"))
+            .arg(format!("{source}{TOTALS}{program}"))
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let follow = "shop:reader('olap'):follow(apply, { into = olap, tables = { 'lines' } }) report()";
+    let truth = "local qty, n = 0, 0 lines:rows():each(function(row) qty, n = qty + row.qty, n + 1 end) print(qty, n)";
+    run("shop:transaction(function() for i = 1, 30 do lines:insert { id = i, sku = 's' .. i % 3, qty = i } end end)");
+    // A crash in the commit of the base leaves no position, so the base is taken again.
+    assert!(crashed(&dir, &format!("{source}{TOTALS}{follow}"), "applying:1"));
+    assert_eq!(run(follow), "465\t30\n");
+    assert_eq!(run(truth), "465\t30\n");
+    // A crash before or after the commit of a later transaction into olap neither loses
+    // it nor gives it twice, whatever the source's own position of the reader says.
+    for crash in ["applying:2", "applied:2", "applied:1"] {
+        run("lines:update { id = 1, qty = 100 } lines:delete(2) lines:insert { id = 100 + shop:lsn(), sku = 's9', qty = 5 }");
+        assert!(crashed(&dir, &format!("{source}{TOTALS}{follow}"), crash), "{crash}");
+        assert_eq!(run(follow), run(truth), "{crash}");
+    }
+    // Once followed, a commit of the source is applied as it is made.
+    let live = run(&format!(
+        "{follow} lines:insert {{ id = 1000, sku = 's0', qty = 1 }} report()"
+    ));
+    let lines: Vec<_> = live.lines().collect();
+    assert_eq!(lines[1], run(truth).trim_end());
+    // The position names the store it is of.
+    let other = "other = store('other', { keep = '1d' }) other:table('lines', schema({ id = types.integer, sku = types.text, qty = types.integer }, { key = 'id' }))\n\
+                 other:reader('olap'):follow(apply, { into = olap, tables = { 'lines' } })";
+    let output = Command::new(env!("CARGO_BIN_EXE_hawk"))
+        .arg(format!("{source}{TOTALS}{other}"))
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("has applied the transactions of the store"), "{stderr}");
+    for (options, expected) in [
+        (
+            "{ tables = { 'lines' } }",
+            "follow: tables names what the base of a follower with into holds",
+        ),
+        ("{ into = 1 }", "follow: into is a store"),
+        (
+            "{ into = olap, tables = 'lines' }",
+            "follow: tables is a list of names of tables",
+        ),
+        (
+            "{ into = olap, tables = { 'nope' } }",
+            "the store has no table called \"nope\"",
+        ),
+        (
+            "{ intoo = olap }",
+            "follow: no option is called \"intoo\"; there are into and tables",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_hawk"))
+            .arg(format!("{source}{TOTALS}shop:reader('fresh'):follow(apply, {options})"))
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(expected), "{options}: {stderr}");
+    }
+}
+
+#[test]
+fn a_remote_follower_into_a_store_starts_from_a_base() {
+    let dir = dir("follow_into_remote");
+    let (server, address) = kept(&dir, "data", "127.0.0.1:0", "");
+    let remote = |program: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_hawk"))
+            .arg(format!(
+                "shop = connect('hawk://{address}/shop') orders = shop:table('orders')\n{program}"
+            ))
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let olap = r#"
+        olap = store("olap")
+        sums = olap:table("sums", schema({ id = types.integer, qty = types.integer, n = types.integer }, { key = "id" }))
+        function apply(tx)
+            tx:rows { table = "orders" }:each(function(row)
+                local was = sums:get(1) or { qty = 0, n = 0 }
+                sums:upsert { id = 1, qty = was.qty + row.qty * row.sign, n = was.n + row.sign }
+            end)
+        end
+        shop:reader("olap"):follow(apply, { into = olap, tables = { "orders" }, live = false })
+        local sum = sums:get(1)
+        print(sum.qty, sum.n)
+    "#;
+    remote("for i = 1, 20 do orders:insert { id = i, qty = i } end");
+    assert_eq!(remote(olap), "210\t20\n");
+    remote("orders:update { id = 1, qty = 50 } orders:delete(20)");
+    assert_eq!(remote(olap), "239\t19\n");
+    remote("orders:insert { id = 21, qty = 1 }");
+    let program = format!("shop = connect('hawk://{address}/shop') orders = shop:table('orders')\n{olap}");
+    assert!(crashed(&dir, &program, "applied:1"));
+    remote("orders:insert { id = 22, qty = 2 }");
+    assert_eq!(remote(olap), "242\t21\n");
+    drop(server);
+}
+
 #[test]
 fn a_commits_rows_are_a_ledger_whose_signed_sums_are_the_tables() {
     let dir = dir("ledger");

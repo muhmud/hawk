@@ -22,6 +22,7 @@ mod crud;
 mod database;
 mod files;
 mod fingerprint;
+mod followed;
 pub mod mcp;
 mod merge;
 mod mirror;

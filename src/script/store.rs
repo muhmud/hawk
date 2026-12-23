@@ -143,16 +143,45 @@ impl UserData for LuaReader {
         // `r:follow(function(tx) ... end)`: calls the function with each transaction
         // after the reader's position, then with each later commit, as `on_commit`
         // does. A transaction may come again after the program stops, so the function
-        // must be idempotent.
-        methods.add_method("follow", |lua, this, function: Function| {
+        // must be idempotent. With `{ into = olap }`, each is given once, inside a
+        // transaction of `olap` that keeps the position, and `tables` names what the
+        // first is given; see `followed`.
+        methods.add_method("follow", |lua, this, (function, options): (Function, Option<Table>)| {
             super::parts::alone("follow")?;
+            let mut into = super::followed::Target::default();
+            for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
+                let (name, value) = pair?;
+                if !into.take(&name, &value)? {
+                    return Err(mlua::Error::runtime(format!(
+                        "follow: no option is called \"{name}\"; there are into and tables"
+                    )));
+                }
+            }
+            into.check()?;
             if this.store.is_mirror() {
                 return Err(mlua::Error::runtime(MIRRORS_NO_READER));
             }
             keep(lua, &this.store)?;
+            let mut handle = handler(lua, &this.session, function);
+            if let Some(target) = &into.store {
+                let (source, failed) = (this.store.id(), failed("follow"));
+                handle = super::followed::handler(handle, target.clone(), this.name.clone(), source);
+                match super::followed::position(target, &this.name).map_err(&failed)? {
+                    Some(position) => {
+                        position.of(&this.name, source).map_err(&failed)?;
+                        this.store.seek(&this.name, position.lsn);
+                    }
+                    None if !into.tables.is_empty() => {
+                        let base = this.store.base_transaction(&into.tables).map_err(&failed)?;
+                        handle(&base).map_err(&failed)?;
+                        this.store.seek(&this.name, base.lsn);
+                    }
+                    None => {}
+                }
+            }
             let result = this
                 .store
-                .follow(&this.name, handler(lua, &this.session, function))
+                .follow(&this.name, handle)
                 .map_err(|error| match this.store.keeps_log() {
                     true => failed("follow")(error),
                     false => {

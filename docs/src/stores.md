@@ -379,6 +379,29 @@ orders:rows():where |qty > 2|:write()
   - A reader needs the store to keep its log, with `keep`. A reader whose position is
     older than the log fails with where the log starts, and starts again from a base
     and `seek()`.
+  - `reader:follow(fn, { into = olap })` gives each transaction once. `fn` runs inside
+    a transaction of `olap`, which keeps the reader's position in the same commit, so
+    a crash between the two stores neither loses a transaction nor gives one twice.
+    The position is `olap`'s, not the source's, and names the source, so it cannot be
+    taken for another store's.
+  - `tables = { "orders" }` gives a follower with `into` and no position yet a base
+    first: every row of those tables as an insert, as of one commit, whose LSN the
+    transaction has. Then come the commits after it, so one function both loads the
+    tables and keeps up with them:
+
+    ```lua
+    local olap = store("olap")
+    local totals = olap:table("totals", schema({ sku = types.text, qty = types.integer }, { key = "sku" }))
+    shop:reader("olap"):follow(function(tx)
+      tx:rows { table = "orders" }:each(function(row)
+        local was = totals:get(row.sku) or { qty = 0 }
+        totals:upsert { sku = row.sku, qty = was.qty + row.qty * row.sign }
+      end)
+    end, { into = olap, tables = { "orders" } })
+    ```
+
+    A remote store's reader takes the same options, and its server makes the base.
+    The base is one transaction, held whole in memory.
 - `store(dir, { keep = "30d", archive = fn })` gives `fn` each segment of the log once
   it closes, and `keep` then drops the segment only once `fn` has taken it. Hawk never
   deletes from an archive: what to keep there is yours to decide.

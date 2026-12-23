@@ -324,10 +324,13 @@ pub enum Request {
     },
     /// Replies with a feed of the store's log from LSN `from`, or if there is none, from
     /// the position of the reader `reader`. With `once`, it ends with the last commit.
+    /// With tables in `base`, its first record is their rows as inserts, and the log
+    /// follows from the commit after that; see `Store::feed_with_base()`.
     Follow {
         reader: String,
         from: Option<u64>,
         once: bool,
+        base: Vec<String>,
     },
     /// Replies with the position of the reader `name`, or null, after moving it to `seek`
     /// if that is given.
@@ -412,10 +415,17 @@ impl Request {
                 codec::varint(&mut out, params.len() as u64);
                 params.iter().for_each(|param| param.put(&mut out));
             }
-            Request::Follow { reader, from, once } => {
+            Request::Follow {
+                reader,
+                from,
+                once,
+                base,
+            } => {
                 codec::text(&mut out, reader);
                 put_lsn(&mut out, *from);
                 out.push(*once as u8);
+                codec::varint(&mut out, base.len() as u64);
+                base.iter().for_each(|table| codec::text(&mut out, table));
             }
             Request::Reader { name, seek } => {
                 codec::text(&mut out, name);
@@ -507,6 +517,9 @@ impl Request {
                 reader: reader.text()?.to_string(),
                 from: read_lsn(reader)?,
                 once: reader.byte()? != 0,
+                base: (0..reader.count()?)
+                    .map(|_| Ok(reader.text()?.to_string()))
+                    .collect::<Result<_>>()?,
             },
             Kind::Reader => Request::Reader {
                 name: reader.text()?.to_string(),

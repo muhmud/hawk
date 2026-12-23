@@ -181,14 +181,22 @@ impl Offered {
                     .map_err(failed(&table.table.name))?;
                 reply.values(&[Field::Bool(deleted)])
             }
-            Request::Follow { reader, from, once } => {
+            Request::Follow {
+                reader,
+                from,
+                once,
+                base,
+            } => {
                 // NOTE: `handled()` takes it back as the connection ends, also when this
                 // fails.
                 self.store.followed(&reader, true);
                 own_reader(&reader)?;
                 ensure!(!self.store.is_mirror(), MIRRORS_NO_READER);
                 let from = from.or(self.store.reader(&reader).map(|position| position + 1));
-                reply.feed(self.store.feed(from, once)?);
+                reply.feed(match base.is_empty() {
+                    true => self.store.feed(from, once)?,
+                    false => self.store.feed_with_base(&base, once)?,
+                });
                 let cancel = cancel.clone();
                 self.store.feeds(&reader, Box::new(move || cancel.cancel()));
                 Ok(())
@@ -772,10 +780,9 @@ struct RemoteReader {
 }
 
 impl RemoteReader {
-    /// `reader:follow(fn, { live = false })`: calls `function` with each transaction from
-    /// the reader's position to the last commit.
-    fn caught_up(&self, lua: &Lua, mut feed: Feed, function: Function) -> mlua::Result<()> {
-        let handle = handler(lua, &self.connection.session, function);
+    /// `reader:follow(fn, { live = false })`: gives `handle` each transaction from the
+    /// reader's position to the last commit.
+    fn caught_up(&self, mut feed: Feed, handle: crate::store::Handler) -> mlua::Result<()> {
         let failed = failed("follow");
         let mut position = None;
         let outcome = (|| {
@@ -811,8 +818,13 @@ impl UserData for RemoteReader {
         methods.add_method("follow", |lua, this, (function, options): (Function, Option<Table>)| {
             super::parts::alone("follow")?;
             let (mut live, mut tries) = (true, TRIES);
+            let mut into = super::followed::Target::default();
             for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
-                match pair? {
+                let (name, value) = pair?;
+                if into.take(&name, &value)? {
+                    continue;
+                }
+                match (name, value) {
                     (name, Value::Boolean(value)) if name == "live" => live = value,
                     (name, Value::Integer(value)) if name == "tries" && (1..=u32::MAX as i64).contains(&value) => {
                         tries = value as u32;
@@ -824,17 +836,37 @@ impl UserData for RemoteReader {
                         return Err(mlua::Error::runtime("follow: live is true or false"));
                     }
                     (name, _) => {
-                        return Err(mlua::Error::runtime(format!("follow: no option is called \"{name}\"")));
+                        return Err(mlua::Error::runtime(format!(
+                            "follow: no option is called \"{name}\"; there are live, tries, into and tables"
+                        )));
                     }
                 }
             }
+            into.check()?;
+            let failed = failed("follow");
+            let mut handle = handler(lua, &this.connection.session, function);
+            let position = match &into.store {
+                Some(target) => super::followed::position(target, &this.name).map_err(&failed)?,
+                None => None,
+            };
+            let from = position.as_ref().map(|position| position.lsn + 1);
+            let base = match (&into.store, &position) {
+                (Some(_), None) => into.tables.clone(),
+                _ => Vec::new(),
+            };
             let client = this.connection.client.borrow().again();
-            let open = |client| crate::server::wait(Feed::open(client, &this.name, !live));
-            let feed = client.and_then(open).map_err(failed("follow"))?;
+            let open = |client| crate::server::wait(Feed::open(client, &this.name, from, base, !live));
+            let feed = client.and_then(open).map_err(&failed)?;
+            if let Some(target) = &into.store {
+                // The id of the store is known once its feed has begun.
+                if let Some(position) = &position {
+                    position.of(&this.name, feed.store()).map_err(&failed)?;
+                }
+                handle = super::followed::handler(handle, target.clone(), this.name.clone(), feed.store());
+            }
             match live {
-                true => super::serve::follow(lua, feed, handler(lua, &this.connection.session, function), tries)?
-                    .into_lua(lua),
-                false => this.caught_up(lua, feed, function).map(|()| Value::Nil),
+                true => super::serve::follow(lua, feed, handle, tries)?.into_lua(lua),
+                false => this.caught_up(feed, handle).map(|()| Value::Nil),
             }
         });
         // `reader:lsn()`: the LSN of the last transaction the reader has handled, or nil.

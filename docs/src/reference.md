@@ -2725,17 +2725,21 @@ shop:view("pens", function() return stock:rows():where |item == "pen"| end):rows
 ### follow
 
 ```lua
-reader:follow(function(tx) ... end, { live =, tries = }) --> follower
+reader:follow(function(tx) ... end, { into =, tables =, live =, tries = }) --> follower
 ```
 
 Gives the function each transaction after the reader's position, then each later
-commit. On a remote store's reader it also takes `live` and `tries`, and gives a
+commit. With `into`, each is given once, inside a transaction of that store, which
+keeps the position. `tables` then names the tables whose rows are the first
+transaction. On a remote store's reader it also takes `live` and `tries`, and gives a
 follower. See [Stores](stores.md).
 
 ```lua
-shop:reader("audit"):follow(function(tx)
-  for change in tx:changes() do print(change.table, change.op, json.encode(change.key)) end
-end)
+olap = store()
+seen = olap:table("seen", schema({ item = types.text, qty = types.integer }, { key = "item" }))
+shop:reader("olap"):follow(function(tx)
+  tx:rows { table = "stock" }:where(|sign > 0|):each(function(row) seen:upsert { item = row.item, qty = row.qty } end)
+end, { into = olap, tables = { "stock" } })
 ```
 
 ### lsn

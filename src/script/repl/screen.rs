@@ -9,6 +9,9 @@
 //! vi           vi keys for the entry, with a normal and an insert mode; see `vi.rs`
 //! pager        a table shown on the whole screen, with its header fixed, scrolled by
 //!              rows and columns; Ctrl-X opens it on the last table. See `page`.
+//! panel        a column beside the transcript, which F2 or `.panel` shows: the
+//!              reference's entry for what the cursor is on, and the names entries
+//!              have made. The program's thread works out both, as it holds the names.
 //!
 //! NOTE: the screen thread holds a Lua state of its own only to tell whether an entry
 //! is whole Lua, so that Enter runs it or starts a new line.
@@ -31,7 +34,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -70,11 +73,30 @@ enum Item {
 /// The choices Tab offered, while they are shown.
 struct Menu {
     choices: Vec<String>,
+    /// What each choice is, from the reference, or empty.
+    about: Vec<String>,
     /// The choice in the input, if Tab has gone to one.
     chosen: Option<usize>,
     /// What stands in the input in place of the word, which the next choice replaces.
     shown: String,
 }
+
+/// The side panel.
+#[derive(Default)]
+struct Panel {
+    shown: bool,
+    /// The entry for what the cursor is on, if there is one.
+    entry: Option<String>,
+    /// The names entries have made, each with its kind.
+    scope: Vec<String>,
+    /// Whether an entry has run since `scope` was asked for.
+    stale: bool,
+    /// The number of the last request for an entry, and the text before the cursor then.
+    asked: (u64, Option<String>),
+}
+
+/// The narrowest screen that shows the panel.
+const PANEL_SCREEN: usize = 90;
 
 /// What the keys work on.
 enum Mode {
@@ -124,6 +146,7 @@ struct App {
     checker: mlua::Lua,
     /// The names of hawk's functions and methods, for colouring them.
     hawk: HashSet<String>,
+    panel: Panel,
     quit: bool,
     /// The height of the transcript and the width of the screen when last drawn.
     height: usize,
@@ -160,6 +183,7 @@ pub fn run(requests: Sender<Request>, events: Receiver<Event>) -> Result<()> {
         block_cursor: false,
         checker: mlua::Lua::new(),
         hawk: HashSet::new(),
+        panel: Panel::default(),
         quit: false,
         height: 0,
         width: 0,
@@ -219,6 +243,7 @@ impl App {
                     execute!(io::stdout(), shape)?;
                 }
             }
+            self.ask_about(requests);
             let searching = self.search_step();
             dirty |= searching;
             let wait = if searching { 0 } else { 50 };
@@ -241,13 +266,19 @@ impl App {
     fn receive(&mut self, event: Event) {
         match event {
             Event::Names(names) => self.hawk = names.into_iter().collect(),
+            Event::About(entry, number) => {
+                if number == self.panel.asked.0 {
+                    self.panel.entry = entry;
+                }
+            }
+            Event::Scope(scope) => self.panel.scope = scope,
             Event::Choices(choices, number) => {
                 if self
                     .asked
                     .as_ref()
                     .is_some_and(|(asked, before)| *asked == number && *before == self.input.before())
                 {
-                    self.offer(choices.word, choices.choices);
+                    self.offer(choices.word, choices.choices, choices.about);
                 }
                 self.asked = None;
             }
@@ -289,6 +320,7 @@ impl App {
                 self.took = Some(took);
                 self.held = held;
                 self.quit |= quit;
+                self.panel.stale = true;
             }
         }
     }
@@ -405,6 +437,7 @@ impl App {
                 self.scroll = 0;
             }
             KeyCode::Char('x') if control => self.open_pager(),
+            KeyCode::F(2) => self.toggle_panel(requests),
             KeyCode::Char('r') if control => {
                 self.mode = Mode::Searching {
                     query: String::new(),
@@ -497,6 +530,43 @@ impl App {
         }
     }
 
+    /// Shows the panel, or hides it.
+    fn toggle_panel(&mut self, requests: &Sender<Request>) {
+        self.panel.shown = !self.panel.shown;
+        if !self.panel.shown {
+            return;
+        }
+        self.panel.asked.1 = None;
+        self.panel.stale = true;
+        if self.width < PANEL_SCREEN {
+            self.note(&format!("the panel needs a screen {PANEL_SCREEN} columns wide"));
+        }
+        self.ask_about(requests);
+    }
+
+    /// Asks for the entry for what the cursor is on, while the panel is shown and the
+    /// text before the cursor has changed, and for the names once an entry has run.
+    fn ask_about(&mut self, requests: &Sender<Request>) {
+        if !self.panel.shown || !matches!(self.mode, Mode::Typing) {
+            return;
+        }
+        if self.panel.stale && self.running.is_none() {
+            self.panel.stale = false;
+            if requests.send(Request::Scope).is_err() {
+                self.quit = true;
+            }
+        }
+        let before = self.input.before();
+        if self.panel.asked.1.as_deref() == Some(before.as_str()) {
+            return;
+        }
+        let number = self.panel.asked.0 + 1;
+        self.panel.asked = (number, Some(before.clone()));
+        if requests.send(Request::About(before, number)).is_err() {
+            self.quit = true;
+        }
+    }
+
     /// Asks for the choices for the word before the cursor, or indents at the start of
     /// a line.
     fn complete(&mut self, requests: &Sender<Request>) {
@@ -513,7 +583,7 @@ impl App {
     }
 
     /// Takes the one choice, or the start all choices share and shows them all.
-    fn offer(&mut self, word: String, choices: Vec<String>) {
+    fn offer(&mut self, word: String, choices: Vec<String>, about: Vec<String>) {
         match choices.len() {
             0 => {}
             1 => self.input.insert_str(&choices[0][word.len()..]),
@@ -531,6 +601,7 @@ impl App {
                 }
                 self.menu = Some(Menu {
                     choices,
+                    about,
                     chosen: None,
                     shown: if shared.len() > word.len() { shared } else { word },
                 });
@@ -594,6 +665,11 @@ impl App {
             self.note(note);
             return;
         }
+        if text.trim() == ".panel" {
+            self.input.clear();
+            self.toggle_panel(requests);
+            return;
+        }
         if text.trim() == ".vi" {
             self.vi = Vi::new(!self.vi.on).sharing();
             self.input.clear();
@@ -604,7 +680,7 @@ impl App {
             self.note(note);
             return;
         }
-        if !text.trim_start().starts_with('.') && !self.whole(&text) {
+        if !text.trim_start().starts_with(['.', '?']) && !self.whole(&text) {
             self.input.newline();
             return;
         }
@@ -760,8 +836,20 @@ impl App {
             Constraint::Length(1),
         ])
         .areas(area);
+        let (transcript, panel) = match self.panel.shown && area.width as usize >= PANEL_SCREEN {
+            true => {
+                let wide = (area.width / 5 * 2).max(36);
+                let [transcript, panel] =
+                    Layout::horizontal([Constraint::Min(1), Constraint::Length(wide)]).areas(transcript);
+                (transcript, Some(panel))
+            }
+            false => (transcript, None),
+        };
         self.height = transcript.height as usize;
         self.draw_transcript(frame, transcript);
+        if let Some(panel) = panel {
+            draw_panel(frame, panel, &self.panel);
+        }
         self.draw_input(frame, input, width);
         self.draw_status(frame, status);
         if let Mode::Searching { query, chosen } = &self.mode {
@@ -1055,11 +1143,16 @@ fn render(item: &Item, from: usize, to: usize, width: usize) -> Vec<Line<'static
     lines.into_iter().skip(from).take(to - from).collect()
 }
 
-/// The choices of `menu`, in columns at the bottom of `area`, the one chosen marked.
+/// The choices of `menu` at the bottom of `area`, the one chosen marked: one to a row
+/// with what each is, when the reference says, and otherwise in columns.
 fn draw_menu(frame: &mut Frame, area: Rect, menu: &Menu) {
+    let described = menu.about.iter().any(|about| !about.is_empty());
     let widest = menu.choices.iter().map(|choice| choice.width()).max().unwrap_or(0) + 2;
-    let across = ((area.width as usize).saturating_sub(2) / widest).max(1);
-    let rows = menu.choices.len().div_ceil(across).min(8);
+    let across = match described {
+        true => 1,
+        false => ((area.width as usize).saturating_sub(2) / widest).max(1),
+    };
+    let rows = menu.choices.len().div_ceil(across).min(if described { 10 } else { 8 });
     let height = (rows as u16 + 2).min(area.height);
     let box_area = Rect {
         y: area.y + area.height - height,
@@ -1090,10 +1183,62 @@ fn draw_menu(frame: &mut Frame, area: Rect, menu: &Menu) {
                     })
                 })
                 .collect();
-            Line::from(spans)
+            let about = menu.about.get(row).filter(|_| described);
+            let room = (inner.width as usize).saturating_sub(widest);
+            let about = about.map(|about| Span::styled(clipped(about, room), Style::default().fg(Color::DarkGray)));
+            Line::from(spans.into_iter().chain(about).collect::<Vec<_>>())
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The panel: the entry for what the cursor is on, then the names entries have made.
+fn draw_panel(frame: &mut Frame, area: Rect, panel: &Panel) {
+    let dim = Style::default().fg(Color::DarkGray);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(" F2 hides · ?name for more ")
+        .border_style(dim);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let mut lines: Vec<Line> = Vec::new();
+    match &panel.entry {
+        Some(entry) => {
+            for (place, line) in entry.lines().enumerate() {
+                lines.push(match place {
+                    0 => Line::styled(line.to_string(), Style::default().add_modifier(Modifier::BOLD)),
+                    _ if line.starts_with("    ") => Line::styled(line.to_string(), Style::default().fg(Color::Cyan)),
+                    _ => Line::raw(line.to_string()),
+                });
+            }
+        }
+        None => lines.push(Line::styled(
+            "What the name or call at the cursor takes and does shows here. ? lists every name.",
+            dim,
+        )),
+    }
+    if !panel.scope.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled("Your names", dim.add_modifier(Modifier::BOLD)));
+        lines.extend(panel.scope.iter().map(|line| Line::raw(line.clone())));
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+/// `text` cut to `width` columns, with `…` where it was cut.
+fn clipped(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_string();
+    }
+    let mut kept = String::new();
+    for letter in text.chars() {
+        if kept.width() + letter.width().unwrap_or(0) + 1 > width {
+            break;
+        }
+        kept.push(letter);
+    }
+    kept.push('…');
+    kept
 }
 
 fn draw_search(frame: &mut Frame, area: Rect, found: &[String], query: &str, chosen: usize) {

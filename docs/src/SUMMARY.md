@@ -30,6 +30,10 @@
 - [Transactions across stores](transactions.md)
 - [PostgreSQL and MySQL](databases.md)
 
+# Reference
+
+- [Functions and methods](reference.md)
+
 # Project
 
 - [Building](building.md)

@@ -12,13 +12,14 @@ mod clipboard;
 mod complete;
 mod history;
 mod input;
+mod reference;
 mod screen;
 mod signatures;
 mod syntax;
 mod vi;
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -26,7 +27,7 @@ use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use mlua::{HookTriggers, Lua, MultiValue, Table, VmState};
+use mlua::{HookTriggers, Lua, MultiValue, Table, Value, VmState};
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 
@@ -60,7 +61,11 @@ the one before, and `api:stop()` or `timer:stop()` ends one.
   .format NAME     show results as table, csv, json, text or another format
   .mouse           the mouse wheel scrolls, on or off; when on, Shift selects text
   .vi              vi keys on or off; `set editing-mode vi` in ~/.inputrc keeps them on
+  .panel           a panel beside the transcript, on or off, as F2 does: the entry for
+                   what the cursor is on, and the names you have made
   .log             the last lines the servers logged
+  ?name            what a function or method takes and does; ? alone lists them
+  ??name           the parts of the guide that name it
   .help            this text
   .quit            leave, as does Ctrl-D";
 
@@ -99,8 +104,11 @@ type Log = RefCell<VecDeque<String>>;
 /// The most lines `Log` keeps.
 const LOGGED: usize = 1000;
 
-/// Handles a command.
-fn command(session: &Session, log: &Log, command: &str) -> Result<Done> {
+/// Handles a command, or a question of the reference that starts with `?`.
+fn command(session: &Session, env: &Table, log: &Log, command: &str) -> Result<Done> {
+    if let Some(asked) = command.strip_prefix('?') {
+        return Ok(Done::Show(reference::help(env, asked)));
+    }
     let mut words = command.split_whitespace();
     Ok(match (words.next(), words.next()) {
         (Some(".quit" | ".exit"), None) => Done::Leave,
@@ -120,6 +128,7 @@ fn command(session: &Session, log: &Log, command: &str) -> Result<Done> {
             }
         }
         (Some(".mouse"), None) => Done::Show("the mouse is for the full screen\n".to_string()),
+        (Some(".panel"), None) => Done::Show("the panel is for the full screen\n".to_string()),
         (Some(".vi"), None) => {
             Done::Show("vi keys follow `set editing-mode vi` in ~/.inputrc when input is not a terminal\n".to_string())
         }
@@ -135,6 +144,11 @@ pub enum Request {
     Complete(String, u64),
     /// Something for the servers or timers an entry started.
     Serve(crate::server::Event),
+    /// The reference's entry for what the cursor is on, given the text before it, and a
+    /// number to tell the answer by.
+    About(String, u64),
+    /// The names that entries have made, for the side panel.
+    Scope,
 }
 
 /// What the program's thread tells the screen.
@@ -143,6 +157,11 @@ pub enum Event {
     Names(Vec<String>),
     /// The choices for a `Request::Complete` of the same number.
     Choices(complete::Choices, u64),
+    /// The entry for a `Request::About` of the same number, if there is one.
+    About(Option<String>, u64),
+    /// The names that entries have made, each with its kind, as `complete::scope()`
+    /// gives them.
+    Scope(Vec<String>),
     Shown(crate::io::Shown),
     Error(String),
     /// A server answered a request, or a request or timer failed.
@@ -180,6 +199,7 @@ pub fn run(
     let session = Rc::new(Session::new(env.clone(), header, Some(output.unwrap_or(Format::Table))));
     let input = Stream::source(&session, input);
     define(&lua, &env, &session, &input)?;
+    let builtin: HashSet<String> = env.pairs::<String, Value>().flatten().map(|(name, _)| name).collect();
     let full = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if !full {
         super::serve::refuse(&lua);
@@ -192,14 +212,14 @@ pub fn run(
         session.forget();
     }
     if full {
-        return full_screen(&lua, &env, &session, &input);
+        return full_screen(&lua, &env, &session, &input, &builtin);
     }
     lines(&lua, &env, &session, &input)
 }
 
 /// Runs entries from the full-screen REPL, which runs on a thread of its own, until it
-/// ends.
-fn full_screen(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) -> Result<()> {
+/// ends. `builtin` are the names a program starts with.
+fn full_screen(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream, builtin: &HashSet<String>) -> Result<()> {
     let (requests, entries) = mpsc::channel::<Request>();
     let (events, received) = mpsc::channel::<Event>();
     let _ = events.send(Event::Names(complete::hawk_names(env)));
@@ -247,6 +267,14 @@ fn full_screen(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) ->
                 let _ = events.send(Event::Choices(complete::choices(lua, env, &before), number));
                 continue;
             }
+            Request::About(before, number) => {
+                let _ = events.send(Event::About(complete::entry(env, &before), number));
+                continue;
+            }
+            Request::Scope => {
+                let _ = events.send(Event::Scope(complete::scope(env, builtin)));
+                continue;
+            }
         };
         crate::io::cancel(false);
         crate::io::show_on(Some(Box::new({
@@ -257,8 +285,8 @@ fn full_screen(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream) ->
         })));
         let started = Instant::now();
         let mut quit = false;
-        let outcome = match entry.trim_start().starts_with('.') {
-            true => command(session, &log, entry.trim()).map(|done| match done {
+        let outcome = match entry.trim_start().starts_with(['.', '?']) {
+            true => command(session, env, &log, entry.trim()).map(|done| match done {
                 Done::Leave => quit = true,
                 Done::Show(text) => crate::io::show(crate::io::Shown::Text(text)),
                 Done::Nothing => {}
@@ -335,9 +363,9 @@ fn lines(lua: &Lua, env: &Table, session: &Session, input: &Stream) -> Result<()
         if entry.is_empty() && line.trim().is_empty() {
             continue;
         }
-        if entry.is_empty() && line.trim_start().starts_with('.') {
+        if entry.is_empty() && line.trim_start().starts_with(['.', '?']) {
             let _ = editor.add_history_entry(line.trim());
-            match command(session, &Log::default(), line.trim()) {
+            match command(session, env, &Log::default(), line.trim()) {
                 Ok(Done::Leave) => break,
                 Ok(Done::Show(text)) => print!("{text}"),
                 Ok(Done::Nothing) => {}

@@ -29,7 +29,8 @@
 
     | Key | Does |
     | --- | --- |
-    | Tab | complete a name, a method after `:`, a column inside a string, a path inside `source('…'`, or a command; Tab again goes through the choices |
+    | Tab | complete a name, a method after `:`, a column inside a string, a path inside `source('…'`, or a command; Tab again goes through the choices. A function or method is offered with the first sentence of its entry in the [reference](reference.md), and a method after `:` is one of what comes before it, as a table's after `shop:table("orders"):` |
+    | F2, `.panel` | a panel beside what entries gave, on or off: the entry for the name or the call the cursor is on, and the names entries have made, each with its kind and a stream's columns. It needs a screen 90 columns wide |
     | `.mouse` | the mouse wheel scrolls, on or off. It is off at first, so the terminal selects text with the mouse; when on, hold Shift to select |
     | `.vi` | vi keys on or off: Esc for normal mode, the mode in the status line; `set editing-mode vi` in `~/.inputrc` starts with them on; in normal mode `l`, Right or `$` on the last character takes the ghost text; `y`, `d` and `c` copy to the system clipboard and `p` and `P` paste from it, as Vim's `clipboard=unnamedplus` does |
     | `.log` | the last lines the servers logged; see [Serving](serving.md) |
@@ -65,6 +66,10 @@
     half the machine's memory by default). Past it, the columns used least recently
     go to files in `--temp-dir` (`$TMPDIR` by default), and come back into memory
     when an entry uses them. The files are removed when hawk ends.
+  - `?name` shows the entry for a function or method in the [reference](reference.md):
+    what it takes, what it gives and what it does. `?` alone lists every name.
+    `?orders:where` shows the method of what `orders` holds, and `?orders` lists the
+    methods of what it holds. `??name` shows the parts of the guide that name it.
   - `.format csv` (or `json`, `yaml`, `text`, `table`) changes how results are shown,
     as does `-o`. `.help` lists the commands, and `.quit` or Ctrl-D leaves.
   - `-f file.lua` runs a file first, to set up names.

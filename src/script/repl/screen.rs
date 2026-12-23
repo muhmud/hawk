@@ -9,9 +9,11 @@
 //! vi           vi keys for the entry, with a normal and an insert mode; see `vi.rs`
 //! pager        a table shown on the whole screen, with its header fixed, scrolled by
 //!              rows and columns; Ctrl-X opens it on the last table. See `page`.
-//! panel        a column beside the transcript, which F2 or `.panel` shows: the
-//!              reference's entry for what the cursor is on, and the names entries
-//!              have made. The program's thread works out both, as it holds the names.
+//! panel        a column beside the transcript, which F2 or `.panel` shows: a tip, the
+//!              reference's entry for what the cursor is on or else things to try, and
+//!              the names entries have made. The program's thread works out the entry
+//!              and the names, as it holds the names. It is shown at the start unless
+//!              `repl.panel` in the settings is false; see `crate::config`.
 //!
 //! NOTE: the screen thread holds a Lua state of its own only to tell whether an entry
 //! is whole Lua, so that Enter runs it or starts a new line.
@@ -42,6 +44,7 @@ use super::history::History;
 use super::input::Input;
 use super::signatures;
 use super::syntax::{self, Kind};
+use super::tips;
 use super::vi::{self, Vi};
 use super::{Event, Request};
 use crate::io::Shown;
@@ -85,6 +88,11 @@ struct Menu {
 #[derive(Default)]
 struct Panel {
     shown: bool,
+    /// The tips in the order shown, and the one shown now; see `tips::tips()`.
+    tips: Vec<String>,
+    tip: usize,
+    /// When the tip shown now was first shown.
+    tipped: Option<Instant>,
     /// The entry for what the cursor is on, if there is one.
     entry: Option<String>,
     /// The names entries have made, each with its kind.
@@ -97,6 +105,9 @@ struct Panel {
 
 /// The narrowest screen that shows the panel.
 const PANEL_SCREEN: usize = 90;
+
+/// How long a tip is shown before the next, if no entry runs meanwhile.
+const TIP_SHOWN: Duration = Duration::from_secs(45);
 
 /// What the keys work on.
 enum Mode {
@@ -162,11 +173,30 @@ pub fn run(requests: Sender<Request>, events: Receiver<Event>) -> Result<()> {
         leave();
         previous(info);
     }));
+    let (config, problems) = crate::config::load();
+    if config.mouse {
+        execute!(io::stdout(), EnableMouseCapture)?;
+    }
+    let history = History::load();
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |since| since.as_secs());
+    let mut items = vec![Item::Note(
+        "Type Lua, as in a hawk program. F2 shows help beside this, .sample makes names to try things \
+         on, and ?name explains a name."
+            .to_string(),
+    )];
+    items.extend(problems.into_iter().map(Item::Error));
     let mut app = App {
-        items: Vec::new(),
+        items,
         open_text: false,
         input: Input::new(),
-        history: History::load(),
+        panel: Panel {
+            shown: config.panel,
+            tips: tips::tips(history.entries(), seed),
+            ..Panel::default()
+        },
+        history,
         scroll: 0,
         running: None,
         cancelling: false,
@@ -179,11 +209,10 @@ pub fn run(requests: Sender<Request>, events: Receiver<Event>) -> Result<()> {
         asked: None,
         asking: 0,
         vi: Vi::new(Vi::wanted()).sharing(),
-        mouse: false,
+        mouse: config.mouse,
         block_cursor: false,
         checker: mlua::Lua::new(),
         hawk: HashSet::new(),
-        panel: Panel::default(),
         quit: false,
         height: 0,
         width: 0,
@@ -244,6 +273,7 @@ impl App {
                 }
             }
             self.ask_about(requests);
+            dirty |= self.turn_tip(false);
             let searching = self.search_step();
             dirty |= searching;
             let wait = if searching { 0 } else { 50 };
@@ -321,6 +351,7 @@ impl App {
                 self.held = held;
                 self.quit |= quit;
                 self.panel.stale = true;
+                self.turn_tip(true);
             }
         }
     }
@@ -542,6 +573,18 @@ impl App {
             self.note(&format!("the panel needs a screen {PANEL_SCREEN} columns wide"));
         }
         self.ask_about(requests);
+    }
+
+    /// Shows the next tip, if `now` or the tip shown has been shown for `TIP_SHOWN`.
+    /// Gives whether it did.
+    fn turn_tip(&mut self, now: bool) -> bool {
+        let tipped = *self.panel.tipped.get_or_insert_with(Instant::now);
+        if self.panel.tips.is_empty() || !(now || tipped.elapsed() >= TIP_SHOWN) {
+            return false;
+        }
+        self.panel.tip = (self.panel.tip + 1) % self.panel.tips.len();
+        self.panel.tipped = Some(Instant::now());
+        true
     }
 
     /// Asks for the entry for what the cursor is on, while the panel is shown and the
@@ -992,7 +1035,11 @@ impl App {
         };
         let (held, budget) = self.held;
         // Hints are left out from the last while the line is too long.
-        let mut hints = vec!["Shift-Enter new line", "Ctrl-R search", "Ctrl-E editor"];
+        let help = match self.panel.shown {
+            true => "F2 hides help",
+            false => "F2 help",
+        };
+        let mut hints = vec![help, "Shift-Enter new line", "Ctrl-R search", "Ctrl-E editor"];
         let right = loop {
             let format = self.format.unwrap_or("table");
             let mut right = format!("{format} · snapshots {} of {}", bytes(held), bytes(budget));
@@ -1070,12 +1117,33 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// The lines of prose `text` broken between words to fit `width`, and within a word
+/// longer than that.
+fn worded(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for line in text.split('\n') {
+        let mut current = String::new();
+        for word in line.split(' ') {
+            if !current.is_empty() && current.width() + 1 + word.width() > width {
+                lines.push(std::mem::take(&mut current));
+            }
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        }
+        let mut long = wrapped(&current, width);
+        lines.append(&mut long);
+    }
+    lines
+}
+
 /// The number of lines `item` takes in the transcript.
 fn height(item: &Item, width: usize) -> usize {
     match item {
         Item::Entry(text) => wrapped(text, width.saturating_sub(2).max(1)).len() + 1,
         Item::Text(lines) => lines.len(),
-        Item::Error(text) | Item::Note(text) => wrapped(text, width.max(1)).len(),
+        Item::Error(text) | Item::Note(text) => worded(text, width.max(1)).len(),
         Item::Table(table) => table.frame_lines() + table.rows().min(INLINE) + usize::from(table.rows() > INLINE) + 1,
     }
 }
@@ -1104,11 +1172,11 @@ fn render(item: &Item, from: usize, to: usize, width: usize) -> Vec<Line<'static
                 .map(|line| Line::raw(line.clone()))
                 .collect()
         }
-        Item::Error(text) => wrapped(text, width.max(1))
+        Item::Error(text) => worded(text, width.max(1))
             .into_iter()
             .map(|line| Line::styled(line, Style::default().fg(Color::Red)))
             .collect(),
-        Item::Note(text) => wrapped(text, width.max(1))
+        Item::Note(text) => worded(text, width.max(1))
             .into_iter()
             .map(|line| Line::styled(line, dim))
             .collect(),
@@ -1192,35 +1260,65 @@ fn draw_menu(frame: &mut Frame, area: Rect, menu: &Menu) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-/// The panel: the entry for what the cursor is on, then the names entries have made.
+/// The panel: a tip, then the entry for what the cursor is on and the names entries
+/// have made, or else the names and things to try.
 fn draw_panel(frame: &mut Frame, area: Rect, panel: &Panel) {
     let dim = Style::default().fg(Color::DarkGray);
+    let code = Style::default().fg(Color::Cyan);
+    let bold = Style::default().add_modifier(Modifier::BOLD);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .title(" F2 hides · ?name for more ")
+        .title(" Help · F2 hides it · ?name for more ")
         .border_style(dim);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let mut lines: Vec<Line> = Vec::new();
+    if let Some(tip) = panel.tips.get(panel.tip) {
+        let mut tip = tip.lines();
+        lines.push(Line::from(vec![
+            Span::styled("Tip ", bold.fg(Color::Yellow)),
+            Span::raw(tip.next().unwrap_or_default().to_string()),
+        ]));
+        lines.extend(tip.map(|line| Line::styled(format!("    {line}"), code)));
+        lines.push(Line::raw(""));
+    }
+    let names = |lines: &mut Vec<Line>| {
+        if !panel.scope.is_empty() {
+            lines.push(Line::styled("Your names", bold));
+            lines.extend(panel.scope.iter().map(|line| Line::raw(line.clone())));
+            lines.push(Line::raw(""));
+        }
+    };
     match &panel.entry {
         Some(entry) => {
             for (place, line) in entry.lines().enumerate() {
                 lines.push(match place {
-                    0 => Line::styled(line.to_string(), Style::default().add_modifier(Modifier::BOLD)),
-                    _ if line.starts_with("    ") => Line::styled(line.to_string(), Style::default().fg(Color::Cyan)),
+                    0 => Line::styled(line.to_string(), bold),
+                    _ if line.starts_with("    ") => Line::styled(line.to_string(), code),
                     _ => Line::raw(line.to_string()),
                 });
             }
+            lines.push(Line::raw(""));
+            names(&mut lines);
         }
-        None => lines.push(Line::styled(
-            "What the name or call at the cursor takes and does shows here. ? lists every name.",
-            dim,
-        )),
-    }
-    if !panel.scope.is_empty() {
-        lines.push(Line::raw(""));
-        lines.push(Line::styled("Your names", dim.add_modifier(Modifier::BOLD)));
-        lines.extend(panel.scope.iter().map(|line| Line::raw(line.clone())));
+        None => {
+            names(&mut lines);
+            for (place, (shown, does)) in tips::START.iter().enumerate() {
+                match does.is_empty() {
+                    true if place > 0 => lines.extend([Line::raw(""), Line::styled(*shown, bold)]),
+                    true => lines.push(Line::styled(*shown, bold)),
+                    false => {
+                        lines.push(Line::styled(format!("  {shown}"), code));
+                        let width = (inner.width as usize).saturating_sub(6).max(10);
+                        lines.extend(
+                            worded(does, width)
+                                .into_iter()
+                                .map(|line| Line::styled(format!("      {line}"), dim)),
+                        );
+                    }
+                }
+            }
+        }
     }
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }

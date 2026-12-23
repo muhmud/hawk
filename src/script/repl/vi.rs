@@ -298,8 +298,12 @@ impl Vi {
         Vi { system: true, ..self }
     }
 
-    /// Whether `~/.inputrc` asks for vi keys.
+    /// Whether vi keys are wanted: as `repl.vi` in the settings says, or else whether
+    /// `~/.inputrc` asks for them.
     pub fn wanted() -> bool {
+        if let Some(on) = crate::config::load().0.vi {
+            return on;
+        }
         let Some(home) = std::env::var_os("HOME") else {
             return false;
         };

@@ -16,6 +16,7 @@ mod reference;
 mod screen;
 mod signatures;
 mod syntax;
+mod tips;
 mod vi;
 
 use std::cell::RefCell;
@@ -39,7 +40,7 @@ use crate::grid;
 
 const HELP: &str = "\
 Type Lua, as in a hawk program. An entry that gives a stream, or a table of columns,
-shows its rows. Any other value is printed.
+shows its rows. Another table is shown as JSON, and any other value is printed.
 
   where 'total > 10'                      rows of the input files
   orders = source('orders.csv')           a name is kept for later entries
@@ -61,13 +62,18 @@ the one before, and `api:stop()` or `timer:stop()` ends one.
   .format NAME     show results as table, csv, json, text or another format
   .mouse           the mouse wheel scrolls, on or off; when on, Shift selects text
   .vi              vi keys on or off; `set editing-mode vi` in ~/.inputrc keeps them on
-  .panel           a panel beside the transcript, on or off, as F2 does: the entry for
-                   what the cursor is on, and the names you have made
+  .panel           the help panel, on or off, as F2 does: a tip, the entry for what
+                   the cursor is on or things to try, and the names you have made
   .log             the last lines the servers logged
-  ?name            what a function or method takes and does; ? alone lists them
+  .sample          names to try things on: orders, customers, shop, stock and ticks
+  ?name            what a function or method takes and does, with an example; ? alone
+                   lists them
   ??name           the parts of the guide that name it
   .help            this text
-  .quit            leave, as does Ctrl-D";
+  .quit            leave, as does Ctrl-D
+
+Settings, such as `panel = false` under [repl] to start with the panel hidden, are
+read from hawk/config.toml in $XDG_CONFIG_HOME, or else in ~/.config.";
 
 /// Where entries are remembered between runs: `.hawk_history` in the home directory.
 fn history() -> Option<PathBuf> {
@@ -86,9 +92,60 @@ fn enter(lua: &Lua, env: &Table, session: &Session, input: &Stream, entry: &str)
         }) => return Ok(false),
         function => function?,
     };
-    show(lua, input, function.call::<MultiValue>(())?)?;
+    let values = function.call::<MultiValue>(())?;
+    show(lua, input, as_values(lua, env, input, values)?)?;
     session.execute()?;
     Ok(true)
+}
+
+/// `values` with each table that is not columns for `show()` written as JSON, as
+/// `stock:get("pen")` gives `{"item":"pen","qty":120}`. A table is columns while there
+/// are files to read, its values are names, positions, functions or userdata that is
+/// not a value such as a date, and it lists a column or has a function or such
+/// userdata, e.g. `{ "customer", n = count() }`.
+///
+/// NOTE: with files to read, a list of text, as `keys()` gives, is taken as columns.
+fn as_values(lua: &Lua, env: &Table, input: &Stream, values: MultiValue) -> Result<MultiValue> {
+    let step = |value: &Value| match value {
+        Value::Function(_) => true,
+        Value::UserData(_) => reference::kind_of_value(value) != Some("value"),
+        _ => false,
+    };
+    let columns = |table: &Table| {
+        let pairs: Vec<(Value, Value)> = table.pairs::<Value, Value>().flatten().collect();
+        input.has_inputs()
+            && pairs
+                .iter()
+                .all(|(_, value)| matches!(value, Value::String(_) | Value::Integer(_)) || step(value))
+            && (table.raw_len() > 0 || pairs.iter().any(|(_, value)| step(value)))
+    };
+    let encode: mlua::Function = env.get::<Table>("json")?.get("encode")?;
+    let mut shown = MultiValue::new();
+    for value in values {
+        shown.push_back(match value {
+            Value::Table(table) if !columns(&table) => match encode.call::<String>(table.clone()) {
+                Ok(text) if text.len() <= 100 => Value::String(lua.create_string(text)?),
+                Ok(_) => encode.call::<Value>((table, true))?,
+                Err(_) => Value::Table(table),
+            },
+            value => value,
+        });
+    }
+    Ok(shown)
+}
+
+/// The names the reference's examples run on, which `.sample` makes.
+const SAMPLE: &str = include_str!("sample.lua");
+
+/// Makes the names of `SAMPLE`, replacing any of the same name.
+fn sample(lua: &Lua, env: &Table, session: &Session) -> Result<()> {
+    let program = Program {
+        name: "=sample".to_string(),
+        text: SAMPLE.to_string(),
+    };
+    compile(lua, &program, env)?.call::<()>(())?;
+    session.execute()?;
+    Ok(())
 }
 
 /// What a command does.
@@ -105,7 +162,7 @@ type Log = RefCell<VecDeque<String>>;
 const LOGGED: usize = 1000;
 
 /// Handles a command, or a question of the reference that starts with `?`.
-fn command(session: &Session, env: &Table, log: &Log, command: &str) -> Result<Done> {
+fn command(lua: &Lua, session: &Session, env: &Table, log: &Log, command: &str) -> Result<Done> {
     if let Some(asked) = command.strip_prefix('?') {
         return Ok(Done::Show(reference::help(env, asked)));
     }
@@ -113,6 +170,15 @@ fn command(session: &Session, env: &Table, log: &Log, command: &str) -> Result<D
     Ok(match (words.next(), words.next()) {
         (Some(".quit" | ".exit"), None) => Done::Leave,
         (Some(".help"), None) => Done::Show(format!("{HELP}\n")),
+        (Some(".sample"), None) => {
+            sample(lua, env, session)?;
+            Done::Show(
+                "orders and customers are streams. shop is a store,\n\
+                 stock a table of it and ticks a column table of it.\n\
+                 The examples of ?name run on these.\n"
+                    .to_string(),
+            )
+        }
         (Some(".format"), Some(name)) => match Format::named(name) {
             Some(Format::Sqlite) | None => anyhow::bail!("{name} is not a format to show results in"),
             Some(format) => {
@@ -286,7 +352,7 @@ fn full_screen(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream, bu
         let started = Instant::now();
         let mut quit = false;
         let outcome = match entry.trim_start().starts_with(['.', '?']) {
-            true => command(session, env, &log, entry.trim()).map(|done| match done {
+            true => command(lua, session, env, &log, entry.trim()).map(|done| match done {
                 Done::Leave => quit = true,
                 Done::Show(text) => crate::io::show(crate::io::Shown::Text(text)),
                 Done::Nothing => {}
@@ -365,7 +431,7 @@ fn lines(lua: &Lua, env: &Table, session: &Session, input: &Stream) -> Result<()
         }
         if entry.is_empty() && line.trim_start().starts_with(['.', '?']) {
             let _ = editor.add_history_entry(line.trim());
-            match command(session, env, &Log::default(), line.trim()) {
+            match command(lua, session, env, &Log::default(), line.trim()) {
                 Ok(Done::Leave) => break,
                 Ok(Done::Show(text)) => print!("{text}"),
                 Ok(Done::Nothing) => {}

@@ -56,6 +56,11 @@ impl History {
         }
     }
 
+    /// The entries, oldest first.
+    pub fn entries(&self) -> &[String] {
+        &self.entries
+    }
+
     /// Adds `entry`, unless it is the last one, and saves it.
     pub fn add(&mut self, entry: &str) {
         self.browsing = None;

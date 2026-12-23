@@ -9,6 +9,7 @@ pub mod blocks;
 pub mod bound;
 pub mod chunks;
 pub mod column;
+pub mod config;
 pub mod csv;
 pub mod database;
 pub mod decimal;

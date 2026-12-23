@@ -34,8 +34,11 @@ pub struct Entry {
     pub section: &'static str,
     pub name: &'static str,
     pub receiver: Receiver,
-    /// The lines of its code block, without what they give.
+    /// The lines of its first code block, without what they give.
     pub forms: Vec<&'static str>,
+    /// The lines of the code block after its text, which runs on the names `.sample`
+    /// makes.
+    pub example: Vec<&'static str>,
     pub gives: Option<&'static str>,
     /// Its paragraphs, as the reference writes them.
     pub text: String,
@@ -82,6 +85,12 @@ impl Entry {
         shown.push('\n');
         shown.push_str(&plain(&self.text, joined));
         shown.push('\n');
+        if !self.example.is_empty() {
+            shown.push_str("\nFor example:\n\n");
+            for line in &self.example {
+                shown.push_str(&format!("    {line}\n"));
+            }
+        }
         shown
     }
 }
@@ -404,6 +413,8 @@ fn read(text: &'static str) -> Vec<Entry> {
             continue;
         };
         let mut forms = Vec::new();
+        let mut example = Vec::new();
+        let mut blocks = 0;
         let mut gives = None;
         let mut paragraphs: Vec<&str> = Vec::new();
         let mut fenced = false;
@@ -414,9 +425,11 @@ fn read(text: &'static str) -> Vec<Entry> {
             let next = lines.next().unwrap_or_default();
             if next.starts_with("```") {
                 fenced = !fenced;
+                blocks += usize::from(fenced);
                 continue;
             }
             match fenced {
+                true if blocks > 1 => example.push(next),
                 true => {
                     let (form, given) = match next.split_once(" --> ") {
                         Some((form, given)) => (form, Some(given.trim())),
@@ -447,6 +460,7 @@ fn read(text: &'static str) -> Vec<Entry> {
             name,
             receiver,
             forms,
+            example,
             gives,
             text: body,
             chapter,
@@ -583,5 +597,108 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "no entry in docs/src/reference.md for {missing:?}");
+    }
+
+    /// The kinds whose examples need files, a network or a server, which are compiled
+    /// and not run.
+    const NOT_RUN: [&str; 16] = [
+        "serving",
+        "server",
+        "request",
+        "timer",
+        "client",
+        "response",
+        "remote",
+        "remote-table",
+        "reply",
+        "database",
+        "manager",
+        "transaction",
+        "follower",
+        "logs",
+        "logs-at",
+        "archive",
+    ];
+
+    /// The entries of other kinds whose examples are compiled and not run, by `kind:name`.
+    const NOT_RUN_ENTRIES: [&str; 17] = [
+        "functions:input",
+        "functions:at",
+        "functions:source",
+        "functions:exit",
+        "functions:workers",
+        "stream:threads",
+        "stream:write",
+        "store-functions:store",
+        "store-functions:mirror",
+        "store-functions:logs",
+        "store-functions:transactions",
+        "store:upgrade",
+        "store:repartition",
+        "store:archive",
+        "store:base",
+        "store:promote",
+        "table:upgrade",
+    ];
+
+    /// Whether `typed` is whole Lua that compiles as an entry of the REPL, as `enter()`
+    /// compiles it.
+    fn compiled(lua: &Lua, env: &Table, typed: &str) -> anyhow::Result<bool> {
+        let program = super::super::super::Program {
+            name: "=entry".to_string(),
+            text: super::super::syntax::top_level_globals(typed),
+        };
+        match super::super::super::compile(lua, &program, env) {
+            Err(mlua::Error::SyntaxError {
+                incomplete_input: true, ..
+            }) => Ok(false),
+            Err(error) => Err(error.into()),
+            Ok(_) => Ok(true),
+        }
+    }
+
+    /// Every entry has an example, which runs on the names `.sample` makes, a line at a
+    /// time as the REPL takes piped entries.
+    #[test]
+    fn every_example_runs() {
+        let mut failed = Vec::new();
+        for entry in entries() {
+            let named = format!("{}:{}", entry.kind, entry.name);
+            if entry.example.is_empty() {
+                failed.push(format!("{named} has no example"));
+                continue;
+            }
+            let lua = Lua::new();
+            let env = lua.create_table().unwrap();
+            let session = Rc::new(Session::new(env.clone(), None, None));
+            let input = Stream::source(&session, Source::default());
+            super::super::super::define(&lua, &env, &session, &input).unwrap();
+            let run = !NOT_RUN.contains(&entry.kind) && !NOT_RUN_ENTRIES.contains(&named.as_str());
+            super::super::sample(&lua, &env, &session).unwrap();
+            crate::io::show_on(Some(Box::new(|_| {})));
+            let mut typed = String::new();
+            for line in &entry.example {
+                typed.push_str(line);
+                typed.push('\n');
+                let entered = match run {
+                    true => super::super::enter(&lua, &env, &session, &input, &typed),
+                    false => compiled(&lua, &env, &typed),
+                };
+                match entered {
+                    Ok(false) => continue,
+                    Ok(true) => typed.clear(),
+                    Err(error) => {
+                        failed.push(format!("{named}: {}", super::super::super::message(&error)));
+                        break;
+                    }
+                }
+                session.forget();
+            }
+            crate::io::show_on(None);
+            if !typed.is_empty() && failed.last().is_none_or(|last| !last.starts_with(&named)) {
+                failed.push(format!("{named}: the example is not whole Lua"));
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 }

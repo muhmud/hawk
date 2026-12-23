@@ -194,6 +194,10 @@ impl Table {
                 // A range is taken over an index unless the index's share is smaller, as a
                 // range reads its pages in order and an index reads a page of rows for
                 // each entry.
+                let whole = range
+                    .as_ref()
+                    .filter(|range| range.pages >= range.total)
+                    .map(|range| range.total);
                 let range = range.filter(|range| range.pages < range.total);
                 let share = |pages: usize, total: usize| pages as f64 / total as f64;
                 match (range, fewest) {
@@ -217,11 +221,16 @@ impl Table {
                         only,
                     )),
                     (None, None) => {
-                        let why = match self.indexes.is_empty() {
-                            true => "no test it starts with narrows the key, and the table has no index",
-                            false => "no test it starts with narrows the key or is of use to an index",
+                        let why = match (whole, self.indexes.is_empty()) {
+                            (Some(total), _) => format!("the range of keys would read all {total} of its pages"),
+                            (None, true) => {
+                                "no test it starts with narrows the key, and the table has no index".to_string()
+                            }
+                            (None, false) => {
+                                "no test it starts with narrows the key or is of use to an index".to_string()
+                            }
                         };
-                        Ok(Plan::Scan(why.to_string(), only))
+                        Ok(Plan::Scan(why, only))
                     }
                 }
             }

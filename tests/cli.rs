@@ -3862,6 +3862,28 @@ fn the_repl_carries_on_after_an_error_and_takes_commands() {
     );
 }
 
+#[test]
+fn the_repl_shows_a_table_that_is_not_columns_as_json() {
+    let run = repl(
+        "repl_values",
+        ".sample\nstock:get('pen')\njson.decode('{\"a\": [1, 2]}')\nhead(1) { 'id' }\n?update\n",
+    );
+    assert!(run.stderr.is_empty(), "{}", run.stderr);
+    assert!(
+        run.stdout
+            .contains("{\"item\":\"pen\",\"name\":\"Ballpoint pen\",\"qty\":120}\n{\"a\":[1,2]}\n"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("│ id │\n┝━━━━┥\n│  1 │"), "{}", run.stdout);
+    assert!(
+        run.stdout
+            .contains("For example:\n\n    stock:update { item = \"ink\", qty = 12 }\n"),
+        "{}",
+        run.stdout
+    );
+}
+
 /// Runs each query over a fresh read of `name` and over a snapshot of it replayed in
 /// the REPL, and checks that the two give the same output.
 fn replays_as_read(test: &str, name: &str, content: &str, queries: &[&str]) {
@@ -7835,6 +7857,22 @@ fn a_read_of_a_table_takes_the_pages_of_a_range_of_its_keys_and_explains_how() {
         ]
     );
     assert_eq!(&lines[15..], ["10\t10", "0\t10"]);
+}
+
+#[test]
+fn explain_says_when_the_range_of_keys_would_read_every_page() {
+    let program = r#"
+        local shop = store()
+        local t = shop:table("t", schema({ id = types.integer }, { key = "id" }))
+        t:insert { id = 1 }
+        print(t:rows():where(|id == 1|):explain())
+    "#;
+    let run = hawk(&[program], "");
+    assert_eq!(
+        run.stdout, "t, every row, as the range of keys would read all 1 of its pages\n",
+        "{}",
+        run.stderr
+    );
 }
 
 #[test]

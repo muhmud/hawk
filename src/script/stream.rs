@@ -64,6 +64,12 @@ impl Stream {
         }
     }
 
+    /// Whether the stream is a source with files to read, as the input of `hawk --repl`
+    /// without files is not.
+    pub fn has_inputs(&self) -> bool {
+        !matches!(&*self.node, Node::Source(source) if source.inputs.is_empty())
+    }
+
     /// The rows that `rows` makes when the stream runs, with the fields `fields`; see
     /// `Node::Generated`.
     pub fn generated(session: &Rc<Session>, fields: Vec<String>, rows: super::plan::Generator) -> Self {

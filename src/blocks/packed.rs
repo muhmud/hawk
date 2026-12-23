@@ -24,6 +24,14 @@ impl Blocks {
         self.blocks.len()
     }
 
+    /// How many rows the block at `place` holds, once `finish()` has been called.
+    pub fn rows_of(&self, place: usize) -> usize {
+        match &self.blocks[place] {
+            Block::Columns(stored) => stored.rows,
+            Block::Rows(rows) => rows.len(),
+        }
+    }
+
     /// The bytes of the block at `place`, once `finish()` has been called.
     pub fn packed(&self, place: usize) -> Result<Vec<u8>> {
         let mut out = Vec::new();

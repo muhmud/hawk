@@ -1402,8 +1402,8 @@ impl LuaColumns {
         }
     }
 
-    /// `t:append(rows)`; see `add_methods()`.
-    fn append(&self, rows: Value) -> mlua::Result<usize> {
+    /// `t:append(rows)` and `t:upsert(rows)`; see `add_methods()`.
+    fn append(&self, rows: Value, upsert: bool) -> mlua::Result<usize> {
         let fitting = self.fitting();
         let refused = |error: anyhow::Error| mlua::Error::runtime(format!("{error:#}"));
         let mut adding = self.table.adding();
@@ -1430,7 +1430,49 @@ impl LuaColumns {
             }
         }
         let count = adding.count();
-        dispatched(&self.store, self.store.append(adding).map(|()| count).map_err(refused))
+        let written = match upsert {
+            true => self.store.upsert_columns(adding),
+            false => self.store.append(adding),
+        };
+        dispatched(&self.store, written.map(|()| count).map_err(refused))
+    }
+
+    /// The key that `value` gives: the value of a key of one field, or a table of the
+    /// key's fields, each converted to its field's type.
+    fn key(&self, value: Value) -> mlua::Result<Vec<u8>> {
+        let (name, schema) = (&self.table.name, &self.table.schema);
+        let fail = |message: String| mlua::Error::runtime(format!("{name}: {message}"));
+        let given = |value: Value| from_lua(value, 1).map_err(|error| fail(error.to_string()));
+        let values = match value {
+            Value::Table(fields)
+                if schema
+                    .key
+                    .iter()
+                    .all(|key| fields.contains_key(key.as_str()).unwrap_or(false)) =>
+            {
+                let field = |key: &String| given(fields.raw_get::<Value>(key.as_str())?);
+                schema.key.iter().map(field).collect::<mlua::Result<Vec<_>>>()?
+            }
+            value if schema.key.len() == 1 => vec![given(value)?],
+            _ => {
+                return Err(fail(format!(
+                    "a key is a table of its fields, {}",
+                    schema.key.join(" and ")
+                )))
+            }
+        };
+        let mut converted = Vec::with_capacity(values.len());
+        for (key, value) in schema.key.iter().zip(values) {
+            let (_, kind) = schema
+                .fields
+                .iter()
+                .find(|(field, _)| field == key)
+                .expect("a key names fields");
+            converted.push(kind.converted(value).map_err(|error| fail(format!("{key}: {error}")))?);
+        }
+        self.table
+            .key_bytes(&converted)
+            .map_err(|error| fail(format!("{error:#}")))
     }
 }
 
@@ -1438,7 +1480,27 @@ impl UserData for LuaColumns {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         // `t:append(rows)`: adds a row, a list of rows or a stream's rows after those
         // there are, all or none, and gives how many.
-        methods.add_method("append", |_, this, rows: Value| this.append(rows));
+        methods.add_method("append", |_, this, rows: Value| this.append(rows, false));
+        // `t:upsert(rows)`: in a table with a key, adds rows as `append()` does, each in
+        // place of the row with its key if there is one, and gives how many.
+        methods.add_method("upsert", |_, this, rows: Value| this.append(rows, true));
+        // `t:delete(key)` and `t:delete { key, ... }`: in a table with a key, deletes the rows
+        // with those keys, and gives how many there were. A key of more than one field is
+        // a table of them, e.g. `{ day = d, sku = "pen" }`.
+        methods.add_method("delete", |_, this, keys: Value| {
+            let keys = match keys {
+                Value::Table(list) if list.raw_len() > 0 => list
+                    .sequence_values::<Value>()
+                    .map(|key| this.key(key?))
+                    .collect::<mlua::Result<Vec<_>>>()?,
+                key => vec![this.key(key)?],
+            };
+            let deleted = this.store.delete_columns(&this.table, keys);
+            dispatched(
+                &this.store,
+                deleted.map_err(|error| mlua::Error::runtime(format!("{error:#}"))),
+            )
+        });
         // `t:rows()`: a stream of the rows, ordered by the table's `order` field or as
         // they were appended, as the table is when the stream runs.
         methods.add_method("rows", |_, this, ()| {

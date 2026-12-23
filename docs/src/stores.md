@@ -197,7 +197,8 @@ orders:rows():where |qty > 2|:write()
   the stream began, so rows that the program writes while it reads are not seen.
   `api:model("/data", { orders = orders:rows() })` lets clients query a table.
 - `shop:table("events", event, { engine = "columns", order = "ts" })` makes a column
-  table, whose rows are appended and read in order. Its schema has no key or index.
+  table, whose rows are appended and read in order. Its schema has no index, and a key
+  only as below.
   It holds its rows by column in blocks of 65,536, which reads take as batches, as
   they take `snapshot()`'s. A read from disk takes only the columns it needs, and skips
   the blocks that a `where` on their values rules out. The schema and `order` of a table
@@ -220,6 +221,18 @@ orders:rows():where |qty > 2|:write()
     and `t:drop()` drops every row. Each gives how many. What to keep is yours to
     decide, e.g. `events:drop { before = timestamp("2026-12-01") }`, which `every()` can run.
     A read that has begun still gives the rows it began with.
+  - A schema with a key, e.g. `schema(fields, { key = "id" })`, makes a keyed column
+    table, of which at most one row has each key. `t:append(rows)` then fails if a row
+    has the key of one there is, `t:upsert(rows)` adds rows each in place of the row
+    with its key, and `t:delete(key)` or `t:delete { key, ... }` deletes rows and gives
+    how many there were. A key of several fields is a table of them.
+    - A row of a block is not rewritten when it is deleted. It is marked, and reads
+      pass over it. Once an eighth of a block's rows are marked, the block is written
+      again without them. So an update writes a mark and a new row, not a block.
+    - A key is found by the least and greatest key of each block, so only the blocks
+      whose range holds it are read. That is about one block when keys rise with
+      `order`, as ids given in time do, and every block when they do not.
+    - A block with marked rows is read row by row, not as a batch.
 - `shop:view(name, fn)` declares a view: a named stream that `fn` makes each time
   the view is read. `v:rows()` gives it, which `where`, `select` and the rest take
   further, as they do a table's rows, and an index serves it as it would the stream

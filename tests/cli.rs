@@ -7798,7 +7798,8 @@ fn a_column_table_gives_its_rows_in_order_and_refuses_one_too_late() {
         failed(function() shop:table("other", event, { engine = "graph" }) end)
         failed(function() shop:table("other", event, { order = "ts" }) end)
         failed(function() shop:table("other", event, { engine = "columns", order = "when" }) end)
-        failed(function() shop:table("other", schema({ id = types.integer }, { key = "id" }), { engine = "columns" }) end)
+        failed(function() shop:table("other", schema({ id = types.integer }, { key = "id", index = { "id" } }), { engine = "columns" }) end)
+        failed(function() shop:table("other", schema({ id = types.optional(types.integer) }, { key = "id" }), { engine = "columns" }) end)
     "#;
     let run = hawk(&[program], "");
     assert!(run.success, "{}", run.stderr);
@@ -7833,7 +7834,8 @@ fn a_column_table_gives_its_rows_in_order_and_refuses_one_too_late() {
             r#"runtime error: table: engine is "rows" or "columns", not "graph""#,
             r#"runtime error: table: order is for a column table, which engine = "columns" makes; a table of rows is in key order"#,
             "runtime error: table: other: order names when, which is not a field of the schema",
-            "runtime error: table: other: a column table has no key or index, so its schema names none",
+            "runtime error: table: other: a column table has no index, so its schema names none",
+            "runtime error: table: other: the key names id, which may be missing, so it could not name a row",
         ]
     );
 }
@@ -7975,6 +7977,54 @@ fn a_mirror_keeps_a_copy_of_column_tables() {
     until(&copy, total, "{\"n\":10,\"s\":710081}");
     append(&address, 70014, 70014);
     until(&copy, total, "{\"n\":11,\"s\":780095}");
+    drop(primary);
+}
+
+#[test]
+fn a_mirror_keeps_the_deletes_and_upserts_of_a_keyed_column_table() {
+    let dir = dir("mirror_keyed_columns");
+    let declared = r#"
+        facts = shop:table("facts", schema({ id = types.integer, ts = types.integer, qty = types.integer }, { key = "id" }), { engine = "columns", order = "ts" })"#;
+    let start = |name: &str, store: &str| {
+        let program = format!("shop = {store}\n{declared}\nserve('hawk://127.0.0.1:0'):store('shop', shop)");
+        let running = Running::start(&dir, &format!("{name}.lua"), &program);
+        let line = running.line("serving hawk://");
+        let address = line.rsplit("hawk://").next().unwrap().to_string();
+        (running, address)
+    };
+    let total = "shop:run(function() return facts:rows():select { n = count(), s = sum('qty') } end):write()";
+    let (primary, address) = start("data", "store('data', { keep = '1d' })");
+    let load = "shop:transaction(function()
+        local rows = {}
+        for i = 1, 70000 do rows[i] = { id = i, ts = i, qty = 1 } end
+        facts:append(rows)
+    end)";
+    assert_eq!(asked(&address, load), "");
+    let copied = format!("mirror('hawk://{address}/shop', 'copy', {{ name = 'copy' }})");
+    let (mirror, copy) = start("copy", &copied);
+    until(&copy, total, "{\"n\":70000,\"s\":70000}");
+    // Rows of frozen blocks are marked deleted, and an upsert replaces one.
+    let changed = "print(shop:transaction(function()
+        facts:upsert { id = 7, ts = 7, qty = 100 }
+        return facts:delete { 1, 2, 3, 69999 }
+    end))";
+    assert_eq!(asked(&address, changed), "4\n");
+    until(&copy, total, "{\"n\":69996,\"s\":70095}");
+    mirror.stop();
+    assert_eq!(
+        asked(
+            &address,
+            "print(shop:transaction(function() return facts:delete(10) end))"
+        ),
+        "1\n"
+    );
+    let (_mirror, copy) = start("copy", &copied);
+    until(&copy, total, "{\"n\":69995,\"s\":70094}");
+    let refused = asked(
+        &address,
+        "shop:transaction(function() facts:append { id = 5, ts = 5, qty = 1 } end)",
+    );
+    assert!(refused.contains("facts: a row has this key"), "{refused}");
     drop(primary);
 }
 

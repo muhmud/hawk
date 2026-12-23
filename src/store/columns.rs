@@ -22,6 +22,11 @@
 //!   drop     removing the rows before an `order` value, or all rows
 //!   retired  of a frozen block that a merge or a drop removed. On disk its head goes at
 //!            once, and its columns once no version holds it; see `purge()`
+//!   key      the fields a keyed table's schema names as its key. At most one row has each
+//!            key, which `locate()` finds by each frozen entry's range of keys
+//!   deleted  of a frozen entry, the rows that a delete has marked, which reads pass over.
+//!            Once `REWRITTEN` of an entry is deleted, it is rewritten without them, as a
+//!            merge rewrites entries. A deleted row of the delta is removed at once
 //!
 //!   parts    in a store on disk, the table of rows `:columns:NAME`, which holds the delta, a
 //!            row for each append, and the head of each frozen block; see `Blocks::head()`.
@@ -34,6 +39,8 @@
 //!            replaces
 //!   data     in a store on disk, the table of rows `:blocks:NAME`, which holds each column
 //!            of each frozen block as a row
+//!   markers  in a store on disk, the table of rows `:deleted:NAME`, which holds a row for
+//!            each deleted row of a frozen block: its part, and its place in that block
 //!
 //! A store in memory holds neither, and logs no rows of a column table. On disk an append is a
 //! transaction that writes rows of both, so the log, checkpoints, bases and mirrors have them
@@ -51,6 +58,7 @@ use super::codec::Reader;
 use super::locked::{Locked, Word};
 use super::shared::Declaration;
 use super::{shape, Pages, Put, Row, Store, Table, Undo};
+use crate::bits::Bits;
 use crate::blocks::{Blocks, Source, BLOCK};
 use crate::record::{Layout, Record};
 use crate::scalar::{Kind as ScalarKind, Scalar};
@@ -65,6 +73,8 @@ pub struct Appended {
     pub schema: Arc<Schema>,
     /// The place of the `order` field among the schema's.
     order: Option<usize>,
+    /// The places of the key's fields among the schema's, or none for a table without one.
+    key: Vec<usize>,
     version: Locked<Version>,
     /// How many rows are held before they are moved into blocks, which is `BLOCK` but in tests.
     full: Word<usize>,
@@ -110,6 +120,7 @@ struct Disk {
     /// See the glossary.
     parts: Arc<Table>,
     data: Arc<Table>,
+    markers: Arc<Table>,
     /// The pages of `data` as they last were, from which the threads that read blocks take
     /// columns.
     pages: Arc<Mutex<Pages>>,
@@ -159,8 +170,16 @@ fn data_of(name: &str) -> String {
     format!(":blocks:{name}")
 }
 
-/// The schemas of the tables of the parts and of the data.
-fn schemas() -> (Schema, Schema) {
+fn markers_of(name: &str) -> String {
+    format!(":deleted:{name}")
+}
+
+/// The share of a frozen entry's rows deleted at which it is rewritten without them, as
+/// one row in this many.
+const REWRITTEN: usize = 8;
+
+/// The schemas of the tables of the parts, of the data and of the markers.
+fn schemas() -> (Schema, Schema, Schema) {
     let field = |name: &str, kind: Kind| (name.to_string(), Type::new(kind));
     let parts = Schema {
         fields: vec![
@@ -181,7 +200,12 @@ fn schemas() -> (Schema, Schema) {
         key: vec!["part".to_string(), "position".to_string()],
         ..Schema::default()
     };
-    (parts, data)
+    let markers = Schema {
+        fields: vec![field("part", Kind::Integer), field("row", Kind::Integer)],
+        key: vec!["part".to_string(), "row".to_string()],
+        ..Schema::default()
+    };
+    (parts, data, markers)
 }
 
 fn bytes(bytes: Vec<u8>) -> Value<'static> {
@@ -264,7 +288,7 @@ impl Store {
 
     /// Declares the tables of rows that hold the column table `name`.
     fn part_tables(&self, name: &str) -> Result<Disk> {
-        let (parts, data) = schemas();
+        let (parts, data, markers) = schemas();
         let held = |name: String, schema: Schema| {
             let declared = self.tables.borrow().get(&name).cloned();
             match declared {
@@ -275,18 +299,64 @@ impl Store {
         Ok(Disk {
             parts: held(parts_of(name), parts)?,
             data: held(data_of(name), data)?,
+            markers: held(markers_of(name), markers)?,
             pages: Arc::default(),
             next: Arc::new(Word::new(1)),
             retired: Arc::default(),
         })
     }
 
-    /// Makes the rows of `adding` its column table's, all or none.
+    /// Makes the rows of `adding` its column table's, all or none. In a keyed table, no row
+    /// may have the key of one there is.
     pub fn append(&self, adding: Adding) -> Result<()> {
         let _turn = self.turn()?;
         let table = adding.table().clone();
+        if table.keyed() {
+            table.check_new(&adding.keys)?;
+        }
         let freezes = adding.freezes();
         self.change(&table, freezes, || adding.finish())
+    }
+
+    /// Makes the rows of `adding` its keyed column table's in place of those with their
+    /// keys, all or none.
+    pub fn upsert_columns(&self, adding: Adding) -> Result<()> {
+        let _turn = self.turn()?;
+        let table = adding.table().clone();
+        ensure!(
+            table.keyed(),
+            "{}: upsert replaces rows by key, and the table has none",
+            table.name
+        );
+        let keys: std::collections::BTreeSet<Vec<u8>> = adding.keys.iter().cloned().collect();
+        ensure!(
+            keys.len() == adding.keys.len(),
+            "{}: two rows have the same key",
+            table.name
+        );
+        self.transaction(|| {
+            self.change(&table, true, || table.delete_keys(&keys).map(drop))?;
+            let freezes = adding.freezes();
+            self.change(&table, freezes, || adding.finish())
+        })
+    }
+
+    /// Deletes the rows of the keyed column table `table` whose keys are among `keys`, as
+    /// `Appended::key_bytes()` gives them, and gives how many.
+    pub fn delete_columns(&self, table: &Arc<Appended>, keys: Vec<Vec<u8>>) -> Result<usize> {
+        let _turn = self.turn()?;
+        ensure!(
+            table.keyed(),
+            "{}: rows are deleted by key, and the table has none",
+            table.name
+        );
+        let keys = keys.into_iter().collect();
+        let mut count = 0;
+        self.change(table, true, || {
+            count = table.delete_keys(&keys)?;
+            Ok(())
+        })?;
+        Ok(count)
     }
 
     /// Moves the delta of `table` into blocks; see the glossary of `columns`.
@@ -321,13 +391,14 @@ impl Store {
             }
             return Ok(());
         };
-        let disk = match self.is_bare(&disk.parts) || self.is_bare(&disk.data) {
+        let disk = match self.is_bare(&disk.parts) || self.is_bare(&disk.data) || self.is_bare(&disk.markers) {
             // The tables were made as a mirror, which has since been promoted.
             true => {
                 let declared = self.part_tables(&table.name)?;
                 let disk = Disk {
                     parts: declared.parts,
                     data: declared.data,
+                    markers: declared.markers,
                     ..disk
                 };
                 table.disk.set(Some(disk.clone()));
@@ -394,6 +465,27 @@ impl Store {
         };
         let delete_part = |part: i64| self.delete(&disk.parts, disk.parts.key_of(|_| Value::Int(part))?);
         let kept: HashSet<*const Blocks> = after.frozen.iter().map(|entry| Arc::as_ptr(&entry.blocks)).collect();
+        let earlier: HashMap<*const Blocks, &Entry> = before
+            .frozen
+            .iter()
+            .map(|entry| (Arc::as_ptr(&entry.blocks), entry))
+            .collect();
+        for entry in after.frozen.iter() {
+            let (Some(deleted), Some(was)) = (&entry.deleted, earlier.get(&Arc::as_ptr(&entry.blocks))) else {
+                continue;
+            };
+            for place in deleted.places(0) {
+                if was.deleted.as_ref().is_some_and(|was| was.get(place as usize)) {
+                    continue;
+                }
+                let (part, row) = entry.part_of(place as usize)?;
+                self.put(
+                    &disk.markers,
+                    vec![Value::Int(part), Value::Int(row)].into(),
+                    Put::Insert,
+                )?;
+            }
+        }
         let mut removed = false;
         for entry in before
             .frozen
@@ -401,6 +493,10 @@ impl Store {
             .filter(|entry| !kept.contains(&Arc::as_ptr(&entry.blocks)))
         {
             removed = true;
+            for place in entry.deleted.iter().flat_map(|deleted| deleted.places(0)) {
+                let (part, row) = entry.part_of(place as usize)?;
+                self.delete(&disk.markers, disk.markers.key_of(|at| Value::Int([part, row][at]))?)?;
+            }
             let mut retired = disk.retired.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             for (at, part) in entry.parts.iter().enumerate() {
                 delete_part(*part)?;
@@ -501,7 +597,7 @@ impl Store {
         let Some(disk) = table.disk.borrow().clone() else {
             return Ok(());
         };
-        let retired = disk.parts.retired.get() || disk.data.retired.get();
+        let retired = disk.parts.retired.get() || disk.data.retired.get() || disk.markers.retired.get();
         if retired {
             let found = |name: String| {
                 let table = self.tables.borrow().get(&name).cloned();
@@ -510,6 +606,7 @@ impl Store {
             table.disk.set(Some(Disk {
                 parts: found(parts_of(&table.name))?,
                 data: found(data_of(&table.name))?,
+                markers: found(markers_of(&table.name))?,
                 pages: Arc::default(),
                 next: Arc::new(Word::new(1)),
                 retired: Arc::default(),
@@ -612,6 +709,8 @@ pub struct Adding {
     rows: Vec<Row>,
     packed: Option<Packed>,
     count: usize,
+    /// The keys of the rows, in a keyed table.
+    keys: Vec<Vec<u8>>,
 }
 
 /// Rows in blocks, in the order they came.
@@ -650,6 +749,9 @@ impl Adding {
     /// Adds `row`, which fits the schema.
     pub fn push(&mut self, row: Row) -> Result<()> {
         self.count += 1;
+        if self.table.keyed() {
+            self.keys.push(self.table.key_of(&row)?);
+        }
         if let Some(packed) = &mut self.packed {
             return packed.push(&self.table, &row);
         }
@@ -718,6 +820,11 @@ struct Entry {
     place: Option<i64>,
     /// The part of each block, once it is stored.
     parts: Vec<i64>,
+    /// See the glossary. None when no row is deleted.
+    deleted: Option<Arc<Bits>>,
+    /// The least and greatest key of the rows, deleted or not, once `locate()` has
+    /// needed them, or none if there are no rows.
+    keys: Arc<OnceLock<Option<KeyRange>>>,
 }
 
 impl Entry {
@@ -727,12 +834,109 @@ impl Entry {
 
     /// An entry of `blocks` in the place of entries whose least place is `place`.
     fn replacing(blocks: Blocks, place: Option<i64>) -> Entry {
+        Entry::stored(Arc::new(blocks), place, Vec::new())
+    }
+
+    fn stored(blocks: Arc<Blocks>, place: Option<i64>, parts: Vec<i64>) -> Entry {
         Entry {
-            blocks: Arc::new(blocks),
+            blocks,
             place,
-            parts: Vec::new(),
+            parts,
+            deleted: None,
+            keys: Arc::default(),
         }
     }
+
+    /// How many of the rows are not deleted.
+    fn live(&self) -> usize {
+        self.len() - self.deleted.as_ref().map_or(0, |deleted| deleted.count())
+    }
+
+    /// Calls `each` with the place and the fields of each row that is not deleted, until
+    /// it gives false.
+    fn visit_live(&self, each: &mut dyn FnMut(usize, &dyn Record) -> Result<bool>) -> Result<()> {
+        let (mut place, mut going, mut outcome) = (0, true, Ok(()));
+        self.blocks.visit(0, usize::MAX, &mut |record| {
+            let at = place;
+            place += 1;
+            if !going || self.deleted.as_ref().is_some_and(|deleted| deleted.get(at)) {
+                return;
+            }
+            match each(at, record) {
+                Ok(true) => {}
+                Ok(false) => going = false,
+                Err(error) => {
+                    outcome = Err(error);
+                    going = false;
+                }
+            }
+        });
+        outcome
+    }
+
+    /// Gives the rows that are not deleted to `stage`: as `Blocks::replay()` gives them if
+    /// none is, and otherwise one by one, as a batch would hold deleted rows.
+    fn replay_live(&self, stage: &mut dyn Stage, layout: &Layout) -> Result<()> {
+        if self.deleted.is_none() {
+            return self.blocks.replay(stage, layout);
+        }
+        self.visit_live(&mut |_, record| {
+            stage.push(record)?;
+            Ok(!stage.done())
+        })
+    }
+
+    /// The part of the block that holds the row at `place`, and the row's place in it.
+    fn part_of(&self, mut place: usize) -> Result<(i64, i64)> {
+        for (at, part) in self.parts.iter().enumerate() {
+            let rows = self.rows_of(at);
+            if place < rows {
+                return Ok((*part, place as i64));
+            }
+            place -= rows;
+        }
+        bail!("a row of a column table is in no stored block")
+    }
+
+    /// See `keys` in the struct.
+    fn keys(&self, table: &Appended) -> Result<Option<&KeyRange>> {
+        if self.keys.get().is_none() {
+            let mut range: Option<KeyRange> = None;
+            let mut failed = None;
+            self.blocks
+                .visit(0, usize::MAX, &mut |record| match table.key_of(record) {
+                    Ok(key) => match &mut range {
+                        None => range = Some((key.clone(), key)),
+                        Some((least, greatest)) => {
+                            if key < *least {
+                                *least = key;
+                            } else if key > *greatest {
+                                *greatest = key;
+                            }
+                        }
+                    },
+                    Err(error) => {
+                        failed.get_or_insert(error);
+                    }
+                });
+            if let Some(error) = failed {
+                return Err(error);
+            }
+            let _ = self.keys.set(range);
+        }
+        Ok(self.keys.get().and_then(Option::as_ref))
+    }
+}
+
+/// The least and greatest of some keys.
+type KeyRange = (Vec<u8>, Vec<u8>);
+
+/// Where a row of a version is: a frozen entry and the row's place in it, or its place
+/// in the delta.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Place {
+    Frozen(usize, usize),
+    Delta(usize),
 }
 
 impl std::ops::Deref for Entry {
@@ -866,7 +1070,7 @@ pub(super) enum Before {
 impl Version {
     /// How many rows there are.
     pub fn len(&self) -> usize {
-        self.frozen.iter().map(|blocks| blocks.len()).sum::<usize>() + self.delta.len()
+        self.frozen.iter().map(Entry::live).sum::<usize>() + self.delta.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -901,8 +1105,25 @@ impl Version {
 impl Appended {
     /// The table `name` of rows of `schema`, ordered by the field `order` names.
     pub(super) fn new(name: &str, schema: Arc<Schema>, order: Option<&str>) -> Result<Appended> {
-        if !schema.key.is_empty() || !schema.indexes.is_empty() {
-            bail!("{name}: a column table has no key or index, so its schema names none");
+        if !schema.indexes.is_empty() {
+            bail!("{name}: a column table has no index, so its schema names none");
+        }
+        let mut key = Vec::with_capacity(schema.key.len());
+        for field in &schema.key {
+            let Some(at) = schema.fields.iter().position(|(known, _)| known == field) else {
+                bail!("{name}: the key names {field}, which is not a field of the schema");
+            };
+            let kind = &schema.fields[at].1;
+            if kind.optional {
+                bail!("{name}: the key names {field}, which may be missing, so it could not name a row");
+            }
+            if matches!(kind.kind, Kind::Any | Kind::List(_) | Kind::Object(_)) {
+                bail!(
+                    "{name}: the key names {field}, a field of {}, which cannot name a row",
+                    kind.name()
+                );
+            }
+            key.push(at);
         }
         let order = match order {
             None => None,
@@ -927,6 +1148,7 @@ impl Appended {
             name: name.to_string(),
             schema,
             order,
+            key,
             version: Locked::default(),
             full: Word::new(BLOCK),
             disk: Locked::default(),
@@ -946,6 +1168,7 @@ impl Appended {
             name: self.name.clone(),
             schema: plain.clone()?,
             order: self.order,
+            key: self.key.clone(),
             version: Locked::new(self.version()),
             full: Word::new(self.full.get()),
             disk: Locked::default(),
@@ -1101,11 +1324,7 @@ impl Appended {
             for (place, part, head) in &heads {
                 let mut blocks = Blocks::default();
                 blocks.push_stored(head, disk.source(*part))?;
-                frozen.push(Entry {
-                    blocks: Arc::new(blocks),
-                    place: Some(*place),
-                    parts: vec![*part],
-                });
+                frozen.push(Entry::stored(Arc::new(blocks), Some(*place), vec![*part]));
             }
             if let (Some(at), Some(blocks)) = (self.order, frozen.last()) {
                 version.newest = Some(blocks.last(at)?);
@@ -1120,6 +1339,7 @@ impl Appended {
             });
             self.note_order(&mut version, from)?;
         }
+        self.mark_deleted(&disk, &mut version)?;
         *self.version.borrow_mut() = version;
         Ok(())
     }
@@ -1131,6 +1351,7 @@ impl Appended {
             rows: Vec::new(),
             packed: None,
             count: 0,
+            keys: Vec::new(),
         }
     }
 
@@ -1162,10 +1383,11 @@ impl Appended {
             }
         }
         for (target, rows) in targets {
-            let mut held: Vec<Row> = Vec::with_capacity(frozen[target].len() + rows.len());
-            frozen[target].visit(0, usize::MAX, &mut |record| {
+            let mut held: Vec<Row> = Vec::with_capacity(frozen[target].live() + rows.len());
+            frozen[target].visit_live(&mut |_, record| {
                 held.push((0..record.len()).map(|at| record.get(at).owned()).collect());
-            });
+                Ok(true)
+            })?;
             let mut blocks = Blocks::default();
             let mut given = rows.into_iter().peekable();
             for row in held {
@@ -1292,14 +1514,14 @@ impl Appended {
             let [.., earlier, later] = &frozen[..] else {
                 return Ok(());
             };
-            let (earlier_rows, later_rows) = (earlier.len(), later.len());
+            let (earlier_rows, later_rows) = (earlier.live(), later.live());
             if earlier_rows + later_rows > self.full.get() || later_rows * 2 < earlier_rows {
                 return Ok(());
             }
             let made = Rc::new(RefCell::new(Blocks::default()));
             let mut into = Into(made.clone());
-            earlier.replay(&mut into, &layout)?;
-            later.replay(&mut into, &layout)?;
+            earlier.replay_live(&mut into, &layout)?;
+            later.replay_live(&mut into, &layout)?;
             into.finish()?;
             drop(into);
             let place = [earlier.place, later.place].into_iter().flatten().min();
@@ -1339,7 +1561,7 @@ impl Appended {
                 before,
                 dropped: 0,
             };
-            blocks.replay(&mut from, &layout)?;
+            blocks.replay_live(&mut from, &layout)?;
             from.into.finish()?;
             let dropped = from.dropped;
             drop(from);
@@ -1381,11 +1603,11 @@ impl Appended {
     /// delta row by row. Calls neither `start()` nor `finish()`.
     pub fn read(&self, version: &Version, stage: &mut dyn Stage) -> Result<()> {
         let layout = Layout::named(self.fields());
-        for blocks in version.frozen.iter() {
+        for entry in version.frozen.iter() {
             if stage.done() {
                 return Ok(());
             }
-            blocks.replay(stage, &layout)?;
+            entry.replay_live(stage, &layout)?;
         }
         self.delta(version)?.read(stage, &layout)
     }
@@ -1477,6 +1699,177 @@ impl Appended {
 
     fn compare(&self, a: &Value<'_>, b: &Value<'_>) -> Result<Ordering> {
         crate::group::compare(&self.name, a, b)
+    }
+
+    /// Whether the schema names a key; see the glossary.
+    pub fn keyed(&self) -> bool {
+        !self.key.is_empty()
+    }
+
+    /// The key of the row `record`, as `key_bytes()` gives it.
+    fn key_of(&self, record: &dyn Record) -> Result<Vec<u8>> {
+        let mut key = Vec::new();
+        for at in &self.key {
+            super::codec::key(&mut key, &record.get(*at)).with_context(|| self.name.clone())?;
+        }
+        Ok(key)
+    }
+
+    /// The key whose fields have `values`, in the key's order and of their fields' types.
+    pub fn key_bytes(&self, values: &[Value<'_>]) -> Result<Vec<u8>> {
+        ensure!(
+            values.len() == self.key.len(),
+            "{}: a key has {} fields",
+            self.name,
+            self.key.len()
+        );
+        let mut key = Vec::new();
+        for value in values {
+            super::codec::key(&mut key, value).with_context(|| self.name.clone())?;
+        }
+        Ok(key)
+    }
+
+    /// The places of the rows of `version` whose keys are among `keys`, with their keys.
+    /// A frozen entry is read only if its range of keys holds one of them.
+    fn locate(&self, version: &Version, keys: &std::collections::BTreeSet<Vec<u8>>) -> Result<Vec<(Vec<u8>, Place)>> {
+        let mut found = Vec::new();
+        if keys.is_empty() {
+            return Ok(found);
+        }
+        for (index, entry) in version.frozen.iter().enumerate() {
+            let Some((least, greatest)) = entry.keys(self)? else {
+                continue;
+            };
+            if keys.range(least.clone()..=greatest.clone()).next().is_none() {
+                continue;
+            }
+            entry.visit_live(&mut |place, record| {
+                let key = self.key_of(record)?;
+                if keys.contains(&key) {
+                    found.push((key, Place::Frozen(index, place)));
+                }
+                Ok(true)
+            })?;
+        }
+        for (place, row) in version.delta.iter().enumerate() {
+            let key = self.key_of(row)?;
+            if keys.contains(&key) {
+                found.push((key, Place::Delta(place)));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Fails if a row has one of `keys`, or two of them are the same.
+    fn check_new(&self, keys: &[Vec<u8>]) -> Result<()> {
+        let set: std::collections::BTreeSet<Vec<u8>> = keys.iter().cloned().collect();
+        ensure!(set.len() == keys.len(), "{}: two rows have the same key", self.name);
+        ensure!(
+            self.locate(&self.version(), &set)?.is_empty(),
+            "{}: a row has this key",
+            self.name
+        );
+        Ok(())
+    }
+
+    /// Deletes the rows whose keys are among `keys`, and gives how many. A row of the
+    /// delta goes at once, and one of a frozen entry is marked; see `deleted` in the
+    /// glossary.
+    fn delete_keys(&self, keys: &std::collections::BTreeSet<Vec<u8>>) -> Result<usize> {
+        let found = self.locate(&self.version(), keys)?;
+        if found.is_empty() {
+            return Ok(0);
+        }
+        let mut version = self.version.borrow_mut();
+        let mut gone = HashSet::new();
+        let mut marked: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+        for (_, place) in &found {
+            match *place {
+                Place::Delta(at) => drop(gone.insert(at)),
+                Place::Frozen(index, at) => marked.entry(index).or_default().push(at),
+            }
+        }
+        if !gone.is_empty() {
+            let kept: Delta = version
+                .delta
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| !gone.contains(at))
+                .map(|(_, row)| row.clone())
+                .collect();
+            version.clear_delta();
+            version.delta = Arc::new(kept);
+            self.note_order(&mut version, 0)?;
+        }
+        if !marked.is_empty() {
+            let layout = Layout::named(self.fields());
+            let frozen = Arc::make_mut(&mut version.frozen);
+            let mut emptied = Vec::new();
+            for (index, places) in marked {
+                let entry = &mut frozen[index];
+                let mut deleted = entry
+                    .deleted
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_else(|| Bits::zeros(entry.len()));
+                places.iter().for_each(|at| deleted.set(*at));
+                let count = deleted.count();
+                if count == entry.len() {
+                    emptied.push(index);
+                    continue;
+                }
+                entry.deleted = Some(Arc::new(deleted));
+                if count * REWRITTEN >= entry.len() {
+                    let made = Rc::new(RefCell::new(Blocks::default()));
+                    let mut into = Into(made.clone());
+                    entry.replay_live(&mut into, &layout)?;
+                    into.finish()?;
+                    drop(into);
+                    *entry = Entry::replacing(made.take(), entry.place);
+                }
+            }
+            emptied.into_iter().rev().for_each(|index| drop(frozen.remove(index)));
+            if frozen.is_empty() {
+                version.newest = None;
+            }
+        }
+        Ok(found.len())
+    }
+
+    /// Marks the deleted rows of the frozen entries of `version` as the markers on disk
+    /// say; see the glossary.
+    fn mark_deleted(&self, disk: &Disk, version: &mut Version) -> Result<()> {
+        let mut blocks = HashMap::new();
+        for (index, entry) in version.frozen.iter().enumerate() {
+            let mut offset = 0;
+            for (at, part) in entry.parts.iter().enumerate() {
+                blocks.insert(*part, (index, offset));
+                offset += entry.rows_of(at);
+            }
+        }
+        let mut marked: HashMap<usize, Bits> = HashMap::new();
+        disk.markers.scan(|_, values| {
+            let (Value::Int(part), Value::Int(row)) = (&values[0], &values[1]) else {
+                bail!("{}: a marker is damaged", disk.markers.name);
+            };
+            if let Some((index, offset)) = blocks.get(part) {
+                let len = version.frozen[*index].len();
+                marked
+                    .entry(*index)
+                    .or_insert_with(|| Bits::zeros(len))
+                    .set(offset + *row as usize);
+            }
+            Ok(true)
+        })?;
+        let changed = |(index, entry): (usize, &Entry)| entry.deleted.as_deref() != marked.get(&index);
+        if version.frozen.iter().enumerate().any(changed) {
+            let frozen = Arc::make_mut(&mut version.frozen);
+            for (index, entry) in frozen.iter_mut().enumerate() {
+                entry.deleted = marked.remove(&index).map(Arc::new);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1774,6 +2167,139 @@ mod tests {
                         expected = unsure;
                     }
                     assert_eq!(found, sorted(expected.clone()), "seed {seed}: after a crash");
+                }
+            }
+        }
+    }
+
+    /// A keyed column table on disk holds the rows a map by key would, through upserts,
+    /// deletes, appends, freezes, checkpoints, transactions that fail and crashes, with
+    /// deleted rows marked in frozen blocks and rewritten out of them.
+    #[test]
+    fn a_keyed_column_table_holds_what_a_map_would_through_deletes_and_crashes() {
+        use std::collections::BTreeMap;
+
+        use crate::store::crash::{generator, runs};
+        use crate::store::disk::Sim;
+        use crate::store::{Durability, Options};
+        type Map = BTreeMap<i64, (i64, i64)>;
+        let open = |sim: &Arc<Sim>| -> Result<(Store, Arc<Appended>)> {
+            let disk = Arc::new(sim.clone());
+            let store = Store::open_on(
+                disk,
+                Some(std::path::Path::new("/shop")),
+                Options::new(Durability::Commit),
+            )?;
+            let field = |name: &str| (name.to_string(), Type::new(Kind::Integer));
+            let schema = Schema {
+                fields: vec![field("id"), field("value"), field("n")],
+                key: vec!["id".to_string()],
+                ..Schema::default()
+            };
+            let table = store.columns("t", Arc::new(schema), Some("value"))?;
+            table.full.set(20);
+            Ok((store, table))
+        };
+        let found = |table: &Appended| -> Map {
+            let rows = read(table, &table.version());
+            assert_eq!(rows.len(), table.version().len());
+            let mut map = Map::new();
+            for row in rows {
+                let [Value::Int(id), Value::Int(value), Value::Int(n)] = row[..] else {
+                    panic!("a row is three numbers");
+                };
+                assert!(map.insert(id, (value, n)).is_none(), "two rows have the key {id}");
+            }
+            map
+        };
+        for seed in runs(60) {
+            let mut random = generator(seed);
+            let mut sim = Sim::new();
+            let (mut store, mut columns) = open(&sim).unwrap();
+            let (mut expected, mut unsure, mut n): (Map, Option<Map>, i64) = (Map::new(), None, 0);
+            for _ in 0..60 {
+                let mut rows = |random: &mut dyn FnMut(u64) -> u64, fresh: bool| -> Vec<(i64, i64, i64)> {
+                    let count = [1, 3, 10, 25][random(4) as usize];
+                    let mut ids: Vec<i64> = (0..count)
+                        .map(|_| {
+                            if fresh {
+                                1000 + n + random(1000) as i64 * 1000
+                            } else {
+                                random(80) as i64
+                            }
+                        })
+                        .collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    ids.into_iter()
+                        .map(|id| {
+                            n += 1;
+                            (id, random(200) as i64, n)
+                        })
+                        .collect()
+                };
+                let adding = |rows: &[(i64, i64, i64)]| -> Result<Adding> {
+                    let mut adding = columns.adding();
+                    for (id, value, n) in rows {
+                        adding.push(vec![Value::Int(*id), Value::Int(*value), Value::Int(*n)].into())?;
+                    }
+                    Ok(adding)
+                };
+                let key = |id: i64| columns.key_bytes(&[Value::Int(id)]).unwrap();
+                if random(8) == 0 {
+                    sim.fail_after(1 + random(5));
+                }
+                let mut then = expected.clone();
+                let outcome = match random(10) {
+                    0 => store.freeze(&columns),
+                    1 => store.checkpoint(),
+                    2 | 3 => {
+                        let ids: Vec<i64> = (0..1 + random(12)).map(|_| random(80) as i64).collect();
+                        ids.iter().for_each(|id| {
+                            then.remove(id);
+                        });
+                        let keys = ids.iter().map(|id| key(*id)).collect();
+                        store.delete_columns(&columns, keys).map(drop)
+                    }
+                    4 => {
+                        let rows = rows(&mut random, false);
+                        let failed: Result<()> = store.transaction(|| {
+                            store.upsert_columns(adding(&rows)?)?;
+                            bail!("the transaction fails")
+                        });
+                        assert!(failed.is_err());
+                        Ok(())
+                    }
+                    5 => {
+                        let rows = rows(&mut random, true);
+                        rows.iter().for_each(|(id, value, n)| {
+                            then.insert(*id, (*value, *n));
+                        });
+                        store.append(adding(&rows).unwrap())
+                    }
+                    _ => {
+                        let rows = rows(&mut random, false);
+                        rows.iter().for_each(|(id, value, n)| {
+                            then.insert(*id, (*value, *n));
+                        });
+                        store.upsert_columns(adding(&rows).unwrap())
+                    }
+                };
+                let failed = outcome.is_err();
+                match outcome {
+                    Ok(()) => expected = then,
+                    Err(_) => unsure = Some(then),
+                }
+                sim.clear_failure();
+                assert_eq!(found(&columns), expected, "seed {seed}");
+                if failed || random(6) == 0 {
+                    sim = sim.crashed(&mut random);
+                    (store, columns) = open(&sim).unwrap_or_else(|error| panic!("seed {seed}: {error:#}"));
+                    let after = found(&columns);
+                    if let Some(unsure) = unsure.take().filter(|unsure| after == *unsure) {
+                        expected = unsure;
+                    }
+                    assert_eq!(after, expected, "seed {seed}: after a crash");
                 }
             }
         }

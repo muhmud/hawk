@@ -2679,10 +2679,41 @@ shop:table("orders", orders_v1, { version = 1 }):upgrade()
 t:append(row or { row, ... } or stream)
 ```
 
-Adds rows, all or none, and gives how many. See [Stores](stores.md).
+Adds rows, all or none, and gives how many. In a table with a key, no row may have the
+key of one there is. See [Stores](stores.md).
 
 ```lua
 ticks:append { at = timestamp("2026-03-05T09:00:00Z"), item = "pad", price = 4.1 }
+```
+
+### upsert
+
+```lua
+t:upsert(row or { row, ... } or stream)
+```
+
+In a table with a key, adds rows each in place of the row with its key, all or none, and
+gives how many. See [Stores](stores.md).
+
+```lua
+facts = shop:table("facts", schema({ id = types.integer, qty = types.integer }, { key = "id" }), { engine = "columns" })
+facts:append { { id = 1, qty = 2 }, { id = 2, qty = 5 } }
+facts:upsert { id = 1, qty = 3 }
+```
+
+### delete
+
+```lua
+t:delete(key or { key, ... })
+```
+
+In a table with a key, deletes the rows with those keys, and gives how many there were.
+See [Stores](stores.md).
+
+```lua
+facts = shop:table("facts", schema({ id = types.integer, qty = types.integer }, { key = "id" }), { engine = "columns" })
+facts:append { { id = 1, qty = 2 }, { id = 2, qty = 5 } }
+facts:delete(2)
 ```
 
 ### rows

@@ -34,8 +34,8 @@ type Row = crate::value::Value<'static>;
 /// the process or its environment.
 ///
 /// NOTE: a name that `define()` gains and that reaches any of these has to be added.
-const DENIED: [&str; 11] = [
-    "archive", "connect", "env", "every", "exit", "logs", "mcp", "mirror", "response", "serve", "store",
+const DENIED: [&str; 12] = [
+    "archive", "connect", "env", "every", "exit", "logs", "mcp", "mirror", "response", "serve", "star", "store",
 ];
 
 /// The most bytes an answer has when a call does not say.

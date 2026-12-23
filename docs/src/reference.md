@@ -1990,6 +1990,29 @@ See [Transactions across stores](transactions.md).
 tm = transactions(shop, { bank = connect("hawk://db2:7070/bank") })
 ```
 
+### star
+
+```lua
+star(olap, { name =, from =, fact = { table =, order =, keys =, measures = }, dimensions = }) --> star
+```
+
+A star schema in `olap`, kept from the tables of `from` by a follower: a keyed column
+table of the fact named `name`, and a keyed table of each dimension named
+`name_dimension`. `star:rows()` is the fact with each dimension's columns. See
+[Stores](stores.md).
+
+```lua
+lines = shop:table("lines", schema({ id = types.integer, at = types.timestamp, item = types.text, qty = types.integer }, { key = "id" }))
+lines:insert { id = 1, at = timestamp("2026-03-02T09:00:00Z"), item = "pen", qty = 3 }
+sales = star(store(), {
+  name = "sales",
+  from = shop,
+  fact = { table = "lines", order = "at", keys = { item = "item", day = |date(at)| }, measures = { qty = sum("qty") } },
+  dimensions = { item = { table = "stock", columns = { "name" } }, day = { calendar = { from = "2026-01-01", to = "2026-12-31" } } },
+})
+sales:rows():select { "id", "qty", "item_name", "day_weekday" }:write()
+```
+
 ## Types {#types}
 
 ### integer
@@ -2751,6 +2774,29 @@ See [Stores](stores.md).
 
 ```lua
 ticks:drop { before = timestamp("2026-03-03T00:00:00Z") }
+```
+
+## What a star does {#star}
+
+### rows
+
+```lua
+star:rows() --> stream
+```
+
+The fact with the columns of each dimension, named `DIMENSION_COLUMN`. A fact whose
+dimension lacks its row has nulls for that dimension's columns. See [Stores](stores.md).
+
+```lua
+lines = shop:table("lines", schema({ id = types.integer, at = types.timestamp, qty = types.integer }, { key = "id" }))
+lines:insert { id = 1, at = timestamp("2026-03-02T09:00:00Z"), qty = 3 }
+sales = star(store(), {
+  name = "sales",
+  from = shop,
+  fact = { table = "lines", keys = { day = |date(at)| }, measures = { qty = sum("qty") } },
+  dimensions = { day = { calendar = { from = "2026-01-01", to = "2026-12-31" } } },
+})
+sales:rows():select { "day", "day_quarter", "qty" }:write()
 ```
 
 ## What a view does {#view}

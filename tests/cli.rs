@@ -3292,6 +3292,131 @@ fn a_follower_into_a_store_applies_each_transaction_once_through_crashes() {
 }
 
 #[test]
+fn a_star_keeps_its_fact_and_dimensions_from_the_source_through_runs_and_a_migration() {
+    let dir = dir("star");
+    let run = |program: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_hawk"))
+            .arg(program)
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        );
+        (output.status.success(), stdout, stderr)
+    };
+    let ok = |program: &str| {
+        let (success, stdout, stderr) = run(program);
+        assert!(success, "{stderr}");
+        stdout
+    };
+    let lines = |version: &str| {
+        let note = match version {
+            "2" => ", note = types.optional(types.text) }, { key = \"id\" }), { migrate = true })",
+            _ => " }, { key = \"id\" }))",
+        };
+        format!(
+            "shop = store('shop', {{ keep = '7d' }})\n\
+             customers = shop:table('customers', schema({{ id = types.integer, name = types.text, city = types.text }}, {{ key = 'id' }}))\n\
+             lines = shop:table('order_lines', schema({{ id = types.integer, at = types.timestamp, customer_id = types.integer, qty = types.integer, price = types.decimal{note}\n"
+        )
+    };
+    let star = |extra: &str| {
+        format!(
+            r#"olap = store("olap")
+            sales = star(olap, {{
+              name = "sales",
+              from = shop,
+              fact = {{
+                table = "order_lines",
+                order = "at",
+                keys = {{ customer = "customer_id", day = |date(at)| }},
+                measures = {{ qty = sum("qty"), amount = sum(|qty * price|), lines = count() }},
+              }},
+              dimensions = {{
+                customer = {{ table = "customers", key = "id", columns = {{ "name", "city" }} }},
+                day = {{ calendar = {{ from = "2026-01-01", to = "2026-12-31" }} }},
+              }},
+            }})
+            {extra}
+            sales:rows():each(function(r)
+              print(r.id, r.customer, r.day, r.qty, r.amount, r.customer_name, r.customer_city, r.day_quarter, r.day_weekday)
+            end)
+            local function count(t) local n = 0 t:rows():each(function() n = n + 1 end) return n end
+            print(#sales.facts, count(sales.dimensions.customer), count(sales.dimensions.day))"#
+        )
+    };
+    // The base, then commits after it, with a fact whose customer is not there yet.
+    let first = ok(&format!(
+        "{}customers:upsert {{ {{ id = 1, name = 'ann', city = 'leeds' }}, {{ id = 2, name = 'bob', city = 'york' }} }}\n\
+         lines:upsert {{ id = 1, at = timestamp('2026-12-01T10:00:00Z'), customer_id = 1, qty = 2, price = decimal('1.50') }}\n{}",
+        lines("1"),
+        star(
+            "lines:upsert { id = 2, at = timestamp('2026-12-05T10:00:00Z'), customer_id = 3, qty = 1, price = decimal('4.00') }\n\
+             lines:update { id = 1, qty = 5 }"
+        )
+    ));
+    assert_eq!(
+        first,
+        "1\t1\t2026-12-01\t5\t7.50\tann\tleeds\t4\t2\n\
+         2\t3\t2026-12-05\t1\t4.00\tnil\tnil\t4\t6\n\
+         2\t2\t365\n"
+    );
+    // The position holds, so a commit made while the star was not running is applied
+    // once, as is the customer who arrives late.
+    ok(&format!(
+        "{}lines:delete(1)\ncustomers:upsert {{ id = 3, name = 'cy', city = 'hull' }}",
+        lines("1")
+    ));
+    assert_eq!(
+        ok(&format!("{}{}", lines("1"), star(""))),
+        "2\t3\t2026-12-05\t1\t4.00\tcy\thull\t4\t6\n1\t3\t365\n"
+    );
+    // A migration of the source rebuilds the fact from the rows that follow it.
+    ok(&format!(
+        "{}lines:upsert {{ id = 7, at = timestamp('2026-12-03T10:00:00Z'), customer_id = 2, qty = 3, price = decimal('2.00'), note = 'x' }}",
+        lines("2")
+    ));
+    assert_eq!(
+        ok(&format!("shop = store('shop', {{ keep = '7d' }})\n{}", star(""))),
+        "7\t2\t2026-12-03\t3\t6.00\tbob\tyork\t4\t4\n2\t3\t2026-12-05\t1\t4.00\tcy\thull\t4\t6\n2\t3\t365\n"
+    );
+    // A definition that does not fit the source fails before anything is declared.
+    let failed = |change: (&str, &str)| {
+        let program = format!("shop = store('shop', {{ keep = '7d' }})\n{}", star("")).replace(change.0, change.1);
+        let (success, _, stderr) = run(&program);
+        assert!(!success, "{program}");
+        stderr.lines().next().unwrap_or_default().to_string()
+    };
+    assert_eq!(
+        failed(("table = \"order_lines\"", "table = \"lines\"")),
+        "hawk: runtime error: star: fact: the store from has no table called \"lines\""
+    );
+    assert_eq!(
+        failed(("customer = \"customer_id\"", "customer = \"customer\"")),
+        "hawk: runtime error: star: fact: the key customer names customer, which \"order_lines\" has no field called"
+    );
+    assert_eq!(
+        failed(("customer = \"customer_id\", ", "")),
+        "hawk: runtime error: star: dimension customer: the fact has no key that names it"
+    );
+    assert_eq!(
+        failed(("key = \"id\", columns", "key = \"name\", columns")),
+        "hawk: runtime error: star: dimension customer: the key of \"customers\" is id, which a dimension's key has to be, and has to be one field"
+    );
+    assert_eq!(
+        failed(("qty = sum(\"qty\")", "qty = sum(\"qty\"):where |qty > 1|")),
+        "hawk: runtime error: star: fact: the measure qty is a plain aggregate of the source's fields, e.g. sum(\"qty\") or sum(|qty * price|)"
+    );
+    assert_eq!(
+        failed(("customer = \"customer_id\"", "customer = \"at\"")),
+        "hawk: runtime error: star: fact: the key customer is at, of timestamp, which cannot equal the dimension's key, of integer"
+    );
+}
+
+#[test]
 fn readers_of_the_log_are_given_the_rows_of_column_tables() {
     let dir = dir("columns_logged");
     let declare = "olap = store('olap', { keep = '1d' })\n\

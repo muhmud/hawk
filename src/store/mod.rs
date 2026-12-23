@@ -4129,6 +4129,20 @@ impl Store {
         self.catalog.borrow().contains_key(name)
     }
 
+    /// The schema of the table `name`, declared or not, or none if the store lacks it.
+    /// A table this program has not declared has what its shape holds; see
+    /// `shape::schema()`.
+    pub fn schema_of(&self, name: &str) -> Option<Result<Arc<Schema>>> {
+        if let Some(table) = self.find(name).filter(|table| !self.is_bare(table)) {
+            return Some(Ok(table.schema.clone()));
+        }
+        let shape = self.catalog.borrow().get(name)?.shape.clone();
+        let schema = serde_json::from_str(&shape)
+            .context("a table's shape is JSON")
+            .and_then(|shape| shape::schema(&shape));
+        Some(schema.map(Arc::new))
+    }
+
     /// Makes `table` hold `rows` and no others, in one transaction: inserts those it
     /// lacks, puts those whose fields differ, and deletes the rest. Gives how many rows
     /// it changed, so a table that holds `rows` already is not written.

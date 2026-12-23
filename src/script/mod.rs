@@ -37,6 +37,7 @@ mod row;
 mod schema;
 pub(super) mod serve;
 mod sql;
+mod star;
 mod store;
 mod stream;
 mod text;
@@ -718,6 +719,7 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stre
     serve::define(lua, env)?;
     parts::define(lua, env)?;
     store::define(lua, env, session)?;
+    star::define(lua, env)?;
     peer::define(lua, env, session)?;
     mirror::define(lua, env, session)?;
     transactions::define(lua, env)?;

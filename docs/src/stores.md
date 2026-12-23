@@ -420,6 +420,48 @@ orders:rows():where |qty > 2|:write()
   - `olap:positions()` lists what the followers with `{ into = olap }` have applied:
     each has the `reader`, the id of the `store` it follows, the `lsn` of the last
     transaction it applied, and the time `at` which that was committed.
+- `star(olap, { name, from, fact, dimensions })` keeps a star schema in `olap` from the
+  tables of `from`, by a follower with `into = olap` named `star:NAME`:
+
+  ```lua
+  sales = star(olap, {
+    name = "sales",
+    from = shop,
+    fact = {
+      table = "order_lines",
+      order = "at",
+      keys = { customer = "customer_id", day = |date(at)| },
+      measures = { qty = sum("qty"), amount = sum(|qty * price|), lines = count() },
+    },
+    dimensions = {
+      customer = { table = "customers", key = "id", columns = { "name", "city" } },
+      day = { calendar = { from = "2020-01-01", to = "2030-12-31" } },
+    },
+  })
+  ```
+
+  - The fact is a keyed column table named as the star, with a row for each row of the
+    source table, by its key. It holds the key, the `order` field, each key of the fact,
+    named as its dimension, and the value each measure aggregates, named as the measure.
+  - A key of the fact is a field of the source or a function of its row. A measure is a
+    plain aggregate of the source's fields or of a function of its row, and `count()`
+    holds no value.
+  - A dimension is a keyed table named `NAME_DIMENSION`, e.g. `sales_customer`, with the
+    key of its source table and the `columns` chosen. A `calendar` has a row for each
+    date from `from` to `to`, by `date`, with `year`, `quarter`, `month`, `day` and
+    `weekday`, from 1 for Monday.
+  - `star()` checks the definition against the source's tables, which need not be
+    declared, before it declares anything: that each table and field is there, that
+    each key of the fact names a dimension and each dimension has a key, and that a
+    dimension's key is its table's.
+  - The follower's first transaction is the base of the tables, and then each commit's
+    changes are applied once, through crashes. A migration of a source table empties
+    what is kept from it, and the rows that follow the migration fill it again.
+  - `sales:rows()` is the fact with each dimension's columns, named `DIMENSION_COLUMN`,
+    e.g. `customer_city`. The source's keys are kept, not replaced, so a fact whose
+    dimension row has not come has nulls for its columns until it comes, and nothing is
+    rewritten then. `sales.facts` is the fact's table, and `sales.dimensions.customer`
+    a dimension's.
 - `store(dir, { keep = "30d", archive = fn })` gives `fn` each segment of the log once
   it closes, and `keep` then drops the segment only once `fn` has taken it. Hawk never
   deletes from an archive: what to keep there is yours to decide.

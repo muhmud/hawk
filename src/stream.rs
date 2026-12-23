@@ -148,6 +148,12 @@ impl Stream {
         }
     }
 
+    /// A stream of `node`, whose steps belong to `session`, such as one that a Lua
+    /// program made; see `crate::script::embed`.
+    pub(crate) fn of(node: Rc<Node>, session: Rc<Session>) -> Stream {
+        Stream { node, session }
+    }
+
     fn then(&self, node: Node) -> Stream {
         Stream {
             node: Rc::new(node),
@@ -279,7 +285,7 @@ impl Stream {
             each,
         });
         let nowhere = crate::io::Shared(std::sync::Arc::new(std::sync::Mutex::new(std::io::sink())));
-        let run = Session::rust(None);
+        let run = self.session.apart();
         run.write(node, Output::Writer(nowhere), Some(Format::Json), Look::default());
         run.execute()
     }
@@ -297,13 +303,22 @@ impl Stream {
 
     /// Runs the stream, writing its rows to `path` in the format its extension names.
     pub fn write(&self, path: impl AsRef<Path>) -> Result<()> {
-        let run = Session::rust(None);
+        let run = self.session.apart();
         run.write(
             self.node.clone(),
             Output::File(path.as_ref().to_path_buf()),
             None,
             Look::default(),
         );
+        run.execute()
+    }
+
+    /// Runs the stream, writing its rows to `writer` in `format`, as `look` says, e.g.
+    /// as the body of an HTTP response.
+    pub fn write_to(&self, writer: impl std::io::Write + Send + 'static, format: Format, look: Look) -> Result<()> {
+        let run = self.session.apart();
+        let writer = crate::io::Shared(Arc::new(std::sync::Mutex::new(writer)));
+        run.write(self.node.clone(), Output::Writer(writer), Some(format), look);
         run.execute()
     }
 }

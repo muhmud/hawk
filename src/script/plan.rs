@@ -522,6 +522,15 @@ impl Session {
         }
     }
 
+    /// A session that runs streams of this one now, with its names and `header`, and
+    /// none of the outputs it has registered.
+    pub fn apart(&self) -> Session {
+        match &self.env {
+            Some(env) => Session::new(env.clone(), self.header, None),
+            None => Session::rust(self.header),
+        }
+    }
+
     /// The environment of the program's Lua.
     ///
     /// NOTE: only the Lua layer calls this. A session of a program in Rust has none.

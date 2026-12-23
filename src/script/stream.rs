@@ -1213,6 +1213,11 @@ impl Stream {
         self.node.clone()
     }
 
+    /// The stream for a program in Rust to run; see `crate::stream`.
+    pub fn rust(&self) -> crate::stream::Stream {
+        crate::stream::Stream::of(self.node.clone(), self.session.clone())
+    }
+
     pub fn print(&self) {
         self.session
             .write(self.node.clone(), Output::Stdout, None, Look::default());

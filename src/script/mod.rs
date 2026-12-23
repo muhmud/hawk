@@ -20,6 +20,7 @@ mod client;
 pub mod code;
 mod crud;
 mod database;
+pub mod embed;
 mod files;
 mod fingerprint;
 pub mod mcp;

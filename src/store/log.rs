@@ -110,6 +110,16 @@ pub enum Op {
     /// The transaction prepared as `id` is committed, by the rows of the same record, or
     /// rolled back.
     Ended { id: String },
+    /// Rows added to the column table `name`, or deleted from it, with its fields and key
+    /// fields, for readers of the log. The table's tables of rows hold what it has, so
+    /// replay passes over it; see `store::columns`.
+    Columns {
+        name: String,
+        fields: Vec<String>,
+        key: Vec<String>,
+        rows: Vec<Vec<Value<'static>>>,
+        deleted: bool,
+    },
 }
 
 /// What a change replaced; see `before` in the glossary.
@@ -223,6 +233,9 @@ pub fn records(disk: &dyn Disk, placed: &Placed, from: u64, to: u64) -> Result<(
     Ok((Arc::unwrap_or_clone(catalog), records))
 }
 
+/// The `id` of a change to a column table, which the log names by its name alone.
+pub const COLUMNS: u64 = u64::MAX;
+
 /// A record as a reader of the log sees it: its changes to rows, and the readers whose
 /// handlers made it; see `reader` in the glossary.
 #[derive(Clone, Debug)]
@@ -278,6 +291,36 @@ impl Tx {
                     continue;
                 }
                 Op::Prepare(_) | Op::Ended { .. } => continue,
+                Op::Columns {
+                    name,
+                    fields,
+                    key,
+                    rows,
+                    deleted,
+                } => {
+                    for row in rows {
+                        let named: Vec<(String, Value<'static>)> = fields.iter().cloned().zip(row).collect();
+                        let keyed = |name: &String| named.iter().find(|(field, _)| field == name).cloned();
+                        let key = key.iter().filter_map(keyed).collect();
+                        let (before, after) = match deleted {
+                            true => (Some(named), None),
+                            false => (None, Some(named)),
+                        };
+                        tx.changes.push(Change {
+                            lsn: tx.lsn,
+                            at: tx.at,
+                            tag: tx.tag.clone(),
+                            id: COLUMNS,
+                            table: name.clone(),
+                            kind: if deleted { Kind::Delete } else { Kind::Insert },
+                            key,
+                            before,
+                            after,
+                            declared: None,
+                        });
+                    }
+                    continue;
+                }
                 Op::Put { id, values, before } => (id, None, None, before, Some(values)),
                 Op::Row { table, row, before } => (table.id, None, None, before, Some(row.to_vec())),
                 Op::Delete { id, key, before } => (id, Some(Kind::Delete), Some(key), before, None),
@@ -1824,6 +1867,23 @@ pub(super) fn ops_of(out: &mut Vec<u8>, ops: &[Op]) {
                 out.push(7);
                 codec::text(out, id);
             }
+            Op::Columns {
+                name,
+                fields,
+                key,
+                rows,
+                deleted,
+            } => {
+                out.push(8);
+                codec::text(out, name);
+                for names in [fields, key] {
+                    codec::varint(out, names.len() as u64);
+                    names.iter().for_each(|name| codec::text(out, name));
+                }
+                out.push(*deleted as u8);
+                codec::varint(out, rows.len() as u64);
+                rows.iter().for_each(|row| values_of(out, row));
+            }
         }
     }
 }
@@ -1911,6 +1971,24 @@ fn read_ops(reader: &mut Reader<'_>) -> Result<Vec<Op>> {
         if tag == 7 {
             let id = reader.text()?.to_string();
             ops.push(Op::Ended { id });
+            continue;
+        }
+        if tag == 8 {
+            let name = reader.text()?.to_string();
+            let mut names =
+                || -> Result<Vec<String>> { (0..reader.count()?).map(|_| Ok(reader.text()?.to_string())).collect() };
+            let (fields, key) = (names()?, names()?);
+            let deleted = reader.byte()? == 1;
+            let rows = (0..reader.count()?)
+                .map(|_| read_values(reader))
+                .collect::<Result<_>>()?;
+            ops.push(Op::Columns {
+                name,
+                fields,
+                key,
+                rows,
+                deleted,
+            });
             continue;
         }
         let id = reader.varint()?;

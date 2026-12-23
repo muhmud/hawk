@@ -162,7 +162,7 @@ impl UserData for LuaReader {
                 return Err(mlua::Error::runtime(MIRRORS_NO_READER));
             }
             keep(lua, &this.store)?;
-            let mut handle = handler(lua, &this.session, function);
+            let mut handle = handler(lua, &this.session, Some(this.store.clone()), function);
             if let Some(target) = &into.store {
                 let (source, failed) = (this.store.id(), failed("follow"));
                 handle = super::followed::handler(handle, target.clone(), this.name.clone(), source);
@@ -224,14 +224,20 @@ fn keep(lua: &Lua, store: &Arc<Store>) -> mlua::Result<()> {
     )
 }
 
-/// The handler that calls `function` with each commit, as `tx_to_lua()` gives it.
-pub(super) fn handler(lua: &Lua, session: &Rc<Session>, function: Function) -> store::Handler {
-    let own = Bound::new((lua.weak(), session.clone(), function));
+/// The handler that calls `function` with each commit, as `tx_to_lua()` gives it. `store`
+/// is the store of the commits, if it is this program's.
+pub(super) fn handler(
+    lua: &Lua,
+    session: &Rc<Session>,
+    store: Option<Arc<Store>>,
+    function: Function,
+) -> store::Handler {
+    let own = Bound::new((lua.weak(), session.clone(), store, function));
     Arc::new(move |tx| {
         let own = own.get()?;
-        let (lua, session, function) = &*own;
+        let (lua, session, store, function) = &*own;
         let lua = lua.upgrade();
-        let tx = tx_to_lua(&lua, session, tx).map_err(|error| anyhow::anyhow!("{error}"))?;
+        let tx = tx_to_lua(&lua, session, store.clone(), tx).map_err(|error| anyhow::anyhow!("{error}"))?;
         function.call::<()>(tx).map_err(|error| anyhow::anyhow!("{error}"))
     })
 }
@@ -240,7 +246,7 @@ pub(super) fn handler(lua: &Lua, session: &Rc<Session>, function: Function) -> s
 /// iterator of its changes, of every table or of `{ table = name }`. A change has
 /// `table`, `op`, `key`, `before` and `after`, as `shop:log()` gives them. `rows` gives
 /// a table's changes as a stream of ledger rows; see `ledger()`.
-fn tx_to_lua(lua: &Lua, session: &Rc<Session>, tx: &store::log::Tx) -> mlua::Result<Table> {
+fn tx_to_lua(lua: &Lua, session: &Rc<Session>, store: Option<Arc<Store>>, tx: &store::log::Tx) -> mlua::Result<Table> {
     let table = lua.create_table()?;
     table.set("lsn", tx.lsn)?;
     table.set("at", super::row::to_lua(lua, timestamp(tx.at))?)?;
@@ -288,7 +294,8 @@ fn tx_to_lua(lua: &Lua, session: &Rc<Session>, tx: &store::log::Tx) -> mlua::Res
             }
         }
         let name = name.ok_or_else(|| failed("name the table, e.g. tx:rows { table = \"orders\" }".into()))?;
-        let (fields, rows) = ledger(&held, &name).map_err(failed)?;
+        let columns = store.as_ref().and_then(|store| store.column_table(&name));
+        let (fields, rows) = ledger(&held, &name, columns.map(|table| table.fields())).map_err(failed)?;
         let rows = Rc::new(rows);
         let generator: super::plan::Generator = Rc::new(move |give| {
             for row in rows.iter() {
@@ -307,15 +314,22 @@ fn tx_to_lua(lua: &Lua, session: &Rc<Session>, tx: &store::log::Tx) -> mlua::Res
 /// The changes `tx` makes to the table `name` as ledger rows, and their fields: the
 /// table's fields, then `sign`. An insert is its new row with `sign = 1`, a delete its
 /// old row with `sign = -1`, and an update both, old first. So a sum of `x * sign`
-/// over every commit's rows is the sum of `x` over the table.
+/// over every commit's rows is the sum of `x` over the table. A column table is not
+/// among the tables of `tx`, so `columns` gives its fields, if the program has declared
+/// it.
 ///
 /// NOTE: a migration logs the table's rows again as inserts, with no deletes of the
 /// rows it replaced, so a ledger cannot take it and this is an error.
-fn ledger(tx: &store::log::Tx, name: &str) -> Result<(Vec<String>, Vec<Vec<Field<'static>>>), String> {
+fn ledger(
+    tx: &store::log::Tx,
+    name: &str,
+    columns: Option<Vec<String>>,
+) -> Result<(Vec<String>, Vec<Vec<Field<'static>>>), String> {
     let changed = || tx.changes.iter().filter(|change| change.table == name);
     let row_fields = |row: &Vec<(String, Field<'static>)>| row.iter().map(|(field, _)| field.clone()).collect();
     let mut fields: Vec<String> = match tx.tables.values().find(|entry| entry.name == name) {
         Some(entry) => entry.fields.clone(),
+        None if columns.is_some() => columns.unwrap_or_default(),
         None => changed()
             .find_map(|change| {
                 change
@@ -1322,7 +1336,8 @@ impl UserData for LuaStore {
         methods.add_method("on_commit", |lua, this, function: Function| {
             super::parts::alone("on_commit")?;
             keep(lua, &this.store)?;
-            this.store.on_commit(handler(lua, &this.session, function));
+            this.store
+                .on_commit(handler(lua, &this.session, Some(this.store.clone()), function));
             Ok(())
         });
         // `shop:readers()`: a list of the program's readers, each with its `name`, the `lsn`

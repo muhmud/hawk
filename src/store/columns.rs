@@ -308,19 +308,44 @@ impl Store {
 
     /// Makes the rows of `adding` its column table's, all or none. In a keyed table, no row
     /// may have the key of one there is.
-    pub fn append(&self, adding: Adding) -> Result<()> {
+    pub fn append(&self, mut adding: Adding) -> Result<()> {
         let _turn = self.turn()?;
         let table = adding.table().clone();
         if table.keyed() {
             table.check_new(&adding.keys)?;
         }
+        let logged = match self.keeps_log() {
+            true => adding.rows()?,
+            false => Vec::new(),
+        };
         let freezes = adding.freezes();
-        self.change(&table, freezes, || adding.finish())
+        self.change(&table, freezes, || {
+            adding.finish()?;
+            self.log_columns(&table, logged, false);
+            Ok(())
+        })
+    }
+
+    /// Logs `rows`, which were added to `table` or deleted from it, for readers of the log
+    /// of a store that keeps it; see `Op::Columns`.
+    fn log_columns(&self, table: &Appended, rows: Vec<Row>, deleted: bool) {
+        if rows.is_empty() || !self.keeps_log() {
+            return;
+        }
+        if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
+            transaction.ops.push(super::log::Op::Columns {
+                name: table.name.clone(),
+                fields: table.fields(),
+                key: table.schema.key.clone(),
+                rows: rows.into_iter().map(|row| row.to_vec()).collect(),
+                deleted,
+            });
+        }
     }
 
     /// Makes the rows of `adding` its keyed column table's in place of those with their
     /// keys, all or none.
-    pub fn upsert_columns(&self, adding: Adding) -> Result<()> {
+    pub fn upsert_columns(&self, mut adding: Adding) -> Result<()> {
         let _turn = self.turn()?;
         let table = adding.table().clone();
         ensure!(
@@ -334,10 +359,22 @@ impl Store {
             "{}: two rows have the same key",
             table.name
         );
+        let logged = match self.keeps_log() {
+            true => adding.rows()?,
+            false => Vec::new(),
+        };
         self.transaction(|| {
-            self.change(&table, true, || table.delete_keys(&keys).map(drop))?;
+            self.change(&table, true, || {
+                let deleted = table.delete_keys(&keys)?;
+                self.log_columns(&table, deleted, true);
+                Ok(())
+            })?;
             let freezes = adding.freezes();
-            self.change(&table, freezes, || adding.finish())
+            self.change(&table, freezes, || {
+                adding.finish()?;
+                self.log_columns(&table, logged, false);
+                Ok(())
+            })
         })
     }
 
@@ -353,7 +390,9 @@ impl Store {
         let keys = keys.into_iter().collect();
         let mut count = 0;
         self.change(table, true, || {
-            count = table.delete_keys(&keys)?;
+            let deleted = table.delete_keys(&keys)?;
+            count = deleted.len();
+            self.log_columns(table, deleted, true);
             Ok(())
         })?;
         Ok(count)
@@ -382,14 +421,21 @@ impl Store {
         let before = table.before(freezes);
         let disk = table.disk.borrow().clone();
         let Some(disk) = disk else {
-            if let Err(error) = body() {
-                table.restore(before);
-                return Err(error);
-            }
-            if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
-                transaction.undo.push(Undo::Columns(table.clone(), before));
-            }
-            return Ok(());
+            let run = || {
+                if let Err(error) = body() {
+                    table.restore(before);
+                    return Err(error);
+                }
+                if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
+                    transaction.undo.push(Undo::Columns(table.clone(), before));
+                }
+                Ok(())
+            };
+            // A store that keeps its log commits the change, which logs its rows.
+            return match self.keeps_log() && !self.in_transaction() {
+                true => self.transaction(run),
+                false => run(),
+            };
         };
         let disk = match self.is_bare(&disk.parts) || self.is_bare(&disk.data) || self.is_bare(&disk.markers) {
             // The tables were made as a mirror, which has since been promoted.
@@ -646,6 +692,25 @@ impl Stage for Into {
     }
 }
 
+/// Keeps the rows it is given.
+struct Collect<'a>(&'a mut Vec<Row>);
+
+impl Stage for Collect<'_> {
+    fn start(&mut self, _layout: &Layout) -> Result<()> {
+        Ok(())
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        self.0
+            .push((0..record.len()).map(|at| record.get(at).owned()).collect());
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// Parts the rows it is given into those before `newest` and the rest.
 struct Split<'a> {
     table: &'a Appended,
@@ -768,6 +833,19 @@ impl Adding {
 
     pub fn count(&self) -> usize {
         self.count
+    }
+
+    /// The rows, in the order they came.
+    fn rows(&mut self) -> Result<Vec<Row>> {
+        let Some(packed) = &mut self.packed else {
+            return Ok(self.rows.clone());
+        };
+        packed.blocks.finish()?;
+        let mut rows = Vec::with_capacity(self.count);
+        packed.blocks.visit(0, usize::MAX, &mut |record| {
+            rows.push((0..record.len()).map(|at| record.get(at).owned()).collect());
+        });
+        Ok(rows)
     }
 
     /// Whether `finish()` will freeze the delta.
@@ -1701,6 +1779,13 @@ impl Appended {
         crate::group::compare(&self.name, a, b)
     }
 
+    /// The rows as they are now, as `read()` gives them.
+    pub fn rows(&self) -> Result<Vec<Row>> {
+        let mut rows = Vec::with_capacity(self.version().len());
+        self.read(&self.version(), &mut Collect(&mut rows))?;
+        Ok(rows)
+    }
+
     /// Whether the schema names a key; see the glossary.
     pub fn keyed(&self) -> bool {
         !self.key.is_empty()
@@ -1730,9 +1815,9 @@ impl Appended {
         Ok(key)
     }
 
-    /// The places of the rows of `version` whose keys are among `keys`, with their keys.
+    /// The places of the rows of `version` whose keys are among `keys`, with the rows.
     /// A frozen entry is read only if its range of keys holds one of them.
-    fn locate(&self, version: &Version, keys: &std::collections::BTreeSet<Vec<u8>>) -> Result<Vec<(Vec<u8>, Place)>> {
+    fn locate(&self, version: &Version, keys: &std::collections::BTreeSet<Vec<u8>>) -> Result<Vec<(Place, Row)>> {
         let mut found = Vec::new();
         if keys.is_empty() {
             return Ok(found);
@@ -1745,17 +1830,16 @@ impl Appended {
                 continue;
             }
             entry.visit_live(&mut |place, record| {
-                let key = self.key_of(record)?;
-                if keys.contains(&key) {
-                    found.push((key, Place::Frozen(index, place)));
+                if keys.contains(&self.key_of(record)?) {
+                    let row = (0..record.len()).map(|at| record.get(at).owned()).collect();
+                    found.push((Place::Frozen(index, place), row));
                 }
                 Ok(true)
             })?;
         }
         for (place, row) in version.delta.iter().enumerate() {
-            let key = self.key_of(row)?;
-            if keys.contains(&key) {
-                found.push((key, Place::Delta(place)));
+            if keys.contains(&self.key_of(row)?) {
+                found.push((Place::Delta(place), row.clone()));
             }
         }
         Ok(found)
@@ -1773,18 +1857,17 @@ impl Appended {
         Ok(())
     }
 
-    /// Deletes the rows whose keys are among `keys`, and gives how many. A row of the
-    /// delta goes at once, and one of a frozen entry is marked; see `deleted` in the
-    /// glossary.
-    fn delete_keys(&self, keys: &std::collections::BTreeSet<Vec<u8>>) -> Result<usize> {
+    /// Deletes the rows whose keys are among `keys`, and gives them. A row of the delta
+    /// goes at once, and one of a frozen entry is marked; see `deleted` in the glossary.
+    fn delete_keys(&self, keys: &std::collections::BTreeSet<Vec<u8>>) -> Result<Vec<Row>> {
         let found = self.locate(&self.version(), keys)?;
         if found.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let mut version = self.version.borrow_mut();
         let mut gone = HashSet::new();
         let mut marked: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
-        for (_, place) in &found {
+        for (place, _) in &found {
             match *place {
                 Place::Delta(at) => drop(gone.insert(at)),
                 Place::Frozen(index, at) => marked.entry(index).or_default().push(at),
@@ -1834,7 +1917,7 @@ impl Appended {
                 version.newest = None;
             }
         }
-        Ok(found.len())
+        Ok(found.into_iter().map(|(_, row)| row).collect())
     }
 
     /// Marks the deleted rows of the frozen entries of `version` as the markers on disk
@@ -2185,11 +2268,10 @@ mod tests {
         type Map = BTreeMap<i64, (i64, i64)>;
         let open = |sim: &Arc<Sim>| -> Result<(Store, Arc<Appended>)> {
             let disk = Arc::new(sim.clone());
-            let store = Store::open_on(
-                disk,
-                Some(std::path::Path::new("/shop")),
-                Options::new(Durability::Commit),
-            )?;
+            // The log is kept so that replay meets the rows logged as `Op::Columns`.
+            let mut options = Options::new(Durability::Commit);
+            options.log.keep = Some(i64::MAX);
+            let store = Store::open_on(disk, Some(std::path::Path::new("/shop")), options)?;
             let field = |name: &str| (name.to_string(), Type::new(Kind::Integer));
             let schema = Schema {
                 fields: vec![field("id"), field("value"), field("n")],

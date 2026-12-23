@@ -3292,6 +3292,76 @@ fn a_follower_into_a_store_applies_each_transaction_once_through_crashes() {
 }
 
 #[test]
+fn readers_of_the_log_are_given_the_rows_of_column_tables() {
+    let dir = dir("columns_logged");
+    let declare = "olap = store('olap', { keep = '1d' })\n\
+                   facts = olap:table('facts', schema({ id = types.integer, at = types.integer, qty = types.integer }, { key = 'id' }), { engine = 'columns', order = 'at' })\n\
+                   events = olap:table('events', schema { at = types.integer, name = types.text }, { engine = 'columns' })\n";
+    let run = |program: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_hawk"))
+            .arg(format!("{declare}{program}"))
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    // A commit gives the rows appended and deleted, as changes and as ledger rows.
+    let seen = run(r#"
+        olap:on_commit(function(tx)
+            for change in tx:changes() do print(change.table, change.op, json.encode(change.key)) end
+            local n, qty = 0, 0
+            tx:rows { table = "facts" }:each(function(row) n, qty = n + row.sign, qty + row.qty * row.sign end)
+            print("ledger", n, qty)
+        end)
+        facts:append { { id = 1, at = 1, qty = 5 }, { id = 2, at = 2, qty = 7 } }
+        facts:upsert { id = 1, at = 1, qty = 6 }
+        facts:delete(2)
+        events:append { at = 1, name = "x" }
+    "#);
+    assert_eq!(
+        seen.lines().collect::<Vec<_>>(),
+        [
+            r#"facts	insert	{"id":1}"#,
+            r#"facts	insert	{"id":2}"#,
+            "ledger\t2\t12",
+            r#"facts	delete	{"id":1}"#,
+            r#"facts	insert	{"id":1}"#,
+            "ledger\t0\t1",
+            r#"facts	delete	{"id":2}"#,
+            "ledger\t-1\t-7",
+            "events\tinsert\t{}",
+            "ledger\t0\t0",
+        ]
+    );
+    let logged = run(
+        "print(olap:log { tables = { 'facts' } }:select { 'op', qty = |after and after.qty or before.qty| }:write())",
+    );
+    assert!(
+        logged.contains(r#"{"op":"insert","qty":5}"#) && logged.contains(r#"{"op":"delete","qty":7}"#),
+        "{logged}"
+    );
+    // A column table is followed into another store from a base, and then by its changes.
+    let follow = r#"
+        copy = store("copy")
+        sums = copy:table("sums", schema({ id = types.integer, n = types.integer, qty = types.integer }, { key = "id" }))
+        olap:reader("copy"):follow(function(tx)
+            tx:rows { table = "facts" }:each(function(row)
+                local was = sums:get(1) or { n = 0, qty = 0 }
+                sums:upsert { id = 1, n = was.n + row.sign, qty = was.qty + row.qty * row.sign }
+            end)
+        end, { into = copy, tables = { "facts" } })
+        local sum = sums:get(1)
+        print(sum.n, sum.qty, #facts)
+    "#;
+    assert_eq!(run(follow), "1\t6\t1\n");
+    run("facts:append { { id = 3, at = 3, qty = 10 }, { id = 4, at = 4, qty = 1 } } facts:delete(1)");
+    assert_eq!(run(follow), "2\t11\t2\n");
+}
+
+#[test]
 fn a_remote_follower_into_a_store_starts_from_a_base() {
     let dir = dir("follow_into_remote");
     let (server, address) = kept(&dir, "data", "127.0.0.1:0", "");

@@ -844,7 +844,7 @@ impl UserData for RemoteReader {
             }
             into.check()?;
             let failed = failed("follow");
-            let mut handle = handler(lua, &this.connection.session, function);
+            let mut handle = handler(lua, &this.connection.session, None, function);
             let position = match &into.store {
                 Some(target) => super::followed::position(target, &this.name).map_err(&failed)?,
                 None => None,

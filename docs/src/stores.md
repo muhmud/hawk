@@ -364,7 +364,9 @@ orders:rows():where |qty > 2|:write()
 
   `tx` has `lsn`, `at`, `tag` and `changes`, which gives the changes of every table,
   or of one with `{ table = name }`. A change has `table`, `op`, `key`, `before` and
-  `after`, as `shop:log()` gives them. Appends to column tables are not given yet.
+  `after`, as `shop:log()` gives them. In a store that keeps its log, the rows added to
+  a column table are inserts, and those deleted from a keyed one are deletes. Rows
+  that `t:drop()` removes are not given, as a drop keeps the store's own history.
 
   `tx:rows { table = name }` gives the commit's changes to one table as a stream of
   ledger rows: the table's fields, then `sign`. An insert is its new row with

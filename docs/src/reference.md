@@ -2870,7 +2870,9 @@ tx:rows { table = name } --> stream
 
 The commit's changes to one table as ledger rows: the table's fields, then `sign`. An
 added row has `sign = 1`, a removed row `sign = -1`, and an update gives both. A sum of
-`x * sign` over every commit is the sum of `x` over the table. See [Stores](stores.md).
+`x * sign` over every commit is the sum of `x` over the table. In a store that keeps
+its log, a column table's appends are added rows and its deletes removed ones. See
+[Stores](stores.md).
 
 ```lua
 shop:on_commit(function(tx)

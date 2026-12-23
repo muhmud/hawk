@@ -2209,6 +2209,7 @@ impl Store {
                 self.prepared.borrow_mut().remove(&id);
                 return Ok(());
             }
+            Op::Columns { .. } => return Ok(()),
             Op::Row { .. } | Op::Remove { .. } => unreachable!("a record read from the log holds no `Row` or `Remove`"),
         };
         self.pending.borrow_mut().entry(name).or_default().push(change);
@@ -3751,14 +3752,28 @@ impl Store {
     }
 
     /// A record of every row of `tables` as an insert, as they were at the last
-    /// confirmed commit, whose LSN it has. A follower takes it as its first transaction,
-    /// then the commits after it; see `script::followed`.
+    /// confirmed commit, whose LSN it has. A column table's rows are logged as
+    /// `Op::Columns`. A follower takes it as its first transaction, then the commits
+    /// after it; see `script::followed`.
     pub fn base_record(&self, tables: &[String]) -> Result<log::Record> {
         let lsn = self.confirmed();
         let mut ops = Vec::new();
         for name in tables {
-            if self.column_table(name).is_some() {
-                bail!("{name} is a column table, whose appends are not followed");
+            if let Some(columns) = self.column_table(name) {
+                // A column table cannot be read as it was at an LSN, so its base is its
+                // rows now, which are those at `lsn` only when no commit waits.
+                anyhow::ensure!(
+                    lsn == self.lsn(),
+                    "{name}: the store has commits that wait to be confirmed, so the base of a column table cannot be taken now"
+                );
+                ops.push(Op::Columns {
+                    name: name.clone(),
+                    fields: columns.fields(),
+                    key: columns.schema.key.clone(),
+                    rows: columns.rows()?.into_iter().map(|row| row.to_vec()).collect(),
+                    deleted: false,
+                });
+                continue;
             }
             let table = match self.find(name) {
                 Some(table) if !hidden(name) => table,
@@ -4399,7 +4414,8 @@ fn net(ops: Vec<Op>, undo: &[Undo], before: bool) -> Result<Vec<Op>> {
             | Op::Delete { .. }
             | Op::Reader { .. }
             | Op::Prepare(_)
-            | Op::Ended { .. } => {
+            | Op::Ended { .. }
+            | Op::Columns { .. } => {
                 order.push((None, op));
                 continue;
             }

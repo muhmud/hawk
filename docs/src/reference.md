@@ -2781,12 +2781,13 @@ ticks:drop { before = timestamp("2026-03-03T00:00:00Z") }
 ### rows
 
 ```lua
-star:rows() --> stream
+star:rows({ dimension, ... }) --> stream
 ```
 
-The fact with the columns of each dimension, named `DIMENSION_COLUMN`. A fact whose
-dimension lacks its row has nulls for that dimension's columns, and a dimension with
-history gives the version valid at the fact's `order`. See [Stores](stores.md).
+The fact with the columns of each dimension, named `DIMENSION_COLUMN`, or of the
+dimensions listed. A fact whose dimension lacks its row has nulls for that dimension's
+columns, and a dimension with history gives the version valid at the fact's `order`. See
+[Stores](stores.md).
 
 ```lua
 lines = shop:table("lines", schema({ id = types.integer, at = types.timestamp, qty = types.integer }, { key = "id" }))
@@ -3234,6 +3235,21 @@ Lets an AI assistant query the streams by the Model Context Protocol. See
 
 ```lua
 api:mcp("/mcp", { orders = orders })
+```
+
+### xmla
+
+```lua
+api:xmla(path, { star, ... }, { catalog = }) --> server
+```
+
+Serves the stars as cubes over XMLA, for OLAP clients such as Excel's pivot tables and
+Tableau. The key and each column of a dimension are a hierarchy, and the measures are
+the cube's. The catalog is `hawk` unless `catalog` names another. See
+[Serving](serving.md).
+
+```lua
+api:xmla("/xmla", { sales }, { catalog = "shop" })
 ```
 
 ### openapi

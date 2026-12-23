@@ -3575,6 +3575,178 @@ fn a_star_query_gives_the_measures_by_its_levels() {
     );
 }
 
+/// The texts of the elements called `name` in `xml`, in order.
+fn elements(xml: &str, name: &str) -> Vec<String> {
+    let open = format!("<{name}");
+    let close = format!("</{name}>");
+    let mut found = Vec::new();
+    let mut rest = xml;
+    while let Some(at) = rest.find(&open) {
+        rest = &rest[at + open.len()..];
+        if !rest.starts_with(['>', ' ']) {
+            continue;
+        }
+        let start = rest.find('>').unwrap() + 1;
+        if rest[..start].ends_with("/>") {
+            continue;
+        }
+        let end = rest.find(&close).unwrap();
+        found.push(rest[start..end].replace("&amp;", "&"));
+        rest = &rest[end..];
+    }
+    found
+}
+
+#[test]
+fn a_star_is_served_over_xmla_to_olap_clients() {
+    let program = r#"
+        shop = store(nil, { keep = "1d" })
+        customers = shop:table("customers", schema({ id = types.integer, city = types.text }, { key = "id" }))
+        lines = shop:table("order_lines", schema({ id = types.integer, at = types.timestamp, customer_id = types.integer, qty = types.integer, price = types.decimal }, { key = "id" }))
+        customers:insert { { id = 1, city = "leeds" }, { id = 2, city = "york" } }
+        sales = star(store(), {
+          name = "sales", from = shop,
+          fact = {
+            table = "order_lines", order = "at",
+            keys = { customer = "customer_id", day = |date(at)| },
+            measures = { qty = sum("qty"), amount = sum(|qty * price|), lines = count() },
+          },
+          dimensions = {
+            customer = { table = "customers", columns = { "city" } },
+            day = { calendar = { from = "2025-01-01", to = "2026-12-31" } },
+          },
+        })
+        lines:insert {
+          { id = 1, at = timestamp("2025-03-01T10:00:00Z"), customer_id = 1, qty = 2, price = decimal("1.50") },
+          { id = 2, at = timestamp("2026-03-01T10:00:00Z"), customer_id = 1, qty = 1, price = decimal("4.00") },
+          { id = 3, at = timestamp("2026-04-01T10:00:00Z"), customer_id = 2, qty = 5, price = decimal("1.00") },
+          { id = 4, at = timestamp("2026-07-01T10:00:00Z"), customer_id = 9, qty = 3, price = decimal("2.00") },
+        }
+        serve("http://127.0.0.1:0"):xmla("/xmla", { sales }, { catalog = "shop" })
+    "#;
+    let run = serving("serve_xmla", program, |address| {
+        let post = |header: &str, method: &str| {
+            let body = format!(
+                r#"<?xml version="1.0"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Header>{header}</soap:Header><soap:Body>{method}</soap:Body></soap:Envelope>"#
+            );
+            request(address, "POST /xmla HTTP/1.1\r\ncontent-type: text/xml", &body)
+        };
+        let discover = |kind: &str, restrictions: &str| {
+            let method = format!(
+                r#"<Discover xmlns="urn:schemas-microsoft-com:xml-analysis"><RequestType>{kind}</RequestType><Restrictions><RestrictionList>{restrictions}</RestrictionList></Restrictions><Properties><PropertyList><Catalog>shop</Catalog></PropertyList></Properties></Discover>"#
+            );
+            post("", &method)
+        };
+        let execute = |statement: &str| {
+            let method = format!(
+                r#"<Execute xmlns="urn:schemas-microsoft-com:xml-analysis"><Command><Statement>{statement}</Statement></Command><Properties><PropertyList><Catalog>shop</Catalog></PropertyList></Properties></Execute>"#
+            );
+            post(
+                r#"<Session xmlns="urn:schemas-microsoft-com:xml-analysis" SessionId="S1"/>"#,
+                &method,
+            )
+        };
+        let (status, headers, body) = post(
+            r#"<BeginSession xmlns="urn:schemas-microsoft-com:xml-analysis"/>"#,
+            r#"<Discover xmlns="urn:schemas-microsoft-com:xml-analysis"><RequestType>MDSCHEMA_CUBES</RequestType><Restrictions/><Properties/></Discover>"#,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(headers.contains("content-type: text/xml"), "{headers}");
+        assert!(body.contains("SessionId=\""), "{body}");
+        assert_eq!(elements(&body, "CUBE_NAME"), ["sales"]);
+        assert_eq!(elements(&body, "CATALOG_NAME"), ["shop"]);
+        let (_, _, body) = discover("MDSCHEMA_MEASURES", "<CUBE_NAME>sales</CUBE_NAME>");
+        assert_eq!(
+            elements(&body, "MEASURE_UNIQUE_NAME"),
+            ["[Measures].[qty]", "[Measures].[amount]", "[Measures].[lines]"]
+        );
+        assert_eq!(elements(&body, "MEASURE_AGGREGATOR"), ["1", "1", "2"]);
+        let (_, _, body) = discover(
+            "MDSCHEMA_HIERARCHIES",
+            "<DIMENSION_UNIQUE_NAME>[customer]</DIMENSION_UNIQUE_NAME>",
+        );
+        assert_eq!(
+            elements(&body, "HIERARCHY_UNIQUE_NAME"),
+            ["[customer].[id]", "[customer].[city]"]
+        );
+        let (_, _, body) = discover(
+            "MDSCHEMA_MEMBERS",
+            "<HIERARCHY_UNIQUE_NAME>[customer].[city]</HIERARCHY_UNIQUE_NAME>",
+        );
+        assert_eq!(
+            elements(&body, "MEMBER_UNIQUE_NAME"),
+            [
+                "[customer].[city].[All]",
+                "[customer].[city].&[leeds]",
+                "[customer].[city].&[york]"
+            ]
+        );
+        let (_, _, body) = discover(
+            "MDSCHEMA_MEMBERS",
+            "<MEMBER_UNIQUE_NAME>[customer].[city].&amp;[york]</MEMBER_UNIQUE_NAME><TREE_OP>4</TREE_OP>",
+        );
+        assert_eq!(elements(&body, "MEMBER_UNIQUE_NAME"), ["[customer].[city].[All]"]);
+        // What Excel sends when a field is dragged onto a pivot table's rows with a filter.
+        let (status, _, body) = execute(
+            "SELECT NON EMPTY Hierarchize({DrilldownLevel({[customer].[city].[All]},,,INCLUDE_CALC_MEMBERS)}) \
+             DIMENSION PROPERTIES PARENT_UNIQUE_NAME,HIERARCHY_UNIQUE_NAME ON COLUMNS \
+             FROM (SELECT ({[day].[year].&amp;[2026]}) ON COLUMNS FROM [sales]) \
+             WHERE ([Measures].[qty]) CELL PROPERTIES VALUE, FORMAT_STRING, LANGUAGE",
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("SessionId=\"S1\""), "{body}");
+        assert_eq!(
+            elements(&body, "UName")[..4],
+            [
+                "[customer].[city].[All]",
+                "[customer].[city].&[leeds]",
+                "[customer].[city].&[york]",
+                "[customer].[city].[Unknown]"
+            ]
+        );
+        assert_eq!(elements(&body, "DisplayInfo")[..4], ["65539", "0", "131072", "131072"]);
+        assert_eq!(elements(&body, "Value"), ["9", "1", "5", "3"]);
+        assert!(body.contains(r#"<Value name="VALUE"/>"#), "{body}");
+        let (_, _, body) = execute(
+            "SELECT {[Measures].[qty], [Measures].[amount]} ON 0, \
+             NON EMPTY [day].[year].[year].Members * [customer].[city].[city].Members ON 1 FROM [sales]",
+        );
+        assert_eq!(
+            elements(&body, "Caption")[..8],
+            ["qty", "amount", "2025", "leeds", "2026", "leeds", "2026", "york"]
+        );
+        assert_eq!(elements(&body, "Caption")[8..10], ["2026", "Unknown"]);
+        assert_eq!(
+            elements(&body, "Value"),
+            ["2", "3.00", "1", "4.00", "5", "5.00", "3", "6.00"]
+        );
+        let refused = |statement: &str, message: &str| {
+            let (status, _, body) = execute(statement);
+            assert_eq!(status, 500, "{body}");
+            assert!(elements(&body, "faultstring")[0].contains(message), "{body}");
+        };
+        refused(
+            "SELECT TopCount([customer].[city].Members, 2) ON 0 FROM [sales]",
+            "the MDX function TOPCOUNT is not supported yet",
+        );
+        refused(
+            "SELECT [shop].[city].Members ON 0 FROM [sales]",
+            "the cube has no dimension called shop",
+        );
+        refused("SELECT {} ON 0 FROM [orders]", "there is no cube called orders");
+        let (status, _, body) = discover("MDSCHEMA_NOTHING", "");
+        assert_eq!(status, 500);
+        assert_eq!(
+            elements(&body, "faultstring"),
+            ["hawk has no rowset called MDSCHEMA_NOTHING"]
+        );
+        let (status, _, body) = request(address, "POST /xmla HTTP/1.1\r\ncontent-type: text/xml", "<Envelope>");
+        assert_eq!(status, 500);
+        assert!(elements(&body, "faultstring")[0].contains("not closed"), "{body}");
+    });
+    assert!(run.success, "{}", run.stderr);
+}
+
 #[test]
 fn readers_of_the_log_are_given_the_rows_of_column_tables() {
     let dir = dir("columns_logged");

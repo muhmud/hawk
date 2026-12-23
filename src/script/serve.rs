@@ -129,6 +129,8 @@ enum Handler {
     Page(Rc<Model>),
     /// A model that `server:mcp()` serves over MCP.
     Mcp(Rc<Model>),
+    /// The stars that `server:xmla()` serves.
+    Xmla(Rc<super::xmla::Served>),
     /// A page for a person, as `server:docs()` and `server:console()` serve.
     Html(Rc<String>),
     /// The OpenAPI document of the server whose number it is.
@@ -732,6 +734,33 @@ impl UserData for Server {
                         handler: Handler::Mcp(model),
                     },
                     About::Mcp,
+                )?;
+                Ok(this)
+            },
+        );
+        // `server:xmla(path, { star, ... }, options)` serves stars to OLAP clients such as
+        // Excel; see `xmla.rs`.
+        methods.add_function(
+            "xmla",
+            |lua, (this, path, stars, options): (AnyUserData, String, Table, Option<Table>)| {
+                let number = this.borrow::<Server>()?.0;
+                let failed = |error: String| mlua::Error::runtime(format!("xmla: {error}"));
+                let pattern = pattern(&path).map_err(failed)?;
+                if pattern.iter().any(|part| matches!(part, Part::Param(_))) {
+                    return Err(failed(format!("an XMLA path has no {{name}}, unlike \"{path}\"")));
+                }
+                let served = Rc::new(super::xmla::served(stars, options)?);
+                let serving = serving(lua);
+                let mut serving = serving.borrow_mut();
+                add(
+                    &mut serving,
+                    number,
+                    Route {
+                        method: "POST",
+                        pattern,
+                        handler: Handler::Xmla(served),
+                    },
+                    About::Xmla,
                 )?;
                 Ok(this)
             },
@@ -1769,7 +1798,7 @@ fn openapi(routes: &[addresses::Route], title: &str, version: &str, host: Option
         }),
     );
     for route in routes {
-        if matches!(route.about, About::Html | About::Mcp) {
+        if matches!(route.about, About::Html | About::Mcp | About::Xmla) {
             continue;
         }
         let path = shown(&route.pattern);
@@ -1849,7 +1878,7 @@ fn openapi(routes: &[addresses::Route], title: &str, version: &str, host: Option
             About::OpenApi => {
                 json!({ "summary": "this document", "responses": { "200": { "description": "the OpenAPI document" } } })
             }
-            About::Html | About::Mcp => unreachable!("pages and MCP are left out above"),
+            About::Html | About::Mcp | About::Xmla => unreachable!("pages, MCP and XMLA are left out above"),
         };
         let mut operation = operation;
         if !parameters.is_empty() {
@@ -1925,6 +1954,22 @@ fn answer(lua: &Lua, session: &Rc<Session>, serving: &Shared, request: &http::Re
                 }
                 None => request.reply.set_head(202, Vec::new()),
             }
+            Ok(())
+        }
+        Ok((Handler::Xmla(served), _)) => {
+            let reading = super::xmla::Reading { lua, served: &served };
+            let text = String::from_utf8_lossy(&request.body);
+            let (status, reply) = crate::xmla::answer(
+                &text,
+                &crate::xmla::Served {
+                    catalog: &served.catalog,
+                    cubes: &served.cubes,
+                    facts: &reading,
+                },
+            );
+            let headers = vec![("content-type".to_string(), "text/xml; charset=utf-8".to_string())];
+            request.reply.set_head(status, headers);
+            written(&request.reply, reply.as_bytes());
             Ok(())
         }
         Ok((Handler::Html(page), _)) => {

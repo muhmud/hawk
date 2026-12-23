@@ -470,7 +470,7 @@ orders:rows():where |qty > 2|:write()
     e.g. `customer_city`. The source's keys are kept, not replaced, so a fact whose
     dimension row has not come has nulls for its columns until it comes, and nothing is
     rewritten then. `sales.facts` is the fact's table, and `sales.dimensions.customer`
-    a dimension's.
+    a dimension's. `sales:rows { "customer" }` joins only the dimensions listed.
   - `sales:query { rows = { "customer.city" }, columns = { "day.year" }, measures = { "amount" } }`
     gives the measures for each tuple of the levels, as a stream with a column for each
     level, by its name, and each measure, sorted by the levels. A level is a column of a
@@ -478,6 +478,8 @@ orders:rows():where |qty > 2|:write()
     keeps the facts whose level has that value, or one of a list of them. A fact whose
     dimension lacks its row is under the level's null member, the unknown one. A query
     joins only the dimensions it names, and reads the fact whole.
+  - `api:xmla("/xmla", { sales })` serves the star to Excel, Tableau and other OLAP
+    clients; see [Serving](serving.md).
 - `store(dir, { keep = "30d", archive = fn })` gives `fn` each segment of the log once
   it closes, and `keep` then drops the segment only once `fn` has taken it. Hawk never
   deletes from an archive: what to keep there is yours to decide.

@@ -44,6 +44,7 @@ mod text;
 mod transactions;
 mod typed;
 mod values;
+mod xmla;
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;

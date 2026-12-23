@@ -925,6 +925,7 @@ impl Stream {
 
     /// Runs the stream now, and calls `each` with each of its rows.
     pub fn each(&self, each: super::plan::Each) -> anyhow::Result<()> {
+        self.session.ran.set(true);
         let run = Rc::new(Session::new(self.session.env().clone(), self.session.header, None));
         let node = Rc::new(Node::Each {
             parent: self.node.clone(),
@@ -1813,7 +1814,6 @@ impl UserData for Stream {
                 })
             }));
             let result = this.each(each);
-            this.session.ran.set(true);
             match (result, raised.take()) {
                 (Ok(()), _) => Ok(()),
                 (Err(_), Some(error)) => Err(error),

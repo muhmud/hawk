@@ -241,11 +241,29 @@ local function joined(plan, wanted)
   return rows
 end
 
--- `sales:rows()`: the fact with the columns of each dimension, named `DIMENSION_COLUMN`,
--- as a stream. A fact whose dimension lacks its row has nulls for that dimension's
--- columns, and a dimension with history gives the version valid at the fact's time.
-function Star:rows()
-  return joined(self.plan)
+-- `sales:rows(dimensions)`: the fact with the columns of each dimension, named
+-- `DIMENSION_COLUMN`, as a stream. A list of names in `dimensions` keeps to those. A fact
+-- whose dimension lacks its row has nulls for that dimension's columns, and a dimension
+-- with history gives the version valid at the fact's time.
+function Star:rows(dimensions)
+  local plan, wanted = self.plan, nil
+  if dimensions ~= nil then
+    if type(dimensions) ~= "table" then
+      error(plan.name .. ": rows takes a list of dimensions, e.g. { \"customer\" }", 0)
+    end
+    wanted = {}
+    for _, name in ipairs(dimensions) do
+      local found = false
+      for _, part in ipairs(plan.dimensions) do
+        found = found or part.name == name
+      end
+      if not found then
+        error(plan.name .. ": rows: no dimension is called " .. tostring(name), 0)
+      end
+      wanted[name] = true
+    end
+  end
+  return joined(plan, wanted)
 end
 
 -- The column of `Star:rows()` that the level `name` is, e.g. "customer.city" is

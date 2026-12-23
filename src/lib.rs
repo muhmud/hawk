@@ -56,6 +56,7 @@ pub mod window;
 pub mod wire;
 pub mod xlsx;
 pub mod xml;
+pub mod xmla;
 pub mod yaml;
 
 /// A number of bytes written as digits and a unit: `512M`, `4G`, `100KB`, `1000`.

@@ -110,6 +110,26 @@ a thread of its own; see [Parts and workers](parts.md).
     program writes to standard output goes to standard error, and so do the log lines.
     NOTE: a program writes nothing to standard output before it calls `mcp()`, unless
     it is run by `hawk mcp -f`. hawk ends when standard input does.
+- `api:xmla("/xmla", { sales }, { catalog = "shop" })` serves stars (see
+  [Stores](stores.md)) over XMLA, the SOAP protocol of OLAP clients such as Excel's
+  pivot tables and Tableau. In Excel, connect with Data, Get Data, From Database, From
+  Analysis Services, and give `http://HOST:8080/xmla` as the server.
+  - Each star is a cube in the catalog, which is `hawk` unless `catalog` names another.
+    The key and each column of a dimension are a hierarchy of two levels, `(All)` and
+    its values, e.g. `[customer].[city]` with the members `[customer].[city].[All]` and
+    `[customer].[city].&[leeds]`. A calendar is a time dimension. The measures are the
+    star's, but for `percentile()`, `collect()` and `string_agg()`, which are refused.
+  - Facts whose dimension lacks their row are under the member `Unknown`, which an
+    axis shows only where it has a value.
+  - The MDX that pivot tables send is understood: `SELECT` with `NON EMPTY` and
+    `DIMENSION PROPERTIES`, subselects, `WHERE`, `CELL PROPERTIES`, and the functions
+    `Hierarchize`, `DrilldownLevel`, `DrilldownMember`, `DrillupLevel`,
+    `DrillupMember`, `CrossJoin` or `*`, `Except`, `Union`, `Distinct`, `Head`,
+    `Tail` and `AddCalculatedMembers`, with `.Members`, `.AllMembers`, `.Children`,
+    `.Parent` and `.Siblings`. Another function, or `WITH`, is refused with a SOAP
+    fault that names it.
+  - A query reads the facts, with the dimensions it names, once. A session's id is
+    sent back, and no state is kept for it.
 - `hawk mcp` lets an AI assistant use hawk over files, with no program and no port:
 
   ```sh

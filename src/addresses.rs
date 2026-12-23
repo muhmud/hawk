@@ -46,6 +46,8 @@ pub enum About {
     Html,
     /// An MCP endpoint, which the OpenAPI document leaves out.
     Mcp,
+    /// An XMLA endpoint, which the OpenAPI document leaves out.
+    Xmla,
 }
 
 /// The origins a server lets browsers read its responses from: any, as

@@ -526,6 +526,9 @@ fn plan(lua: &Lua, olap: Value, spec: Value) -> mlua::Result<Table> {
             part.set("time", order.as_deref())?;
         }
         part.set("name", dimension.name.as_str())?;
+        if dimension.dates.is_some() {
+            part.set("calendar", true)?;
+        }
         part.set("target", target)?;
         part.set("key", dimension.key.as_str())?;
         part.set(

@@ -3247,6 +3247,11 @@ fn a_follower_into_a_store_applies_each_transaction_once_through_crashes() {
     ));
     let lines: Vec<_> = live.lines().collect();
     assert_eq!(lines[1], run(truth).trim_end());
+    // olap keeps what each follower has applied, and of which store.
+    let positions =
+        run("local p = olap:positions() print(#p, p[1].reader, p[1].lsn == shop:lsn(), #p[1].store, p[1].at ~= nil)");
+    assert_eq!(positions, "1\tolap\ttrue\t32\ttrue\n");
+    assert_eq!(run("print(#shop:positions())"), "0\n");
     // The position names the store it is of.
     let other = "other = store('other', { keep = '1d' }) other:table('lines', schema({ id = types.integer, sku = types.text, qty = types.integer }, { key = 'id' }))\n\
                  other:reader('olap'):follow(apply, { into = olap, tables = { 'lines' } })";

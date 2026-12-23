@@ -8,6 +8,7 @@
 //!   source    the store followed, by its id; see `store` in `store::log`
 //!   position  the LSN of the last transaction of the source that a follower applied, a
 //!             row of `FOLLOWED` in `into` by the reader's name, with the source's id
+//!             and the time of that transaction's commit
 //!   base      the first transaction a follower with no position is given when it names
 //!             `tables`: their rows as inserts, as of one LSN; see `Store::base_record()`
 
@@ -17,6 +18,7 @@ use anyhow::{bail, Result};
 use mlua::Value;
 
 use super::store::LuaStore;
+use crate::scalar;
 use crate::schema::{Kind, Schema, Type};
 use crate::store::{self, crash_point, Put, Store};
 use crate::value::Value as Field;
@@ -80,6 +82,7 @@ fn table(into: &Store) -> Result<Arc<store::Table>> {
             ("reader".to_string(), Type::new(Kind::Text)),
             ("store".to_string(), Type::new(Kind::Text)),
             ("lsn".to_string(), Type::new(Kind::Integer)),
+            ("at".to_string(), Type::new(Kind::Scalar(scalar::Kind::Timestamp))),
         ],
         key: vec!["reader".to_string()],
         ..Schema::default()
@@ -117,8 +120,8 @@ pub(super) fn position(into: &Store, reader: &str) -> Result<Option<Position>> {
     let Some(row) = into.get(&table, &key)? else {
         return Ok(None);
     };
-    let [_, Field::Str(source), Field::Int(lsn)] = &row[..] else {
-        bail!("{FOLLOWED}: a position is a reader, a store and an LSN");
+    let [_, Field::Str(source), Field::Int(lsn), _] = &row[..] else {
+        bail!("{FOLLOWED}: a position is a reader, a store, an LSN and a time");
     };
     Ok(Some(Position {
         lsn: *lsn as u64,
@@ -137,6 +140,7 @@ pub(super) fn handler(handle: store::Handler, into: Arc<Store>, reader: String, 
                 Field::Str(reader.clone().into()),
                 Field::Str(format!("{source:032x}").into()),
                 Field::Int(tx.lsn as i64),
+                super::store::timestamp(tx.at),
             ];
             into.put(&table, row.into(), Put::Upsert)?;
             crash_point("applying");
@@ -145,4 +149,21 @@ pub(super) fn handler(handle: store::Handler, into: Arc<Store>, reader: String, 
         crash_point("applied");
         into.dispatch()
     })
+}
+
+/// The positions kept in `into`, each with `reader`, `store`, `lsn` and `at`, as
+/// `olap:positions()` gives them.
+pub(super) fn positions(into: &Store) -> Result<Vec<Field<'static>>> {
+    if !into.holds(FOLLOWED) {
+        return Ok(Vec::new());
+    }
+    let table = table(into)?;
+    let mut positions = Vec::new();
+    table.scan(|_, row| {
+        let names = ["reader", "store", "lsn", "at"].map(str::to_string);
+        let fields: Vec<_> = names.into_iter().zip(row.iter().map(Field::owned)).collect();
+        positions.push(Field::Object(fields.into()));
+        Ok(true)
+    })?;
+    Ok(positions)
 }

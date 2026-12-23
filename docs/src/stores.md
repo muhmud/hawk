@@ -402,6 +402,9 @@ orders:rows():where |qty > 2|:write()
 
     A remote store's reader takes the same options, and its server makes the base.
     The base is one transaction, held whole in memory.
+  - `olap:positions()` lists what the followers with `{ into = olap }` have applied:
+    each has the `reader`, the id of the `store` it follows, the `lsn` of the last
+    transaction it applied, and the time `at` which that was committed.
 - `store(dir, { keep = "30d", archive = fn })` gives `fn` each segment of the log once
   it closes, and `keep` then drops the segment only once `fn` has taken it. Hawk never
   deletes from an archive: what to keep there is yours to decide.

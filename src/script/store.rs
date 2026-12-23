@@ -389,7 +389,7 @@ pub(super) fn prepared_list(lua: &Lua, prepared: Vec<Field<'static>>) -> mlua::R
 }
 
 /// The field for the commit time `at`; see `time` in `store::log`.
-fn timestamp(at: i64) -> Field<'static> {
+pub(super) fn timestamp(at: i64) -> Field<'static> {
     jiff::Timestamp::from_microsecond(at)
         .map(|at| Field::Scalar(crate::scalar::Scalar::Timestamp(at)))
         .unwrap_or(Field::Null)
@@ -1338,6 +1338,13 @@ impl UserData for LuaStore {
                 list.push(reader)?;
             }
             Ok(list)
+        });
+        // `olap:positions()`: what followers with `{ into = olap }` have applied, each
+        // with the `reader`, the id of the `store` it follows, the `lsn` of the last
+        // transaction it applied, and the time `at` which that was committed.
+        methods.add_method("positions", |lua, this, ()| {
+            let positions = super::followed::positions(&this.store).map_err(failed("positions"))?;
+            prepared_list(lua, positions)
         });
         // `shop:status()` and `shop:mirrors()`; see `mirror::status()` and
         // `mirror::mirrors()`.

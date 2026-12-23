@@ -2377,6 +2377,22 @@ audit:follow(function(tx) for change in tx:changes() do print(change.op) end end
 audit:lsn()
 ```
 
+### positions
+
+```lua
+olap:positions()
+```
+
+What the followers with `{ into = olap }` have applied, each with the `reader`, the id
+of the `store` it follows, the `lsn` of the last transaction it applied and the time
+`at` which that was committed. See [Stores](stores.md).
+
+```lua
+olap = store()
+shop:reader("olap"):follow(function(tx) end, { into = olap, tables = { "stock" } })
+olap:positions()
+```
+
 ### readers
 
 ```lua

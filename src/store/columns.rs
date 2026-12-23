@@ -6,9 +6,12 @@
 //!   freeze   sorting the delta by the table's `order` field, if it has one, and
 //!            moving it into blocks, which do not change after
 //!   frozen   the blocks of a table, oldest first
-//!   newest   the greatest `order` value among the frozen rows. A row appended with a
-//!            lesser one is refused, so that every frozen block follows the one before,
-//!            e.g. with `order = "ts"`, rows of 10:00 cannot follow a block up to 11:00
+//!   newest   the greatest `order` value among the frozen rows. Every frozen entry
+//!            follows the one before, and every row of the delta follows them
+//!   late     of a row appended with an `order` value before the newest, e.g. one of 10:00
+//!            after a block up to 11:00. It goes into the last frozen entry whose first
+//!            value is not after its own, which is rewritten with it, after the rows of
+//!            the same value
 //!   adding   the rows of one append, which are moved into blocks as they come once they
 //!            fill one, and are the table's only when all have come
 //!   version  the frozen blocks and the delta as a read began, which appends do not
@@ -22,11 +25,13 @@
 //!
 //!   parts    in a store on disk, the table of rows `:columns:NAME`, which holds the delta, a
 //!            row for each append, and the head of each frozen block; see `Blocks::head()`.
-//!            Its row 0 holds the schema, the order, how many times frozen entries were
-//!            removed, and the parts of the first entry if a drop rewrote it. The numbers of
-//!            later parts only grow, so the frozen entries are in the order of their parts
-//!            but for that one. A retired block's part is negated, e.g. -7 for part 7, until
-//!            its columns are deleted
+//!            Its row 0 holds the schema, the order and how many times frozen entries were
+//!            removed. The numbers of later parts only grow. A retired block's part is
+//!            negated, e.g. -7 for part 7, until its columns are deleted
+//!   place    of a frozen entry on disk, what orders it among the others, and then its
+//!            parts. A new entry's place is its first part. One that replaces others,
+//!            as a merge, a drop or a late row makes, takes the least place of those it
+//!            replaces
 //!   data     in a store on disk, the table of rows `:blocks:NAME`, which holds each column
 //!            of each frozen block as a row
 //!
@@ -162,6 +167,7 @@ fn schemas() -> (Schema, Schema) {
             field("part", Kind::Integer),
             field("frozen", Kind::Boolean),
             field("packed", Kind::Scalar(ScalarKind::Bytes)),
+            field("place", Kind::Integer),
         ],
         key: vec!["part".to_string()],
         ..Schema::default()
@@ -223,7 +229,12 @@ impl Store {
                         "{name}: the primary has no column table of this name"
                     );
                     let text = serde_json::json!({ "schema": declared, "order": order }).to_string();
-                    let row = vec![Value::Int(0), Value::Bool(true), bytes(text.into_bytes())];
+                    let row = vec![
+                        Value::Int(0),
+                        Value::Bool(true),
+                        bytes(text.into_bytes()),
+                        Value::Int(0),
+                    ];
                     self.put(&parts.parts, row.into(), Put::Insert)?;
                 }
             }
@@ -375,65 +386,55 @@ impl Store {
     /// it no longer has.
     fn save_parts(&self, table: &Appended, disk: &Disk, before: &Version) -> Result<()> {
         let after = table.version();
-        let put_part = |frozen: bool, packed: Vec<u8>| -> Result<i64> {
+        let put_part = |frozen: bool, packed: Vec<u8>, place: i64| -> Result<i64> {
             let part = disk.next.replace(disk.next.get() + 1);
-            let row = vec![Value::Int(part), Value::Bool(frozen), bytes(packed)];
+            let row = vec![Value::Int(part), Value::Bool(frozen), bytes(packed), Value::Int(place)];
             self.put(&disk.parts, row.into(), Put::Insert)?;
             Ok(part)
         };
         let delete_part = |part: i64| self.delete(&disk.parts, disk.parts.key_of(|_| Value::Int(part))?);
-        let kept: HashSet<*const Blocks> = after.frozen.iter().map(Arc::as_ptr).collect();
-        let mut known = HashMap::new();
-        let mut removed = HashSet::new();
-        for (blocks, parts) in before.frozen.iter().zip(before.frozen_parts.iter()) {
-            if kept.contains(&Arc::as_ptr(blocks)) {
-                known.insert(Arc::as_ptr(blocks), parts.clone());
-                continue;
-            }
-            removed.extend(parts.iter().copied());
+        let kept: HashSet<*const Blocks> = after.frozen.iter().map(|entry| Arc::as_ptr(&entry.blocks)).collect();
+        let mut removed = false;
+        for entry in before
+            .frozen
+            .iter()
+            .filter(|entry| !kept.contains(&Arc::as_ptr(&entry.blocks)))
+        {
+            removed = true;
             let mut retired = disk.retired.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            for (place, part) in parts.iter().enumerate() {
+            for (at, part) in entry.parts.iter().enumerate() {
                 delete_part(*part)?;
-                let width = (blocks.width(place) as u64).to_le_bytes().to_vec();
-                let row = vec![Value::Int(-part), Value::Bool(false), bytes(width)];
+                let width = (entry.width(at) as u64).to_le_bytes().to_vec();
+                let row = vec![Value::Int(-part), Value::Bool(false), bytes(width), Value::Int(0)];
                 self.put(&disk.parts, row.into(), Put::Insert)?;
-                retired.insert(*part, Arc::downgrade(blocks));
+                retired.insert(*part, Arc::downgrade(&entry.blocks));
             }
         }
-        let mut frozen_parts = Vec::with_capacity(after.frozen.len());
-        let mut fresh = false;
-        for blocks in after.frozen.iter() {
-            if let Some(parts) = known.get(&Arc::as_ptr(blocks)) {
-                frozen_parts.push(parts.clone());
+        let mut stored = Vec::new();
+        for (index, entry) in after.frozen.iter().enumerate() {
+            if !entry.parts.is_empty() {
                 continue;
             }
-            fresh = true;
+            let place = entry.place.unwrap_or(disk.next.get());
             let mut parts = Vec::new();
-            for place in 0..blocks.count() {
-                let part = put_part(true, blocks.head(place)?)?;
-                for position in 0..blocks.width(place) {
-                    let packed = bytes(blocks.packed_column(place, position)?);
+            for at in 0..entry.count() {
+                let part = put_part(true, entry.head(at)?, place)?;
+                for position in 0..entry.width(at) {
+                    let packed = bytes(entry.packed_column(at, position)?);
                     let row = vec![Value::Int(part), Value::Int(position as i64), packed];
                     self.put(&disk.data, row.into(), Put::Insert)?;
                 }
-                blocks.read_from(place, disk.source(part));
+                entry.read_from(at, disk.source(part));
                 parts.push(part);
             }
-            frozen_parts.push(parts);
+            stored.push((index, place, parts));
         }
-        let first_rewritten = after
-            .frozen
-            .first()
-            .is_some_and(|first| !known.contains_key(&Arc::as_ptr(first)))
-            && after.frozen[1..]
-                .iter()
-                .any(|blocks| known.contains_key(&Arc::as_ptr(blocks)));
-        let first = first_rewritten.then(|| frozen_parts[0].clone());
-        if !removed.is_empty() || first.is_some() || !fresh && after.delta.len() < before.delta.len() {
-            self.count_rewrite(table, disk, first, &removed)?;
+        let fresh = !stored.is_empty();
+        if removed || !fresh && after.delta.len() < before.delta.len() {
+            self.count_rewrite(table, disk)?;
         }
         // A delta that changed other than by an append is stored again whole.
-        let replaced = !removed.is_empty() || fresh || after.delta.len() < before.delta.len();
+        let replaced = removed || fresh || after.delta.len() < before.delta.len();
         let mut delta_parts = match replaced {
             true => {
                 before
@@ -449,46 +450,38 @@ impl Store {
             let mut blocks = Blocks::default();
             after.delta.iter_from(added).try_for_each(|row| blocks.push(row))?;
             blocks.finish()?;
-            for place in 0..blocks.count() {
-                delta_parts.push(put_part(false, blocks.packed(place)?)?);
+            for at in 0..blocks.count() {
+                delta_parts.push(put_part(false, blocks.packed(at)?, 0)?);
             }
         }
         // A version held here would have the lists below copied.
         drop(after);
         disk.refresh();
         let mut version = table.version.borrow_mut();
-        version.frozen_parts = Arc::new(frozen_parts);
+        if fresh {
+            let frozen = Arc::make_mut(&mut version.frozen);
+            for (index, place, parts) in stored {
+                frozen[index].place = Some(place);
+                frozen[index].parts = parts;
+            }
+        }
         version.delta_parts = Arc::new(delta_parts);
         Ok(())
     }
 
     /// Adds one to the rewrites that row 0 of the parts of `table` holds, by which a mirror
-    /// knows to load the table again. Notes `first`, the parts of a first entry that was
-    /// rewritten, and forgets the one noted before once its parts are `removed`.
-    fn count_rewrite(
-        &self,
-        table: &Appended,
-        disk: &Disk,
-        first: Option<Vec<i64>>,
-        removed: &HashSet<i64>,
-    ) -> Result<()> {
+    /// knows to load the table again.
+    fn count_rewrite(&self, table: &Appended, disk: &Disk) -> Result<()> {
         let (mut stored, _) =
             definition(&disk.parts)?.with_context(|| format!("{}: the schema is missing", table.name))?;
         let rewrites = stored["rewrites"].as_u64().unwrap_or(0) + 1;
         stored["rewrites"] = rewrites.into();
-        let retired = match &stored["first"] {
-            serde_json::Value::Array(parts) => parts
-                .iter()
-                .filter_map(serde_json::Value::as_i64)
-                .any(|part| removed.contains(&part)),
-            _ => false,
-        };
-        match (first, stored.as_object_mut()) {
-            (Some(first), _) => stored["first"] = first.into(),
-            (None, Some(object)) if retired => drop(object.remove("first")),
-            _ => {}
-        }
-        let row = vec![Value::Int(0), Value::Bool(true), bytes(stored.to_string().into_bytes())];
+        let row = vec![
+            Value::Int(0),
+            Value::Bool(true),
+            bytes(stored.to_string().into_bytes()),
+            Value::Int(0),
+        ];
         self.put(&disk.parts, row.into(), Put::Upsert)?;
         table.rewrites.set(rewrites);
         Ok(())
@@ -526,7 +519,7 @@ impl Store {
     }
 }
 
-/// What row 0 of `parts` holds, `{ schema, order, rewrites, first }`, and the order.
+/// What row 0 of `parts` holds, `{ schema, order, rewrites }`, and the order.
 fn definition(parts: &Table) -> Result<Option<(serde_json::Value, Option<String>)>> {
     let Some(row) = parts.get(&parts.key_of(|_| Value::Int(0))?)? else {
         return Ok(None);
@@ -553,6 +546,34 @@ impl Stage for Into {
 
     fn finish(&mut self) -> Result<()> {
         self.0.borrow_mut().finish()
+    }
+}
+
+/// Parts the rows it is given into those before `newest` and the rest.
+struct Split<'a> {
+    table: &'a Appended,
+    at: usize,
+    newest: &'a Value<'static>,
+    late: Vec<Row>,
+    rest: Packed,
+}
+
+impl Stage for Split<'_> {
+    fn start(&mut self, _layout: &Layout) -> Result<()> {
+        Ok(())
+    }
+
+    fn push(&mut self, record: &dyn Record) -> Result<()> {
+        let row: Row = (0..record.len()).map(|at| record.get(at).owned()).collect();
+        match self.table.compare(&row[self.at], self.newest)? {
+            Ordering::Less => self.late.push(row),
+            _ => self.rest.push(self.table, &row)?,
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -626,18 +647,16 @@ impl Packed {
 }
 
 impl Adding {
-    /// Adds `row`, which fits the schema. Fails if its `order` value is before the newest.
+    /// Adds `row`, which fits the schema.
     pub fn push(&mut self, row: Row) -> Result<()> {
         self.count += 1;
         if let Some(packed) = &mut self.packed {
-            self.table.follows(&row)?;
             return packed.push(&self.table, &row);
         }
         self.rows.push(row);
         if self.rows.len() >= self.table.full.get() {
             let mut packed = Packed::default();
             for row in self.rows.drain(..) {
-                self.table.follows(&row)?;
                 packed.push(&self.table, &row)?;
             }
             self.packed = Some(packed);
@@ -651,8 +670,16 @@ impl Adding {
 
     /// Whether `finish()` will freeze the delta.
     fn freezes(&self) -> bool {
-        let held = self.table.version.borrow().delta.len();
-        self.packed.is_some() || held + self.rows.len() >= self.table.full.get()
+        let version = self.table.version.borrow();
+        let late = |newest: &Value<'static>, at: usize| {
+            let before = |row: &Row| self.table.compare(&row[at], newest).map_or(true, Ordering::is_lt);
+            self.rows.iter().any(before)
+        };
+        let late = match (&version.newest, self.table.order) {
+            (Some(newest), Some(at)) => late(newest, at),
+            _ => false,
+        };
+        self.packed.is_some() || late || version.delta.len() + self.rows.len() >= self.table.full.get()
     }
 
     /// Makes the rows the table's, after those that it has now.
@@ -671,17 +698,49 @@ impl Adding {
 /// A table's rows as a read began; see the glossary.
 #[derive(Clone, Default)]
 pub struct Version {
-    frozen: Arc<Vec<Arc<Blocks>>>,
+    frozen: Arc<Vec<Entry>>,
     delta: Arc<Delta>,
     newest: Option<Value<'static>>,
-    /// The parts that hold each frozen entry's blocks, and those that hold the delta, on
-    /// disk.
-    frozen_parts: Arc<Vec<Vec<i64>>>,
+    /// The parts that hold the delta, on disk.
     delta_parts: Arc<Vec<i64>>,
     /// Whether a row of the delta came after one with a greater `order` value.
     unsorted: bool,
     /// The delta sorted, once an append or a read has made it.
     sorted: Arc<OnceLock<Arc<Delta>>>,
+}
+
+/// A frozen entry: blocks, and where they are on disk.
+#[derive(Clone)]
+struct Entry {
+    blocks: Arc<Blocks>,
+    /// See the glossary. An entry that replaces others has the least of their places before
+    /// it is stored, and a new one has none.
+    place: Option<i64>,
+    /// The part of each block, once it is stored.
+    parts: Vec<i64>,
+}
+
+impl Entry {
+    fn new(blocks: Blocks) -> Entry {
+        Entry::replacing(blocks, None)
+    }
+
+    /// An entry of `blocks` in the place of entries whose least place is `place`.
+    fn replacing(blocks: Blocks, place: Option<i64>) -> Entry {
+        Entry {
+            blocks: Arc::new(blocks),
+            place,
+            parts: Vec::new(),
+        }
+    }
+}
+
+impl std::ops::Deref for Entry {
+    type Target = Blocks;
+
+    fn deref(&self) -> &Blocks {
+        &self.blocks
+    }
 }
 
 /// The rows of a delta, in chunks of `CHUNK`, so that an append to a delta that a version
@@ -817,7 +876,6 @@ impl Version {
     fn same(&self, other: &Version) -> bool {
         Arc::ptr_eq(&self.frozen, &other.frozen)
             && Arc::ptr_eq(&self.delta, &other.delta)
-            && Arc::ptr_eq(&self.frozen_parts, &other.frozen_parts)
             && Arc::ptr_eq(&self.delta_parts, &other.delta_parts)
     }
 
@@ -947,8 +1005,22 @@ impl Appended {
 
     /// Adds `rows`, which fit the schema, after those there are, and freezes the delta
     /// once it holds a block. Adds none if a row's `order` value is before the newest.
-    fn append(&self, rows: Vec<Row>) -> Result<()> {
-        rows.iter().try_for_each(|row| self.follows(row))?;
+    fn append(&self, mut rows: Vec<Row>) -> Result<()> {
+        let newest = self.version.borrow().newest.clone();
+        if let (Some(at), Some(newest)) = (self.order, newest) {
+            let mut late = Vec::new();
+            let mut kept = Vec::with_capacity(rows.len());
+            for row in rows {
+                match self.compare(&row[at], &newest)? {
+                    Ordering::Less => late.push(row),
+                    _ => kept.push(row),
+                }
+            }
+            rows = kept;
+            if !late.is_empty() {
+                self.place_late(late, at)?;
+            }
+        }
         let mut version = self.version.borrow_mut();
         let sorted = match version.unsorted {
             true => version.sorted.get().cloned(),
@@ -981,30 +1053,26 @@ impl Appended {
             .as_ref()
             .and_then(|stored| stored["rewrites"].as_u64())
             .unwrap_or(0);
-        let first: HashSet<i64> = match stored.as_ref().map(|stored| &stored["first"]) {
-            Some(serde_json::Value::Array(parts)) => parts.iter().filter_map(serde_json::Value::as_i64).collect(),
-            _ => HashSet::new(),
-        };
         let all = all || rewrites != self.rewrites.replace(rewrites);
         let mut version = match all {
             true => Version::default(),
             false => self.version(),
         };
-        let frozen_last = version.frozen_parts.last().and_then(|parts| parts.last());
-        let taken = frozen_last.max(version.delta_parts.last()).copied();
+        let frozen = version.frozen.iter().flat_map(|entry| entry.parts.iter()).max();
+        let taken = frozen.max(version.delta_parts.last()).copied();
         let mut last = taken.unwrap_or(0);
         let mut heads = Vec::new();
         let mut delta = Blocks::default();
         let mut delta_parts = Vec::new();
-        // NOTE: a part that a retired one or `first` names is not used again, as `purge()`
-        // would delete its columns and `load()` would put it first.
-        let mut named = first.iter().copied().max().unwrap_or(0);
+        // NOTE: a part that a retired one names is not used again, as `purge()` would delete
+        // its columns.
+        let mut named = 0;
         let from = disk
             .parts
             .key_of(|_| Value::Int(if all { i64::MIN } else { last + 1 }))?;
         disk.parts.scan_from(&from, |_, values| {
-            let (Value::Int(part), Value::Bool(frozen), Value::Scalar(Scalar::Bytes(packed))) =
-                (&values[0], &values[1], &values[2])
+            let (Value::Int(part), Value::Bool(frozen), Value::Scalar(Scalar::Bytes(packed)), Value::Int(place)) =
+                (&values[0], &values[1], &values[2], &values[3])
             else {
                 bail!("{}: a part is damaged", self.name);
             };
@@ -1014,7 +1082,7 @@ impl Appended {
             }
             last = *part;
             match frozen {
-                true => heads.push((*part, packed.clone())),
+                true => heads.push((*place, *part, packed.clone())),
                 false => {
                     delta.push_packed(packed)?;
                     delta_parts.push(*part);
@@ -1025,16 +1093,19 @@ impl Appended {
         disk.refresh();
         disk.next.set(disk.next.get().max(last.max(named) + 1));
         if !heads.is_empty() {
-            heads.sort_by_key(|(part, _)| !first.contains(part));
+            heads.sort_by_key(|(place, part, _)| (*place, *part));
             // The commit that froze these blocks removed the delta there was.
             version.clear_delta();
             version.delta_parts = Arc::default();
             let frozen = Arc::make_mut(&mut version.frozen);
-            for (part, head) in &heads {
+            for (place, part, head) in &heads {
                 let mut blocks = Blocks::default();
                 blocks.push_stored(head, disk.source(*part))?;
-                frozen.push(Arc::new(blocks));
-                Arc::make_mut(&mut version.frozen_parts).push(vec![*part]);
+                frozen.push(Entry {
+                    blocks: Arc::new(blocks),
+                    place: Some(*place),
+                    parts: vec![*part],
+                });
             }
             if let (Some(at), Some(blocks)) = (self.order, frozen.last()) {
                 version.newest = Some(blocks.last(at)?);
@@ -1063,39 +1134,89 @@ impl Appended {
         }
     }
 
-    /// Fails if `row` would have to be before a frozen row.
-    fn follows(&self, row: &Row) -> Result<()> {
-        match self.order {
-            Some(at) => self.not_late(&row[at]),
-            None => Ok(()),
+    /// Puts `late`, rows whose `order` value is before the newest, into the frozen entries
+    /// they fall in; see the glossary.
+    fn place_late(&self, mut late: Vec<Row>, at: usize) -> Result<()> {
+        self.sort(&mut late, at)?;
+        let mut version = self.version.borrow_mut();
+        let frozen = Arc::make_mut(&mut version.frozen);
+        let firsts = frozen
+            .iter()
+            .map(|blocks| blocks.first(at))
+            .collect::<Result<Vec<_>>>()?;
+        let mut targets: Vec<(usize, Vec<Row>)> = Vec::new();
+        for row in late {
+            // The first entry whose first value is after the row's.
+            let (mut low, mut high) = (0, firsts.len());
+            while low < high {
+                let middle = (low + high) / 2;
+                match self.compare(&firsts[middle], &row[at])? {
+                    Ordering::Greater => high = middle,
+                    _ => low = middle + 1,
+                }
+            }
+            let target = low.saturating_sub(1);
+            match targets.last_mut().filter(|(last, _)| *last == target) {
+                Some((_, rows)) => rows.push(row),
+                None => targets.push((target, vec![row])),
+            }
         }
-    }
-
-    /// `follows()` for a row whose `order` value is `value`.
-    fn not_late(&self, value: &Value<'_>) -> Result<()> {
-        let version = self.version.borrow();
-        let (Some(at), Some(newest)) = (self.order, &version.newest) else {
-            return Ok(());
-        };
-        if self.compare(value, newest)? == Ordering::Less {
-            bail!(
-                "{}: a row's {} of {} is before {}, of rows held in blocks already",
-                self.name,
-                self.schema.fields[at].0,
-                value.text(),
-                newest.text()
-            );
+        for (target, rows) in targets {
+            let mut held: Vec<Row> = Vec::with_capacity(frozen[target].len() + rows.len());
+            frozen[target].visit(0, usize::MAX, &mut |record| {
+                held.push((0..record.len()).map(|at| record.get(at).owned()).collect());
+            });
+            let mut blocks = Blocks::default();
+            let mut given = rows.into_iter().peekable();
+            for row in held {
+                while let Some(new) =
+                    given.next_if(|new| matches!(self.compare(&new[at], &row[at]), Ok(Ordering::Less)))
+                {
+                    blocks.push(&new)?;
+                }
+                blocks.push(&row)?;
+            }
+            given.try_for_each(|row| blocks.push(&row))?;
+            blocks.finish()?;
+            frozen[target] = Entry::replacing(blocks, frozen[target].place);
         }
         Ok(())
     }
 
-    /// Adds `packed` after the rows there are, and freezes the delta. Adds none if a row of
-    /// either would have to be before a frozen one.
+    /// `packed` less its late rows, which go into the frozen entries they fall in.
+    fn without_late(&self, packed: Packed, at: usize) -> Result<Packed> {
+        let newest = self.version.borrow().newest.clone();
+        let (Some(newest), Some((least, _))) = (newest, &packed.bounds) else {
+            return Ok(packed);
+        };
+        if self.compare(least, &newest)? != Ordering::Less {
+            return Ok(packed);
+        }
+        let mut split = Split {
+            table: self,
+            at,
+            newest: &newest,
+            late: Vec::new(),
+            rest: Packed::default(),
+        };
+        packed.blocks.replay(&mut split, &Layout::named(self.fields()))?;
+        let Split { late, mut rest, .. } = split;
+        rest.blocks.finish()?;
+        self.place_late(late, at)?;
+        Ok(rest)
+    }
+
+    /// Adds `packed` after the rows there are, and freezes the delta. Its late rows go into
+    /// the frozen entries they fall in.
     fn append_packed(&self, mut packed: Packed) -> Result<()> {
         packed.blocks.finish()?;
+        if let Some(at) = self.order {
+            packed = self.without_late(packed, at)?;
+        }
+        if packed.blocks.is_empty() {
+            return Ok(());
+        }
         if let (Some(at), Some((least, greatest))) = (self.order, packed.bounds.take()) {
-            // The table may have been appended to since the rows were checked.
-            self.not_late(&least)?;
             let delta = self.version.borrow().delta.clone();
             let mut newest = greatest;
             let mut mixed = packed.unsorted;
@@ -1113,13 +1234,13 @@ impl Appended {
                 }
             };
             let mut version = self.version.borrow_mut();
-            Arc::make_mut(&mut version.frozen).push(Arc::new(blocks));
+            Arc::make_mut(&mut version.frozen).push(Entry::new(blocks));
             version.clear_delta();
             version.newest = Some(newest);
             return Ok(());
         }
         self.freeze()?;
-        Arc::make_mut(&mut self.version.borrow_mut().frozen).push(Arc::new(packed.blocks));
+        Arc::make_mut(&mut self.version.borrow_mut().frozen).push(Entry::new(packed.blocks));
         Ok(())
     }
 
@@ -1156,7 +1277,7 @@ impl Appended {
         if let Some(at) = self.order {
             version.newest = rows.last().map(|row| row[at].clone());
         }
-        Arc::make_mut(&mut version.frozen).push(Arc::new(blocks));
+        Arc::make_mut(&mut version.frozen).push(Entry::new(blocks));
         version.clear_delta();
         self.merge(&mut version)
     }
@@ -1181,8 +1302,9 @@ impl Appended {
             later.replay(&mut into, &layout)?;
             into.finish()?;
             drop(into);
+            let place = [earlier.place, later.place].into_iter().flatten().min();
             frozen.truncate(frozen.len() - 2);
-            frozen.push(Arc::new(made.take()));
+            frozen.push(Entry::replacing(made.take(), place));
         }
     }
 
@@ -1223,8 +1345,11 @@ impl Appended {
             drop(from);
             frozen.push(match dropped {
                 0 => blocks.clone(),
-                _ => Arc::new(made.take()),
+                _ => Entry::replacing(made.take(), blocks.place),
             });
+        }
+        if frozen.is_empty() {
+            version.newest = None;
         }
         version.frozen = Arc::new(frozen);
         let mut kept = Vec::with_capacity(version.delta.len());
@@ -1421,10 +1546,9 @@ mod tests {
             }
         }
 
-        /// Whatever the sizes of the appends and the order of their rows, a table gives every row
-        /// of those it took and did not drop, sorted by its order and then as they came. It
-        /// refuses an append with a row before its newest whole, and a version read later is as
-        /// it was.
+        /// Whatever the sizes of the appends and the order of their rows, late ones included, a
+        /// table gives every row that it did not drop, sorted by its order and then as they
+        /// came, and a version read later is as it was.
         #[test]
         fn appends_of_any_size_are_read_as_if_sorted_at_once(
             ordered: bool,
@@ -1441,7 +1565,6 @@ mod tests {
             let mut n = 0;
             let mut before = None;
             for (from, values, then) in appends {
-                let newest = table.version.borrow().newest.clone();
                 let given: Vec<Vec<Value<'static>>> = values
                     .iter()
                     .map(|of| {
@@ -1449,15 +1572,12 @@ mod tests {
                         vec![value(from + of), Value::Int(n)]
                     })
                     .collect();
-                let late = newest.is_some_and(|newest| given.iter().any(|row| order(&row[0], &newest) == Ordering::Less));
                 let mut adding = table.adding();
-                let added = given.iter().try_for_each(|row| adding.push(row.clone().into()));
-                prop_assert_eq!(added.and_then(|()| adding.finish()).is_err(), late);
-                if !late {
-                    expected.extend(given);
-                    if ordered {
-                        expected.sort_by(|a, b| order(&a[0], &b[0]));
-                    }
+                given.iter().for_each(|row| adding.push(row.clone().into()).unwrap());
+                adding.finish().unwrap();
+                expected.extend(given);
+                if ordered {
+                    expected.sort_by(|a, b| order(&a[0], &b[0]));
                 }
                 if then == 0 {
                     table.freeze().unwrap();
@@ -1584,7 +1704,8 @@ mod tests {
                     let count = [1, 2, 5, 20][random(4) as usize];
                     let rows = (0..count).map(|_| {
                         n += 1;
-                        vec![Value::Int(from + random(6) as i64), Value::Int(n)]
+                        let late = if random(6) == 0 { random(40) as i64 } else { 0 };
+                        vec![Value::Int(from + random(6) as i64 - late), Value::Int(n)]
                     });
                     let rows = rows.collect();
                     from += 6;

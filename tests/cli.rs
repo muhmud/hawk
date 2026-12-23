@@ -7499,7 +7499,9 @@ fn a_column_table_gives_its_rows_in_order_and_refuses_one_too_late() {
         print(events:append { { ts = 70010, host = "b", ms = 1 }, { ts = 70005, host = "a", ms = 2 } })
         show(events:rows():where |ts >= 69999|)
         print(count(events:rows()))
-        failed(function() events:append { ts = 69000, host = "late", ms = 0 } end)
+        -- A late row goes into the block it falls in, after the rows of its value.
+        print(events:append { ts = 69000, host = "late", ms = 0 }, #events)
+        show(events:rows():where |ts >= 68999 and ts <= 69000|)
         failed(function() events:append { ts = 70020, host = "x", ms = "slow" } end)
         -- A stream's rows are packed as they come: all or none, and after those there are.
         local big = shop:table("big", event, { engine = "columns", order = "ts" })
@@ -7551,7 +7553,10 @@ fn a_column_table_gives_its_rows_in_order_and_refuses_one_too_late() {
             "70005\ta\t2",
             "70010\tb\t1",
             "70002",
-            "runtime error: events: a row's ts of 69000 is before 70000, of rows held in blocks already",
+            "1\t70003",
+            "68999\th2\t9",
+            "69000\th0\t0",
+            "69000\tlate\t0",
             r#"the rows do not fit the schema: ms: "slow" is not a number"#,
             "150000\t150001",
             "500\tfirst\t0",
@@ -7560,8 +7565,8 @@ fn a_column_table_gives_its_rows_in_order_and_refuses_one_too_late() {
             "1\ts\t107143",
             r#"the rows do not fit the schema: ms: "bad" is not a number"#,
             "150001",
-            "70002",
-            "70002\t70003",
+            "70003",
+            "70003\t70004",
             "b\tb\t0",
             "a\ta\t0",
             "runtime error: table: events: the table is declared already",
@@ -7632,8 +7637,10 @@ fn a_store_on_disk_keeps_its_column_tables() {
         directory.with_extension("bases").display()
     ));
     assert!(base.ends_with(".base\n"), "{base}");
-    let refused = run("events():append { ts = 5, day = date('2026-01-01') }").stderr;
-    assert!(refused.contains("a row's ts of 5 is before"), "{refused}");
+    ok("events():append { ts = 5, day = date('2026-01-01'), name = 'late' }");
+    let late = "local t = events() print(#t) t:rows():where(|ts <= 6|):select { 'ts', 'name' }:write()";
+    let expected = "70004\n{\"ts\":1,\"name\":null}\n{\"ts\":2,\"name\":\"even\"}\n{\"ts\":3,\"name\":null}\n{\"ts\":4,\"name\":\"even\"}\n{\"ts\":5,\"name\":null}\n{\"ts\":5,\"name\":\"late\"}\n{\"ts\":6,\"name\":\"even\"}\n";
+    assert_eq!(ok(late), expected);
     for (options, schema) in [
         ("engine = 'columns'", "event"),
         ("engine = 'columns', order = 'ts'", "schema { ts = types.integer }"),

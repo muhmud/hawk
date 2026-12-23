@@ -106,6 +106,19 @@ impl Blocks {
         }
     }
 
+    /// The value of the first row in the column at `position`, or null if there is no row.
+    pub fn first(&self, position: usize) -> Result<Value<'static>> {
+        match self.blocks.first() {
+            None => Ok(Value::Null),
+            Some(Block::Columns(stored)) => {
+                let columns = Columns::of(stored);
+                let value = columns.get(position, 0).owned();
+                columns.failure().map_or(Ok(value), Err)
+            }
+            Some(Block::Rows(_)) => bail!("the rows of a block differ in shape"),
+        }
+    }
+
     /// The value of the last row in the column at `position`, or null if there is no row.
     pub fn last(&self, position: usize) -> Result<Value<'static>> {
         match self.blocks.last() {

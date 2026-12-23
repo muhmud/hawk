@@ -209,9 +209,9 @@ orders:rows():where |qty > 2|:write()
     in one go: `t:append(source("events.csv"))`.
   - `t:rows()` is a stream of the rows as they were when it began.
   - `order` names a field, such as a time, that rows are read in order of. Rows held
-    since the last block may come in any order, and are sorted. A row before the
-    newest in a block is refused, e.g.
-    `events: a row's ts of 69000 is before 70000, of rows held in blocks already`.
+    since the last block may come in any order, and are sorted. A late row, one before
+    the newest in a block, goes into the block it falls in, which is written again
+    with it. Rows of the same value keep the order they came in.
     Without `order`, rows are read as they were appended.
   - `t:freeze()` moves the rows held since the last block into a block, and `#t` is
     how many rows there are. Blocks made by freezes of a few rows are merged as more

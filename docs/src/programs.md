@@ -17,7 +17,8 @@ big:select { "id", who = "customer", total = |qty * price| }:write()
 What the program returns is written to standard output. A stream is written as its
 rows, and a table selects those columns of `input`: `hawk '{ "id" }'`. Aggregates are
 selected from `input` together: `hawk 'return sum("qty"), count()'` gives one row, as
-`{ sum("qty"), count() }` does. Any other value is printed as `print()` prints it,
+`{ sum("qty"), count() }` does. A function, such as a lambda, keeps the rows of `input`
+it passes, as `match` does, so `hawk '|qty > 5|'` is `hawk 'match |qty > 5|'`. Any other value is printed as `print()` prints it,
 several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lone
 `false` counts as no result.
 

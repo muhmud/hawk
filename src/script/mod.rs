@@ -165,7 +165,8 @@ fn beside(lua: &Lua, program: &Program) -> mlua::Result<()> {
 /// `input` together, so `return sum("qty"), count()` gives one row. Other values are
 /// printed as `print()` prints them, tab-separated, and count as a row for
 /// `--exit-status`: a lone `false` gives status 1. A server is not shown, so that
-/// `serve(address):model(...)` can be a whole program.
+/// `serve(address):model(...)` can be a whole program. A function, such as a lambda,
+/// is a condition, so `|qty > 5|` is `match |qty > 5|`.
 pub(super) fn show(lua: &Lua, input: &Stream, values: MultiValue) -> Result<()> {
     let values = values
         .into_iter()
@@ -178,6 +179,10 @@ pub(super) fn show(lua: &Lua, input: &Stream, values: MultiValue) -> Result<()> 
     match values.len() {
         0 => {}
         1 if values[0].is_nil() || serve::is_server(&values[0]) => {}
+        1 if matches!(values[0], Value::Function(_)) => {
+            let condition = values.into_iter().next().unwrap_or(Value::Nil);
+            input.matched(lua, condition, false)?.print();
+        }
         1 if stream(&values[0]) => match values.into_iter().next() {
             Some(Value::Table(columns)) => input.select(lua, columns)?.print(),
             Some(Value::UserData(stream)) => stream.borrow::<Stream>()?.print(),

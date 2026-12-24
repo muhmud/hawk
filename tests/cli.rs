@@ -5130,6 +5130,15 @@ fn a_call_takes_a_lambda_without_brackets_however_it_is_spaced() {
 }
 
 #[test]
+fn a_program_that_is_a_function_keeps_the_rows_it_passes() {
+    let input = "id,qty\n1,20\n2,3\n";
+    for program in ["|qty > 5|", "return function(r) return r.qty > 5 end"] {
+        let run = hawk(&["-i", "csv", "-o", "csv", program], input);
+        assert_eq!(run.stdout, "id,qty\n1,20\n", "{program}: {}", run.stderr);
+    }
+}
+
+#[test]
 fn a_bar_after_a_value_is_a_bitwise_or() {
     let program = "local a, b = 4, 1; local t = { n = 2 }; local function f() return 8 end \
                    local x, y, z, w = a | b, a|b, t.n | 1, f() | 1 \

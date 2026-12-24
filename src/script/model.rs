@@ -323,7 +323,8 @@ impl Query<'_> {
     }
 }
 
-fn memory(error: &anyhow::Error) -> bool {
+/// Whether `error` is that Lua used more memory than it was let.
+pub(super) fn memory(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         matches!(cause.downcast_ref::<mlua::Error>(), Some(mlua::Error::MemoryError(_)))
             || cause.to_string() == "not enough memory"
@@ -417,6 +418,11 @@ impl Watch {
     pub fn canceller(&self) -> impl FnOnce() + Send + 'static {
         let stop = stops(self.generation);
         move || stop(Stopped::Cancelled)
+    }
+
+    /// Whether the work ran past its timeout.
+    pub fn expired(&self) -> bool {
+        expired(self.generation)
     }
 
     /// What a client is told if the work was stopped.

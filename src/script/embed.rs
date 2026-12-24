@@ -14,14 +14,17 @@
 //!   process   the names of hawk's that need hawk's own process to run the program:
 //!             `serve`, `every`, `workers`, `mcp`, `exit` and `response`. An engine's
 //!             programs cannot call them, as nothing would serve or end
+//!   limits    how long work in an engine may run, and how much more memory its Lua
+//!             may use, before `Engine::limited()` stops it
 //!
 //! NOTE: an engine holds `Rc`s and a Lua, so it stays on the thread that made it, and so
 //! do the streams its programs make.
 
 use std::rc::Rc;
+use std::time::Duration;
 
-use anyhow::Result;
-use mlua::{IntoLua, Lua, Table, Value};
+use anyhow::{anyhow, Result};
+use mlua::{HookTriggers, IntoLua, Lua, Table, Value, VmState};
 
 use super::plan::Session;
 use super::stream::Stream;
@@ -35,10 +38,22 @@ pub struct Engine {
     session: Rc<Session>,
 }
 
+/// How long work may run, and how much memory its Lua may use beyond what it used
+/// before; see `Engine::limited()`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    pub timeout: Duration,
+    pub memory: usize,
+}
+
 impl Engine {
     /// An engine whose programs see what a program run by `hawk -f` does, less the
     /// process names, and with an empty `input`.
+    ///
+    /// NOTE: the thread that makes it obeys a `crate::io::Stopper` of its own from then
+    /// on, so that `limited()` stops only the work of this thread.
     pub fn new() -> Result<Engine> {
+        crate::io::Stopper::default().obey();
         let lua = Lua::new();
         // NOTE: as in `super::run_then()`, the generational collector frees the many
         // short-lived userdata, such as decimals, that the incremental one lets pile up.
@@ -97,6 +112,36 @@ impl Engine {
         self.session.forget();
         ran?;
         Ok(returned.into_iter().collect())
+    }
+
+    /// What `work` gives, which may run Lua of the engine's and read its streams, or an
+    /// error once it runs past `limits.timeout` or its Lua passes `limits.memory`. The
+    /// error says which limit it passed, e.g. "ran past its limit of 2s".
+    pub fn limited<T>(&self, limits: Limits, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        let watch = super::model::Watch::new(limits.timeout);
+        self.lua.set_hook(
+            HookTriggers::new().every_nth_instruction(10_000),
+            |_, _| match crate::io::cancelled() {
+                true => Err(mlua::Error::runtime(crate::io::CANCELLED)),
+                false => Ok(VmState::Continue),
+            },
+        )?;
+        let before = self
+            .lua
+            .set_memory_limit(self.lua.used_memory().saturating_add(limits.memory))?;
+        let done = work();
+        self.lua.remove_hook();
+        self.lua.set_memory_limit(before)?;
+        if watch.expired() {
+            return Err(anyhow!(
+                "ran past its limit of {}",
+                super::model::seconds(limits.timeout)
+            ));
+        }
+        done.map_err(|error| match super::model::memory(&error) {
+            true => anyhow!("used more than its {} of memory", crate::page::bytes(limits.memory)),
+            false => error,
+        })
     }
 
     /// `value` as a stream for Rust to run, if it is a stream, which may be one of
@@ -224,5 +269,69 @@ mod tests {
         let engine = Engine::new().unwrap();
         let returned = engine.run(&program("return 6 * 7")).unwrap();
         assert!(engine.stream(&returned[0]).unwrap().is_none());
+    }
+
+    fn limits(millis: u64, memory: usize) -> Limits {
+        Limits {
+            timeout: Duration::from_millis(millis),
+            memory,
+        }
+    }
+
+    #[test]
+    fn work_past_its_timeout_is_stopped() {
+        let engine = Engine::new().unwrap();
+        let error = engine
+            .limited(limits(200, 64 << 20), || {
+                engine.run(&program("while true do end"))?;
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "ran past its limit of 0.2s");
+        let returned = engine.limited(limits(1000, 64 << 20), || engine.run(&program("return 1")));
+        assert!(returned.is_ok(), "the next work starts afresh");
+    }
+
+    #[test]
+    fn a_stream_past_its_timeout_is_stopped() {
+        let engine = Engine::new().unwrap();
+        let returned = engine
+            .run(&program(
+                "return from({ { a = 1 } }):where(function() while true do end end)",
+            ))
+            .unwrap();
+        let error = engine
+            .limited(limits(200, 64 << 20), || {
+                engine.stream(&returned[0])?.unwrap().collect()
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "ran past its limit of 0.2s");
+    }
+
+    #[test]
+    fn work_past_its_memory_is_stopped() {
+        let engine = Engine::new().unwrap();
+        let error = engine
+            .limited(limits(5000, 1 << 20), || {
+                engine.run(&program("local t = {} for i = 1, 1e7 do t[i] = i end"))?;
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "used more than its 1 MB of memory");
+    }
+
+    #[test]
+    fn a_limit_stops_only_its_own_thread() {
+        let busy = std::thread::spawn(|| {
+            let engine = Engine::new().unwrap();
+            let ran = engine.limited(limits(5000, 64 << 20), || {
+                engine.run(&program("local n = 0 for i = 1, 3e7 do n = n + i end return n"))
+            });
+            ran.map(|_| ()).map_err(|error| error.to_string())
+        });
+        let engine = Engine::new().unwrap();
+        let stopped = engine.limited(limits(50, 64 << 20), || engine.run(&program("while true do end")));
+        assert!(stopped.is_err());
+        assert_eq!(busy.join().unwrap(), Ok(()));
     }
 }

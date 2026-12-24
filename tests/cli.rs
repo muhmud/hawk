@@ -13164,6 +13164,28 @@ fn a_live_stream_keeps_its_groups_up_to_date_as_a_file_grows() {
         ],
     );
     assert_eq!(read, ["k,total,sign", "a,1,1", "a,1,-1", "a,5,1"], "{}", run.stderr);
+    // From its end, a file keeps its header row and leaves out the line being written.
+    let ending = file(&dir, "ending.csv", "k,v\na,1\na,");
+    let added = ending.clone();
+    let (read, run) = live(
+        &[
+            "-o",
+            "csv",
+            "{ n = count(), total = sum('v') }:live { from = 'end' }",
+            &ending,
+        ],
+        vec![
+            (
+                2,
+                Box::new(move || {
+                    let mut file = fs::OpenOptions::new().append(true).open(&added).unwrap();
+                    file.write_all(b"7\na,4\n").unwrap();
+                }),
+            ),
+            (2, Box::new(|| {})),
+        ],
+    );
+    assert_eq!(read, ["n,total,sign", "0,0,1", "0,0,-1", "1,4,1"], "{}", run.stderr);
     let program = "where 'r[2] > 1' { k = 1 }:live()";
     let (read, run) = live(&["-o", "csv", program, &log], vec![(4, Box::new(|| {}))]);
     assert_eq!(read, ["k", "b", "a", "b"], "{}", run.stderr);
@@ -13176,6 +13198,11 @@ fn a_live_stream_keeps_its_groups_up_to_date_as_a_file_grows() {
         ),
         ("{ 1 }:live():head(2)", 1, "live: live() is the last step of a stream"),
         ("{ 1 }:live()", 2, "live: a live stream reads one input, not 2"),
+        (
+            "{ 1 }:live { from = 'middle' }",
+            1,
+            r#"live: "from" is "start" or "end""#,
+        ),
     ] {
         let mut args = vec![program];
         args.extend(std::iter::repeat_n(log.as_str(), inputs));

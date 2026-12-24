@@ -571,11 +571,23 @@ impl Stream {
         })
     }
 
-    /// `live()`: the stream kept up to date as rows arrive; see `crate::live`.
-    pub fn live(&self) -> mlua::Result<Self> {
+    /// `live { from = "start" | "end" }`: the stream kept up to date as rows arrive; see
+    /// `crate::live`.
+    pub fn live(&self, options: Option<Table>) -> mlua::Result<Self> {
         self.unconfined("live")?;
+        let mut from_end = false;
+        for pair in options.iter().flat_map(|options| options.pairs::<String, Value>()) {
+            let (name, value) = pair?;
+            match (name.as_str(), &value) {
+                ("from", Value::String(from)) if from == "start" => from_end = false,
+                ("from", Value::String(from)) if from == "end" => from_end = true,
+                ("from", _) => return Err(Error::runtime("live: \"from\" is \"start\" or \"end\"")),
+                _ => return Err(Error::runtime(format!("live: unknown option \"{name}\""))),
+            }
+        }
         Ok(self.derive(Node::Live {
             parent: self.node.clone(),
+            from_end,
         }))
     }
 
@@ -1879,7 +1891,7 @@ impl UserData for Stream {
             this.subtotals("grouping_sets", Sets::Named(named))
         });
         methods.add_method("head", |_, this, count: u64| Ok(this.head(count)));
-        methods.add_method("live", |_, this, ()| this.live());
+        methods.add_method("live", |_, this, options: Option<Table>| this.live(options));
         methods.add_method("explain", |_, this, ()| this.explain());
         methods.add_method("threads", |_, this, count: i64| {
             this.unconfined("threads")?;

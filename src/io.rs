@@ -38,6 +38,12 @@ impl Input {
 
     /// NOTE: a listening input is opened by `Source::open()`, which knows its options.
     pub fn open(&self) -> Result<Box<dyn Read>> {
+        self.opened(false)
+    }
+
+    /// `open()`, for an input whose first line is a header row if `header`, which a file
+    /// that a live stream reads from its end keeps; see `crate::live::Follow`.
+    pub fn opened(&self, header: bool) -> Result<Box<dyn Read>> {
         let reader: Box<dyn Read> = match self {
             Input::Listen(address) => bail!("{address} is not read here"),
             Input::Stdin => match REFUSED.get() {
@@ -46,7 +52,7 @@ impl Input {
                 None => Box::new(io::stdin().lock()),
             },
             Input::File(path) if crate::live::following() => {
-                Box::new(crate::live::Follow::open(path).with_context(|| format!("cannot open {self}"))?)
+                Box::new(crate::live::Follow::open(path, header).with_context(|| format!("cannot open {self}"))?)
             }
             Input::File(path) => Box::new(File::open(path).with_context(|| format!("cannot open {self}"))?),
             Input::Bytes(_, bytes) => Box::new(io::Cursor::new(bytes.clone())),

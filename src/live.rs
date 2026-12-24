@@ -16,6 +16,8 @@
 //!             old row with `sign` -1 and its new one with `sign` 1, or a row of a
 //!             stream without keys as it is
 //!   board     the rows a terminal shows, which a thread draws; see `Board`
+//!   mark      `▲` or `▼` beside a row of the board that moved up or down because its
+//!             own values changed, which fades as its lit values do; see `Moves`
 //!
 //! NOTE: a live stream reads one input. The steps it runs are those that look at one
 //! row at a time, a `select` of aggregates, `sort` and `head`; see `Session::live()`.
@@ -23,7 +25,7 @@
 use std::cell::{Cell as Flag, RefCell};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,6 +51,8 @@ type Idle = Box<dyn FnMut() -> Result<()>>;
 thread_local! {
     /// Whether file inputs opened now are followed, as they are while a live stream runs.
     static FOLLOWING: Flag<bool> = const { Flag::new(false) };
+    /// Whether a followed file is read from its end, for `live { from = "end" }`.
+    static FROM_END: Flag<bool> = const { Flag::new(false) };
     /// What runs when the input is idle, which `Group` sets.
     static IDLE: RefCell<Option<Idle>> = RefCell::new(None);
 }
@@ -68,9 +72,10 @@ pub fn following() -> bool {
     FOLLOWING.with(Flag::get)
 }
 
-/// Makes the inputs opened while `run` runs followed.
-pub fn follow<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
+/// Makes the inputs opened while `run` runs followed, from their end if `from_end`.
+pub fn follow<T>(from_end: bool, run: impl FnOnce() -> Result<T>) -> Result<T> {
     STOPPED.store(false, Ordering::SeqCst);
+    FROM_END.with(|flag| flag.set(from_end));
     crate::listen::arriving();
     crate::interrupt::on_interrupt(Box::new(|| STOPPED.store(true, Ordering::SeqCst)));
     FOLLOWING.with(|following| following.set(true));
@@ -100,23 +105,65 @@ fn stopped() -> bool {
 }
 
 /// A followed file: at its end it waits for more, and it ends only at Ctrl-C.
+///
+/// From its end, it gives first its header line, if `header` says it has one, and then
+/// what is added after it was opened. A line that was being written then is left out,
+/// e.g. of `a 1\nb 2\nc` the rows read start after the `c` line.
 pub struct Follow {
     file: File,
+    /// The header line still to give.
+    header: io::Cursor<Vec<u8>>,
+    /// Whether what is read up to the next line break is the end of a line left out.
+    partial: bool,
 }
 
 impl Follow {
-    pub fn open(path: &Path) -> io::Result<Follow> {
+    pub fn open(path: &Path, header: bool) -> io::Result<Follow> {
+        let mut file = File::open(path)?;
+        let mut line = Vec::new();
+        let mut partial = false;
+        if FROM_END.with(Flag::get) {
+            if header {
+                io::BufRead::read_until(&mut io::BufReader::new(&mut file), b'\n', &mut line)?;
+            }
+            let end = file.seek(SeekFrom::End(0))?;
+            if end > line.len() as u64 {
+                let mut last = [0];
+                file.seek(SeekFrom::End(-1))?;
+                file.read_exact(&mut last)?;
+                partial = last[0] != b'\n';
+            }
+        }
         Ok(Follow {
-            file: File::open(path)?,
+            file,
+            header: io::Cursor::new(line),
+            partial,
         })
     }
 }
 
 impl Read for Follow {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.header.read(buffer)?;
+        if count > 0 {
+            return Ok(count);
+        }
         let mut told = false;
         loop {
-            let count = self.file.read(buffer)?;
+            let mut count = self.file.read(buffer)?;
+            if self.partial && count > 0 {
+                match memchr::memchr(b'\n', &buffer[..count]) {
+                    Some(end) => {
+                        self.partial = false;
+                        buffer.copy_within(end + 1..count, 0);
+                        count -= end + 1;
+                    }
+                    None => count = 0,
+                }
+                if count == 0 {
+                    continue;
+                }
+            }
             if count > 0 || stopped() {
                 return Ok(count);
             }
@@ -482,7 +529,8 @@ impl Stage for Limit {
 pub struct Sink {
     shared: Shared,
     layout: Layout,
-    columns: Vec<String>,
+    /// The names of the columns, where `None` is a column that has none, as of text.
+    columns: Vec<Option<String>>,
 }
 
 impl Sink {
@@ -498,16 +546,7 @@ impl Sink {
 impl Stage for Sink {
     fn start(&mut self, layout: &Layout) -> Result<()> {
         self.layout = layout.clone();
-        self.columns = layout
-            .columns()
-            .map(|columns| {
-                columns
-                    .iter()
-                    .enumerate()
-                    .map(|(position, name)| name.clone().unwrap_or_else(|| (position + 1).to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        self.columns = layout.columns().map(|columns| columns.to_vec()).unwrap_or_default();
         let (columns, directions, limit) = (
             self.columns.clone(),
             self.shared.directions.borrow().clone(),
@@ -524,10 +563,12 @@ impl Stage for Sink {
         };
         let mut values = vec![Value::Null; self.columns.len()];
         for position in 0..record.len() {
-            let name = row
-                .name(position)
-                .map_or_else(|| (position + 1).to_string(), str::to_string);
-            let place = match self.columns.iter().position(|known| *known == name) {
+            let name = row.name(position).map(str::to_string);
+            let known = match &name {
+                Some(name) => self.columns.iter().position(|known| known.as_ref() == Some(name)),
+                None => (position < self.columns.len()).then_some(position),
+            };
+            let place = match known {
                 Some(place) => place,
                 None => {
                     self.columns.push(name);
@@ -560,7 +601,7 @@ enum Output {
     Board(Painter),
     Changes {
         next: Box<dyn Stage>,
-        columns: Vec<String>,
+        columns: Vec<Option<String>>,
         /// Whether the rows have keys, once the first has come.
         keyed: Option<bool>,
         /// The row last written for each key.
@@ -569,7 +610,7 @@ enum Output {
 }
 
 impl Output {
-    fn start(&mut self, columns: Vec<String>, directions: Vec<Direction>, limit: Option<u64>) -> Result<()> {
+    fn start(&mut self, columns: Vec<Option<String>>, directions: Vec<Direction>, limit: Option<u64>) -> Result<()> {
         match self {
             Output::Board(painter) => painter.start(columns, directions, limit),
             Output::Changes { columns: held, .. } => {
@@ -581,7 +622,7 @@ impl Output {
 
     fn put(
         &mut self,
-        names: &[String],
+        names: &[Option<String>],
         key: Option<usize>,
         order: Option<Vec<Value<'static>>>,
         values: Vec<Value<'static>>,
@@ -598,9 +639,9 @@ impl Output {
                     // JSON, give the names the layout did not.
                     let mut names = names.to_vec();
                     if key.is_some() {
-                        names.push("sign".to_string());
+                        names.push(Some("sign".to_string()));
                     }
-                    next.start(&Layout::named(names))?;
+                    next.start(&Layout::new(names))?;
                 }
                 match key {
                     None => next.push(&values)?,
@@ -647,7 +688,7 @@ impl Output {
                 ..
             } => {
                 if keyed.is_none() {
-                    next.start(&Layout::named(columns))?;
+                    next.start(&Layout::new(columns))?;
                 }
                 next.finish()
             }
@@ -679,6 +720,13 @@ struct Board {
     stopped: bool,
 }
 
+/// The header of the board for `columns`, where a column without a name has its
+/// position from 1.
+fn headed(columns: &[Option<String>]) -> Vec<String> {
+    let name = |(position, name): (usize, &Option<String>)| name.clone().unwrap_or_else(|| (position + 1).to_string());
+    columns.iter().enumerate().map(name).collect()
+}
+
 /// Puts the rows of a live stream on the board, and runs the thread that draws it.
 struct Painter {
     board: Arc<Mutex<Board>>,
@@ -704,10 +752,10 @@ impl Painter {
         }
     }
 
-    fn start(&mut self, columns: Vec<String>, directions: Vec<Direction>, limit: Option<u64>) -> Result<()> {
+    fn start(&mut self, columns: Vec<Option<String>>, directions: Vec<Direction>, limit: Option<u64>) -> Result<()> {
         {
             let mut board = locked(&self.board);
-            board.columns = columns;
+            board.columns = headed(&columns);
             board.directions = directions;
             board.limit = limit;
             board.dirty = true;
@@ -731,14 +779,14 @@ impl Painter {
 
     fn put(
         &mut self,
-        names: &[String],
+        names: &[Option<String>],
         key: Option<usize>,
         order: Option<Vec<Value<'static>>>,
         values: Vec<Value<'static>>,
     ) {
         let mut board = locked(&self.board);
         if board.columns.len() < names.len() {
-            board.columns = names.to_vec();
+            board.columns = headed(names);
         }
         let now = board.drawn.then(Instant::now);
         let cells: Vec<Cell> = values.into_iter().map(Cell::of).collect();
@@ -803,7 +851,7 @@ impl Painter {
             leave();
         }
         let board = locked(&self.board);
-        let text = drawn(&board, None, false, Instant::now());
+        let text = drawn(&board, None, None, Instant::now());
         let mut out = io::stdout();
         out.write_all(text.as_bytes())?;
         out.flush()?;
@@ -811,9 +859,41 @@ impl Painter {
     }
 }
 
+/// What the thread of the board keeps between draws to mark the rows that moved.
+#[derive(Default)]
+struct Moves {
+    /// The place of each row in the order when the board was last drawn, and when.
+    places: HashMap<usize, usize>,
+    drawn: Option<Instant>,
+    /// Of each marked row, whether it moved up, and when its values changed.
+    marks: HashMap<usize, (bool, Instant)>,
+}
+
+impl Moves {
+    /// Marks each row of `ordered` whose place changed because its own values did.
+    fn note(&mut self, ordered: &[(usize, &Line)], now: Instant) {
+        let mut places = HashMap::with_capacity(ordered.len());
+        for (place, (key, line)) in ordered.iter().enumerate() {
+            places.insert(*key, place);
+            let changed = line.changed.iter().flatten().max().copied();
+            let moved = self.places.get(key).filter(|was| **was != place);
+            if let (Some(was), Some(changed)) = (moved, changed) {
+                if self.drawn.is_none_or(|drawn| changed > drawn) {
+                    self.marks.insert(*key, (place < *was, changed));
+                }
+            }
+        }
+        self.marks
+            .retain(|key, (_, at)| places.contains_key(key) && now.duration_since(*at) < LIT);
+        self.places = places;
+        self.drawn = Some(now);
+    }
+}
+
 /// The thread of the board: draws it whenever it changed, or while a lit value fades.
 fn draw_until_stopped(board: &Mutex<Board>) {
     let mut out = io::stdout();
+    let mut moves = Moves::default();
     // Until when a value drawn lit is to be drawn again unlit, if one is.
     let mut lit_until = None;
     let mut size = None;
@@ -840,7 +920,7 @@ fn draw_until_stopped(board: &Mutex<Board>) {
             drawn(
                 &board,
                 screen.map(|(width, height)| (width as usize, height as usize)),
-                true,
+                Some(&mut moves),
                 now,
             )
         };
@@ -860,17 +940,23 @@ fn latest(board: &Board) -> Option<Instant> {
 }
 
 /// The board as text: a table of its rows in order, cut to the first `limit`, and on a
-/// `screen` of a width and height to what fits, with a line under it. With `lit`, the
-/// values that changed in the last second are coloured.
-fn drawn(board: &Board, screen: Option<(usize, usize)>, lit: bool, now: Instant) -> String {
+/// `screen` of a width and height to what fits, with a line under it. With `moves`, as
+/// the board is drawn live, the values that changed in the last second are coloured,
+/// and the rows that moved are marked in a margin.
+fn drawn(board: &Board, screen: Option<(usize, usize)>, moves: Option<&mut Moves>, now: Instant) -> String {
     let style = Style::chosen();
-    let colour = lit && !grid::no_colour();
-    let mut lines: Vec<&Line> = board.rows.values().collect();
-    lines.sort_by(|a, b| {
+    let colour = moves.is_some() && !grid::no_colour();
+    let mut ordered: Vec<(usize, &Line)> = board.rows.iter().map(|(key, line)| (*key, line)).collect();
+    ordered.sort_by(|(_, a), (_, b)| {
         crate::sort::order("sort", &a.order, &b.order, &board.directions)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.seen.cmp(&b.seen))
     });
+    let marks = moves.map(|moves| {
+        moves.note(&ordered, now);
+        &moves.marks
+    });
+    let mut lines = ordered;
     let total = lines.len();
     if let Some(limit) = board.limit {
         lines.truncate(limit as usize);
@@ -888,12 +974,12 @@ fn drawn(board: &Board, screen: Option<(usize, usize)>, lit: bool, now: Instant)
     let count = board
         .columns
         .len()
-        .max(lines.iter().map(|line| line.cells.len()).max().unwrap_or(0));
+        .max(lines.iter().map(|(_, line)| line.cells.len()).max().unwrap_or(0));
     let mut widths: Vec<usize> = (0..count)
         .map(|place| board.columns.get(place).map_or(0, |name| grid::width(name)))
         .collect();
     let mut right = vec![true; count];
-    for line in &lines {
+    for (_, line) in &lines {
         for (place, cell) in line.cells.iter().enumerate() {
             widths[place] = widths[place].max(grid::width(&cell.text));
             right[place] &= cell.number;
@@ -932,9 +1018,22 @@ fn drawn(board: &Board, screen: Option<(usize, usize)>, lit: bool, now: Instant)
         text.push(style.vertical);
         text
     };
+    // The margin of each line, which is a mark on a row that moved.
+    let margin = |key: Option<usize>| -> String {
+        let Some(marks) = marks else {
+            return String::new();
+        };
+        match key.and_then(|key| marks.get(&key)) {
+            Some((true, _)) if colour => "\x1b[1;32m▲\x1b[0m ".to_string(),
+            Some((false, _)) if colour => "\x1b[1;31m▼\x1b[0m ".to_string(),
+            Some((true, _)) => "▲ ".to_string(),
+            Some((false, _)) => "▼ ".to_string(),
+            None => "  ".to_string(),
+        }
+    };
     let mut out = Vec::new();
     if !style.markdown {
-        out.push(rule(style.top, style.horizontal));
+        out.push(margin(None) + &rule(style.top, style.horizontal));
     }
     let header = (0..count)
         .map(|place| {
@@ -942,9 +1041,9 @@ fn drawn(board: &Board, screen: Option<(usize, usize)>, lit: bool, now: Instant)
             (name, right[place], colour.then_some(grid::HEADER))
         })
         .collect();
-    out.push(row(header));
-    out.push(rule(style.middle, style.under_header));
-    for line in &lines {
+    out.push(margin(None) + &row(header));
+    out.push(margin(None) + &rule(style.middle, style.under_header));
+    for (key, line) in &lines {
         let cells = (0..count)
             .map(|place| {
                 let text = line.cells.get(place).map(|cell| cell.text.clone()).unwrap_or_default();
@@ -956,10 +1055,10 @@ fn drawn(board: &Board, screen: Option<(usize, usize)>, lit: bool, now: Instant)
                 (text, right[place], paint)
             })
             .collect();
-        out.push(row(cells));
+        out.push(margin(Some(*key)) + &row(cells));
     }
     if !style.markdown {
-        out.push(rule(style.bottom, style.horizontal));
+        out.push(margin(None) + &rule(style.bottom, style.horizontal));
     }
     if screen.is_some() {
         let shown = match lines.len() < total {
@@ -968,8 +1067,8 @@ fn drawn(board: &Board, screen: Option<(usize, usize)>, lit: bool, now: Instant)
         };
         let status = format!("live · {shown} · Ctrl-C to stop");
         out.push(match colour {
-            true => format!("\x1b[2m{status}\x1b[0m"),
-            false => status,
+            true => format!("{}\x1b[2m{status}\x1b[0m", margin(None)),
+            false => margin(None) + &status,
         });
     }
     let width = screen.map(|(width, _)| width);

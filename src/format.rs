@@ -749,7 +749,7 @@ impl Source {
     pub fn open(&self, input: &Input, header: bool) -> Result<Box<dyn Read>> {
         let reader = match input {
             Input::Listen(address) => listen::open(address, header, self.connections)?,
-            input => input.open()?,
+            input => input.opened(header)?,
         };
         Ok(match &self.comment {
             Some(prefix) => {

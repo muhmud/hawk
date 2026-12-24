@@ -1534,12 +1534,13 @@ orders:head(3)
 ### live
 
 ```lua
-s:live() --> stream
+s:live { from = "start" | "end" } --> stream
 ```
 
 The stream kept up to date as rows are added to its input, until Ctrl-C. On a
-terminal the table is drawn again as it changes, and changed values are lit for a
-second. Elsewhere each change is written as it happens. See
+terminal the table is drawn again as it changes, changed values are lit for a second,
+and a row that moved up or down is marked. Elsewhere each change is written as it
+happens. `from = "end"` reads only what is added to a file from now on. See
 [Inputs and outputs](inputs-and-outputs.md).
 
 ```lua

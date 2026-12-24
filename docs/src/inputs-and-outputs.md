@@ -51,9 +51,15 @@
 
   - The file is read to its end, and then each line added to it is taken in as it
     comes. A socket or standard input is read in the same way.
+  - `live { from = "end" }` leaves out what the file has now, as `tail -n0 -f` does,
+    and reads only the lines added from then on. A header row is still read, and a
+    line that was half written is left out. A socket or standard input is the same
+    either way.
   - On a terminal the result is a table that is drawn again as it changes. A value
     that changed is lit for a second. With `head(n)`, the table shows the first `n`
-    rows in the order of the `sort`. Ctrl-C leaves the last table on the screen.
+    rows in the order of the `sort`. A row whose own values moved it up or down is
+    marked `▲` or `▼` for as long. The rows it passed are not. Ctrl-C leaves the last
+    table on the screen.
   - Elsewhere, or with `-o`, each change is written as it happens. A group that changes
     is written twice, with a `sign` column: its old row with `-1` and its new row with
     `1`. A stream without aggregates writes each row as it comes.

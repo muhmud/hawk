@@ -206,6 +206,8 @@ pub enum Node {
     /// It is the last step of a stream.
     Live {
         parent: Rc<Node>,
+        /// Whether a file is read from its end, for `live { from = "end" }`.
+        from_end: bool,
     },
     Skip {
         parent: Rc<Node>,
@@ -336,7 +338,7 @@ impl Node {
             | Node::Summarize { parent, .. }
             | Node::Sort { parent, .. }
             | Node::Head { parent, .. }
-            | Node::Live { parent }
+            | Node::Live { parent, .. }
             | Node::Skip { parent, .. }
             | Node::Pivot { parent, .. }
             | Node::Unpivot { parent, .. }
@@ -699,17 +701,18 @@ impl Session {
     /// Runs every output registered with `write()`, each to the entry of `outputs` at
     /// its position, with the input of a live stream followed; see `live()`.
     fn run(&self, outputs: &[Output]) -> Result<()> {
-        if !self.live()? {
+        let Some(from_end) = self.live()? else {
             return self.run_outputs(outputs);
-        }
-        let ran = crate::live::follow(|| self.run_outputs(outputs));
+        };
+        let ran = crate::live::follow(from_end, || self.run_outputs(outputs));
         LIVE.with(|live| *live.borrow_mut() = Live::default());
         ran
     }
 
     /// Checks the live stream among the outputs, if there is one, and notes the nodes
-    /// before it for `stage_after()`. Gives whether there is one.
-    fn live(&self) -> Result<bool> {
+    /// before it for `stage_after()`. Gives whether it reads a file from its end, if
+    /// there is one.
+    fn live(&self) -> Result<Option<bool>> {
         let outputs = self.outputs.borrow();
         let mut found = None;
         for written in outputs.iter() {
@@ -727,7 +730,7 @@ impl Session {
             }
         }
         let Some(live) = found else {
-            return Ok(false);
+            return Ok(None);
         };
         let mut upstream = std::collections::HashSet::new();
         let mut node = live.parent().cloned();
@@ -771,7 +774,10 @@ impl Session {
                 shared: None,
             }
         });
-        Ok(true)
+        let Node::Live { from_end, .. } = &*live else {
+            unreachable!("the node found is a live one")
+        };
+        Ok(Some(*from_end))
     }
 
     /// Runs every output registered with `write()`, each to the entry of `outputs` at

@@ -1337,7 +1337,9 @@ static int validop (int op, TValue *v1, TValue *v2) {
       return (luaV_tointegerns(v1, &i, LUA_FLOORN2I) &&
               luaV_tointegerns(v2, &i, LUA_FLOORN2I));
     }
-    case LUA_OPDIV: case LUA_OPIDIV: case LUA_OPMOD:  /* division by 0 */
+    case LUA_OPDIV:  /* hawk: two integers divide to a decimal as the code runs */
+      return (nvalue(v2) != 0 && !(ttisinteger(v1) && ttisinteger(v2)));
+    case LUA_OPIDIV: case LUA_OPMOD:  /* division by 0 */
       return (nvalue(v2) != 0);
     default: return 1;  /* everything else is valid */
   }

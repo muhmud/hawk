@@ -1456,7 +1456,9 @@ void luaV_execute (lua_State *L, CallInfo *ci) {
         vmbreak;
       }
       vmcase(OP_DIVK) {
-        op_arithfK(L, luai_numdiv);
+        /* hawk: two integers are divided by 'luaT_trybinTM' */
+        if (!(ttisinteger(vRB(i)) && ttisinteger(KC(i))))
+          op_arithfK(L, luai_numdiv);
         vmbreak;
       }
       vmcase(OP_IDIVK) {
@@ -1518,7 +1520,9 @@ void luaV_execute (lua_State *L, CallInfo *ci) {
         vmbreak;
       }
       vmcase(OP_DIV) {  /* float division (always with floats) */
-        op_arithf(L, luai_numdiv);
+        /* hawk: two integers are divided by 'luaT_trybinTM' */
+        if (!(ttisinteger(vRB(i)) && ttisinteger(vRC(i))))
+          op_arithf(L, luai_numdiv);
         vmbreak;
       }
       vmcase(OP_IDIV) {  /* floor division */

@@ -13,8 +13,10 @@ A number in the data is one of three kinds, by how it is written:
   `4 * 2.5` is `10.0`, and a sum of prices with two places has two.
 - A decimal that meets a plain number gives a decimal: `price * 0.1` is exact. Two
   plain numbers in a program are Lua's own, so `0.1 + 0.2` written out in full is the
-  float `0.30000000000000004`, and `qty / 3` on an integer column is a float.
-  `decimal(qty) / 3` is a decimal.
+  float `0.30000000000000004`.
+- Two integers divide to a decimal, so `7 / 2` is `3.5` and `qty / 3` on an integer
+  column is exact. `//` keeps an integer. A float on either side gives a float, so
+  `7.0 / 2` is the float `3.5`.
 - A division that does not come out is rounded to 34 significant digits, so an
   average may be `2.666666666666666666666666666666667`. `format(value, nil, 2)`
   rounds for display.

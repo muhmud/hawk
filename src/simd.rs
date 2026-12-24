@@ -289,7 +289,7 @@ fn work_wholes<S: Simd>(_: S, work: Work, a: &[i64], b: &[i64], out: &mut [i64])
         Work::Add => each.for_each(|((out, a), b)| *out = a.wrapping_add(*b)),
         Work::Sub => each.for_each(|((out, a), b)| *out = a.wrapping_sub(*b)),
         Work::Mul => each.for_each(|((out, a), b)| *out = a.wrapping_mul(*b)),
-        Work::Div => unreachable!("whole numbers are divided as floats"),
+        Work::Div => unreachable!("whole numbers divide to decimals, which Lua works out"),
     }
 }
 

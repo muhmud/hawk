@@ -1,6 +1,6 @@
-diff -ru a/lapi.c b/lapi.c
---- a/lapi.c	2026-12-19 01:13:14.091021798 +0300
-+++ b/lapi.c	2026-12-19 02:54:57.325148284 +0300
+diff --color -ru a/lapi.c b/lapi.c
+--- a/lapi.c	2026-12-24 18:45:43.522603137 +0300
++++ b/lapi.c	2026-12-24 18:45:48.748837206 +0300
 @@ -300,6 +300,106 @@
  }
  
@@ -184,9 +184,9 @@ diff -ru a/lapi.c b/lapi.c
        break;
      }
    }
-diff -ru a/lauxlib.c b/lauxlib.c
---- a/lauxlib.c	2026-12-19 01:13:14.092065013 +0300
-+++ b/lauxlib.c	2026-12-19 02:54:57.325263000 +0300
+diff --color -ru a/lauxlib.c b/lauxlib.c
+--- a/lauxlib.c	2026-12-24 18:45:43.522755685 +0300
++++ b/lauxlib.c	2026-12-24 18:45:48.749269284 +0300
 @@ -917,7 +917,11 @@
    else {
      switch (lua_type(L, idx)) {
@@ -200,9 +200,9 @@ diff -ru a/lauxlib.c b/lauxlib.c
            lua_pushfstring(L, "%I", (LUAI_UACINT)lua_tointeger(L, idx));
          else
            lua_pushfstring(L, "%f", (LUAI_UACNUMBER)lua_tonumber(L, idx));
-diff -ru a/lbaselib.c b/lbaselib.c
---- a/lbaselib.c	2026-12-19 01:13:14.092170889 +0300
-+++ b/lbaselib.c	2026-12-19 02:54:57.325360297 +0300
+diff --color -ru a/lbaselib.c b/lbaselib.c
+--- a/lbaselib.c	2026-12-24 18:45:43.522859042 +0300
++++ b/lbaselib.c	2026-12-24 18:45:48.749787480 +0300
 @@ -80,6 +80,13 @@
  
  static int luaB_tonumber (lua_State *L) {
@@ -239,9 +239,9 @@ diff -ru a/lbaselib.c b/lbaselib.c
      }
    }
    else {
-diff -ru a/lcode.c b/lcode.c
---- a/lcode.c	2026-12-19 01:13:14.084017083 +0300
-+++ b/lcode.c	2026-12-19 02:54:57.325418913 +0300
+diff --color -ru a/lcode.c b/lcode.c
+--- a/lcode.c	2026-12-24 18:45:43.522977128 +0300
++++ b/lcode.c	2026-12-24 18:45:48.749905741 +0300
 @@ -1044,6 +1044,19 @@
  }
  
@@ -270,9 +270,20 @@ diff -ru a/lcode.c b/lcode.c
        break;
      }
      case VINDEXUP: {
-diff -ru a/lfunc.c b/lfunc.c
---- a/lfunc.c	2026-12-19 01:13:14.092239769 +0300
-+++ b/lfunc.c	2026-12-19 02:54:57.325853049 +0300
+@@ -1323,7 +1337,9 @@
+       return (luaV_tointegerns(v1, &i, LUA_FLOORN2I) &&
+               luaV_tointegerns(v2, &i, LUA_FLOORN2I));
+     }
+-    case LUA_OPDIV: case LUA_OPIDIV: case LUA_OPMOD:  /* division by 0 */
++    case LUA_OPDIV:  /* hawk: two integers divide to a decimal as the code runs */
++      return (nvalue(v2) != 0 && !(ttisinteger(v1) && ttisinteger(v2)));
++    case LUA_OPIDIV: case LUA_OPMOD:  /* division by 0 */
+       return (nvalue(v2) != 0);
+     default: return 1;  /* everything else is valid */
+   }
+diff --color -ru a/lfunc.c b/lfunc.c
+--- a/lfunc.c	2026-12-24 18:45:43.523155780 +0300
++++ b/lfunc.c	2026-12-24 18:45:48.751832650 +0300
 @@ -51,6 +51,7 @@
      GCObject *o = luaC_newobj(L, LUA_VUPVAL, sizeof(UpVal));
      UpVal *uv = gco2upv(o);
@@ -309,9 +320,9 @@ diff -ru a/lfunc.c b/lfunc.c
    luaM_free(L, f);
  }
  
-diff -ru a/lgc.c b/lgc.c
---- a/lgc.c	2026-12-19 01:13:14.092346561 +0300
-+++ b/lgc.c	2026-12-19 02:54:57.325930880 +0300
+diff --color -ru a/lgc.c b/lgc.c
+--- a/lgc.c	2026-12-24 18:45:43.523272723 +0300
++++ b/lgc.c	2026-12-24 18:45:48.752198918 +0300
 @@ -336,6 +336,7 @@
    int i;
    for (i=0; i < LUA_NUMTAGS; i++)
@@ -331,9 +342,9 @@ diff -ru a/lgc.c b/lgc.c
    for (i = 0; i < f->sizek; i++)  /* mark literals */
      markvalue(g, &f->k[i]);
    for (i = 0; i < f->sizeupvalues; i++)  /* mark upvalue names */
-diff -ru a/llex.c b/llex.c
---- a/llex.c	2026-12-19 01:13:14.092468603 +0300
-+++ b/llex.c	2026-12-19 02:54:57.326118289 +0300
+diff --color -ru a/llex.c b/llex.c
+--- a/llex.c	2026-12-24 18:45:43.523394889 +0300
++++ b/llex.c	2026-12-24 18:45:48.753074535 +0300
 @@ -43,7 +43,7 @@
      "in", "local", "nil", "not", "or", "repeat",
      "return", "then", "true", "until", "while",
@@ -360,9 +371,9 @@ diff -ru a/llex.c b/llex.c
          else return '=';
        }
        case '<': {
-diff -ru a/llex.h b/llex.h
---- a/llex.h	2026-12-19 01:13:14.092539879 +0300
-+++ b/llex.h	2026-12-19 02:54:57.326148392 +0300
+diff --color -ru a/llex.h b/llex.h
+--- a/llex.h	2026-12-24 18:45:43.523476985 +0300
++++ b/llex.h	2026-12-24 18:45:48.753192316 +0300
 @@ -38,7 +38,7 @@
    /* other terminal symbols */
    TK_IDIV, TK_CONCAT, TK_DOTS, TK_EQ, TK_GE, TK_LE, TK_NE,
@@ -381,9 +392,9 @@ diff -ru a/llex.h b/llex.h
  } LexState;
  
  
-diff -ru a/lmathlib.c b/lmathlib.c
---- a/lmathlib.c	2026-12-19 01:13:14.092615520 +0300
-+++ b/lmathlib.c	2026-12-19 02:54:57.326210330 +0300
+diff --color -ru a/lmathlib.c b/lmathlib.c
+--- a/lmathlib.c	2026-12-24 18:45:43.523549879 +0300
++++ b/lmathlib.c	2026-12-24 18:45:48.753720014 +0300
 @@ -32,6 +32,11 @@
      if (n < 0) n = (lua_Integer)(0u - (lua_Unsigned)n);
      lua_pushinteger(L, n);
@@ -406,9 +417,9 @@ diff -ru a/lmathlib.c b/lmathlib.c
    else {
      luaL_checkany(L, 1);
      luaL_pushfail(L);
-diff -ru a/lobject.c b/lobject.c
---- a/lobject.c	2026-12-19 01:13:14.092712168 +0300
-+++ b/lobject.c	2026-12-19 02:54:57.326371781 +0300
+diff --color -ru a/lobject.c b/lobject.c
+--- a/lobject.c	2026-12-24 18:45:43.523646617 +0300
++++ b/lobject.c	2026-12-24 18:45:48.754386430 +0300
 @@ -352,9 +352,94 @@
  /*
  ** Convert a number object to a string, adding it to a buffer
@@ -504,9 +515,9 @@ diff -ru a/lobject.c b/lobject.c
    if (ttisinteger(obj))
      len = lua_integer2str(buff, MAXNUMBER2STR, ivalue(obj));
    else {
-diff -ru a/lobject.h b/lobject.h
---- a/lobject.h	2026-12-19 01:13:14.092801112 +0300
-+++ b/lobject.h	2026-12-19 02:54:57.326427885 +0300
+diff --color -ru a/lobject.h b/lobject.h
+--- a/lobject.h	2026-12-24 18:45:43.523740756 +0300
++++ b/lobject.h	2026-12-24 18:45:48.754667658 +0300
 @@ -327,8 +327,25 @@
  #define ttisfloat(o)		checktag((o), LUA_VNUMFLT)
  #define ttisinteger(o)		checktag((o), LUA_VNUMINT)
@@ -583,9 +594,9 @@ diff -ru a/lobject.h b/lobject.h
  } Table;
  
  
-diff -ru a/lparser.c b/lparser.c
---- a/lparser.c	2026-12-19 01:13:14.092945679 +0300
-+++ b/lparser.c	2026-12-19 02:54:57.325025608 +0300
+diff --color -ru a/lparser.c b/lparser.c
+--- a/lparser.c	2026-12-24 18:45:43.523974513 +0300
++++ b/lparser.c	2026-12-24 18:45:48.748530065 +0300
 @@ -201,6 +201,7 @@
                    dyd->actvar.size, Vardesc, SHRT_MAX, "local variables");
    var = &dyd->actvar.arr[dyd->actvar.n++];
@@ -1153,9 +1164,9 @@ diff -ru a/lparser.c b/lparser.c
    body(ls, &b, ismethod, line);
    check_readonly(ls, &v);
    luaK_storevar(ls->fs, &v, &b);
-diff -ru a/lparser.h b/lparser.h
---- a/lparser.h	2026-12-19 01:13:14.093178065 +0300
-+++ b/lparser.h	2026-12-19 02:54:57.326601409 +0300
+diff --color -ru a/lparser.h b/lparser.h
+--- a/lparser.h	2026-12-24 18:45:43.524328739 +0300
++++ b/lparser.h	2026-12-24 18:45:48.755353634 +0300
 @@ -99,6 +99,7 @@
      lu_byte kind;
      lu_byte ridx;  /* register holding the variable */
@@ -1164,9 +1175,9 @@ diff -ru a/lparser.h b/lparser.h
      TString *name;  /* variable name */
    } vd;
    TValue k;  /* constant value (if any) */
-diff -ru a/lstate.c b/lstate.c
---- a/lstate.c	2026-12-19 01:13:14.093244457 +0300
-+++ b/lstate.c	2026-12-19 02:54:57.326670739 +0300
+diff --color -ru a/lstate.c b/lstate.c
+--- a/lstate.c	2026-12-24 18:45:43.524394019 +0300
++++ b/lstate.c	2026-12-24 18:45:48.755597081 +0300
 @@ -412,6 +412,7 @@
    setgcparam(g->genmajormul, LUAI_GENMAJORMUL);
    g->genminormul = LUAI_GENMINORMUL;
@@ -1175,9 +1186,9 @@ diff -ru a/lstate.c b/lstate.c
    if (luaD_rawrunprotected(L, f_luaopen, NULL) != LUA_OK) {
      /* memory allocation error: free partial state */
      close_state(L);
-diff -ru a/lstate.h b/lstate.h
---- a/lstate.h	2026-12-19 01:13:14.093313521 +0300
-+++ b/lstate.h	2026-12-19 02:54:57.326707602 +0300
+diff --color -ru a/lstate.h b/lstate.h
+--- a/lstate.h	2026-12-24 18:45:43.524461863 +0300
++++ b/lstate.h	2026-12-24 18:45:48.755736599 +0300
 @@ -297,6 +297,7 @@
    TString *memerrmsg;  /* message for memory-allocation errors */
    TString *tmname[TM_N];  /* array with tag-method names */
@@ -1186,9 +1197,9 @@ diff -ru a/lstate.h b/lstate.h
    TString *strcache[STRCACHE_N][STRCACHE_M];  /* cache for strings in API */
    lua_WarnFunction warnf;  /* warning function */
    void *ud_warn;         /* auxiliary data to 'warnf' */
-diff -ru a/ltable.c b/ltable.c
---- a/ltable.c	2026-12-19 01:13:14.093400574 +0300
-+++ b/ltable.c	2026-12-19 02:54:57.326878556 +0300
+diff --color -ru a/ltable.c b/ltable.c
+--- a/ltable.c	2026-12-24 18:45:43.524548890 +0300
++++ b/ltable.c	2026-12-24 18:45:48.756427276 +0300
 @@ -92,7 +92,7 @@
  
  static const Node dummynode_ = {
@@ -1382,9 +1393,9 @@ diff -ru a/ltable.c b/ltable.c
      default:
        return getgeneric(t, key, 0);
    }
-diff -ru a/ltm.c b/ltm.c
---- a/ltm.c	2026-12-19 01:13:14.093537278 +0300
-+++ b/ltm.c	2026-12-19 02:54:57.326984180 +0300
+diff --color -ru a/ltm.c b/ltm.c
+--- a/ltm.c	2026-12-24 18:45:43.524689272 +0300
++++ b/ltm.c	2026-12-24 18:45:48.756762909 +0300
 @@ -77,6 +77,9 @@
      case LUA_TUSERDATA:
        mt = uvalue(o)->metatable;
@@ -1395,7 +1406,7 @@ diff -ru a/ltm.c b/ltm.c
      default:
        mt = G(L)->mt[ttype(o)];
    }
-@@ -147,6 +150,10 @@
+@@ -147,6 +150,23 @@
  
  void luaT_trybinTM (lua_State *L, const TValue *p1, const TValue *p2,
                      StkId res, TMS event) {
@@ -1403,10 +1414,23 @@ diff -ru a/ltm.c b/ltm.c
 +  if ((ttisdecimal(p1) || ttisdecimal(p2)) && event >= TM_ADD &&
 +      luaO_decarith(cast_int(event - TM_ADD) + LUA_OPADD, p1, p2, s2v(res)))
 +    return;
++  /* hawk: two integers divide to a decimal by the '__div' of decimals, and to a
++     float without one */
++  if (event == TM_DIV && ttisinteger(p1) && ttisinteger(p2)) {
++    const TValue *tm = (G(L)->decmt == NULL) ? NULL :
++        luaH_getshortstr(G(L)->decmt, G(L)->tmname[TM_DIV]);
++    if (tm == NULL || notm(tm)) {
++      setfltvalue(s2v(res), luai_numdiv(L, cast_num(ivalue(p1)),
++                                           cast_num(ivalue(p2))));
++    }
++    else
++      luaT_callTMres(L, tm, p1, p2, res);
++    return;
++  }
    if (l_unlikely(!callbinTM(L, p1, p2, res, event))) {
      switch (event) {
        case TM_BAND: case TM_BOR: case TM_BXOR:
-@@ -200,6 +207,11 @@
+@@ -200,6 +220,11 @@
  */
  int luaT_callorderTM (lua_State *L, const TValue *p1, const TValue *p2,
                        TMS event) {
@@ -1418,9 +1442,9 @@ diff -ru a/ltm.c b/ltm.c
    if (callbinTM(L, p1, p2, L->top.p, event))  /* try original event */
      return !l_isfalse(s2v(L->top.p));
  #if defined(LUA_COMPAT_LT_LE)
-diff -ru a/lua.h b/lua.h
---- a/lua.h	2026-12-19 01:13:14.093611767 +0300
-+++ b/lua.h	2026-12-19 02:54:57.327043269 +0300
+diff --color -ru a/lua.h b/lua.h
+--- a/lua.h	2026-12-24 18:45:43.524762704 +0300
++++ b/lua.h	2026-12-24 18:45:48.757002662 +0300
 @@ -194,6 +194,14 @@
  LUA_API int             (lua_isstring) (lua_State *L, int idx);
  LUA_API int             (lua_iscfunction) (lua_State *L, int idx);
@@ -1436,9 +1460,9 @@ diff -ru a/lua.h b/lua.h
  LUA_API int             (lua_isuserdata) (lua_State *L, int idx);
  LUA_API int             (lua_type) (lua_State *L, int idx);
  LUA_API const char     *(lua_typename) (lua_State *L, int tp);
-diff -ru a/lundump.c b/lundump.c
---- a/lundump.c	2026-12-19 01:13:14.085617550 +0300
-+++ b/lundump.c	2026-12-19 02:54:57.327164792 +0300
+diff --color -ru a/lundump.c b/lundump.c
+--- a/lundump.c	2026-12-24 18:45:43.524834817 +0300
++++ b/lundump.c	2026-12-24 18:45:48.757455754 +0300
 @@ -220,6 +220,7 @@
      f->upvalues[i].instack = loadByte(S);
      f->upvalues[i].idx = loadByte(S);
@@ -1447,9 +1471,9 @@ diff -ru a/lundump.c b/lundump.c
    }
  }
  
-diff -ru a/lvm.c b/lvm.c
---- a/lvm.c	2026-12-19 01:13:14.093722933 +0300
-+++ b/lvm.c	2026-12-19 02:54:57.327371520 +0300
+diff --color -ru a/lvm.c b/lvm.c
+--- a/lvm.c	2026-12-24 18:45:43.524941636 +0300
++++ b/lvm.c	2026-12-24 18:45:48.758252667 +0300
 @@ -108,6 +108,10 @@
      *n = cast_num(ivalue(obj));
      return 1;
@@ -1532,7 +1556,29 @@ diff -ru a/lvm.c b/lvm.c
      luaC_objbarrier(L, ncl, ncl->upvals[i]);
    }
  }
-@@ -1628,7 +1659,11 @@
+@@ -1425,7 +1456,9 @@
+         vmbreak;
+       }
+       vmcase(OP_DIVK) {
+-        op_arithfK(L, luai_numdiv);
++        /* hawk: two integers are divided by 'luaT_trybinTM' */
++        if (!(ttisinteger(vRB(i)) && ttisinteger(KC(i))))
++          op_arithfK(L, luai_numdiv);
+         vmbreak;
+       }
+       vmcase(OP_IDIVK) {
+@@ -1487,7 +1520,9 @@
+         vmbreak;
+       }
+       vmcase(OP_DIV) {  /* float division (always with floats) */
+-        op_arithf(L, luai_numdiv);
++        /* hawk: two integers are divided by 'luaT_trybinTM' */
++        if (!(ttisinteger(vRB(i)) && ttisinteger(vRC(i))))
++          op_arithf(L, luai_numdiv);
+         vmbreak;
+       }
+       vmcase(OP_IDIV) {  /* floor division */
+@@ -1628,7 +1663,11 @@
          StkId ra = RA(i);
          TValue *rb = KB(i);
          /* basic types do not use '__eq'; we can use raw equality */
@@ -1545,7 +1591,7 @@ diff -ru a/lvm.c b/lvm.c
          docondjump();
          vmbreak;
        }
-@@ -1640,6 +1675,16 @@
+@@ -1640,6 +1679,16 @@
            cond = (ivalue(s2v(ra)) == im);
          else if (ttisfloat(s2v(ra)))
            cond = luai_numeq(fltvalue(s2v(ra)), cast_num(im));
@@ -1562,9 +1608,9 @@ diff -ru a/lvm.c b/lvm.c
          else
            cond = 0;  /* other types cannot be equal to a number */
          docondjump();
-diff -ru a/lzio.c b/lzio.c
---- a/lzio.c	2026-12-19 01:13:14.093861186 +0300
-+++ b/lzio.c	2026-12-19 02:54:57.327286882 +0300
+diff --color -ru a/lzio.c b/lzio.c
+--- a/lzio.c	2026-12-24 18:45:43.525075456 +0300
++++ b/lzio.c	2026-12-24 18:45:48.757924846 +0300
 @@ -31,6 +31,8 @@
      return EOZ;
    z->n = size - 1;  /* discount char being returned */
@@ -1583,9 +1629,9 @@ diff -ru a/lzio.c b/lzio.c
  }
  
  
-diff -ru a/lzio.h b/lzio.h
---- a/lzio.h	2026-12-19 01:13:14.093916933 +0300
-+++ b/lzio.h	2026-12-19 02:54:57.327313112 +0300
+diff --color -ru a/lzio.h b/lzio.h
+--- a/lzio.h	2026-12-24 18:45:43.525130859 +0300
++++ b/lzio.h	2026-12-24 18:45:48.758042855 +0300
 @@ -55,6 +55,8 @@
  struct Zio {
    size_t n;			/* bytes still unread */

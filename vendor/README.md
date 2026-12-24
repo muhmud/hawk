@@ -80,6 +80,10 @@ a later Lua. Each change is marked `hawk:` in the source.
     `lua_getmetatable()` on a decimal set and get it. That is a division, `//`, `%`,
     `^`, a float or a value of another type as the other operand, and a result that
     does not fit. hawk sets that metatable in `define()` of `src/script/typed.rs`.
+  - Two integers divide by the `__div` of that metatable, so `7 / 2` is a decimal.
+    `OP_DIV` and `OP_DIVK` in `lvm.c` leave them to `luaT_trybinTM()`, and `validop()`
+    in `lcode.c` does not fold their division as the code is compiled. Without that
+    metatable two integers divide to a float.
   - As a table key a decimal loses the zeros that end its fraction, and is an integer
     key if it has no fraction left, so `12.5` and `12.50` are one key and `3.00` is the
     key `3`.

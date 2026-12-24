@@ -154,6 +154,19 @@ void luaT_trybinTM (lua_State *L, const TValue *p1, const TValue *p2,
   if ((ttisdecimal(p1) || ttisdecimal(p2)) && event >= TM_ADD &&
       luaO_decarith(cast_int(event - TM_ADD) + LUA_OPADD, p1, p2, s2v(res)))
     return;
+  /* hawk: two integers divide to a decimal by the '__div' of decimals, and to a
+     float without one */
+  if (event == TM_DIV && ttisinteger(p1) && ttisinteger(p2)) {
+    const TValue *tm = (G(L)->decmt == NULL) ? NULL :
+        luaH_getshortstr(G(L)->decmt, G(L)->tmname[TM_DIV]);
+    if (tm == NULL || notm(tm)) {
+      setfltvalue(s2v(res), luai_numdiv(L, cast_num(ivalue(p1)),
+                                           cast_num(ivalue(p2))));
+    }
+    else
+      luaT_callTMres(L, tm, p1, p2, res);
+    return;
+  }
   if (l_unlikely(!callbinTM(L, p1, p2, res, event))) {
     switch (event) {
       case TM_BAND: case TM_BOR: case TM_BXOR:

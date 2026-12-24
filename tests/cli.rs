@@ -1265,7 +1265,7 @@ fn window_over_a_whole_partition_gives_each_row_its_share() {
         :where 'amount' { 'id', share = function(r) return r.amount / r.all end }";
     assert_eq!(
         amounts(program),
-        "id,share\n1,0.3333333333333333\n2,0.5\n3,0.6666666666666666\n4,0.5\n6,1\n"
+        "id,share\n1,0.3333333333333333333333333333333333\n2,0.5\n3,0.6666666666666666666666666666666667\n4,0.5\n6,1\n"
     );
 }
 

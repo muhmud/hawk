@@ -608,6 +608,8 @@ fn folded(op: Op, left: &Expr, right: &Expr) -> Option<Expr> {
         (Op::Add, a, b) => Expr::Float(float(a)? + float(b)?),
         (Op::Sub, a, b) => Expr::Float(float(a)? - float(b)?),
         (Op::Mul, a, b) => Expr::Float(float(a)? * float(b)?),
+        // Two integers divide to a decimal as the program runs.
+        (Op::Div, Expr::Int(_), Expr::Int(_)) => return None,
         (Op::Div, a, b) => Expr::Float(float(a)? / float(b)?),
         // Lua leaves a division by zero, and a float that is 0 or not a number, to be
         // worked out as the program runs.
@@ -1453,6 +1455,8 @@ fn arithmetic(op: Op, left: &Vector<'_>, right: &Vector<'_>) -> Option<Evaluated
         (Vector::Int(a), Vector::Int(b)) if op != Op::Div => {
             Some(Evaluated::sure(Vector::Int(simd::worked(work, a, b).into())))
         }
+        // Two integers divide to a decimal, which Lua works out.
+        (Vector::Int(_), Vector::Int(_)) => None,
         (Vector::Decimal(a, scale), Vector::Decimal(b, other)) => decimals(a, *scale, b, *other),
         (Vector::Decimal(a, scale), Vector::Int(b)) => decimals(a, *scale, b, 0),
         (Vector::Int(a), Vector::Decimal(b, scale)) => decimals(a, 0, b, *scale),
@@ -2299,6 +2303,8 @@ fn single_arithmetic<'r>(op: Op, a: One<'r>, b: One<'r>) -> Option<One<'r>> {
         (One::Decimal(a, scale), One::Decimal(b, other)) => decimal(*a, *scale, *b, *other),
         (One::Decimal(a, scale), One::Int(b)) => decimal(*a, *scale, *b, 0),
         (One::Int(a), One::Decimal(b, scale)) => decimal(*a, 0, *b, *scale),
+        // Two integers divide to a decimal, which Lua works out.
+        (One::Int(_), One::Int(_)) => None,
         _ => {
             let (a, b) = (float(&a)?, float(&b)?);
             Some(One::Float(match op {
@@ -2777,7 +2783,12 @@ mod tests {
             Some(Expr::Binary(Op::Mul, column("a"), Box::new(Expr::Float(0.75))))
         );
         assert_eq!(parse("-3 + 1", None, &[]), Some(Expr::Int(-2)));
-        assert_eq!(parse("7 / 2", None, &[]), Some(Expr::Float(3.5)));
+        assert_eq!(parse("7.0 / 2", None, &[]), Some(Expr::Float(3.5)));
+        // Two integers divide to a decimal as the program runs.
+        assert_eq!(
+            parse("7 / 2", None, &[]),
+            Some(Expr::Binary(Op::Div, Box::new(Expr::Int(7)), Box::new(Expr::Int(2))))
+        );
         for read in [
             "a // 2",
             "a % 2",

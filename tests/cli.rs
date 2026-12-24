@@ -5136,6 +5136,11 @@ fn a_program_that_is_a_function_keeps_the_rows_it_passes() {
         let run = hawk(&["-i", "csv", "-o", "csv", program], input);
         assert_eq!(run.stdout, "id,qty\n1,20\n", "{program}: {}", run.stderr);
     }
+    let run = hawk(
+        &["-i", "csv", "-o", "csv", "|qty > 5| { 'id' } |qty < 5| { 'qty' }"],
+        input,
+    );
+    assert_eq!(run.stdout, "id,qty\n1,\n,3\n", "{}", run.stderr);
 }
 
 #[test]

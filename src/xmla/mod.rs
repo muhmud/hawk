@@ -193,16 +193,23 @@ fn rowset_xml(rowset: &Rowset) -> String {
     text.push_str(r#"<xsd:simpleType name="uuid"><xsd:restriction base="xsd:string"><xsd:pattern value="[0-9a-zA-Z]{8}-[0-9a-zA-Z]{4}-[0-9a-zA-Z]{4}-[0-9a-zA-Z]{4}-[0-9a-zA-Z]{12}"/></xsd:restriction></xsd:simpleType>"#);
     text.push_str(r#"<xsd:complexType name="row"><xsd:sequence>"#);
     for (name, kind) in rowset.columns {
-        text.push_str(&format!(
-            r#"<xsd:element sql:field="{name}" name="{name}" type="{kind}" minOccurs="0"/>"#
-        ));
+        match *kind {
+            rowsets::RESTRICTIONS => text.push_str(&format!(
+                r#"<xsd:element sql:field="{name}" name="{name}" minOccurs="0" maxOccurs="unbounded"><xsd:complexType><xsd:sequence><xsd:element name="Name" type="xsd:string" sql:field="Name"/><xsd:element name="Type" type="xsd:string" sql:field="Type"/></xsd:sequence></xsd:complexType></xsd:element>"#
+            )),
+            kind => text.push_str(&format!(
+                r#"<xsd:element sql:field="{name}" name="{name}" type="{kind}" minOccurs="0"/>"#
+            )),
+        }
     }
     text.push_str("</xsd:sequence></xsd:complexType></xsd:schema>");
     for row in &rowset.rows {
         text.push_str("<row>");
-        for ((name, _), value) in rowset.columns.iter().zip(row) {
-            if let Some(value) = value {
-                text.push_str(&format!("<{name}>{}</{name}>", escape(value)));
+        for ((name, kind), value) in rowset.columns.iter().zip(row) {
+            match (value, *kind) {
+                (Some(value), rowsets::RESTRICTIONS) => text.push_str(value),
+                (Some(value), _) => text.push_str(&format!("<{name}>{}</{name}>", escape(value))),
+                (None, _) => {}
             }
         }
         text.push_str("</row>");

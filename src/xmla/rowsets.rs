@@ -35,42 +35,310 @@ const SHORT: &str = "xsd:unsignedShort";
 const BOOLEAN: &str = "xsd:boolean";
 const TIME: &str = "xsd:dateTime";
 const UUID: &str = "uuid";
+/// The type of `DISCOVER_SCHEMA_ROWSETS`' `Restrictions`, a list of elements whose text
+/// is written as it is, not escaped; see `restrictions()`.
+pub const RESTRICTIONS: &str = "restrictions";
 
-/// The rowsets `discover()` gives, each with what it describes.
-pub const SCHEMAS: [(&str, &str); 22] = [
-    ("DISCOVER_DATASOURCES", "The server"),
-    ("DISCOVER_PROPERTIES", "The properties of the server and of a request"),
-    ("DISCOVER_SCHEMA_ROWSETS", "These rowsets"),
-    ("DISCOVER_ENUMERATORS", "None"),
-    ("DISCOVER_KEYWORDS", "None"),
-    ("DISCOVER_LITERALS", "How names are written"),
-    ("DISCOVER_INSTANCES", "None"),
-    ("DISCOVER_XML_METADATA", "None"),
-    ("DBSCHEMA_CATALOGS", "The catalog of the cubes"),
-    ("DBSCHEMA_TABLES", "None"),
-    ("DBSCHEMA_COLUMNS", "None"),
-    ("MDSCHEMA_CUBES", "The cubes"),
-    ("MDSCHEMA_DIMENSIONS", "The dimensions of the cubes"),
-    ("MDSCHEMA_HIERARCHIES", "The hierarchies of the dimensions"),
-    ("MDSCHEMA_LEVELS", "The levels of the hierarchies"),
-    ("MDSCHEMA_MEASURES", "The measures of the cubes"),
-    ("MDSCHEMA_MEASUREGROUPS", "One for each cube"),
-    (
-        "MDSCHEMA_MEASUREGROUP_DIMENSIONS",
-        "The dimensions of each cube's measures",
-    ),
-    ("MDSCHEMA_MEMBERS", "The members of the hierarchies"),
-    ("MDSCHEMA_PROPERTIES", "None"),
-    ("MDSCHEMA_SETS", "None"),
-    ("MDSCHEMA_KPIS", "None"),
-];
+/// A rowset `discover()` gives: its name, the GUID by which OLE DB clients such as
+/// Excel know it, what it describes, or "None" for one that is always empty, and the
+/// columns a request may restrict, with their types.
+///
+/// NOTE: Excel lists cubes only if `DISCOVER_SCHEMA_ROWSETS` gives `MDSCHEMA_CUBES` with
+/// its GUID. Without it, Excel offers a dialog of databases and tables instead.
+pub struct Schema {
+    pub name: &'static str,
+    pub guid: &'static str,
+    pub about: &'static str,
+    pub restrictions: &'static [(&'static str, &'static str)],
+}
 
-/// The rowsets that are always empty, besides those in `SCHEMAS` described as "None".
-const EMPTY: [&str; 4] = [
-    "MDSCHEMA_ACTIONS",
-    "MDSCHEMA_FUNCTIONS",
-    "MDSCHEMA_INPUT_DATASOURCES",
-    "DISCOVER_TRACES",
+pub const SCHEMAS: &[Schema] = &[
+    Schema {
+        name: "DISCOVER_DATASOURCES",
+        guid: "06C03D41-F66D-49F3-B1B8-987F7AF4CF18",
+        about: "The server",
+        restrictions: &[
+            ("DataSourceName", "xsd:string"),
+            ("URL", "xsd:string"),
+            ("ProviderName", "xsd:string"),
+            ("ProviderType", "xsd:string"),
+            ("AuthenticationMode", "xsd:string"),
+        ],
+    },
+    Schema {
+        name: "DISCOVER_PROPERTIES",
+        guid: "4B40ADFB-8B09-4758-97BB-636E8AE97BCF",
+        about: "The properties of the server and of a request",
+        restrictions: &[("PropertyName", "xsd:string")],
+    },
+    Schema {
+        name: "DISCOVER_SCHEMA_ROWSETS",
+        guid: "EEA0302B-7922-4992-8991-0E605D0E5593",
+        about: "These rowsets",
+        restrictions: &[("SchemaName", "xsd:string")],
+    },
+    Schema {
+        name: "DISCOVER_ENUMERATORS",
+        guid: "55A9E78B-ACCB-45B4-95A6-94C5065617A7",
+        about: "None",
+        restrictions: &[("EnumName", "xsd:string")],
+    },
+    Schema {
+        name: "DISCOVER_KEYWORDS",
+        guid: "1426C443-4CDD-4A40-8F45-572FAB9BBAA1",
+        about: "None",
+        restrictions: &[("Keyword", "xsd:string")],
+    },
+    Schema {
+        name: "DISCOVER_LITERALS",
+        guid: "C3EF5ECB-0A07-4665-A140-B075722DBDC2",
+        about: "How names are written",
+        restrictions: &[("LiteralName", "xsd:string")],
+    },
+    Schema {
+        name: "DISCOVER_INSTANCES",
+        guid: "20518699-2474-4C15-9885-0E947EC7A7E3",
+        about: "None",
+        restrictions: &[("INSTANCE_NAME", "xsd:string")],
+    },
+    Schema {
+        name: "DISCOVER_XML_METADATA",
+        guid: "3444B255-171E-4CB9-AD98-19E57888A75F",
+        about: "None",
+        restrictions: &[("ObjectExpansion", "xsd:string")],
+    },
+    Schema {
+        name: "DBSCHEMA_CATALOGS",
+        guid: "C8B52211-5CF3-11CE-ADE5-00AA0044773D",
+        about: "The catalog of the cubes",
+        restrictions: &[("CATALOG_NAME", "xsd:string")],
+    },
+    Schema {
+        name: "DBSCHEMA_TABLES",
+        guid: "C8B52229-5CF3-11CE-ADE5-00AA0044773D",
+        about: "None",
+        restrictions: &[
+            ("TABLE_CATALOG", "xsd:string"),
+            ("TABLE_SCHEMA", "xsd:string"),
+            ("TABLE_NAME", "xsd:string"),
+            ("TABLE_TYPE", "xsd:string"),
+        ],
+    },
+    Schema {
+        name: "DBSCHEMA_COLUMNS",
+        guid: "C8B52214-5CF3-11CE-ADE5-00AA0044773D",
+        about: "None",
+        restrictions: &[
+            ("TABLE_CATALOG", "xsd:string"),
+            ("TABLE_SCHEMA", "xsd:string"),
+            ("TABLE_NAME", "xsd:string"),
+            ("COLUMN_NAME", "xsd:string"),
+        ],
+    },
+    Schema {
+        name: "MDSCHEMA_CUBES",
+        guid: "C8B522D8-5CF3-11CE-ADE5-00AA0044773D",
+        about: "The cubes",
+        restrictions: &[
+            ("CATALOG_NAME", "xsd:string"),
+            ("SCHEMA_NAME", "xsd:string"),
+            ("CUBE_NAME", "xsd:string"),
+            ("CUBE_TYPE", "xsd:string"),
+            ("BASE_CUBE_NAME", "xsd:string"),
+            ("CUBE_SOURCE", "xsd:unsignedShort"),
+        ],
+    },
+    Schema {
+        name: "MDSCHEMA_DIMENSIONS",
+        guid: "C8B522D9-5CF3-11CE-ADE5-00AA0044773D",
+        about: "The dimensions of the cubes",
+        restrictions: &[
+            ("CATALOG_NAME", "xsd:string"),
+            ("SCHEMA_NAME", "xsd:string"),
+            ("CUBE_NAME", "xsd:string"),
+            ("DIMENSION_NAME", "xsd:string"),
+            ("DIMENSION_UNIQUE_NAME", "xsd:string"),
+            ("CUBE_SOURCE", "xsd:unsignedShort"),
+            ("DIMENSION_VISIBILITY", "xsd:unsignedShort"),
+        ],
+    },
+    Schema {
+        name: "MDSCHEMA_HIERARCHIES",
+        guid: "C8B522DA-5CF3-11CE-ADE5-00AA0044773D",
+        about: "The hierarchies of the dimensions",
+        restrictions: &[
+            ("CATALOG_NAME", "xsd:string"),
+            ("SCHEMA_NAME", "xsd:string"),
+            ("CUBE_NAME", "xsd:string"),
+            ("DIMENSION_UNIQUE_NAME", "xsd:string"),
+            ("HIERARCHY_NAME", "xsd:string"),
+            ("HIERARCHY_UNIQUE_NAME", "xsd:string"),
+            ("HIERARCHY_ORIGIN", "xsd:unsignedShort"),
+            ("CUBE_SOURCE", "xsd:unsignedShort"),
+            ("HIERARCHY_VISIBILITY", "xsd:unsignedShort"),
+        ],
+    },
+    Schema {
+        name: "MDSCHEMA_LEVELS",
+        guid: "C8B522DB-5CF3-11CE-ADE5-00AA0044773D",
+        about: "The levels of the hierarchies",
+        restrictions: &[
+            ("CATALOG_NAME", "xsd:string"),
+            ("SCHEMA_NAME", "xsd:string"),
+            ("CUBE_NAME", "xsd:string"),
+            ("DIMENSION_UNIQUE_NAME", "xsd:string"),
+            ("HIERARCHY_UNIQUE_NAME", "xsd:string"),
+            ("LEVEL_NAME", "xsd:string"),
+            ("LEVEL_UNIQUE_NAME", "xsd:string"),
+            ("LEVEL_ORIGIN", "xsd:unsignedShort"),
+            ("CUBE_SOURCE", "xsd:unsignedShort"),
+            ("LEVEL_VISIBILITY", "xsd:unsignedShort"),
+        ],
+    },
+    Schema {
+        name: "MDSCHEMA_MEASURES",
+        guid: "C8B522DC-5CF3-11CE-ADE5-00AA0044773D",
+        about: "The measures of the cubes",
+        restrictions: &[
+            ("CATALOG_NAME", "xsd:string"),
+            ("SCHEMA_NAME", "xsd:string"),
+            ("CUBE_NAME", "xsd:string"),
+            ("MEASURE_NAME", "xsd:string"),
+            ("MEASURE_UNIQUE_NAME", "xsd:string"),
+            ("MEASUREGROUP_NAME", "xsd:string"),
+            ("CUBE_SOURCE", "xsd:unsignedShort"),
+            ("MEASURE_VISIBILITY", "xsd:unsignedShort"),
+        ],
+    },
+    Schema {
+        name: "MDSCHEMA_PROPERTIES",
+        guid: "C8B522DD-5CF3-11CE-ADE5-00AA0044773D",
+        about: "None",
+        restrictions: &[
+            ("CATALOG_NAME", "xsd:string"),
+            ("SCHEMA_NAME", "xsd:string"),
+            ("CUBE_NAME", "xsd:string"),
+            ("DIMENSION_UNIQUE_NAME", "xsd:string"),
+            ("HIERARCHY_UNIQUE_NAME", "xsd:string"),
+            ("LEVEL_UNIQUE_NAME", "xsd:string"),
+            ("MEMBER_UNIQUE_NAME", "xsd:string"),
+            ("PROPERTY_TYPE", "xsd:short"),
+            ("PROPERTY_NAME", "xsd:string"),
+            ("PROPERTY_CONTENT_TYPE", "xsd:short"),
+            ("PROPERTY_ORIGIN", "xsd:unsignedShort"),
+            ("CUBE_SOURCE", "xsd:unsignedShort"),
+            ("PROPERTY_VISIBILITY", "xsd:unsignedShort"),
+        ],
+    },
+    Schema {
+        name: "MDSCHEMA_MEMBERS",
+        guid: "C8B522DE-5CF3-11CE-ADE5-00AA0044773D",
+        about: "The members of the hierarchies",
+        restrictions: &[
+            ("CATALOG_NAME", "xsd:string"),
+            ("SCHEMA_NAME", "xsd:string"),
+            ("CUBE_NAME", "xsd:string"),
+            ("DIMENSION_UNIQUE_NAME", "xsd:string"),
+            ("HIERARCHY_UNIQUE_NAME", "xsd:string"),
+            ("LEVEL_UNIQUE_NAME", "xsd:string"),
+            ("LEVEL_NUMBER", "xsd:unsignedInt"),
+            ("MEMBER_NAME", "xsd:string"),
+            ("MEMBER_UNIQUE_NAME", "xsd:string"),
+            ("MEMBER_CAPTION", "xsd:string"),
+            ("MEMBER_TYPE", "xsd:int"),
+            ("TREE_OP", "xsd:int"),
+            ("CUBE_SOURCE", "xsd:unsignedShort"),
+        ],
+    },
+    Schema {
+        name: "MDSCHEMA_FUNCTIONS",
+        guid: "A07CCD07-8148-11D0-87BB-00C04FC33942",
+        about: "None",
+        restrictions: &[
+            ("LIBRARY_NAME", "xsd:string"),
+            ("INTERFACE_NAME", "xsd:string"),
+            ("FUNCTION_NAME", "xsd:string"),
+            ("ORIGIN", "xsd:int"),
+        ],
+    },
+    Schema {
+        name: "MDSCHEMA_ACTIONS",
+        guid: "A07CCD08-8148-11D0-87BB-00C04FC33942",
+        about: "None",
+        restrictions: &[
+            ("CATALOG_NAME", "xsd:string"),
+            ("SCHEMA_NAME", "xsd:string"),
+            ("CUBE_NAME", "xsd:string"),
+            ("ACTION_NAME", "xsd:string"),
+            ("ACTION_TYPE", "xsd:int"),
+            ("COORDINATE", "xsd:string"),
+            ("COORDINATE_TYPE", "xsd:int"),
+            ("INVOCATION", "xsd:int"),
+            ("CUBE_SOURCE", "xsd:unsignedShort"),
+        ],
+    },
+    Schema {
+        name: "MDSCHEMA_SETS",
+        guid: "A07CCD0B-8148-11D0-87BB-00C04FC33942",
+        about: "None",
+        restrictions: &[
+            ("CATALOG_NAME", "xsd:string"),
+            ("SCHEMA_NAME", "xsd:string"),
+            ("CUBE_NAME", "xsd:string"),
+            ("SET_NAME", "xsd:string"),
+            ("SCOPE", "xsd:int"),
+            ("CUBE_SOURCE", "xsd:unsignedShort"),
+            ("HIERARCHY_UNIQUE_NAME", "xsd:string"),
+        ],
+    },
+    Schema {
+        name: "MDSCHEMA_KPIS",
+        guid: "2AE44109-ED3D-4842-B16F-B694D1CB0E3F",
+        about: "None",
+        restrictions: &[
+            ("CATALOG_NAME", "xsd:string"),
+            ("SCHEMA_NAME", "xsd:string"),
+            ("CUBE_NAME", "xsd:string"),
+            ("MEASUREGROUP_NAME", "xsd:string"),
+            ("KPI_NAME", "xsd:string"),
+            ("CUBE_SOURCE", "xsd:unsignedShort"),
+        ],
+    },
+    Schema {
+        name: "MDSCHEMA_MEASUREGROUPS",
+        guid: "E1625EBF-FA96-42FD-BEA6-DB90ADAFD96B",
+        about: "One for each cube",
+        restrictions: &[
+            ("CATALOG_NAME", "xsd:string"),
+            ("SCHEMA_NAME", "xsd:string"),
+            ("CUBE_NAME", "xsd:string"),
+            ("MEASUREGROUP_NAME", "xsd:string"),
+        ],
+    },
+    Schema {
+        name: "MDSCHEMA_MEASUREGROUP_DIMENSIONS",
+        guid: "A07CCD33-8148-11D0-87BB-00C04FC33942",
+        about: "The dimensions of each cube's measures",
+        restrictions: &[
+            ("CATALOG_NAME", "xsd:string"),
+            ("SCHEMA_NAME", "xsd:string"),
+            ("CUBE_NAME", "xsd:string"),
+            ("MEASUREGROUP_NAME", "xsd:string"),
+            ("DIMENSION_UNIQUE_NAME", "xsd:string"),
+            ("DIMENSION_VISIBILITY", "xsd:unsignedShort"),
+        ],
+    },
+    Schema {
+        name: "MDSCHEMA_INPUT_DATASOURCES",
+        guid: "A07CCD32-8148-11D0-87BB-00C04FC33942",
+        about: "None",
+        restrictions: &[
+            ("CATALOG_NAME", "xsd:string"),
+            ("SCHEMA_NAME", "xsd:string"),
+            ("DATASOURCE_NAME", "xsd:string"),
+            ("DATASOURCE_TYPE", "xsd:string"),
+        ],
+    },
 ];
 
 const DATASOURCES: &[(&str, &str)] = &[
@@ -95,7 +363,7 @@ const PROPERTIES: &[(&str, &str)] = &[
 const SCHEMA_ROWSETS: &[(&str, &str)] = &[
     ("SchemaName", STRING),
     ("SchemaGuid", UUID),
-    ("Restrictions", STRING),
+    ("Restrictions", RESTRICTIONS),
     ("Description", STRING),
     ("RestrictionsMask", "xsd:unsignedLong"),
 ];
@@ -410,7 +678,15 @@ pub fn discover(asked: &Asked<'_>) -> Result<Rowset> {
             columns: SCHEMA_ROWSETS,
             rows: SCHEMAS
                 .iter()
-                .map(|(name, description)| vec![some(*name), None, None, some(*description), None])
+                .map(|schema| {
+                    vec![
+                        some(schema.name),
+                        some(schema.guid),
+                        some(restrictions(schema.restrictions)),
+                        some(schema.about),
+                        some(((1u64 << schema.restrictions.len()) - 1).to_string()),
+                    ]
+                })
                 .collect(),
         },
         "DISCOVER_LITERALS" => {
@@ -497,7 +773,10 @@ pub fn discover(asked: &Asked<'_>) -> Result<Rowset> {
             }
         }
         "MDSCHEMA_MEMBERS" => return members(asked),
-        kind if EMPTY.contains(&kind) || SCHEMAS.iter().any(|(name, about)| *name == kind && *about == "None") => {
+        kind if SCHEMAS
+            .iter()
+            .any(|schema| schema.name == kind && schema.about == "None") =>
+        {
             Rowset {
                 columns: NAMES,
                 rows: Vec::new(),
@@ -513,6 +792,15 @@ pub fn discover(asked: &Asked<'_>) -> Result<Rowset> {
         })
     });
     Ok(rowset)
+}
+
+/// The XML of the `Restrictions` of a row of `DISCOVER_SCHEMA_ROWSETS`, an element for
+/// each column with its name and type.
+fn restrictions(columns: &[(&str, &str)]) -> String {
+    columns
+        .iter()
+        .map(|(name, kind)| format!("<Restrictions><Name>{name}</Name><Type>{kind}</Type></Restrictions>"))
+        .collect()
 }
 
 /// The catalog, schema and cube columns of a row of `cube`.

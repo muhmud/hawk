@@ -354,7 +354,7 @@ mod parallel {
             if let Some(end) = first_end(held) {
                 return Ok(end);
             }
-            let read = reader.by_ref().take(1 << 16).read_to_end(held)?;
+            let read = crate::io::read_more(reader, held, 1 << 16)?;
             if read == 0 {
                 return Ok(held.len());
             }

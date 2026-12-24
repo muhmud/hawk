@@ -1531,6 +1531,21 @@ The first `n` rows, and the input is read no further than they need. See
 orders:head(3)
 ```
 
+### live
+
+```lua
+s:live() --> stream
+```
+
+The stream kept up to date as rows are added to its input, until Ctrl-C. On a
+terminal the table is drawn again as it changes, and changed values are lit for a
+second. Elsewhere each change is written as it happens. See
+[Inputs and outputs](inputs-and-outputs.md).
+
+```lua
+source("access.log"):select { ip = 1, hits = count() }:sort { desc "hits" }:head(10):live()
+```
+
 ### tail
 
 ```lua

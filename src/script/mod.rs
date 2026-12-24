@@ -671,6 +671,7 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stre
     forward!(env, lua, input, stream, "head", move |_lua, count: u64| Ok(
         stream.head(count)
     ));
+    forward!(env, lua, input, stream, "live", move |_lua, ()| stream.live());
     forward!(env, lua, input, stream, "threads", move |_lua, count: i64| stream
         .threads(count));
     forward!(env, lua, input, stream, "skip", move |_lua, count: u64| Ok(

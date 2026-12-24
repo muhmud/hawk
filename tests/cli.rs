@@ -13086,3 +13086,106 @@ end)
         assert!(run.stdout.contains(refusal), "{refusal}: {}", run.stdout);
     }
 }
+
+/// Runs `args` with `live()` in the program, reads `lines` lines of its output, calls
+/// `then`, and so on for each step, then stops it with SIGTERM and returns what else it
+/// wrote and whether it ended well.
+fn live(args: &[&str], steps: Vec<(usize, Box<dyn FnOnce()>)>) -> (Vec<String>, Run) {
+    use std::io::{BufRead, BufReader, Read};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hawk"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut read = Vec::new();
+    for (lines, then) in steps {
+        for _ in 0..lines {
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            read.push(line.trim_end().to_string());
+        }
+        then();
+    }
+    Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let run = Run {
+        stdout: rest,
+        stderr: String::from_utf8(output.stderr).unwrap(),
+        success: output.status.success(),
+        code: output.status.code(),
+    };
+    (read, run)
+}
+
+#[test]
+fn a_live_stream_keeps_its_groups_up_to_date_as_a_file_grows() {
+    let dir = dir("live_groups");
+    let log = file(&dir, "access.log", "a 1\nb 2\na 3\n");
+    let append = |text: &'static str| {
+        let log = log.clone();
+        Box::new(move || {
+            let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+        }) as Box<dyn FnOnce()>
+    };
+    let program = "{ k = 1, n = count(), total = sum(2) }:sort { 'k' }:live()";
+    let (read, run) = live(
+        &["-o", "csv", program, &log],
+        vec![(3, append("b 5\n")), (2, append("c 1\n")), (1, Box::new(|| {}))],
+    );
+    assert_eq!(
+        read,
+        ["k,n,total,sign", "a,2,4,1", "b,1,2,1", "b,1,2,-1", "b,2,7,1", "c,1,1,1"],
+        "{}",
+        run.stderr
+    );
+    assert!(run.success && run.stdout.is_empty(), "{} {}", run.stdout, run.stderr);
+    let orders = file(&dir, "orders.csv", "k,v\na,1\n");
+    let more = orders.clone();
+    let (read, run) = live(
+        &["-o", "csv", "{ 'k', total = sum('v') }:live()", &orders],
+        vec![
+            (
+                2,
+                Box::new(move || {
+                    let mut file = fs::OpenOptions::new().append(true).open(&more).unwrap();
+                    file.write_all(b"a,4\n").unwrap();
+                }),
+            ),
+            (2, Box::new(|| {})),
+        ],
+    );
+    assert_eq!(read, ["k,total,sign", "a,1,1", "a,1,-1", "a,5,1"], "{}", run.stderr);
+    let program = "where 'r[2] > 1' { k = 1 }:live()";
+    let (read, run) = live(&["-o", "csv", program, &log], vec![(4, Box::new(|| {}))]);
+    assert_eq!(read, ["k", "b", "a", "b"], "{}", run.stderr);
+    assert!(run.success, "{}", run.stderr);
+    for (program, inputs, expected) in [
+        (
+            "{ 1 }:distinct():live()",
+            1,
+            "live: distinct() does not run in a live stream yet",
+        ),
+        ("{ 1 }:live():head(2)", 1, "live: live() is the last step of a stream"),
+        ("{ 1 }:live()", 2, "live: a live stream reads one input, not 2"),
+    ] {
+        let mut args = vec![program];
+        args.extend(std::iter::repeat_n(log.as_str(), inputs));
+        let error = failure(&args, "");
+        assert!(error.contains(expected), "{program}: {error}");
+    }
+    let yaml = file(&dir, "a.yaml", "a: 1\n");
+    let error = failure(&["{ 1 }:live()", &yaml], "");
+    assert!(
+        error.contains("live: a live stream reads CSV, TSV, JSON lines, logfmt or text, not yaml"),
+        "{error}"
+    );
+}

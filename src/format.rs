@@ -689,6 +689,10 @@ impl Source {
 
     /// How many threads to read with; see `threads`.
     pub fn threads(&self) -> usize {
+        // A live stream reads on the thread that runs its stages; see `crate::live::idle()`.
+        if crate::live::following() {
+            return 1;
+        }
         match self.threads.get() {
             Some(0) => cores(),
             Some(threads) => threads,

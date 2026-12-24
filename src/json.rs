@@ -466,7 +466,7 @@ impl Documents {
     fn fill(&mut self) -> std::io::Result<()> {
         self.buffer.drain(..self.start);
         self.start = 0;
-        let count = (&mut self.reader).take(READ as u64).read_to_end(&mut self.buffer)?;
+        let count = crate::io::read_more(&mut self.reader, &mut self.buffer, READ)?;
         self.ended = count == 0;
         Ok(())
     }

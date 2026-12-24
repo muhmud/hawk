@@ -202,6 +202,11 @@ pub enum Node {
         parent: Rc<Node>,
         count: u64,
     },
+    /// `live()`: the stream's output kept up to date as rows arrive; see `crate::live`.
+    /// It is the last step of a stream.
+    Live {
+        parent: Rc<Node>,
+    },
     Skip {
         parent: Rc<Node>,
         count: u64,
@@ -259,6 +264,49 @@ pub enum Node {
 }
 
 impl Node {
+    /// The name of the step that makes the node, as an error names it.
+    fn name(&self) -> &'static str {
+        match self {
+            Node::Source(_) => "source",
+            Node::Stored { .. } => "rows",
+            Node::Appended { .. } => "rows",
+            Node::Generated { .. } => "rows",
+            Node::Join { .. } => "join",
+            Node::Combine { .. } => "union",
+            Node::Where { .. } => "where",
+            Node::Between { .. } => "between",
+            Node::Select { .. } => "select",
+            Node::Match { .. } => "match",
+            Node::Expect { .. } => "expect",
+            Node::Conform { .. } => "conform",
+            Node::Begin { .. } => "begin",
+            Node::Extend { .. } => "update",
+            Node::Format { .. } => "format",
+            Node::Drop { .. } => "drop",
+            Node::Map { .. } => "map",
+            Node::Each { .. } => "each",
+            Node::Merge { .. } => "merge",
+            Node::Insert { .. } => "insert",
+            Node::Finish { .. } => "finish",
+            Node::Stop { .. } => "stop",
+            Node::Group { .. } => "select",
+            Node::Window { .. } => "window",
+            Node::Distinct { .. } => "distinct",
+            Node::Summarize { .. } => "summarize",
+            Node::Sort { .. } => "sort",
+            Node::Head { .. } => "head",
+            Node::Live { .. } => "live",
+            Node::Skip { .. } => "skip",
+            Node::Snapshot { .. } => "snapshot",
+            Node::Pivot { .. } => "pivot",
+            Node::Unpivot { .. } => "unpivot",
+            Node::Unnest { .. } => "unnest",
+            Node::Keep { .. } => "keep",
+            Node::Sample { .. } => "sample",
+            Node::Reduce { .. } => "reduce",
+        }
+    }
+
     /// The node whose rows this one receives, which every node but a source has.
     pub(super) fn parent(&self) -> Option<&Rc<Node>> {
         match self {
@@ -288,6 +336,7 @@ impl Node {
             | Node::Summarize { parent, .. }
             | Node::Sort { parent, .. }
             | Node::Head { parent, .. }
+            | Node::Live { parent }
             | Node::Skip { parent, .. }
             | Node::Pivot { parent, .. }
             | Node::Unpivot { parent, .. }
@@ -648,8 +697,86 @@ impl Session {
     }
 
     /// Runs every output registered with `write()`, each to the entry of `outputs` at
-    /// its position.
+    /// its position, with the input of a live stream followed; see `live()`.
     fn run(&self, outputs: &[Output]) -> Result<()> {
+        if !self.live()? {
+            return self.run_outputs(outputs);
+        }
+        let ran = crate::live::follow(|| self.run_outputs(outputs));
+        LIVE.with(|live| *live.borrow_mut() = Live::default());
+        ran
+    }
+
+    /// Checks the live stream among the outputs, if there is one, and notes the nodes
+    /// before it for `stage_after()`. Gives whether there is one.
+    fn live(&self) -> Result<bool> {
+        let outputs = self.outputs.borrow();
+        let mut found = None;
+        for written in outputs.iter() {
+            let mut pending = vec![written.node.clone()];
+            while let Some(node) = pending.pop() {
+                if matches!(*node, Node::Live { .. }) {
+                    match Rc::ptr_eq(&node, &written.node) {
+                        true if found.is_some() => bail!("live: a program has one live stream"),
+                        true => found = Some(node.clone()),
+                        false => bail!("live: live() is the last step of a stream"),
+                    }
+                }
+                pending.extend(node.parent().cloned());
+                pending.extend(node.other().cloned());
+            }
+        }
+        let Some(live) = found else {
+            return Ok(false);
+        };
+        let mut upstream = std::collections::HashSet::new();
+        let mut node = live.parent().cloned();
+        while let Some(at) = node {
+            let refused = |name: &str| format!("live: {name}() does not run in a live stream yet");
+            match &*at {
+                Node::Source(source) => crate::live::readable(source)?,
+                Node::Stored { .. } | Node::Appended { .. } | Node::Generated { .. } | Node::Snapshot { .. } => {
+                    bail!("live: a live stream reads a file, standard input or a socket")
+                }
+                Node::Group { sets, .. } if !matches!(sets, Sets::All) => bail!(refused("rollup")),
+                Node::Extend { columns, .. }
+                    if columns
+                        .iter()
+                        .any(|column| matches!(column.expr, SelectExpr::Aggregate(..))) =>
+                {
+                    bail!(refused("window"))
+                }
+                Node::Where { .. }
+                | Node::Select { .. }
+                | Node::Match { .. }
+                | Node::Expect { .. }
+                | Node::Conform { .. }
+                | Node::Begin { .. }
+                | Node::Map { .. }
+                | Node::Extend { .. }
+                | Node::Format { .. }
+                | Node::Drop { .. }
+                | Node::Group { .. }
+                | Node::Sort { .. }
+                | Node::Head { .. } => {}
+                other => bail!(refused(other.name())),
+            }
+            upstream.insert(Rc::as_ptr(&at));
+            node = at.parent().cloned();
+        }
+        LIVE.with(|state| {
+            *state.borrow_mut() = Live {
+                node: Some(Rc::as_ptr(&live)),
+                upstream,
+                shared: None,
+            }
+        });
+        Ok(true)
+    }
+
+    /// Runs every output registered with `write()`, each to the entry of `outputs` at
+    /// its position.
+    fn run_outputs(&self, outputs: &[Output]) -> Result<()> {
         let mut consumers: HashMap<*const Node, Vec<Consumer>> = HashMap::new();
         let mut sources: Vec<Rc<Node>> = Vec::new();
         for (
@@ -1122,6 +1249,48 @@ fn pair_of(
     Ok(pair)
 }
 
+/// The live stream of the outputs being run, if there is one; see `Session::live()`.
+#[derive(Default)]
+struct Live {
+    node: Option<*const Node>,
+    /// The nodes before it, which run as `crate::live` has them.
+    upstream: std::collections::HashSet<*const Node>,
+    /// What its stages share, once its sink is made.
+    shared: Option<crate::live::Shared>,
+}
+
+thread_local! {
+    static LIVE: RefCell<Live> = RefCell::default();
+}
+
+/// What the stages of the live stream share, which its sink made.
+fn live_shared() -> crate::live::Shared {
+    LIVE.with(|live| live.borrow().shared.clone())
+        .expect("the sink of a live stream is made before the stages before it")
+}
+
+/// The stage of `child`, a node of the live stream, before `next`, if it runs otherwise
+/// in a live stream than it does elsewhere.
+fn live_stage(child: &Rc<Node>, next: Box<dyn Stage>) -> std::result::Result<Box<dyn Stage>, Box<dyn Stage>> {
+    if !LIVE.with(|live| live.borrow().upstream.contains(&Rc::as_ptr(child))) {
+        return Err(next);
+    }
+    Ok(match &**child {
+        Node::Group { columns, .. } => Box::new(crate::live::Group::new(
+            columns.iter().map(group_column).collect(),
+            live_shared(),
+            next,
+        )),
+        Node::Sort { keys, .. } => Box::new(crate::live::Ordered::new(
+            keys.iter().map(sort_key).collect(),
+            live_shared(),
+            next,
+        )),
+        Node::Head { count, .. } => Box::new(crate::live::Limit::new(*count, live_shared(), next)),
+        _ => return Err(next),
+    })
+}
+
 /// Builds the stage that receives the rows of `node`, which fans out if `node` has
 /// more than one consumer.
 fn stage_after(
@@ -1146,7 +1315,31 @@ fn stage_after(
                     },
                     _ => None,
                 };
+                if LIVE.with(|live| live.borrow().node == Some(Rc::as_ptr(&child))) {
+                    let board = matches!(
+                        consumers.get(&Rc::as_ptr(&child)).map(Vec::as_slice),
+                        Some([Consumer::Sink(Output::Stdout, Format::Table, ..)])
+                    ) && format::on_terminal();
+                    let changes = match board {
+                        true => {
+                            consumers.remove(&Rc::as_ptr(&child));
+                            None
+                        }
+                        false => Some(stage_after(&child, cursor, consumers, pairs)?),
+                    };
+                    let shared = crate::live::Shared::new(board, changes);
+                    LIVE.with(|live| live.borrow_mut().shared = Some(shared.clone()));
+                    stages.push(Box::new(crate::live::Sink::new(shared)));
+                    continue;
+                }
                 let next = stage_after(&child, cursor, consumers, pairs)?;
+                let next = match live_stage(&child, next) {
+                    Ok(stage) => {
+                        stages.push(stage);
+                        continue;
+                    }
+                    Err(next) => next,
+                };
                 match &*child {
                     Node::Source(_)
                     | Node::Stored { .. }
@@ -1277,6 +1470,7 @@ fn stage_after(
                     Node::Summarize { statistics, .. } => Box::new(Summarize::new(statistics.clone(), next)),
                     Node::Sort { keys, .. } => Box::new(Sort::new(keys.iter().map(sort_key).collect(), limit, next)),
                     Node::Head { count, .. } => Box::new(Head::new(*count, next)),
+                    Node::Live { .. } => unreachable!("the sink of a live stream is made above"),
                     Node::Skip { count, .. } => Box::new(Skip::new(*count, next)),
                     Node::Pivot {
                         keys,

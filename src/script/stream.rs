@@ -571,6 +571,14 @@ impl Stream {
         })
     }
 
+    /// `live()`: the stream kept up to date as rows arrive; see `crate::live`.
+    pub fn live(&self) -> mlua::Result<Self> {
+        self.unconfined("live")?;
+        Ok(self.derive(Node::Live {
+            parent: self.node.clone(),
+        }))
+    }
+
     /// `pivot { keys..., on = column, value = aggregate [, columns = names] }`; see
     /// `group::Pivot`.
     pub fn pivot(&self, lua: &Lua, options: Table) -> mlua::Result<Self> {
@@ -1871,6 +1879,7 @@ impl UserData for Stream {
             this.subtotals("grouping_sets", Sets::Named(named))
         });
         methods.add_method("head", |_, this, count: u64| Ok(this.head(count)));
+        methods.add_method("live", |_, this, ()| this.live());
         methods.add_method("explain", |_, this, ()| this.explain());
         methods.add_method("threads", |_, this, count: i64| {
             this.unconfined("threads")?;

@@ -621,7 +621,7 @@ mod tests {
     ];
 
     /// The entries of other kinds whose examples are compiled and not run, by `kind:name`.
-    const NOT_RUN_ENTRIES: [&str; 17] = [
+    const NOT_RUN_ENTRIES: [&str; 18] = [
         "functions:input",
         "functions:at",
         "functions:source",
@@ -629,6 +629,7 @@ mod tests {
         "functions:workers",
         "stream:threads",
         "stream:write",
+        "stream:live",
         "store-functions:store",
         "store-functions:mirror",
         "store-functions:logs",

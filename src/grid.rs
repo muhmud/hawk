@@ -101,7 +101,7 @@ fn pager() -> Option<Pager> {
 }
 
 /// What starts the text of a column's name on a terminal: bold green.
-const HEADER: &str = "\x1b[1;32m";
+pub const HEADER: &str = "\x1b[1;32m";
 
 /// Whether colour is left out, as `NO_COLOR` asks when it is set and not empty.
 pub fn no_colour() -> bool {
@@ -218,8 +218,13 @@ fn cell(row: &[Cell], column: usize) -> &str {
     row.get(column).map_or("", |cell| cell.text.as_str())
 }
 
+/// The columns of a terminal that `text` takes.
+pub fn width(text: &str) -> usize {
+    text.width()
+}
+
 /// `text` cut to at most `width`, ending with `more` if anything was cut.
-fn fitted(text: &str, width: usize, more: &str) -> String {
+pub fn fitted(text: &str, width: usize, more: &str) -> String {
     if text.width() <= width {
         return text.to_string();
     }

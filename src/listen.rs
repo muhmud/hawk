@@ -11,7 +11,7 @@ use std::net::TcpListener;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -70,6 +70,11 @@ pub fn live() -> bool {
     LIVE.load(Ordering::Relaxed)
 }
 
+/// Notes that rows are arriving over time, as they are for a live stream; see `live()`.
+pub fn arriving() {
+    LIVE.store(true, Ordering::Relaxed);
+}
+
 /// Ends the listener that `stop` reaches at the first Ctrl-C or SIGTERM, so that the
 /// program finishes with the rows it has; see `interrupt`.
 fn stop_at_interrupt(stop: Sender<Sent>) {
@@ -125,7 +130,15 @@ impl Read for Lines {
             if self.remaining == Some(0) {
                 return Ok(0);
             }
-            match self.received.recv() {
+            let sent = match self.received.try_recv() {
+                Ok(sent) => Ok(sent),
+                Err(TryRecvError::Empty) => {
+                    crate::live::idle()?;
+                    self.received.recv()
+                }
+                Err(TryRecvError::Disconnected) => Err(RecvError),
+            };
+            match sent {
                 Ok(Sent::Line(line)) => (self.line, self.taken) = (line, 0),
                 Ok(Sent::Closed) => self.remaining = self.remaining.map(|remaining| remaining - 1),
                 Ok(Sent::Stop) | Err(_) => self.remaining = Some(0),

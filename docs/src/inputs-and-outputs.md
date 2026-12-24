@@ -42,6 +42,33 @@
   - Rows are written as they arrive. The input ends at Ctrl-C, or once
     `--connections N` (`connections = N`) connections have closed. Steps that need
     every row, such as `sort` and aggregates, give their result then.
+- `live()` keeps a stream up to date as rows are added to its input, such as a log
+  that is still being written, until Ctrl-C:
+
+  ```sh
+  hawk '{ ip = 1, hits = count(), bytes = sum(10) }:sort { desc "bytes" }:live()' access.log
+  ```
+
+  - The file is read to its end, and then each line added to it is taken in as it
+    comes. A socket or standard input is read in the same way.
+  - On a terminal the result is a table that is drawn again as it changes. A value
+    that changed is lit for a second. With `head(n)`, the table shows the first `n`
+    rows in the order of the `sort`. Ctrl-C leaves the last table on the screen.
+  - Elsewhere, or with `-o`, each change is written as it happens. A group that changes
+    is written twice, with a `sign` column: its old row with `-1` and its new row with
+    `1`. A stream without aggregates writes each row as it comes.
+
+    ```
+    ip,hits,bytes,sign
+    10.0.0.1,4,1200,-1
+    10.0.0.1,5,1700,1
+    ```
+
+  - A live stream reads one input, in CSV, TSV, JSON lines, logfmt or text. Its steps
+    are those that look at one row at a time, such as `where` and `select`,
+    aggregates, `sort` and `head`. `live()` is its last step.
+  - The rows added are taken in as they are. A file that is cut short or replaced, as
+    log rotation does, is not read again from its start.
 - `-u` writes what the program gives back into the file it read, as `sed -i` does:
   `hawk -u 'where |qty > 0|' orders.csv`.
   - Each file is run on alone, so `hawk -u 'where |qty > 0|' a.csv b.csv` rewrites

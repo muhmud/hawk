@@ -42,8 +42,12 @@ impl Input {
             Input::Listen(address) => bail!("{address} is not read here"),
             Input::Stdin => match REFUSED.get() {
                 Some(why) => bail!("{why}"),
+                None if crate::live::following() => Box::new(crate::live::Arriving::stdin()),
                 None => Box::new(io::stdin().lock()),
             },
+            Input::File(path) if crate::live::following() => {
+                Box::new(crate::live::Follow::open(path).with_context(|| format!("cannot open {self}"))?)
+            }
             Input::File(path) => Box::new(File::open(path).with_context(|| format!("cannot open {self}"))?),
             Input::Bytes(_, bytes) => Box::new(io::Cursor::new(bytes.clone())),
         };
@@ -330,6 +334,27 @@ impl Write for Shared {
 
     fn flush(&mut self) -> io::Result<()> {
         self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).flush()
+    }
+}
+
+/// Adds to `buffer` what one read of `reader` gives, at most `limit` bytes, and gives
+/// how many. It waits for no more than that read does, so that the input of a live
+/// stream can be idle; see `crate::live::idle()`.
+pub fn read_more(reader: &mut impl Read, buffer: &mut Vec<u8>, limit: usize) -> io::Result<usize> {
+    let start = buffer.len();
+    buffer.resize(start + limit, 0);
+    loop {
+        match reader.read(&mut buffer[start..]) {
+            Ok(count) => {
+                buffer.truncate(start + count);
+                return Ok(count);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                buffer.truncate(start);
+                return Err(error);
+            }
+        }
     }
 }
 

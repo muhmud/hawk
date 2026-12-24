@@ -19,7 +19,8 @@ rows, and a table selects those columns of `input`: `hawk '{ "id" }'`. Aggregate
 selected from `input` together: `hawk 'return sum("qty"), count()'` gives one row, as
 `{ sum("qty"), count() }` does. A function, such as a lambda, keeps the rows of `input`
 it passes, as `match` does, so `hawk '|qty > 5|'` is `hawk 'match |qty > 5|'`. A program
-that starts with a lambda chains as `match` does: `hawk '|qty > 5| { "id" } |qty < 2| { "id" }'`. Any other value is printed as `print()` prints it,
+that starts with a lambda chains as `match` does: `hawk '|qty > 5| { "id" } |qty < 2| { "id" }'`. One that starts with a table is a `select`, so it chains too:
+`hawk '{ "customer", total = sum("qty") }:sort { desc "total" }'`. Any other value is printed as `print()` prints it,
 several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lone
 `false` counts as no result.
 

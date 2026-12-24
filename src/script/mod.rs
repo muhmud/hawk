@@ -754,7 +754,9 @@ impl UserData for At {
 
 /// Compiles the program as an expression if it is one, e.g. `{ "customer" }`, and
 /// otherwise as a sequence of statements. A program that starts with a lambda is a
-/// `match`, so `|qty > 5| { "id" } |qty < 2| { "id" }` chains as `match` does.
+/// `match`, so `|qty > 5| { "id" } |qty < 2| { "id" }` chains as `match` does, and one
+/// that starts with a table is a `select`, so `{ "id" }:sort { "id" }` chains too. No
+/// Lua statement can start with either.
 pub(super) fn compile(lua: &Lua, program: &Program, env: &Table) -> mlua::Result<Function> {
     let load = |text: &str| {
         lua.load(text)
@@ -762,9 +764,10 @@ pub(super) fn compile(lua: &Lua, program: &Program, env: &Table) -> mlua::Result
             .set_environment(env.clone())
             .into_function()
     };
-    let text = match program.text.trim_start().starts_with('|') {
-        true => format!("match {}", program.text),
-        false => program.text.clone(),
+    let text = match program.text.trim_start().chars().next() {
+        Some('|') => format!("match {}", program.text),
+        Some('{') => format!("select {}", program.text),
+        _ => program.text.clone(),
     };
     load(&format!("return {text}")).or_else(|_| load(&text))
 }

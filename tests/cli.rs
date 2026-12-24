@@ -5130,7 +5130,7 @@ fn a_call_takes_a_lambda_without_brackets_however_it_is_spaced() {
 }
 
 #[test]
-fn a_program_that_is_a_function_keeps_the_rows_it_passes() {
+fn a_program_that_starts_with_a_lambda_or_a_table_is_a_match_or_a_select() {
     let input = "id,qty\n1,20\n2,3\n";
     for program in ["|qty > 5|", "return function(r) return r.qty > 5 end"] {
         let run = hawk(&["-i", "csv", "-o", "csv", program], input);
@@ -5141,6 +5141,17 @@ fn a_program_that_is_a_function_keeps_the_rows_it_passes() {
         input,
     );
     assert_eq!(run.stdout, "id,qty\n1,\n,3\n", "{}", run.stderr);
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "-o",
+            "csv",
+            "{ 'id', double = |qty * 2| }:sort { desc 'double' }",
+        ],
+        "id,qty\n1,3\n2,20\n",
+    );
+    assert_eq!(run.stdout, "id,double\n2,40\n1,6\n", "{}", run.stderr);
 }
 
 #[test]

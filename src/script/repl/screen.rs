@@ -68,6 +68,9 @@ enum Item {
     Entry(String),
     /// Text an entry wrote, as lines, the last of which may not have ended yet.
     Text(Vec<String>),
+    /// Entries from the reference, as lines, each marked if it starts an entry; see
+    /// `help_line()`.
+    Help(Vec<(bool, String)>),
     Table(Box<Table>),
     Error(String),
     Note(String),
@@ -88,11 +91,8 @@ struct Menu {
 #[derive(Default)]
 struct Panel {
     shown: bool,
-    /// The tips in the order shown, and the one shown now; see `tips::tips()`.
-    tips: Vec<String>,
-    tip: usize,
-    /// When the tip shown now was first shown.
-    tipped: Option<Instant>,
+    /// The tip of this session, the first `tips::tips()` gives.
+    tip: Option<String>,
     /// The entry for what the cursor is on, if there is one.
     entry: Option<String>,
     /// The names entries have made, each with its kind.
@@ -105,9 +105,6 @@ struct Panel {
 
 /// The narrowest screen that shows the panel.
 const PANEL_SCREEN: usize = 90;
-
-/// How long a tip is shown before the next, if no entry runs meanwhile.
-const TIP_SHOWN: Duration = Duration::from_secs(45);
 
 /// What the keys work on.
 enum Mode {
@@ -193,7 +190,7 @@ pub fn run(requests: Sender<Request>, events: Receiver<Event>) -> Result<()> {
         input: Input::new(),
         panel: Panel {
             shown: config.panel,
-            tips: tips::tips(history.entries(), seed),
+            tip: tips::tips(history.entries(), seed).into_iter().next(),
             ..Panel::default()
         },
         history,
@@ -273,7 +270,6 @@ impl App {
                 }
             }
             self.ask_about(requests);
-            dirty |= self.turn_tip(false);
             let searching = self.search_step();
             dirty |= searching;
             let wait = if searching { 0 } else { 50 };
@@ -325,6 +321,18 @@ impl App {
                     lines.extend(parts.map(str::to_string));
                 }
             }
+            Event::Shown(Shown::Help(entries)) => {
+                self.close_text();
+                let mut lines = Vec::new();
+                for (place, entry) in entries.iter().enumerate() {
+                    if place > 0 {
+                        lines.push((false, String::new()));
+                    }
+                    let entry = entry.trim_end().lines().enumerate();
+                    lines.extend(entry.map(|(place, line)| (place == 0, line.to_string())));
+                }
+                self.items.push(Item::Help(lines));
+            }
             Event::Shown(Shown::Table { names, by_name, rows }) => {
                 self.close_text();
                 self.items.push(Item::Table(Box::new(Table::new(names, by_name, rows))));
@@ -351,7 +359,6 @@ impl App {
                 self.held = held;
                 self.quit |= quit;
                 self.panel.stale = true;
-                self.turn_tip(true);
             }
         }
     }
@@ -573,18 +580,6 @@ impl App {
             self.note(&format!("the panel needs a screen {PANEL_SCREEN} columns wide"));
         }
         self.ask_about(requests);
-    }
-
-    /// Shows the next tip, if `now` or the tip shown has been shown for `TIP_SHOWN`.
-    /// Gives whether it did.
-    fn turn_tip(&mut self, now: bool) -> bool {
-        let tipped = *self.panel.tipped.get_or_insert_with(Instant::now);
-        if self.panel.tips.is_empty() || !(now || tipped.elapsed() >= TIP_SHOWN) {
-            return false;
-        }
-        self.panel.tip = (self.panel.tip + 1) % self.panel.tips.len();
-        self.panel.tipped = Some(Instant::now());
-        true
     }
 
     /// Asks for the entry for what the cursor is on, while the panel is shown and the
@@ -1143,6 +1138,7 @@ fn height(item: &Item, width: usize) -> usize {
     match item {
         Item::Entry(text) => wrapped(text, width.saturating_sub(2).max(1)).len() + 1,
         Item::Text(lines) => lines.len(),
+        Item::Help(lines) => lines.len(),
         Item::Error(text) | Item::Note(text) => worded(text, width.max(1)).len(),
         Item::Table(table) => table.frame_lines() + table.rows().min(INLINE) + usize::from(table.rows() > INLINE) + 1,
     }
@@ -1170,6 +1166,12 @@ fn render(item: &Item, from: usize, to: usize, width: usize) -> Vec<Line<'static
             return lines[from..to.min(lines.len())]
                 .iter()
                 .map(|line| Line::raw(line.clone()))
+                .collect()
+        }
+        Item::Help(lines) => {
+            return lines[from..to.min(lines.len())]
+                .iter()
+                .map(|(first, line)| help_line(*first, line))
                 .collect()
         }
         Item::Error(text) => worded(text, width.max(1))
@@ -1273,7 +1275,7 @@ fn draw_panel(frame: &mut Frame, area: Rect, panel: &Panel) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let mut lines: Vec<Line> = Vec::new();
-    if let Some(tip) = panel.tips.get(panel.tip) {
+    if let Some(tip) = &panel.tip {
         let mut tip = tip.lines();
         lines.push(Line::from(vec![
             Span::styled("Tip ", bold.fg(Color::Yellow)),
@@ -1291,13 +1293,12 @@ fn draw_panel(frame: &mut Frame, area: Rect, panel: &Panel) {
     };
     match &panel.entry {
         Some(entry) => {
-            for (place, line) in entry.lines().enumerate() {
-                lines.push(match place {
-                    0 => Line::styled(line.to_string(), bold),
-                    _ if line.starts_with("    ") => Line::styled(line.to_string(), code),
-                    _ => Line::raw(line.to_string()),
-                });
-            }
+            lines.extend(
+                entry
+                    .lines()
+                    .enumerate()
+                    .map(|(place, line)| help_line(place == 0, line)),
+            );
             lines.push(Line::raw(""));
             names(&mut lines);
         }
@@ -1321,6 +1322,16 @@ fn draw_panel(frame: &mut Frame, area: Rect, panel: &Panel) {
         }
     }
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+/// A line of an entry from the reference, as the panel and the transcript show it: the
+/// `first` bold, and code, which is indented, in cyan.
+fn help_line(first: bool, line: &str) -> Line<'static> {
+    match first {
+        true => Line::styled(line.to_string(), Style::default().add_modifier(Modifier::BOLD)),
+        false if line.starts_with("    ") => Line::styled(line.to_string(), Style::default().fg(Color::Cyan)),
+        false => Line::raw(line.to_string()),
+    }
 }
 
 /// `text` cut to `width` columns, with `…` where it was cut.

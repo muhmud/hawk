@@ -232,14 +232,14 @@ pub fn kind_of_value(value: &Value) -> Option<&'static str> {
 
 /// What `?asked` or `??asked` shows, where `asked` is a name, `kind:name`, or
 /// `value:name` for a value that `env` holds, as `orders:where`. A value alone lists
-/// the methods of what it holds.
-pub fn help(env: &Table, asked: &str) -> String {
+/// the methods of what it holds. Each entry found is a text of its own.
+pub fn help(env: &Table, asked: &str) -> Vec<String> {
     let (deep, asked) = match asked.strip_prefix('?') {
         Some(rest) => (true, rest.trim()),
         None => (false, asked.trim()),
     };
     if asked.is_empty() {
-        return contents();
+        return vec![contents()];
     }
     let found: Vec<&Entry> = match asked.split_once([':', '.']) {
         Some((owner, name)) => {
@@ -251,22 +251,21 @@ pub fn help(env: &Table, asked: &str) -> String {
         }
         None => {
             if let Some(kind) = env.get::<Value>(asked).ok().as_ref().and_then(kind_of_value) {
-                return listed(asked, kind);
+                return vec![listed(asked, kind)];
             }
             named(asked)
         }
     };
     if found.is_empty() {
-        return format!("nothing in the reference is called {asked}; ? lists what is\n");
+        return vec![format!("nothing in the reference is called {asked}; ? lists what is\n")];
     }
-    let shown: Vec<String> = match deep {
+    match deep {
         false => found.iter().map(|entry| entry.shown(false)).collect(),
         true => found
             .iter()
             .map(|entry| guide(entry).unwrap_or_else(|| format!("the guide does not name {}\n", entry.name)))
             .collect(),
-    };
-    shown.join("\n")
+    }
 }
 
 /// The methods of `kind`, which the value `name` holds, with what each does.

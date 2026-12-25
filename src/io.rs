@@ -615,6 +615,9 @@ impl<R: Read> Read for Lossy<R> {
 /// the rows of a table, which it draws itself.
 pub enum Shown {
     Text(String),
+    /// The entries `?name` gives from the reference, which the full-screen REPL styles
+    /// as its panel does.
+    Help(Vec<String>),
     Table {
         /// The names of the columns, or `None` when they have none.
         names: Option<Vec<String>>,

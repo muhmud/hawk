@@ -153,6 +153,8 @@ enum Done {
     Nothing,
     Leave,
     Show(String),
+    /// Entries from the reference; see `Shown::Help`.
+    Help(Vec<String>),
 }
 
 /// The last lines the servers logged, newest last.
@@ -164,7 +166,7 @@ const LOGGED: usize = 1000;
 /// Handles a command, or a question of the reference that starts with `?`.
 fn command(lua: &Lua, session: &Session, env: &Table, log: &Log, command: &str) -> Result<Done> {
     if let Some(asked) = command.strip_prefix('?') {
-        return Ok(Done::Show(reference::help(env, asked)));
+        return Ok(Done::Help(reference::help(env, asked)));
     }
     let mut words = command.split_whitespace();
     Ok(match (words.next(), words.next()) {
@@ -355,6 +357,7 @@ fn full_screen(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stream, bu
             true => command(lua, session, env, &log, entry.trim()).map(|done| match done {
                 Done::Leave => quit = true,
                 Done::Show(text) => crate::io::show(crate::io::Shown::Text(text)),
+                Done::Help(text) => crate::io::show(crate::io::Shown::Help(text)),
                 Done::Nothing => {}
             }),
             false => match enter(lua, env, session, input, &format!("{entry}\n")) {
@@ -434,6 +437,7 @@ fn lines(lua: &Lua, env: &Table, session: &Session, input: &Stream) -> Result<()
             match command(lua, session, env, &Log::default(), line.trim()) {
                 Ok(Done::Leave) => break,
                 Ok(Done::Show(text)) => print!("{text}"),
+                Ok(Done::Help(entries)) => print!("{}", entries.join("\n")),
                 Ok(Done::Nothing) => {}
                 Err(error) => eprintln!("hawk: {error}"),
             }

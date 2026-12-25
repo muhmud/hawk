@@ -957,7 +957,7 @@ typedef struct ConsControl {
 
 
 static void recfield (LexState *ls, ConsControl *cc) {
-  /* recfield -> (NAME | '['exp']') = exp */
+  /* recfield -> (NAME | STRING | '['exp']') = exp */
   FuncState *fs = ls->fs;
   int reg;
   expdesc tab, key, val;
@@ -972,6 +972,10 @@ static void recfield (LexState *ls, ConsControl *cc) {
   reg = ls->fs->freereg;
   if (ls->t.token == TK_NAME)
     codename(ls, &key);
+  else if (ls->t.token == TK_STRING) {  /* hawk: "order date" = exp */
+    codestring(&key, ls->t.seminfo.ts);
+    luaX_next(ls);
+  }
   else  /* ls->t.token == '[' */
     yindex(ls, &key);
   checklimit(fs, cc->nh, MAX_INT, "items in a constructor");
@@ -1060,6 +1064,13 @@ static void field (LexState *ls, ConsControl *cc) {
   switch(ls->t.token) {
     case TK_NAME: {  /* may be 'listfield' or 'recfield' */
       if (luaX_lookahead(ls) != '=')  /* expression? */
+        listfield(ls, cc);
+      else
+        recfield(ls, cc);
+      break;
+    }
+    case TK_STRING: {  /* hawk: may be 'listfield' or a quoted 'recfield' */
+      if (luaX_lookahead(ls) != '=')
         listfield(ls, cc);
       else
         recfield(ls, cc);

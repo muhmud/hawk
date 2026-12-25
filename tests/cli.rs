@@ -3535,7 +3535,7 @@ fn a_star_query_gives_the_measures_by_its_levels() {
           print("--")
         end
         show(sales:query { rows = { "customer.city" }, columns = { "day.year" }, measures = { "qty", "amount", "lines" } })
-        show(sales:query { rows = { "day.quarter" }, measures = { "most" }, where = { ["day.year"] = 2026, ["customer.city"] = { "leeds", "york" } } })
+        show(sales:query { rows = { "day.quarter" }, measures = { "most" }, where = { "day.year" = 2026, "customer.city" = { "leeds", "york" } } })
         show(sales:query { rows = { "customer" }, measures = { "lines" } })
         show(sales:query { measures = { "qty" } })
         for _, spec in ipairs {

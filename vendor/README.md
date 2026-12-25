@@ -13,6 +13,8 @@ a later Lua. Each change is marked `hawk:` in the source.
   part and then the keys of the hash part in the order they were added.
 - **A constructor keeps the order written** when it mixes listed and named entries
   (`lparser.c`). `{ "id", total = f, "name" }` iterates as `1, total, 2`.
+- **A constructor takes a quoted key** (`lparser.c`). `{ "order date" = "date" }` is
+  `{ ["order date"] = "date" }`, for a key that is not a name.
 - **`==` asks a full userdata** (`lvm.c`). When one side is a full userdata and the
   other a number or a string, `__eq` is called.
 - **Lambdas** (`lparser.c`, `llex.h`). `|r => r.qty * 2|` is

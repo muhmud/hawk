@@ -31,6 +31,8 @@ several separated by tabs, so `hawk 'return 6 * 7'` prints `42`. For `-e`, a lon
   `where`.
 - `select` takes a table. A string is a column name and a number is a 1-based
   position, where `-1` is the last column and `0` is the whole row. `name = "column"` renames, and `name = function(r) ... end` computes.
+  A name that is not a Lua name is quoted, as in `"order date" = "date"`, which
+  hawk's Lua takes for `["order date"] = "date"`.
   Columns come out in the order written, listed and named alike:
   `{ "id", total = |qty * 2|, "customer" }` gives `id`, `total`, `customer`.
 - `|qty * 2|` is a function of the row, written as one expression between bars. A

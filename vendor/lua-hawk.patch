@@ -1,6 +1,6 @@
-diff --color -ru a/lapi.c b/lapi.c
---- a/lapi.c	2026-12-24 18:45:43.522603137 +0300
-+++ b/lapi.c	2026-12-24 18:45:48.748837206 +0300
+diff --color --color -ru a/lapi.c b/lapi.c
+--- a/lapi.c	2026-12-26 01:54:13.653918693 +0300
++++ b/lapi.c	2026-12-26 01:54:13.663778580 +0300
 @@ -300,6 +300,106 @@
  }
  
@@ -184,9 +184,9 @@ diff --color -ru a/lapi.c b/lapi.c
        break;
      }
    }
-diff --color -ru a/lauxlib.c b/lauxlib.c
---- a/lauxlib.c	2026-12-24 18:45:43.522755685 +0300
-+++ b/lauxlib.c	2026-12-24 18:45:48.749269284 +0300
+diff --color --color -ru a/lauxlib.c b/lauxlib.c
+--- a/lauxlib.c	2026-12-26 01:54:13.653949749 +0300
++++ b/lauxlib.c	2026-12-26 01:54:13.668887739 +0300
 @@ -917,7 +917,11 @@
    else {
      switch (lua_type(L, idx)) {
@@ -200,9 +200,9 @@ diff --color -ru a/lauxlib.c b/lauxlib.c
            lua_pushfstring(L, "%I", (LUAI_UACINT)lua_tointeger(L, idx));
          else
            lua_pushfstring(L, "%f", (LUAI_UACNUMBER)lua_tonumber(L, idx));
-diff --color -ru a/lbaselib.c b/lbaselib.c
---- a/lbaselib.c	2026-12-24 18:45:43.522859042 +0300
-+++ b/lbaselib.c	2026-12-24 18:45:48.749787480 +0300
+diff --color --color -ru a/lbaselib.c b/lbaselib.c
+--- a/lbaselib.c	2026-12-26 01:54:13.653978571 +0300
++++ b/lbaselib.c	2026-12-26 01:54:13.673755670 +0300
 @@ -80,6 +80,13 @@
  
  static int luaB_tonumber (lua_State *L) {
@@ -239,9 +239,9 @@ diff --color -ru a/lbaselib.c b/lbaselib.c
      }
    }
    else {
-diff --color -ru a/lcode.c b/lcode.c
---- a/lcode.c	2026-12-24 18:45:43.522977128 +0300
-+++ b/lcode.c	2026-12-24 18:45:48.749905741 +0300
+diff --color --color -ru a/lcode.c b/lcode.c
+--- a/lcode.c	2026-12-26 01:54:13.654002892 +0300
++++ b/lcode.c	2026-12-26 01:54:13.676258871 +0300
 @@ -1044,6 +1044,19 @@
  }
  
@@ -281,9 +281,9 @@ diff --color -ru a/lcode.c b/lcode.c
        return (nvalue(v2) != 0);
      default: return 1;  /* everything else is valid */
    }
-diff --color -ru a/lfunc.c b/lfunc.c
---- a/lfunc.c	2026-12-24 18:45:43.523155780 +0300
-+++ b/lfunc.c	2026-12-24 18:45:48.751832650 +0300
+diff --color --color -ru a/lfunc.c b/lfunc.c
+--- a/lfunc.c	2026-12-26 01:54:13.654038284 +0300
++++ b/lfunc.c	2026-12-26 01:54:13.702812255 +0300
 @@ -51,6 +51,7 @@
      GCObject *o = luaC_newobj(L, LUA_VUPVAL, sizeof(UpVal));
      UpVal *uv = gco2upv(o);
@@ -320,9 +320,9 @@ diff --color -ru a/lfunc.c b/lfunc.c
    luaM_free(L, f);
  }
  
-diff --color -ru a/lgc.c b/lgc.c
---- a/lgc.c	2026-12-24 18:45:43.523272723 +0300
-+++ b/lgc.c	2026-12-24 18:45:48.752198918 +0300
+diff --color --color -ru a/lgc.c b/lgc.c
+--- a/lgc.c	2026-12-26 01:54:13.654061198 +0300
++++ b/lgc.c	2026-12-26 01:54:13.707732839 +0300
 @@ -336,6 +336,7 @@
    int i;
    for (i=0; i < LUA_NUMTAGS; i++)
@@ -342,9 +342,9 @@ diff --color -ru a/lgc.c b/lgc.c
    for (i = 0; i < f->sizek; i++)  /* mark literals */
      markvalue(g, &f->k[i]);
    for (i = 0; i < f->sizeupvalues; i++)  /* mark upvalue names */
-diff --color -ru a/llex.c b/llex.c
---- a/llex.c	2026-12-24 18:45:43.523394889 +0300
-+++ b/llex.c	2026-12-24 18:45:48.753074535 +0300
+diff --color --color -ru a/llex.c b/llex.c
+--- a/llex.c	2026-12-26 01:54:13.654099792 +0300
++++ b/llex.c	2026-12-26 01:54:13.718454459 +0300
 @@ -43,7 +43,7 @@
      "in", "local", "nil", "not", "or", "repeat",
      "return", "then", "true", "until", "while",
@@ -371,9 +371,9 @@ diff --color -ru a/llex.c b/llex.c
          else return '=';
        }
        case '<': {
-diff --color -ru a/llex.h b/llex.h
---- a/llex.h	2026-12-24 18:45:43.523476985 +0300
-+++ b/llex.h	2026-12-24 18:45:48.753192316 +0300
+diff --color --color -ru a/llex.h b/llex.h
+--- a/llex.h	2026-12-26 01:54:13.654127862 +0300
++++ b/llex.h	2026-12-26 01:54:13.720759447 +0300
 @@ -38,7 +38,7 @@
    /* other terminal symbols */
    TK_IDIV, TK_CONCAT, TK_DOTS, TK_EQ, TK_GE, TK_LE, TK_NE,
@@ -392,9 +392,9 @@ diff --color -ru a/llex.h b/llex.h
  } LexState;
  
  
-diff --color -ru a/lmathlib.c b/lmathlib.c
---- a/lmathlib.c	2026-12-24 18:45:43.523549879 +0300
-+++ b/lmathlib.c	2026-12-24 18:45:48.753720014 +0300
+diff --color --color -ru a/lmathlib.c b/lmathlib.c
+--- a/lmathlib.c	2026-12-26 01:54:13.654147342 +0300
++++ b/lmathlib.c	2026-12-26 01:54:13.724707977 +0300
 @@ -32,6 +32,11 @@
      if (n < 0) n = (lua_Integer)(0u - (lua_Unsigned)n);
      lua_pushinteger(L, n);
@@ -417,9 +417,9 @@ diff --color -ru a/lmathlib.c b/lmathlib.c
    else {
      luaL_checkany(L, 1);
      luaL_pushfail(L);
-diff --color -ru a/lobject.c b/lobject.c
---- a/lobject.c	2026-12-24 18:45:43.523646617 +0300
-+++ b/lobject.c	2026-12-24 18:45:48.754386430 +0300
+diff --color --color -ru a/lobject.c b/lobject.c
+--- a/lobject.c	2026-12-26 01:54:13.654171466 +0300
++++ b/lobject.c	2026-12-26 01:54:13.732229224 +0300
 @@ -352,9 +352,94 @@
  /*
  ** Convert a number object to a string, adding it to a buffer
@@ -515,9 +515,9 @@ diff --color -ru a/lobject.c b/lobject.c
    if (ttisinteger(obj))
      len = lua_integer2str(buff, MAXNUMBER2STR, ivalue(obj));
    else {
-diff --color -ru a/lobject.h b/lobject.h
---- a/lobject.h	2026-12-24 18:45:43.523740756 +0300
-+++ b/lobject.h	2026-12-24 18:45:48.754667658 +0300
+diff --color --color -ru a/lobject.h b/lobject.h
+--- a/lobject.h	2026-12-26 01:54:13.654195396 +0300
++++ b/lobject.h	2026-12-26 01:54:13.733971669 +0300
 @@ -327,8 +327,25 @@
  #define ttisfloat(o)		checktag((o), LUA_VNUMFLT)
  #define ttisinteger(o)		checktag((o), LUA_VNUMINT)
@@ -594,9 +594,9 @@ diff --color -ru a/lobject.h b/lobject.h
  } Table;
  
  
-diff --color -ru a/lparser.c b/lparser.c
---- a/lparser.c	2026-12-24 18:45:43.523974513 +0300
-+++ b/lparser.c	2026-12-24 18:45:48.748530065 +0300
+diff --color --color -ru a/lparser.c b/lparser.c
+--- a/lparser.c	2026-12-26 01:54:13.654221894 +0300
++++ b/lparser.c	2026-12-26 01:54:13.743123802 +0300
 @@ -201,6 +201,7 @@
                    dyd->actvar.size, Vardesc, SHRT_MAX, "local variables");
    var = &dyd->actvar.arr[dyd->actvar.n++];
@@ -756,7 +756,7 @@ diff --color -ru a/lparser.c b/lparser.c
    checknext(ls, ']');
  }
  
-@@ -841,14 +951,25 @@
+@@ -841,16 +951,31 @@
    int nh;  /* total number of 'record' elements */
    int na;  /* number of array elements already stored */
    int tostore;  /* number of array elements pending to be stored */
@@ -766,7 +766,8 @@ diff --color -ru a/lparser.c b/lparser.c
  
  
  static void recfield (LexState *ls, ConsControl *cc) {
-   /* recfield -> (NAME | '['exp']') = exp */
+-  /* recfield -> (NAME | '['exp']') = exp */
++  /* recfield -> (NAME | STRING | '['exp']') = exp */
    FuncState *fs = ls->fs;
 -  int reg = ls->fs->freereg;
 +  int reg;
@@ -782,8 +783,14 @@ diff --color -ru a/lparser.c b/lparser.c
 +  reg = ls->fs->freereg;
    if (ls->t.token == TK_NAME)
      codename(ls, &key);
++  else if (ls->t.token == TK_STRING) {  /* hawk: "order date" = exp */
++    codestring(&key, ls->t.seminfo.ts);
++    luaX_next(ls);
++  }
    else  /* ls->t.token == '[' */
-@@ -864,8 +985,32 @@
+     yindex(ls, &key);
+   checklimit(fs, cc->nh, MAX_INT, "items in a constructor");
+@@ -864,8 +989,32 @@
  }
  
  
@@ -816,7 +823,7 @@ diff --color -ru a/lparser.c b/lparser.c
    luaK_exp2nextreg(fs, &cc->v);
    cc->v.k = VVOID;
    if (cc->tostore == LFIELDS_PER_FLUSH) {
-@@ -877,6 +1022,16 @@
+@@ -877,6 +1026,16 @@
  
  
  static void lastlistfield (FuncState *fs, ConsControl *cc) {
@@ -833,7 +840,7 @@ diff --color -ru a/lparser.c b/lparser.c
    if (cc->tostore == 0) return;
    if (hasmultret(cc->v.k)) {
      luaK_setmultret(fs, &cc->v);
-@@ -895,7 +1050,8 @@
+@@ -895,7 +1054,8 @@
  static void listfield (LexState *ls, ConsControl *cc) {
    /* listfield -> exp */
    expr(ls, &cc->v);
@@ -843,7 +850,21 @@ diff --color -ru a/lparser.c b/lparser.c
  }
  
  
-@@ -928,8 +1084,11 @@
+@@ -909,6 +1069,13 @@
+         recfield(ls, cc);
+       break;
+     }
++    case TK_STRING: {  /* hawk: may be 'listfield' or a quoted 'recfield' */
++      if (luaX_lookahead(ls) != '=')
++        listfield(ls, cc);
++      else
++        recfield(ls, cc);
++      break;
++    }
+     case '[': {
+       recfield(ls, cc);
+       break;
+@@ -928,8 +1095,11 @@
    int line = ls->linenumber;
    int pc = luaK_codeABC(fs, OP_NEWTABLE, 0, 0, 0);
    ConsControl cc;
@@ -855,7 +876,7 @@ diff --color -ru a/lparser.c b/lparser.c
    cc.t = t;
    init_exp(t, VNONRELOC, fs->freereg);  /* table will be at stack top */
    luaK_reserveregs(fs, 1);
-@@ -940,12 +1099,13 @@
+@@ -940,12 +1110,13 @@
      if (ls->t.token == '}') break;
      closelistfield(fs, &cc);
      field(ls, &cc);
@@ -871,7 +892,7 @@ diff --color -ru a/lparser.c b/lparser.c
  }
  
  /* }====================================================================== */
-@@ -988,10 +1148,15 @@
+@@ -988,10 +1159,15 @@
  }
  
  
@@ -887,7 +908,7 @@ diff --color -ru a/lparser.c b/lparser.c
    new_fs.f = addprototype(ls);
    new_fs.f->linedefined = line;
    open_func(ls, &new_fs, &bl);
-@@ -1004,12 +1169,102 @@
+@@ -1004,12 +1180,102 @@
    checknext(ls, ')');
    statlist(ls);
    new_fs.f->lastlinedefined = ls->linenumber;
@@ -990,7 +1011,7 @@ diff --color -ru a/lparser.c b/lparser.c
  static int explist (LexState *ls, expdesc *v) {
    /* explist -> expr { ',' expr } */
    int n = 1;  /* at least one expression */
-@@ -1030,6 +1285,8 @@
+@@ -1030,6 +1296,8 @@
    int line = ls->linenumber;
    switch (ls->t.token) {
      case '(': {  /* funcargs -> '(' [ explist ] ')' */
@@ -999,7 +1020,7 @@ diff --color -ru a/lparser.c b/lparser.c
        luaX_next(ls);
        if (ls->t.token == ')')  /* arg list is empty? */
          args.k = VVOID;
-@@ -1038,6 +1295,7 @@
+@@ -1038,6 +1306,7 @@
          if (hasmultret(args.k))
            luaK_setmultret(fs, &args);
        }
@@ -1007,7 +1028,7 @@ diff --color -ru a/lparser.c b/lparser.c
        check_match(ls, ')', '(', line);
        break;
      }
-@@ -1050,6 +1308,10 @@
+@@ -1050,6 +1319,10 @@
        luaX_next(ls);  /* must use 'seminfo' before 'next' */
        break;
      }
@@ -1018,7 +1039,7 @@ diff --color -ru a/lparser.c b/lparser.c
      default: {
        luaX_syntaxerror(ls, "function arguments expected");
      }
-@@ -1084,8 +1346,11 @@
+@@ -1084,8 +1357,11 @@
    switch (ls->t.token) {
      case '(': {
        int line = ls->linenumber;
@@ -1030,7 +1051,7 @@ diff --color -ru a/lparser.c b/lparser.c
        check_match(ls, ')', '(', line);
        luaK_dischargevars(ls->fs, v);
        return;
-@@ -1105,15 +1370,22 @@
+@@ -1105,15 +1381,22 @@
    /* suffixedexp ->
         primaryexp { '.' NAME | '[' exp ']' | ':' NAME funcargs | funcargs } */
    FuncState *fs = ls->fs;
@@ -1053,7 +1074,7 @@ diff --color -ru a/lparser.c b/lparser.c
          luaK_exp2anyregup(fs, v);
          yindex(ls, &key);
          luaK_indexed(fs, v, &key);
-@@ -1124,10 +1396,20 @@
+@@ -1124,10 +1407,20 @@
          luaX_next(ls);
          codename(ls, &key);
          luaK_self(fs, v, &key);
@@ -1074,7 +1095,7 @@ diff --color -ru a/lparser.c b/lparser.c
          luaK_exp2nextreg(fs, v);
          funcargs(ls, v);
          break;
-@@ -1184,6 +1466,10 @@
+@@ -1184,6 +1477,10 @@
        body(ls, v, 0, ls->linenumber);
        return;
      }
@@ -1085,7 +1106,7 @@ diff --color -ru a/lparser.c b/lparser.c
      default: {
        suffixedexp(ls, v);
        return;
-@@ -1272,6 +1558,8 @@
+@@ -1272,6 +1569,8 @@
    else simpleexp(ls, v);
    /* expand while operators have priorities higher than 'limit' */
    op = getbinopr(ls->t.token);
@@ -1094,7 +1115,7 @@ diff --color -ru a/lparser.c b/lparser.c
    while (op != OPR_NOBINOPR && priority[op].left > limit) {
      expdesc v2;
      BinOpr nextop;
-@@ -1394,6 +1682,13 @@
+@@ -1394,6 +1693,13 @@
      if (nexps != nvars)
        adjust_assign(ls, nvars, nexps, &e);
      else {
@@ -1108,7 +1129,7 @@ diff --color -ru a/lparser.c b/lparser.c
        luaK_setoneret(ls->fs, &e);  /* close last expression */
        luaK_storevar(ls->fs, &lh->v, &e);
        return;  /* avoid default */
-@@ -1404,6 +1699,24 @@
+@@ -1404,6 +1710,24 @@
  }
  
  
@@ -1133,7 +1154,7 @@ diff --color -ru a/lparser.c b/lparser.c
  static int cond (LexState *ls) {
    /* cond -> exp */
    expdesc v;
-@@ -1691,7 +2004,7 @@
+@@ -1691,7 +2015,7 @@
    expdesc b;
    FuncState *fs = ls->fs;
    int fvar = fs->nactvar;  /* function's variable index */
@@ -1142,7 +1163,7 @@ diff --color -ru a/lparser.c b/lparser.c
    adjustlocalvars(ls, 1);  /* enter its scope */
    body(ls, &b, 0, ls->linenumber);  /* function created in next register */
    /* debug information will only see the variable after this point! */
-@@ -1744,8 +2057,11 @@
+@@ -1744,8 +2068,11 @@
      }
      nvars++;
    } while (testnext(ls, ','));
@@ -1155,7 +1176,7 @@ diff --color -ru a/lparser.c b/lparser.c
    else {
      e.k = VVOID;
      nexps = 0;
-@@ -1786,6 +2102,8 @@
+@@ -1786,6 +2113,8 @@
    expdesc v, b;
    luaX_next(ls);  /* skip FUNCTION */
    ismethod = funcname(ls, &v);
@@ -1164,9 +1185,9 @@ diff --color -ru a/lparser.c b/lparser.c
    body(ls, &b, ismethod, line);
    check_readonly(ls, &v);
    luaK_storevar(ls->fs, &v, &b);
-diff --color -ru a/lparser.h b/lparser.h
---- a/lparser.h	2026-12-24 18:45:43.524328739 +0300
-+++ b/lparser.h	2026-12-24 18:45:48.755353634 +0300
+diff --color --color -ru a/lparser.h b/lparser.h
+--- a/lparser.h	2026-12-26 01:54:13.654258413 +0300
++++ b/lparser.h	2026-12-26 01:54:13.744957969 +0300
 @@ -99,6 +99,7 @@
      lu_byte kind;
      lu_byte ridx;  /* register holding the variable */
@@ -1175,9 +1196,9 @@ diff --color -ru a/lparser.h b/lparser.h
      TString *name;  /* variable name */
    } vd;
    TValue k;  /* constant value (if any) */
-diff --color -ru a/lstate.c b/lstate.c
---- a/lstate.c	2026-12-24 18:45:43.524394019 +0300
-+++ b/lstate.c	2026-12-24 18:45:48.755597081 +0300
+diff --color --color -ru a/lstate.c b/lstate.c
+--- a/lstate.c	2026-12-26 01:54:13.654278567 +0300
++++ b/lstate.c	2026-12-26 01:54:13.748619852 +0300
 @@ -412,6 +412,7 @@
    setgcparam(g->genmajormul, LUAI_GENMAJORMUL);
    g->genminormul = LUAI_GENMINORMUL;
@@ -1186,9 +1207,9 @@ diff --color -ru a/lstate.c b/lstate.c
    if (luaD_rawrunprotected(L, f_luaopen, NULL) != LUA_OK) {
      /* memory allocation error: free partial state */
      close_state(L);
-diff --color -ru a/lstate.h b/lstate.h
---- a/lstate.h	2026-12-24 18:45:43.524461863 +0300
-+++ b/lstate.h	2026-12-24 18:45:48.755736599 +0300
+diff --color --color -ru a/lstate.h b/lstate.h
+--- a/lstate.h	2026-12-26 01:54:13.654299984 +0300
++++ b/lstate.h	2026-12-26 01:54:13.750657849 +0300
 @@ -297,6 +297,7 @@
    TString *memerrmsg;  /* message for memory-allocation errors */
    TString *tmname[TM_N];  /* array with tag-method names */
@@ -1197,9 +1218,9 @@ diff --color -ru a/lstate.h b/lstate.h
    TString *strcache[STRCACHE_N][STRCACHE_M];  /* cache for strings in API */
    lua_WarnFunction warnf;  /* warning function */
    void *ud_warn;         /* auxiliary data to 'warnf' */
-diff --color -ru a/ltable.c b/ltable.c
---- a/ltable.c	2026-12-24 18:45:43.524548890 +0300
-+++ b/ltable.c	2026-12-24 18:45:48.756427276 +0300
+diff --color --color -ru a/ltable.c b/ltable.c
+--- a/ltable.c	2026-12-26 01:54:13.654324043 +0300
++++ b/ltable.c	2026-12-26 01:54:13.758458535 +0300
 @@ -92,7 +92,7 @@
  
  static const Node dummynode_ = {
@@ -1393,9 +1414,9 @@ diff --color -ru a/ltable.c b/ltable.c
      default:
        return getgeneric(t, key, 0);
    }
-diff --color -ru a/ltm.c b/ltm.c
---- a/ltm.c	2026-12-24 18:45:43.524689272 +0300
-+++ b/ltm.c	2026-12-24 18:45:48.756762909 +0300
+diff --color --color -ru a/ltm.c b/ltm.c
+--- a/ltm.c	2026-12-26 01:54:13.654353200 +0300
++++ b/ltm.c	2026-12-26 01:54:13.763859234 +0300
 @@ -77,6 +77,9 @@
      case LUA_TUSERDATA:
        mt = uvalue(o)->metatable;
@@ -1442,9 +1463,9 @@ diff --color -ru a/ltm.c b/ltm.c
    if (callbinTM(L, p1, p2, L->top.p, event))  /* try original event */
      return !l_isfalse(s2v(L->top.p));
  #if defined(LUA_COMPAT_LT_LE)
-diff --color -ru a/lua.h b/lua.h
---- a/lua.h	2026-12-24 18:45:43.524762704 +0300
-+++ b/lua.h	2026-12-24 18:45:48.757002662 +0300
+diff --color --color -ru a/lua.h b/lua.h
+--- a/lua.h	2026-12-26 01:54:13.654375311 +0300
++++ b/lua.h	2026-12-26 01:54:13.767352883 +0300
 @@ -194,6 +194,14 @@
  LUA_API int             (lua_isstring) (lua_State *L, int idx);
  LUA_API int             (lua_iscfunction) (lua_State *L, int idx);
@@ -1460,9 +1481,9 @@ diff --color -ru a/lua.h b/lua.h
  LUA_API int             (lua_isuserdata) (lua_State *L, int idx);
  LUA_API int             (lua_type) (lua_State *L, int idx);
  LUA_API const char     *(lua_typename) (lua_State *L, int tp);
-diff --color -ru a/lundump.c b/lundump.c
---- a/lundump.c	2026-12-24 18:45:43.524834817 +0300
-+++ b/lundump.c	2026-12-24 18:45:48.757455754 +0300
+diff --color --color -ru a/lundump.c b/lundump.c
+--- a/lundump.c	2026-12-26 01:54:13.654406643 +0300
++++ b/lundump.c	2026-12-26 01:54:13.772976727 +0300
 @@ -220,6 +220,7 @@
      f->upvalues[i].instack = loadByte(S);
      f->upvalues[i].idx = loadByte(S);
@@ -1471,9 +1492,9 @@ diff --color -ru a/lundump.c b/lundump.c
    }
  }
  
-diff --color -ru a/lvm.c b/lvm.c
---- a/lvm.c	2026-12-24 18:45:43.524941636 +0300
-+++ b/lvm.c	2026-12-24 18:45:48.758252667 +0300
+diff --color --color -ru a/lvm.c b/lvm.c
+--- a/lvm.c	2026-12-26 01:54:13.654441352 +0300
++++ b/lvm.c	2026-12-26 01:54:13.778780232 +0300
 @@ -108,6 +108,10 @@
      *n = cast_num(ivalue(obj));
      return 1;
@@ -1608,9 +1629,9 @@ diff --color -ru a/lvm.c b/lvm.c
          else
            cond = 0;  /* other types cannot be equal to a number */
          docondjump();
-diff --color -ru a/lzio.c b/lzio.c
---- a/lzio.c	2026-12-24 18:45:43.525075456 +0300
-+++ b/lzio.c	2026-12-24 18:45:48.757924846 +0300
+diff --color --color -ru a/lzio.c b/lzio.c
+--- a/lzio.c	2026-12-26 01:54:13.654481467 +0300
++++ b/lzio.c	2026-12-26 01:54:13.782498640 +0300
 @@ -31,6 +31,8 @@
      return EOZ;
    z->n = size - 1;  /* discount char being returned */
@@ -1629,9 +1650,9 @@ diff --color -ru a/lzio.c b/lzio.c
  }
  
  
-diff --color -ru a/lzio.h b/lzio.h
---- a/lzio.h	2026-12-24 18:45:43.525130859 +0300
-+++ b/lzio.h	2026-12-24 18:45:48.758042855 +0300
+diff --color --color -ru a/lzio.h b/lzio.h
+--- a/lzio.h	2026-12-26 01:54:13.654499571 +0300
++++ b/lzio.h	2026-12-26 01:54:13.784208523 +0300
 @@ -55,6 +55,8 @@
  struct Zio {
    size_t n;			/* bytes still unread */

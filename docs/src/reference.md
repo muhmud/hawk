@@ -2865,7 +2865,7 @@ sales = star(store(), {
   fact = { table = "lines", keys = { day = |date(at)| }, measures = { qty = sum("qty"), lines = count() } },
   dimensions = { day = { calendar = { from = "2026-01-01", to = "2026-12-31" } } },
 })
-sales:query { rows = { "day.quarter" }, measures = { "qty", "lines" }, where = { ["day.year"] = 2026 } }:write()
+sales:query { rows = { "day.quarter" }, measures = { "qty", "lines" }, where = { "day.year" = 2026 } }:write()
 ```
 
 ## What a view does {#view}

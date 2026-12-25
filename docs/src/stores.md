@@ -474,7 +474,7 @@ orders:rows():where |qty > 2|:write()
   - `sales:query { rows = { "customer.city" }, columns = { "day.year" }, measures = { "amount" } }`
     gives the measures for each tuple of the levels, as a stream with a column for each
     level, by its name, and each measure, sorted by the levels. A level is a column of a
-    dimension, or a dimension's name for the fact's key. `where = { ["day.year"] = 2026 }`
+    dimension, or a dimension's name for the fact's key. `where = { "day.year" = 2026 }`
     keeps the facts whose level has that value, or one of a list of them. A fact whose
     dimension lacks its row is under the level's null member, the unknown one. A query
     joins only the dimensions it names, and reads the fact whole.

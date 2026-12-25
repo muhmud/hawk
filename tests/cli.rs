@@ -1790,7 +1790,7 @@ fn join_pairs_rows_with_equal_keys() {
     );
     let run = joined(
         "join_full",
-        "source('{dir}/orders.csv'):join(source('{dir}/people.csv'), { on = 'customer', kind = 'full', suffix = '2' }):write()",
+        "source('{dir}/orders.csv'):full_join(source('{dir}/people.csv'), { on = 'customer', suffix = '2' }):write()",
     );
     assert_eq!(
         run.stdout,
@@ -1803,7 +1803,7 @@ fn join_pairs_rows_with_equal_keys() {
 fn join_kinds_keep_rows_without_a_pair_or_only_test_for_one() {
     let kind = |kind: &str| {
         let program = format!(
-            "source('{{dir}}/orders.csv'):join(source('{{dir}}/people.csv'), {{ left = 'customer', right = 'customer', kind = '{kind}' }}):select {{ 'id' }}:write()"
+            "source('{{dir}}/orders.csv'):{kind}_join(source('{{dir}}/people.csv'), {{ on = {{ customer = 'customer' }} }}):select {{ 'id' }}:write()"
         );
         joined(&format!("join_{kind}"), &program).stdout
     };
@@ -1817,12 +1817,12 @@ fn join_kinds_keep_rows_without_a_pair_or_only_test_for_one() {
 fn join_works_by_position_and_with_itself() {
     let run = joined(
         "join_text",
-        "source('{dir}/a.txt'):join(source('{dir}/b.txt'), { on = 1, kind = 'full' }):write()",
+        "source('{dir}/a.txt'):full_join(source('{dir}/b.txt'), 1):write()",
     );
     assert_eq!(run.stdout, "ann 1 ann x\nbob 2  \n  cat y\n", "{}", run.stderr);
     let run = joined(
         "join_cross",
-        "source('{dir}/a.txt'):join(source('{dir}/b.txt'), { kind = 'cross' }) { 2, 4 }:write()",
+        "source('{dir}/a.txt'):cross_join(source('{dir}/b.txt')) { 2, 4 }:write()",
     );
     assert_eq!(run.stdout, "1 x\n1 y\n2 x\n2 y\n", "{}", run.stderr);
     let run = joined(
@@ -1833,16 +1833,34 @@ fn join_works_by_position_and_with_itself() {
 }
 
 #[test]
+fn join_pairs_columns_whose_names_differ() {
+    let program = r#"
+        a = from { { region = "eu", cust = 1, amount = 10 }, { region = "us", cust = 1, amount = 30 } }
+        b = from { { region = "eu", id = 1, "full name" = "ann" }, { region = "us", id = 1, "full name" = "bob" } }
+        a:join(b, { on = { "region", cust = "id" } }) { "region", "amount", "full name" }:write()
+    "#;
+    let run = hawk(&["-o", "csv", "-e", program], "");
+    assert_eq!(
+        run.stdout, "region,amount,full name\neu,10,ann\nus,30,bob\n",
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
 fn join_options_are_checked() {
-    let error = |test: &str, options: &str| {
-        let program = format!("source('{{dir}}/a.txt'):join(source('{{dir}}/b.txt'), {options}):write()");
+    let error = |test: &str, call: &str| {
+        let program = format!("source('{{dir}}/a.txt'):{call}:write()");
         joined(test, &program).stderr
     };
-    assert!(error("join_bad_kind", "{ on = 1, kind = 'outer' }").contains("kind must be inner"));
-    assert!(error("join_no_keys", "{ kind = 'left' }").contains("needs key columns"));
-    assert!(error("join_cross_keys", "{ on = 1, kind = 'cross' }").contains("a cross join takes no key columns"));
-    assert!(error("join_one_side", "{ left = 1 }").contains("as on, or as both left and right"));
-    assert!(error("join_option", "{ on = 1, how = 'left' }").contains(r#"unknown option "how""#));
+    assert!(error("join_no_keys", "left_join(source('{dir}/b.txt'))").contains("left_join: needs key columns"));
+    assert!(
+        error("join_cross_keys", "cross_join(source('{dir}/b.txt'), 1)").contains("cross_join: takes no key columns")
+    );
+    assert!(
+        error("join_kind", "join(source('{dir}/b.txt'), { on = 1, kind = 'left' })")
+            .contains(r#"join: unknown option "kind""#)
+    );
 }
 
 #[test]
@@ -2991,7 +3009,7 @@ fn a_remote_stream_gives_what_the_server_s_own_does() {
         ":expect { 'id', 'customer', 'qty', 'at' }",
         ":insert { { id = 9, customer = 'new', at = timestamp '2024-03-01T00:00:00Z' } }",
         ":join(orders:rows():select { 'id', other = 'customer' }, 'id')",
-        ":join(orders:rows():where(|id < 3|), { left = 'id', right = 'qty', kind = 'left' })",
+        ":left_join(orders:rows():where(|id < 3|), { on = { id = 'qty' } })",
         ":concat(orders:rows():head(1)):union(orders:rows())",
         ":select { 'customer', sum 'qty' }:rollup()",
         ":summarize()",
@@ -7421,7 +7439,7 @@ fn join_options_may_follow_listed_key_columns() {
             "csv",
             "-o",
             "csv",
-            &format!("input:join(source('{right}'), {{ 'id', kind = 'left' }})"),
+            &format!("input:left_join(source('{right}'), {{ 'id', suffix = '_r' }})"),
         ],
         left,
     );

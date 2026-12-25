@@ -1755,14 +1755,90 @@ orders:schema(schema {
 ### join
 
 ```lua
-s:join(other, column or { left =, right =, kind = "left", suffix = }) --> stream
+s:join(other, on or { on =, suffix = }) --> stream
 ```
 
-Pairs the rows of two streams that are equal in a column, or in a list of them. See
+Pairs the rows of two streams whose keys are equal, and gives only rows with a pair. `on`
+is a key column that both have, or a table of keys in which a listed entry is a column
+both have and `name = column` pairs a column of the stream with one of `other`. See
 [Combining and reshaping](combining.md).
 
 ```lua
-orders:join(customers, { left = "customer", right = "customer", kind = "left" })
+people = customers:select { name = "customer", "city" }
+orders:join(people, { on = { customer = "name" } })
+```
+
+### left_join
+
+```lua
+s:left_join(other, on or { on =, suffix = }) --> stream
+```
+
+As `join`, and also the rows of the stream without a pair, with nulls for the columns
+of `other`.
+
+```lua
+orders:left_join(customers, "customer")
+```
+
+### right_join
+
+```lua
+s:right_join(other, on or { on =, suffix = }) --> stream
+```
+
+As `join`, and also the rows of `other` without a pair, last.
+
+```lua
+orders:right_join(customers, "customer")
+```
+
+### full_join
+
+```lua
+s:full_join(other, on or { on =, suffix = }) --> stream
+```
+
+As `join`, and also the rows of either stream without a pair.
+
+```lua
+orders:full_join(customers, "customer")
+```
+
+### semi_join
+
+```lua
+s:semi_join(other, on) --> stream
+```
+
+The rows of the stream that have a pair in `other`, each once and as it is.
+
+```lua
+orders:semi_join(customers, "customer")
+```
+
+### anti_join
+
+```lua
+s:anti_join(other, on) --> stream
+```
+
+The rows of the stream that have no pair in `other`.
+
+```lua
+orders:anti_join(customers, "customer")
+```
+
+### cross_join
+
+```lua
+s:cross_join(other, [{ suffix = }]) --> stream
+```
+
+Every row of the stream with every row of `other`.
+
+```lua
+orders:head(2):cross_join(customers:head(2))
 ```
 
 ### concat

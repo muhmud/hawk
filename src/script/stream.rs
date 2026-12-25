@@ -794,13 +794,14 @@ impl Stream {
         Ok(stream)
     }
 
-    /// `join(other, on)` or `join(other, options)`; see `pair::Join`. `on` names the key
-    /// columns that both streams have, as one column or a list. The options are `on`,
-    /// `left` and `right` for key columns that differ, `kind` and `suffix`. Options may
-    /// follow listed key columns, e.g. `{ "id", kind = "left" }`.
-    pub fn join(&self, lua: &Lua, other: &Stream, options: Value) -> mlua::Result<Self> {
-        let (mut on, mut left, mut right) = (None, None, None);
-        let (mut kind, mut suffix) = (JoinKind::Inner, "_right".to_string());
+    /// `join(other, on)` or `join(other, options)`, and the joins of the other kinds that
+    /// `name` names, e.g. `left_join`; see `pair::Join`. `on` is a key column that both
+    /// streams have, or a table of keys in which a listed entry is one that both have and
+    /// `name = column` pairs a column of this stream with one of `other`, e.g.
+    /// `{ "region", cust = "id" }`. The options are `on` and `suffix`, and listed key
+    /// columns may stand in for `on`, e.g. `{ "id", suffix = "_c" }`.
+    pub fn join(&self, lua: &Lua, name: &str, kind: JoinKind, other: &Stream, options: Value) -> mlua::Result<Self> {
+        let (mut on, mut suffix) = (None, "_right".to_string());
         let named = match &options {
             Value::Table(table) => table
                 .pairs::<Value, Value>()
@@ -809,11 +810,10 @@ impl Stream {
         };
         match options {
             Value::Table(table) if named => {
-                // The listed entries are the key columns, as in `{ "id", kind = "left" }`.
-                // `keys()` reads only those of the table.
                 let listed = table.raw_len();
                 if listed > 0 {
-                    on = Some(Value::Table(table.clone()));
+                    let keys = table.sequence_values::<Value>().collect::<mlua::Result<Vec<_>>>()?;
+                    on = Some(Value::Table(lua.create_sequence_from(keys)?));
                 }
                 for pair in table.pairs::<Value, Value>() {
                     let (key, value) = match pair? {
@@ -821,72 +821,72 @@ impl Stream {
                         (Value::String(key), value) => (key.to_str()?.to_string(), value),
                         (key, _) => {
                             return Err(Error::runtime(format!(
-                                "join: expected key columns and options, got a key of type {}",
+                                "{name}: expected key columns and options, got a key of type {}",
                                 key.type_name()
                             )))
                         }
                     };
                     match key.as_str() {
                         "on" if on.is_some() => {
-                            return Err(Error::runtime(
-                                "join: give the key columns as a list or as on, not both",
-                            ))
+                            return Err(Error::runtime(format!(
+                                "{name}: give the key columns as a list or as on, not both"
+                            )))
                         }
                         "on" => on = Some(value),
-                        "left" => left = Some(value),
-                        "right" => right = Some(value),
                         "suffix" => suffix = lua.unpack(value)?,
-                        "kind" => {
-                            kind = match value.as_string().and_then(|kind| kind.to_str().ok()).as_deref() {
-                                Some("inner") => JoinKind::Inner,
-                                Some("left") => JoinKind::Left,
-                                Some("right") => JoinKind::Right,
-                                Some("full") => JoinKind::Full,
-                                Some("semi") => JoinKind::Semi,
-                                Some("anti") => JoinKind::Anti,
-                                Some("cross") => JoinKind::Cross,
-                                _ => {
-                                    return Err(Error::runtime(
-                                        "join: kind must be inner, left, right, full, semi, anti or cross",
-                                    ))
-                                }
-                            }
-                        }
-                        _ => return Err(Error::runtime(format!("join: unknown option \"{key}\""))),
+                        _ => return Err(Error::runtime(format!("{name}: unknown option \"{key}\""))),
                     }
                 }
             }
             Value::Nil => {}
             columns => on = Some(columns),
         }
-        let keys = |stream: &Stream, columns: Value| -> mlua::Result<Vec<SelectExpr>> {
-            let mut keys = Vec::new();
-            for column in listed(lua, columns)?.sequence_values::<Value>() {
-                keys.push(stream.key(lua, "join", column?)?);
+        let (mut left, mut right, mut shared) = (Vec::new(), Vec::new(), Vec::new());
+        match on {
+            Some(Value::Function(_)) => {
+                return Err(Error::runtime(format!("{name}: on takes key columns")));
             }
-            Ok(keys)
-        };
-        let (left, right, shared) = match (on, left, right) {
-            (Some(on), None, None) => {
-                let shared = listed(lua, on.clone())?
-                    .sequence_values::<Value>()
-                    .filter_map(|column| column.ok()?.as_string()?.to_str().ok().map(|name| name.to_string()))
-                    .collect();
-                (keys(self, on.clone())?, keys(other, on)?, shared)
+            Some(Value::Table(keys)) => {
+                for pair in keys.pairs::<Value, Value>() {
+                    match pair? {
+                        (Value::Integer(_), column) => {
+                            if let Some(column) = column.as_string() {
+                                shared.push(column.to_str()?.to_string());
+                            }
+                            left.push(self.key(lua, name, column.clone())?);
+                            right.push(other.key(lua, name, column)?);
+                        }
+                        (Value::String(column), paired) => {
+                            left.push(self.key(lua, name, Value::String(column))?);
+                            right.push(other.key(lua, name, paired)?);
+                        }
+                        (key, _) => {
+                            return Err(Error::runtime(format!(
+                                "{name}: expected key columns, got a key of type {}",
+                                key.type_name()
+                            )))
+                        }
+                    }
+                }
             }
-            (None, Some(left), Some(right)) => (keys(self, left)?, keys(other, right)?, Vec::new()),
-            (None, None, None) => (Vec::new(), Vec::new(), Vec::new()),
-            _ => {
-                return Err(Error::runtime(
-                    "join: give the key columns as on, or as both left and right",
-                ))
+            Some(column) => {
+                if let Some(text) = column.as_string() {
+                    shared.push(text.to_str()?.to_string());
+                }
+                left.push(self.key(lua, name, column.clone())?);
+                right.push(other.key(lua, name, column)?);
             }
-        };
-        if left.len() != right.len() || left.is_empty() != (kind == JoinKind::Cross) {
-            return Err(Error::runtime(match kind {
-                JoinKind::Cross => "join: a cross join takes no key columns",
-                _ => "join: needs key columns, as many for the left as for the right",
-            }));
+            None => {}
+        }
+        match (kind, left.is_empty()) {
+            (JoinKind::Cross, false) => return Err(Error::runtime(format!("{name}: takes no key columns"))),
+            (JoinKind::Cross, true) => {}
+            (_, true) => {
+                return Err(Error::runtime(format!(
+                    "{name}: needs key columns, e.g. {name}(other, \"id\") or {name}(other, {{ on = {{ customer = \"id\" }} }})"
+                )))
+            }
+            (_, false) => {}
         }
         Ok(self.derive(Node::Join {
             by_column: false,
@@ -1658,6 +1658,17 @@ fn listed(lua: &Lua, value: Value) -> mlua::Result<Table> {
     }
 }
 
+/// The joins by their names, as functions and methods.
+pub(super) const JOINS: [(&str, JoinKind); 7] = [
+    ("join", JoinKind::Inner),
+    ("left_join", JoinKind::Left),
+    ("right_join", JoinKind::Right),
+    ("full_join", JoinKind::Full),
+    ("semi_join", JoinKind::Semi),
+    ("anti_join", JoinKind::Anti),
+    ("cross_join", JoinKind::Cross),
+];
+
 /// The columns to order by that a list given to the function called `function`
 /// describes, each with whether it is descending, which `desc(column)` says.
 fn order_keys(lua: &Lua, function: &str, columns: Table) -> mlua::Result<Vec<(SelectExpr, Direction)>> {
@@ -1852,9 +1863,11 @@ impl UserData for Stream {
         methods.add_method("summarize", |_, this, statistics: Option<Table>| {
             this.summarize(statistics)
         });
-        methods.add_method("join", |lua, this, (other, options): (Given, Value)| {
-            this.join(lua, &other.0, options)
-        });
+        for (name, kind) in JOINS {
+            methods.add_method(name, move |lua, this, (other, options): (Given, Value)| {
+                this.join(lua, name, kind, &other.0, options)
+            });
+        }
         for (name, op) in [
             ("concat", SetOp::Concat),
             ("union", SetOp::Union),

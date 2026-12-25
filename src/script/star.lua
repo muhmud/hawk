@@ -234,7 +234,7 @@ local function joined(plan, wanted)
         for _, column in ipairs(part.columns) do
           renamed[part.name .. "_" .. column] = column
         end
-        rows = rows:join(part.target:rows():select(renamed), { part.name, kind = "left" })
+        rows = rows:left_join(part.target:rows():select(renamed), part.name)
       end
     end
   end

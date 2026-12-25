@@ -26,7 +26,7 @@ use crate::wire::{Param, Program, Request};
 
 /// The methods of `Stream` that the server runs.
 /// NOTE: a method added to `Stream` has to be added here or to `HERE`.
-const STEPS: [&str; 34] = [
+const STEPS: [&str; 40] = [
     "where",
     "filter",
     "between",
@@ -45,6 +45,12 @@ const STEPS: [&str; 34] = [
     "sort",
     "summarize",
     "join",
+    "left_join",
+    "right_join",
+    "full_join",
+    "semi_join",
+    "anti_join",
+    "cross_join",
     "concat",
     "union",
     "intersect",

@@ -703,13 +703,15 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stre
     )| {
         stream.unnest(column, options)
     });
-    forward!(env, lua, input, stream, "join", move |lua,
-                                                    (other, options): (
-        remote::Given,
-        Value
-    )| {
-        stream.join(lua, &other.0, options)
-    });
+    for (name, kind) in stream::JOINS {
+        let stream = input.clone();
+        env.set(
+            name,
+            lua.create_function(move |lua, (other, options): (remote::Given, Value)| {
+                stream.join(lua, name, kind, &other.0, options)
+            })?,
+        )?;
+    }
     forward!(env, lua, input, stream, "select", move |lua, columns: Table| stream
         .select(lua, columns));
     forward!(env, lua, input, stream, "write", move |lua,

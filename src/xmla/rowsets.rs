@@ -558,7 +558,171 @@ const MEMBERS: &[(&str, &str)] = &[
     ("SCOPE", INT),
 ];
 
-const NAMES: &[(&str, &str)] = &[("CATALOG_NAME", STRING), ("SCHEMA_NAME", STRING), ("CUBE_NAME", STRING)];
+/// The columns of a rowset in `SCHEMAS` described as "None", which has no rows.
+///
+/// NOTE: Excel binds such a rowset's columns by name even when it has no rows, and
+/// gives up on a cube if one is missing.
+fn empty(kind: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    const S: &str = "xsd:short";
+    Some(match kind {
+        "DISCOVER_ENUMERATORS" => &[
+            ("EnumName", STRING),
+            ("EnumDescription", STRING),
+            ("EnumType", STRING),
+            ("ElementName", STRING),
+            ("ElementDescription", STRING),
+            ("ElementValue", STRING),
+        ],
+        "DISCOVER_KEYWORDS" => &[("Keyword", STRING)],
+        "DISCOVER_INSTANCES" => &[
+            ("INSTANCE_NAME", STRING),
+            ("INSTANCE_PORT_NUMBER", STRING),
+            ("INSTANCE_STATE", INT),
+        ],
+        "DISCOVER_XML_METADATA" => &[("METADATA", STRING)],
+        "DBSCHEMA_TABLES" => &[
+            ("TABLE_CATALOG", STRING),
+            ("TABLE_SCHEMA", STRING),
+            ("TABLE_NAME", STRING),
+            ("TABLE_TYPE", STRING),
+            ("TABLE_GUID", UUID),
+            ("DESCRIPTION", STRING),
+            ("TABLE_PROPID", UNSIGNED),
+            ("DATE_CREATED", TIME),
+            ("DATE_MODIFIED", TIME),
+        ],
+        "DBSCHEMA_COLUMNS" => &[
+            ("TABLE_CATALOG", STRING),
+            ("TABLE_SCHEMA", STRING),
+            ("TABLE_NAME", STRING),
+            ("COLUMN_NAME", STRING),
+            ("COLUMN_GUID", UUID),
+            ("COLUMN_PROPID", UNSIGNED),
+            ("ORDINAL_POSITION", UNSIGNED),
+            ("COLUMN_HAS_DEFAULT", BOOLEAN),
+            ("COLUMN_DEFAULT", STRING),
+            ("COLUMN_FLAGS", UNSIGNED),
+            ("IS_NULLABLE", BOOLEAN),
+            ("DATA_TYPE", SHORT),
+            ("TYPE_GUID", UUID),
+            ("CHARACTER_MAXIMUM_LENGTH", UNSIGNED),
+            ("CHARACTER_OCTET_LENGTH", UNSIGNED),
+            ("NUMERIC_PRECISION", SHORT),
+            ("NUMERIC_SCALE", S),
+            ("DATETIME_PRECISION", UNSIGNED),
+            ("CHARACTER_SET_CATALOG", STRING),
+            ("CHARACTER_SET_SCHEMA", STRING),
+            ("CHARACTER_SET_NAME", STRING),
+            ("COLLATION_CATALOG", STRING),
+            ("COLLATION_SCHEMA", STRING),
+            ("COLLATION_NAME", STRING),
+            ("DOMAIN_CATALOG", STRING),
+            ("DOMAIN_SCHEMA", STRING),
+            ("DOMAIN_NAME", STRING),
+            ("DESCRIPTION", STRING),
+            ("COLUMN_OLAP_TYPE", STRING),
+        ],
+        "MDSCHEMA_PROPERTIES" => &[
+            ("CATALOG_NAME", STRING),
+            ("SCHEMA_NAME", STRING),
+            ("CUBE_NAME", STRING),
+            ("DIMENSION_UNIQUE_NAME", STRING),
+            ("HIERARCHY_UNIQUE_NAME", STRING),
+            ("LEVEL_UNIQUE_NAME", STRING),
+            ("MEMBER_UNIQUE_NAME", STRING),
+            ("PROPERTY_TYPE", S),
+            ("PROPERTY_NAME", STRING),
+            ("PROPERTY_CAPTION", STRING),
+            ("DATA_TYPE", SHORT),
+            ("CHARACTER_MAXIMUM_LENGTH", UNSIGNED),
+            ("CHARACTER_OCTET_LENGTH", UNSIGNED),
+            ("NUMERIC_PRECISION", SHORT),
+            ("NUMERIC_SCALE", S),
+            ("DESCRIPTION", STRING),
+            ("PROPERTY_CONTENT_TYPE", S),
+            ("SQL_COLUMN_NAME", STRING),
+            ("LANGUAGE", SHORT),
+            ("PROPERTY_ORIGIN", SHORT),
+            ("PROPERTY_ATTRIBUTE_HIERARCHY_NAME", STRING),
+            ("PROPERTY_CARDINALITY", STRING),
+            ("MIME_TYPE", STRING),
+            ("PROPERTY_IS_VISIBLE", BOOLEAN),
+        ],
+        "MDSCHEMA_SETS" => &[
+            ("CATALOG_NAME", STRING),
+            ("SCHEMA_NAME", STRING),
+            ("CUBE_NAME", STRING),
+            ("SET_NAME", STRING),
+            ("SCOPE", INT),
+            ("DESCRIPTION", STRING),
+            ("EXPRESSION", STRING),
+            ("DIMENSIONS", STRING),
+            ("SET_CAPTION", STRING),
+            ("SET_DISPLAY_FOLDER", STRING),
+            ("SET_EVALUATION_CONTEXT", INT),
+        ],
+        "MDSCHEMA_KPIS" => &[
+            ("CATALOG_NAME", STRING),
+            ("SCHEMA_NAME", STRING),
+            ("CUBE_NAME", STRING),
+            ("MEASUREGROUP_NAME", STRING),
+            ("KPI_NAME", STRING),
+            ("KPI_CAPTION", STRING),
+            ("KPI_DESCRIPTION", STRING),
+            ("KPI_DISPLAY_FOLDER", STRING),
+            ("KPI_VALUE", STRING),
+            ("KPI_GOAL", STRING),
+            ("KPI_STATUS", STRING),
+            ("KPI_TREND", STRING),
+            ("KPI_STATUS_GRAPHIC", STRING),
+            ("KPI_TREND_GRAPHIC", STRING),
+            ("KPI_WEIGHT", STRING),
+            ("KPI_CURRENT_TIME_MEMBER", STRING),
+            ("KPI_PARENT_KPI_NAME", STRING),
+            ("SCOPE", INT),
+            ("ANNOTATIONS", STRING),
+        ],
+        "MDSCHEMA_FUNCTIONS" => &[
+            ("FUNCTION_NAME", STRING),
+            ("DESCRIPTION", STRING),
+            ("PARAMETER_LIST", STRING),
+            ("RETURN_TYPE", INT),
+            ("ORIGIN", INT),
+            ("INTERFACE_NAME", STRING),
+            ("LIBRARY_NAME", STRING),
+            ("DLL_NAME", STRING),
+            ("HELP_FILE", STRING),
+            ("HELP_CONTEXT", INT),
+            ("OBJECT", STRING),
+            ("CAPTION", STRING),
+        ],
+        "MDSCHEMA_ACTIONS" => &[
+            ("CATALOG_NAME", STRING),
+            ("SCHEMA_NAME", STRING),
+            ("CUBE_NAME", STRING),
+            ("ACTION_NAME", STRING),
+            ("ACTION_TYPE", INT),
+            ("COORDINATE", STRING),
+            ("COORDINATE_TYPE", INT),
+            ("ACTION_CAPTION", STRING),
+            ("DESCRIPTION", STRING),
+            ("CONTENT", STRING),
+            ("APPLICATION", STRING),
+            ("INVOCATION", INT),
+        ],
+        "MDSCHEMA_INPUT_DATASOURCES" => &[
+            ("CATALOG_NAME", STRING),
+            ("SCHEMA_NAME", STRING),
+            ("DATASOURCE_NAME", STRING),
+            ("DATASOURCE_TYPE", STRING),
+            ("CREATED_ON", TIME),
+            ("LAST_SCHEMA_UPDATE", TIME),
+            ("DESCRIPTION", STRING),
+            ("TIMEOUT", UNSIGNED),
+        ],
+        _ => return None,
+    })
+}
 
 /// What a request asks of `discover()`.
 pub struct Asked<'a> {
@@ -724,9 +888,9 @@ pub fn discover(asked: &Asked<'_>) -> Result<Rowset> {
             rows: vec![vec![some(asked.catalog), None, None, None]],
         },
         "MDSCHEMA_CUBES" => cubes(asked),
-        "MDSCHEMA_DIMENSIONS" => dimensions(asked),
-        "MDSCHEMA_HIERARCHIES" => hierarchies(asked),
-        "MDSCHEMA_LEVELS" => levels(asked),
+        "MDSCHEMA_DIMENSIONS" => dimensions(asked)?,
+        "MDSCHEMA_HIERARCHIES" => hierarchies(asked)?,
+        "MDSCHEMA_LEVELS" => levels(asked)?,
         "MDSCHEMA_MEASURES" => measures(asked),
         "MDSCHEMA_MEASUREGROUPS" => Rowset {
             columns: MEASUREGROUPS,
@@ -763,7 +927,7 @@ pub fn discover(asked: &Asked<'_>) -> Result<Rowset> {
                         yes(true),
                         yes(false),
                         None,
-                        None,
+                        dimension.hierarchies.first().map(Hierarchy::unique),
                     ]);
                 }
             }
@@ -773,16 +937,13 @@ pub fn discover(asked: &Asked<'_>) -> Result<Rowset> {
             }
         }
         "MDSCHEMA_MEMBERS" => return members(asked),
-        kind if SCHEMAS
-            .iter()
-            .any(|schema| schema.name == kind && schema.about == "None") =>
-        {
-            Rowset {
-                columns: NAMES,
+        kind => match empty(kind) {
+            Some(columns) => Rowset {
+                columns,
                 rows: Vec::new(),
-            }
-        }
-        kind => bail!("hawk has no rowset called {kind}"),
+            },
+            None => bail!("hawk has no rowset called {kind}"),
+        },
     };
     let columns = rowset.columns;
     rowset.rows.retain(|row| {
@@ -840,7 +1001,12 @@ fn cubes(asked: &Asked<'_>) -> Rowset {
     Rowset { columns: CUBES, rows }
 }
 
-fn dimensions(asked: &Asked<'_>) -> Rowset {
+/// The number of members of `hierarchy` below its `All` member.
+fn count(asked: &Asked<'_>, cube: &Cube, hierarchy: &Hierarchy) -> Result<usize> {
+    Ok(asked.facts.members(cube, hierarchy)?.len())
+}
+
+fn dimensions(asked: &Asked<'_>) -> Result<Rowset> {
     let mut rows = Vec::new();
     for cube in asked.cubes {
         let [catalog, schema, name] = names(asked, &cube.name);
@@ -865,6 +1031,10 @@ fn dimensions(asked: &Asked<'_>) -> Rowset {
         ]);
         for (ordinal, dimension) in cube.dimensions.iter().enumerate() {
             let first = dimension.hierarchies.first().map(Hierarchy::unique);
+            let mut most = 0;
+            for hierarchy in &dimension.hierarchies {
+                most = most.max(count(asked, cube, hierarchy)?);
+            }
             rows.push(vec![
                 catalog.clone(),
                 schema.clone(),
@@ -875,7 +1045,7 @@ fn dimensions(asked: &Asked<'_>) -> Rowset {
                 some(&dimension.name),
                 some((ordinal + 1).to_string()),
                 some(if dimension.time { "1" } else { "3" }),
-                some("0"),
+                some((most + 1).to_string()),
                 first,
                 None,
                 yes(false),
@@ -886,13 +1056,13 @@ fn dimensions(asked: &Asked<'_>) -> Rowset {
             ]);
         }
     }
-    Rowset {
+    Ok(Rowset {
         columns: DIMENSIONS,
         rows,
-    }
+    })
 }
 
-fn hierarchies(asked: &Asked<'_>) -> Rowset {
+fn hierarchies(asked: &Asked<'_>) -> Result<Rowset> {
     let mut rows = Vec::new();
     for cube in asked.cubes {
         let [catalog, schema, name] = names(asked, &cube.name);
@@ -903,6 +1073,7 @@ fn hierarchies(asked: &Asked<'_>) -> Rowset {
                        kind: &str,
                        all: Option<String>,
                        default: Option<String>,
+                       cardinality: usize,
                        ordinal: usize| {
             rows.push(vec![
                 catalog.clone(),
@@ -914,7 +1085,7 @@ fn hierarchies(asked: &Asked<'_>) -> Rowset {
                 None,
                 some(&hierarchy),
                 some(kind),
-                some("0"),
+                some(cardinality.to_string()),
                 default,
                 all,
                 None,
@@ -941,33 +1112,47 @@ fn hierarchies(asked: &Asked<'_>) -> Rowset {
             "2",
             None,
             first,
+            cube.measures.len(),
             0,
         );
-        for dimension in &cube.dimensions {
-            for (ordinal, hierarchy) in dimension.hierarchies.iter().enumerate() {
-                row(
-                    dimension.unique(),
-                    hierarchy.name.clone(),
-                    hierarchy.unique(),
-                    if dimension.time { "1" } else { "3" },
-                    some(hierarchy.all()),
-                    some(hierarchy.all()),
-                    ordinal + 1,
-                );
-            }
+        let hierarchies = cube.dimensions.iter().flat_map(|dimension| {
+            dimension
+                .hierarchies
+                .iter()
+                .map(move |hierarchy| (dimension, hierarchy))
+        });
+        for (ordinal, (dimension, hierarchy)) in hierarchies.enumerate() {
+            let cardinality = count(asked, cube, hierarchy)? + 1;
+            row(
+                dimension.unique(),
+                hierarchy.name.clone(),
+                hierarchy.unique(),
+                if dimension.time { "1" } else { "3" },
+                some(hierarchy.all()),
+                some(hierarchy.all()),
+                cardinality,
+                ordinal + 1,
+            );
         }
     }
-    Rowset {
+    Ok(Rowset {
         columns: HIERARCHIES,
         rows,
-    }
+    })
 }
 
-fn levels(asked: &Asked<'_>) -> Rowset {
+fn levels(asked: &Asked<'_>) -> Result<Rowset> {
     let mut rows = Vec::new();
     for cube in asked.cubes {
         let [catalog, schema, name] = names(asked, &cube.name);
-        let mut row = |dimension: String, hierarchy: String, level: String, unique: String, number: u32, kind: &str| {
+        let mut row = |dimension: String,
+                       hierarchy: String,
+                       level: String,
+                       unique: String,
+                       number: u32,
+                       kind: &str,
+                       cardinality: usize,
+                       origin: &str| {
             rows.push(vec![
                 catalog.clone(),
                 schema.clone(),
@@ -979,7 +1164,7 @@ fn levels(asked: &Asked<'_>) -> Rowset {
                 None,
                 some(&level),
                 some(number.to_string()),
-                some("0"),
+                some(cardinality.to_string()),
                 some(kind),
                 None,
                 some("0"),
@@ -993,7 +1178,7 @@ fn levels(asked: &Asked<'_>) -> Rowset {
                 None,
                 None,
                 some("1"),
-                some(if number == 0 { "0" } else { "1" }),
+                some(origin),
             ]);
         };
         row(
@@ -1003,9 +1188,12 @@ fn levels(asked: &Asked<'_>) -> Rowset {
             "[Measures].[MeasuresLevel]".to_string(),
             0,
             "0",
+            cube.measures.len(),
+            "0",
         );
         for dimension in &cube.dimensions {
             for hierarchy in &dimension.hierarchies {
+                let cardinality = count(asked, cube, hierarchy)?;
                 row(
                     dimension.unique(),
                     hierarchy.unique(),
@@ -1013,6 +1201,8 @@ fn levels(asked: &Asked<'_>) -> Rowset {
                     hierarchy.all_level(),
                     0,
                     "1",
+                    1,
+                    "0",
                 );
                 row(
                     dimension.unique(),
@@ -1021,11 +1211,13 @@ fn levels(asked: &Asked<'_>) -> Rowset {
                     hierarchy.level(),
                     1,
                     "0",
+                    cardinality,
+                    "2",
                 );
             }
         }
     }
-    Rowset { columns: LEVELS, rows }
+    Ok(Rowset { columns: LEVELS, rows })
 }
 
 /// The `MEASURE_AGGREGATOR` of an aggregate, as Analysis Services numbers them.
@@ -1244,4 +1436,18 @@ fn members(asked: &Asked<'_>) -> Result<Rowset> {
         })
     });
     Ok(Rowset { columns: MEMBERS, rows })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_empty_rowset_has_its_columns() {
+        for schema in SCHEMAS.iter().filter(|schema| schema.about == "None") {
+            assert!(empty(schema.name).is_some(), "{} has no columns", schema.name);
+        }
+        let sets = empty("MDSCHEMA_SETS").unwrap();
+        assert!(sets.iter().any(|(name, _)| *name == "SET_DISPLAY_FOLDER"));
+    }
 }

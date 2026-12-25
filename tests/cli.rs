@@ -3669,6 +3669,22 @@ fn a_star_is_served_over_xmla_to_olap_clients() {
             elements(&body, "HIERARCHY_UNIQUE_NAME"),
             ["[customer].[id]", "[customer].[city]"]
         );
+        assert_eq!(elements(&body, "HIERARCHY_CARDINALITY"), ["3", "3"]);
+        let (_, _, body) = discover(
+            "MDSCHEMA_HIERARCHIES",
+            "<DIMENSION_UNIQUE_NAME>[day]</DIMENSION_UNIQUE_NAME>",
+        );
+        assert_eq!(elements(&body, "HIERARCHY_ORDINAL")[0], "3");
+        let (_, _, body) = discover("MDSCHEMA_DIMENSIONS", "<CUBE_NAME>sales</CUBE_NAME>");
+        assert_eq!(elements(&body, "DIMENSION_CARDINALITY")[..2], ["3", "3"]);
+        let (_, _, body) = discover("MDSCHEMA_MEASUREGROUP_DIMENSIONS", "<CUBE_NAME>sales</CUBE_NAME>");
+        assert_eq!(
+            elements(&body, "DIMENSION_GRANULARITY"),
+            ["[customer].[id]", "[day].[date]"]
+        );
+        // Excel binds the columns of a rowset with no rows by name.
+        let (_, _, body) = discover("MDSCHEMA_SETS", "<CUBE_NAME>sales</CUBE_NAME>");
+        assert!(body.contains(r#"name="SET_DISPLAY_FOLDER""#), "{body}");
         let (_, _, body) = discover(
             "MDSCHEMA_MEMBERS",
             "<HIERARCHY_UNIQUE_NAME>[customer].[city]</HIERARCHY_UNIQUE_NAME>",

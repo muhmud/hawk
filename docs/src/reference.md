@@ -860,10 +860,22 @@ round(value, places, mode)
 ```
 
 A number rounded to some decimal places, 0 if none are given, or to tens, hundreds
-and so on for negative places. A half rounds away from zero unless `mode` is
-`half_even`, `half_down`, `up`, `down`, `ceiling` or `floor`. A decimal stays a
-decimal, money keeps its currency, and a float stays a float. See
-[Numbers](numbers.md).
+and so on for negative places. A decimal stays a decimal, money keeps its currency,
+and a float stays a float. See [Numbers](numbers.md).
+
+`mode` is how to round, and `up` and `down` mean away from and towards zero:
+
+| Mode | 2.5 | -2.5 | 2.1 |
+| --- | --- | --- | --- |
+| `half_up` | 3 | -3 | 2 |
+| `half_even` | 2 | -2 | 2 |
+| `half_down` | 2 | -2 | 2 |
+| `up` | 3 | -3 | 3 |
+| `down` | 2 | -2 | 2 |
+| `ceiling` | 3 | -2 | 3 |
+| `floor` | 2 | -3 | 2 |
+
+Without a mode, money rounds as its type does, and anything else is `half_up`.
 
 ```lua
 round(decimal("2.345"), 2)

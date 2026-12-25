@@ -656,20 +656,20 @@ pub fn money(amount: &Value<'_>, currency: &str, places: Option<u8>, mode: Optio
 }
 
 /// `value`, which must be inferred, rounded to `places` decimal places, or to a power of
-/// ten for negative places, as `round()` in Lua. `mode` is one `rounding()` names and
-/// defaults to `half_up`. A value keeps its kind, and null gives null.
+/// ten for negative places, as `round()` in Lua. `mode` is one `rounding()` names. It
+/// defaults to the mode of money's places, and otherwise to `half_up`. A value keeps
+/// its kind, and null gives null.
 ///
 /// A float rounds by the digits it prints as, so `2.675` to two places is `2.68`.
 pub fn round(value: &Value<'_>, places: i64, mode: Option<&str>) -> Result<Value<'static>> {
-    let mode = match mode {
-        Some(mode) => rounding(mode)?,
-        None => RoundingMode::HalfUp,
-    };
+    let named = mode.map(rounding).transpose()?;
+    let mode = named.unwrap_or(RoundingMode::HalfUp);
     // Negative places leave a negative scale, e.g. 1.2E+3, which `with_scale(0)` writes out.
-    let round = |amount: &BigDecimal| match places {
+    let scaled = |amount: &BigDecimal, mode: RoundingMode| match places {
         0.. => amount.with_scale_round(places, mode),
         _ => amount.with_scale_round(places, mode).with_scale(0),
     };
+    let round = |amount: &BigDecimal| scaled(amount, mode);
     Ok(match value {
         Value::Null => Value::Null,
         Value::Int(int) if places >= 0 => Value::Int(*int),
@@ -684,7 +684,8 @@ pub fn round(value: &Value<'_>, places: i64, mode: Option<&str>) -> Result<Value
         }
         Value::Scalar(Scalar::Decimal(decimal)) => Value::Scalar(Scalar::Decimal(round(&decimal.big()).into())),
         Value::Scalar(Scalar::Money(amount, currency, kept)) => {
-            Value::Scalar(Scalar::Money(round(amount), *currency, *kept))
+            let mode = named.or(kept.map(|kept| kept.mode)).unwrap_or(mode);
+            Value::Scalar(Scalar::Money(scaled(amount, mode), *currency, *kept))
         }
         other => bail!("round: expected a number, not a {}", other.kind()),
     })
@@ -1069,6 +1070,17 @@ mod tests {
             None,
         ));
         assert_eq!(shown(&money, 2, None), "money 10.00 EUR");
+        let even = Some(Places {
+            count: 3,
+            mode: RoundingMode::HalfEven,
+        });
+        let money = Value::Scalar(Scalar::Money(
+            BigDecimal::from_str("2.125").unwrap(),
+            Currency::new("EUR").unwrap(),
+            even,
+        ));
+        assert_eq!(shown(&money, 2, None), "money 2.12 EUR");
+        assert_eq!(shown(&money, 2, Some("half_up")), "money 2.13 EUR");
         assert!(matches!(round(&Value::Null, 2, None), Ok(Value::Null)));
         assert!(round(&Value::Int(i64::MAX), -1, None).is_err());
         assert_eq!(

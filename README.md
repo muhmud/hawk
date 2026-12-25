@@ -35,7 +35,7 @@ awk '{ bytes[$1] += $10; hits[$1]++ }
 you can do the same thing with `hawk`, and get the results back in a nice table (by default):
 
 ```sh
-hawk 'select { ip = 1, hits = count(), bytes = sum(10) }:sort { desc "bytes" }:head(3)' access.log
+hawk '{ ip = 1, hits = count(), bytes = sum(10) }:sort { desc "bytes" }:head(3)' access.log
 ```
 
 ```
@@ -48,6 +48,10 @@ hawk 'select { ip = 1, hits = count(), bytes = sum(10) }:sort { desc "bytes" }:h
 ╰──────────┴──────┴───────╯
 ```
 
+If `access.log` is being updated, you can also get a `live()` view:
+
+![A live() view of the top three IPs by bytes, updating as access.log grows](docs/src/images/live.gif)
+
 As well as text, you can run the same kinds of queries against `CSV`, `TSV`, `JSON`, `YAML`,
 `TOML`, `XML`, `logfmt`, `.env` and `Parquet`.
 You can read SQLite databases and Excel spreadsheets too.
@@ -55,7 +59,7 @@ You can read SQLite databases and Excel spreadsheets too.
 For example:
 
 ```sh
-hawk 'where |qty > 1| { "customer", total = |qty * price| }' orders.csv
+hawk '|qty > 1| { "customer", total = |qty * price| }' orders.csv
 ```
 
 ```
@@ -88,13 +92,13 @@ hawk 'where |qty > 1| { "customer", total = |qty * price| }' orders.csv
 ps aux | hawk '{ 1, 2, 11 }'
 
 # Access by field name, and then filter, sort, head
-ps aux | hawk -H 'where |USER == "root"| { 1, 2, 3, 4 }:sort { desc(3) }:head(10)'
+ps aux | hawk -H '|USER == "root"| { 1, 2, 3, 4 }:sort { desc(3) }:head(10)'
 
 # Change the field separator
-hawk -F: 'where |r => r[3] >= 1000| { 1, 6 }' /etc/passwd
+hawk -F: '|r => r[3] >= 1000| { 1, 6 }' /etc/passwd
 
 # Process JSON, output CSV
-hawk -o csv 'where |customer.country == "UK"| { "id", "customer.name" }' orders.json
+hawk -o csv '|customer.country == "UK"| { "id", "customer.name" }' orders.json
 
 # Join a CSV file to a JSON file and produce a report
 hawk 'join(source("customers.json"), { left = "customer_id", right = "id" })
@@ -113,10 +117,10 @@ hawk -u 'update {
 hawk -u 'update |spec.replicas = 5|' deploy.yaml
 
 # Crunch Parquet data in parallel
-hawk 'where |price > 10| { "day", revenue = sum(|price * qty|) }' sales.parquet
+hawk '|price > 10| { "day", revenue = sum(|price * qty|) }' sales.parquet
 
 # Read logs as they arrive over a socket
-hawk -i logfmt 'where |level == "error"| { "ts", "msg" }' tcp://:9000
+hawk -i logfmt '|level == "error"| { "ts", "msg" }' tcp://:9000
 ```
 
 ## Install

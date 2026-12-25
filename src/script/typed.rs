@@ -407,6 +407,31 @@ fn format(_: &Lua, (value, options): (mlua::Value, mlua::Variadic<mlua::Value>))
     }
 }
 
+/// `round(value, [places], [mode])` in Lua, where the places are a number and the mode
+/// is text, in either order; see `scalar::round()`. Null gives nil.
+fn round(lua: &Lua, (value, options): (mlua::Value, mlua::Variadic<mlua::Value>)) -> mlua::Result<mlua::Value> {
+    if matches!(&value, mlua::Value::UserData(data) if data.is::<super::stream::Aggregate>()) {
+        return Err(Error::runtime(
+            "round: an aggregate is worked out per group, so round it in a step after the select, \
+             as { \"path\", bytes = sum(\"bytes\") } { \"path\", bytes = |round(bytes / 1048576, 2)| }",
+        ));
+    }
+    let (mut places, mut mode) = (None, None::<String>);
+    for option in options {
+        match option {
+            mlua::Value::Integer(count) if places.is_none() => places = Some(count),
+            mlua::Value::String(text) if mode.is_none() => mode = Some(text.to_str()?.to_string()),
+            _ => {
+                return Err(Error::runtime(
+                    "round: expected a number, then a number of decimal places, a rounding mode or both",
+                ))
+            }
+        }
+    }
+    let rounded = scalar::round(&operand(value)?.infer(), places.unwrap_or(0), mode.as_deref()).map_err(failed)?;
+    to_lua(lua, rounded)
+}
+
 /// `bucket(of, size)` in Lua. A column name, a position or a function for `of` gives a
 /// function of the row, and anything else is the value itself; see
 /// `temporal::bucket()`.
@@ -421,12 +446,13 @@ return function(of, size)
     return bucket(of, size)
 end";
 
-/// Sets the global of every kind in `env`, with `enum`, `cast`, `format`, `bucket` and
+/// Sets the global of every kind in `env`, with `enum`, `cast`, `format`, `round`, `bucket` and
 /// the lengths of time `seconds`, `minutes`, `hours` and `days`.
 pub fn define(lua: &Lua, env: &mlua::Table) -> mlua::Result<()> {
     let is_type = lua.create_function(|_, value: mlua::Value| Ok(is_type(&value)))?;
     env.set("cast", lua.load(CAST).set_name("cast").call::<mlua::Function>(is_type)?)?;
     env.set("format", lua.create_function(format)?)?;
+    env.set("round", lua.create_function(round)?)?;
     env.set("enum", lua.create_function(enumeration)?)?;
     let bucket = lua.create_function(|lua, (value, size): (mlua::Value, mlua::Value)| {
         to_lua(

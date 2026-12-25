@@ -18,8 +18,12 @@ A number in the data is one of three kinds, by how it is written:
   column is exact. `//` keeps an integer. A float on either side gives a float, so
   `7.0 / 2` is the float `3.5`.
 - A division that does not come out is rounded to 34 significant digits, so an
-  average may be `2.666666666666666666666666666666667`. `format(value, nil, 2)`
-  rounds for display.
+  average may be `2.666666666666666666666666666666667`. `round(value, 2)` gives
+  `2.67`, still a decimal, and `format(value, nil, 2)` rounds for display.
+- `round()` keeps a value's kind and rounds a half away from zero. A float rounds by
+  the digits it prints as, so `round(2.675, 2)` is `2.68`. An aggregate in a
+  `select` is rounded in a step after it, as `{ "path", mb = sum("bytes") } { "path",
+  mb = |round(mb / 1048576, 2)| }`.
 - `//`, `%` and `^` with a whole power are exact. Lua's own functions, such as
   `math.sqrt()`, `math.floor()` and `string.format("%.2f", price)`, take a decimal as
   the nearest float, and `tonumber(price)` gives that float, or an integer for a

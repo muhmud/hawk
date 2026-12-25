@@ -655,6 +655,41 @@ pub fn money(amount: &Value<'_>, currency: &str, places: Option<u8>, mode: Optio
     }
 }
 
+/// `value`, which must be inferred, rounded to `places` decimal places, or to a power of
+/// ten for negative places, as `round()` in Lua. `mode` is one `rounding()` names and
+/// defaults to `half_up`. A value keeps its kind, and null gives null.
+///
+/// A float rounds by the digits it prints as, so `2.675` to two places is `2.68`.
+pub fn round(value: &Value<'_>, places: i64, mode: Option<&str>) -> Result<Value<'static>> {
+    let mode = match mode {
+        Some(mode) => rounding(mode)?,
+        None => RoundingMode::HalfUp,
+    };
+    // Negative places leave a negative scale, e.g. 1.2E+3, which `with_scale(0)` writes out.
+    let round = |amount: &BigDecimal| match places {
+        0.. => amount.with_scale_round(places, mode),
+        _ => amount.with_scale_round(places, mode).with_scale(0),
+    };
+    Ok(match value {
+        Value::Null => Value::Null,
+        Value::Int(int) if places >= 0 => Value::Int(*int),
+        Value::Int(int) => match round(&BigDecimal::from(*int)).to_i64() {
+            Some(int) => Value::Int(int),
+            None => bail!("round: {int} rounded to {places} places does not fit in an integer"),
+        },
+        Value::Float(float) if !float.is_finite() => Value::Float(*float),
+        Value::Float(float) => {
+            let amount = BigDecimal::from_str(&float.to_string())?;
+            Value::Float(round(&amount).to_f64().unwrap_or(*float))
+        }
+        Value::Scalar(Scalar::Decimal(decimal)) => Value::Scalar(Scalar::Decimal(round(&decimal.big()).into())),
+        Value::Scalar(Scalar::Money(amount, currency, kept)) => {
+            Value::Scalar(Scalar::Money(round(amount), *currency, *kept))
+        }
+        other => bail!("round: expected a number, not a {}", other.kind()),
+    })
+}
+
 pub fn rounded(amount: &BigDecimal, places: u8) -> BigDecimal {
     amount.with_scale_round(i64::from(places), RoundingMode::HalfUp)
 }
@@ -1009,6 +1044,42 @@ mod tests {
     use std::borrow::Cow;
 
     use super::*;
+
+    #[test]
+    fn round_keeps_the_kind_of_its_value() {
+        let decimal = |text: &str| Value::Scalar(Scalar::Decimal(Decimal::from(BigDecimal::from_str(text).unwrap())));
+        let shown = |value: &Value<'_>, places: i64, mode: Option<&str>| match round(value, places, mode).unwrap() {
+            Value::Scalar(Scalar::Decimal(decimal)) => format!("decimal {}", decimal.big()),
+            Value::Scalar(Scalar::Money(amount, currency, _)) => format!("money {amount} {currency}"),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(shown(&decimal("2.345"), 2, None), "decimal 2.35");
+        assert_eq!(shown(&decimal("-2.345"), 2, None), "decimal -2.35");
+        assert_eq!(shown(&decimal("2.345"), 2, Some("half_even")), "decimal 2.34");
+        assert_eq!(shown(&decimal("2.341"), 2, Some("ceiling")), "decimal 2.35");
+        assert_eq!(shown(&decimal("2.5"), 0, None), "decimal 3");
+        assert_eq!(shown(&decimal("1250.5"), -2, None), "decimal 1300");
+        assert_eq!(shown(&Value::Int(7), 2, None), "Int(7)");
+        assert_eq!(shown(&Value::Int(1250), -2, None), "Int(1300)");
+        assert_eq!(shown(&Value::Float(2.675), 2, None), "Float(2.68)");
+        assert_eq!(shown(&Value::Float(f64::INFINITY), 2, None), "Float(inf)");
+        let money = Value::Scalar(Scalar::Money(
+            BigDecimal::from_str("9.995").unwrap(),
+            Currency::new("EUR").unwrap(),
+            None,
+        ));
+        assert_eq!(shown(&money, 2, None), "money 10.00 EUR");
+        assert!(matches!(round(&Value::Null, 2, None), Ok(Value::Null)));
+        assert!(round(&Value::Int(i64::MAX), -1, None).is_err());
+        assert_eq!(
+            round(&Value::Str("x".into()), 0, None).unwrap_err().to_string(),
+            "round: expected a number, not a string"
+        );
+        assert!(round(&Value::Int(1), 0, Some("nearest"))
+            .unwrap_err()
+            .to_string()
+            .contains("is not a rounding mode"));
+    }
 
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(20_000))]

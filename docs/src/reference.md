@@ -853,6 +853,22 @@ The text of a value in a chosen form, as a `strftime` pattern for a date. See
 format(date("2026-03-02"), "%d %B %Y")
 ```
 
+### round
+
+```lua
+round(value, places, mode)
+```
+
+A number rounded to some decimal places, 0 if none are given, or to tens, hundreds
+and so on for negative places. A half rounds away from zero unless `mode` is
+`half_even`, `half_down`, `up`, `down`, `ceiling` or `floor`. A decimal stays a
+decimal, money keeps its currency, and a float stays a float. See
+[Numbers](numbers.md).
+
+```lua
+round(decimal("2.345"), 2)
+```
+
 ## What a value has {#value}
 
 ### kind

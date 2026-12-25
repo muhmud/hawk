@@ -146,8 +146,8 @@ struct App {
     asked: Option<(u64, String)>,
     asking: u64,
     vi: Vi,
-    /// Whether the mouse is captured for the wheel, which `.mouse` turns on. Text cannot
-    /// be selected with it then, without Shift.
+    /// Whether the mouse is captured, so the wheel scrolls the transcript; `.mouse` turns
+    /// it on and off. Text cannot be selected with it then, without Shift.
     mouse: bool,
     /// The cursor's shape as last set, block in normal mode and a bar otherwise.
     block_cursor: bool,
@@ -225,7 +225,7 @@ fn enter() -> Result<Screen> {
     let mut out = io::stdout();
     execute!(out, EnterAlternateScreen, EnableBracketedPaste)?;
     // A terminal can turn the wheel into Up and Down on this screen (mode 1007), which
-    // would go through the history. The wheel scrolls only after `.mouse`.
+    // would go through the history. The wheel scrolls only while the mouse is captured.
     write!(out, "\x1b[?1007l")?;
     if terminal::supports_keyboard_enhancement().unwrap_or(false) {
         execute!(

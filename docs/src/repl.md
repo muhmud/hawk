@@ -31,7 +31,7 @@
     | --- | --- |
     | Tab | complete a name, a method after `:`, a column inside a string, a path inside `source('…'`, or a command; Tab again goes through the choices. A function or method is offered with the first sentence of its entry in the [reference](reference.md), and a method after `:` is one of what comes before it, as a table's after `shop:table("orders"):` |
     | F2, `.panel` | the help panel beside what entries gave, on or off. It shows a tip, one for each session, the entry for the name or the call the cursor is on, or else things to try, and the names entries have made, each with its kind and a stream's columns. It is on at the start, and needs a screen 90 columns wide |
-    | `.mouse` | the mouse wheel scrolls, on or off. It is off at first, so the terminal selects text with the mouse; when on, hold Shift to select |
+    | `.mouse` | the mouse wheel scrolls what entries gave, on or off. It is on at first, so hold Shift to select text with the mouse; when off, the terminal selects text and PageUp and PageDown scroll |
     | `.vi` | vi keys on or off: Esc for normal mode, the mode in the status line; `set editing-mode vi` in `~/.inputrc` starts with them on; in normal mode `l`, Right or `$` on the last character takes the ghost text; `y`, `d` and `c` copy to the system clipboard and `p` and `P` paste from it, as Vim's `clipboard=unnamedplus` does |
     | `.log` | the last lines the servers logged; see [Serving](serving.md) |
     | Up, Down | move between lines, then through earlier entries that start with what was typed |
@@ -88,7 +88,7 @@
     ```toml
     [repl]
     panel = false   # start with the help panel hidden
-    mouse = true    # the mouse wheel scrolls, as .mouse turns on
+    mouse = false   # the mouse selects text, as .mouse turns off
     vi = true       # vi keys, as .vi turns on; this wins over ~/.inputrc
     ```
   - Entries are remembered in `~/.hawk_history.jsonl`, an entry of several lines as

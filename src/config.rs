@@ -4,7 +4,7 @@
 //! ```toml
 //! [repl]
 //! panel = false   # start the REPL with the help panel hidden
-//! mouse = true    # the mouse wheel scrolls, as `.mouse` turns on
+//! mouse = false   # the mouse selects text, as `.mouse` turns off
 //! vi = true       # vi keys, as `.vi` turns on
 //! ```
 //!
@@ -19,7 +19,7 @@ use std::path::PathBuf;
 pub struct Config {
     /// Whether the full-screen REPL starts with its panel shown.
     pub panel: bool,
-    /// Whether the full-screen REPL starts with the mouse wheel scrolling.
+    /// Whether the full-screen REPL starts with the mouse wheel scrolling the transcript.
     pub mouse: bool,
     /// Whether the REPL starts with vi keys, if the file says.
     pub vi: Option<bool>,
@@ -29,7 +29,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             panel: true,
-            mouse: false,
+            mouse: true,
             vi: None,
         }
     }
@@ -110,7 +110,7 @@ mod tests {
             config,
             Config {
                 panel: false,
-                mouse: false,
+                mouse: true,
                 vi: Some(true)
             }
         );

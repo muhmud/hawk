@@ -20,6 +20,8 @@
             # zstd-sys and libsqlite3-sys link the system libraries, found through pkg-config.
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs = [ pkgs.sqlite pkgs.zstd ];
+            # Cargo.toml's shipped build; the dependencies are built with it too, to be reused.
+            CARGO_PROFILE = "dist";
           };
           # The dependencies alone, built once and reused while only hawk's code changes.
           # NOTE: `mkDummySrc()` empties every Rust file, so the patched crates in vendor/
@@ -36,6 +38,9 @@
         in
         craneLib.buildPackage (common // {
           inherit cargoArtifacts;
+          # NOTE: the tests run in CI's `cargo test --release`, as under `dist` each test
+          # binary would take minutes to link.
+          doCheck = false;
           meta = {
             description = "Process data with a short Lua program";
             license = pkgs.lib.licenses.asl20;

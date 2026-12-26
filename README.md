@@ -52,6 +52,8 @@ If `access.log` is being updated, you can also get a `live()` view:
 
 ![A live() view of the top three IPs by bytes, updating as access.log grows](docs/src/images/live.gif)
 
+The scripts given to `hawk` are Lua, and so can contain any kind of logic you need.
+
 As well as text, you can run the same kinds of queries against `CSV`, `TSV`, `JSON`, `YAML`,
 `TOML`, `XML`, `logfmt`, `.env` and `Parquet`.
 You can read SQLite databases and Excel spreadsheets too.

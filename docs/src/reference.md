@@ -288,10 +288,10 @@ orders { "item", spread = variance("qty") }
 ### collect
 
 ```lua
-collect(column) --> aggregate
+collect([column]) --> aggregate
 ```
 
-The column's values as an array. See [Combining and reshaping](combining.md).
+The column's values as an array, or with no column the rows themselves. See [Combining and reshaping](combining.md).
 
 ```lua
 orders { "customer", items = collect("item") }

@@ -1886,6 +1886,17 @@ fn more_aggregates_describe_a_group() {
             every = all(function(r) return r.id > 1 end) }"), "customer,kinds,mid,p90,all,ids,big,every\nann,2,15,19,\"[1,3,5]\",1+3+5,true,false\nbob,1,5,5,\"[2,4]\",2+4,false,true\ncat,1,7,7,[6],6,false,true\n");
     assert_eq!(
         amounts("{ sd = stddev('amount'), var = variance('amount'), one = stddev(function(r) return r.id == 1 and 1 or nil end) }"), "sd,var,one\n6.268971207462991,39.3,\n");
+    let run = hawk(
+        &[
+            "-i",
+            "csv",
+            "-o",
+            "json",
+            "{ rows = collect() }:select { n = |#rows|, first = |rows[1].customer| }",
+        ],
+        AMOUNTS,
+    );
+    assert_eq!(run.stdout, "{\"n\":6,\"first\":\"ann\"}\n", "{}", run.stderr);
     let error = failure(&["-i", "csv", "{ percentile('amount', 90) }"], AMOUNTS);
     assert!(error.contains("the fraction is from 0 to 1"), "{error}");
     let error = failure(&["-i", "csv", "{ median('customer') }"], AMOUNTS);

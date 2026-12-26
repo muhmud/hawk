@@ -67,7 +67,7 @@
   `select { matching "^q" }:summarize()` summarizes some columns. `distinct`, `min`,
   `max`, the quartiles and `mode` hold every value in memory until the input ends.
 - More aggregates: `count_distinct`, `median`, `percentile(column, 0.95)`, `stddev` and
-  `variance` (of a sample), `collect`, which gives an array, `string_agg(column, ", ")`,
+  `variance` (of a sample), `collect`, which gives an array, of a column's values or with no column of the rows, `string_agg(column, ", ")`,
   and `all` and `any`, which say whether every value or any value is true. A value is
   true unless it is false, or the text `false` in a CSV or text field.
 - `:rollup()`, `:cube()` and `:grouping_sets { ... }` after a `select` with aggregates

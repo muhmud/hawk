@@ -1356,6 +1356,7 @@ impl Aggregate {
     pub fn new(lua: &Lua, kind: Kind, column: Value) -> mlua::Result<Self> {
         let of = match (&kind, column) {
             (Kind::Count, Value::Nil) => None,
+            (Kind::Collect, Value::Nil) => Some(Box::new(column_of(lua, kind.name(), Value::Integer(0))?)),
             (_, column) => Some(Box::new(column_of(lua, kind.name(), column)?)),
         };
         Ok(Aggregate(SelectExpr::Aggregate(

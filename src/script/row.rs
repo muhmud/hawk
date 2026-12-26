@@ -56,6 +56,75 @@ pub struct RowFunction {
     globals: Option<Table>,
 }
 
+/// A function of two rows, as the condition of a join, e.g. `|o, c => o.at >= c.since|`,
+/// which is called with a handle to each row.
+pub struct PairFunction {
+    function: Function,
+    slots: [Rc<RowSlot>; 2],
+    handles: [AnyUserData; 2],
+}
+
+impl PairFunction {
+    pub fn new(lua: &Lua, function: Function) -> mlua::Result<Self> {
+        let slots = [Rc::new(RowSlot::default()), Rc::new(RowSlot::default())];
+        let handles = [
+            lua.create_userdata(RowHandle(slots[0].clone()))?,
+            lua.create_userdata(RowHandle(slots[1].clone()))?,
+        ];
+        Ok(PairFunction {
+            function,
+            slots,
+            handles,
+        })
+    }
+
+    /// The names of the function's parameters, e.g. `["o", "c"]`.
+    pub fn parameters(&self, lua: &Lua) -> mlua::Result<Vec<String>> {
+        let mut names = Vec::new();
+        loop {
+            let at = c_int::try_from(names.len() + 1).map_err(mlua::Error::external)?;
+            // SAFETY: the closure reads the function on the stack and replaces it with a
+            // string or nil, which can raise an error only for memory.
+            let name: Option<String> = unsafe {
+                lua.exec_raw(&self.function, |state| {
+                    let name = mlua::ffi::lua_getlocal(state, std::ptr::null(), at);
+                    match name.is_null() {
+                        true => mlua::ffi::lua_pushnil(state),
+                        false => drop(mlua::ffi::lua_pushstring(state, name)),
+                    }
+                    mlua::ffi::lua_remove(state, -2);
+                })?
+            };
+            match name {
+                Some(name) => names.push(name),
+                None => return Ok(names),
+            }
+        }
+    }
+
+    /// The text of a lambda's expression, e.g. `o.id == c.id`, or `None` for any other
+    /// function.
+    pub fn body(&self, lua: &Lua) -> mlua::Result<Option<String>> {
+        // SAFETY: as in `written()`, for the text alone.
+        unsafe {
+            lua.exec_raw(&self.function, |state| {
+                lua_lambdabody(state, -1);
+                mlua::ffi::lua_remove(state, -2);
+            })
+        }
+    }
+
+    /// Whether the function gives a true value for `left` and `right`, as Lua tests one.
+    pub fn test(&self, left: Row<'_>, right: Row<'_>) -> mlua::Result<bool> {
+        let given = self.slots[0].with(left, || {
+            self.slots[1].with(right, || {
+                self.function.call::<mlua::Value>((&self.handles[0], &self.handles[1]))
+            })
+        })?;
+        Ok(!matches!(given, mlua::Value::Nil | mlua::Value::Boolean(false)))
+    }
+}
+
 /// What `begin` returned for a stream. It is nil until the stream starts.
 pub type State = RefCell<mlua::Value>;
 

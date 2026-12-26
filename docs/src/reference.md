@@ -1760,7 +1760,9 @@ s:join(other, keys, [renames]) --> stream
 
 Pairs the rows of two streams whose keys are equal, and gives only rows with a pair.
 `keys` is a column that both have, or a table in which a listed entry is a column both
-have and `name = column` pairs a column of the stream with one of `other`. `renames`
+have and `name = column` pairs a column of the stream with one of `other`, or a
+function of the two rows that a pair must pass, as `|o, c => o.id == c.id and o.at >=
+c.since|`. `renames`
 gives columns of `other` new names, or `false` to drop them, and a column of `other`
 whose name the stream has must be renamed or dropped. See
 [Combining and reshaping](combining.md).

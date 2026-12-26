@@ -22,6 +22,14 @@
     name is quoted, as `"customer id" = "id"`. A key is a name, a position or, listed,
     a function of the row, as `{ |r => r.email:lower()| }`. A missing key matches
     nothing.
+  - A function of the two rows is the condition a pair must pass, as
+    `orders:join(people, |o, p => o.customer_id == p.id and o.at >= p.since|)`. The
+    parts joined by `and` that compare a field of each row with `==`, as
+    `o.customer_id == p.id`, are keys, so the join finds the rows whose fields are equal
+    first and tests only those. A condition without such a part tests every pair, which
+    takes as long as the two streams' rows multiplied. A key from a condition matches no
+    null, as a key does, where Lua's `nil == nil` is true. A pair that fails the
+    condition is no pair, so `left_join` keeps a row whose pairs all fail it.
   - `join` gives only the rows with a pair. `left_join`, `right_join` and `full_join`
     also keep the rows without one, of `a`, of `b` or of both, with nulls for the other
     side. `semi_join` and `anti_join` give the rows of `a` that have a pair or have

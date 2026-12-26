@@ -832,6 +832,59 @@ pub fn parse_with(body: &str, row: Option<&str>, names: Names<'_>) -> Option<Exp
     (parser.at == parser.tokens.len()).then_some(expr)
 }
 
+/// The columns that a condition of two rows compares for equality in the parts it joins
+/// by `and`, as the column of `left`'s row and of `right`'s, e.g. `[("customer_id", "id")]`
+/// for `o.customer_id == c.id and o.at >= c.since` with `o` and `c`. A part counts only
+/// if it is a field of one row `==` a field of the other, and a body with an `or` outside
+/// brackets has none.
+pub fn paired_columns(body: &str, left: &str, right: &str) -> Vec<(String, String)> {
+    let Some(tokens) = tokens(body) else {
+        return Vec::new();
+    };
+    let mut parts = vec![Vec::new()];
+    let mut depth = 0usize;
+    for token in &tokens {
+        match token {
+            Token::Open | Token::OpenIndex => depth += 1,
+            Token::Close | Token::CloseIndex => depth = depth.saturating_sub(1),
+            Token::Op(Op::Or) if depth == 0 => return Vec::new(),
+            Token::Op(Op::And) if depth == 0 => {
+                parts.push(Vec::new());
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(part) = parts.last_mut() {
+            part.push(token);
+        }
+    }
+    // The row and the field that `tokens` name, as `o.id` or `o["id"]`.
+    let field = |tokens: &[&Token]| -> Option<(String, String)> {
+        match tokens {
+            [Token::Name(row), Token::Dot, Token::Name(field)] => Some((row.clone(), field.clone())),
+            [Token::Name(row), Token::OpenIndex, Token::Text(field), Token::CloseIndex] => {
+                Some((row.clone(), field.clone()))
+            }
+            _ => None,
+        }
+    };
+    let mut paired = Vec::new();
+    for part in parts {
+        let Some(at) = part.iter().position(|token| **token == Token::Op(Op::Eq)) else {
+            continue;
+        };
+        let (Some(a), Some(b)) = (field(&part[..at]), field(&part[at + 1..])) else {
+            continue;
+        };
+        match (a.0.as_str(), b.0.as_str()) {
+            (l, r) if l == left && r == right && l != r => paired.push((a.1, b.1)),
+            (r, l) if l == left && r == right && l != r => paired.push((b.1, a.1)),
+            _ => {}
+        }
+    }
+    paired
+}
+
 /// Whether `--explain` asks for the lambdas that Lua runs to be named.
 pub static EXPLAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2744,6 +2797,21 @@ mod tests {
         fn visit(&self, _row: usize, f: &mut dyn FnMut(&dyn Record) -> Result<()>) -> Result<()> {
             f(self.0)
         }
+    }
+
+    #[test]
+    fn pairs_the_columns_a_condition_compares() {
+        let paired = |body: &str| paired_columns(body, "o", "c");
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(paired("o.customer_id == c.id"), [pair("customer_id", "id")]);
+        assert_eq!(
+            paired("c.id == o.cid and o.at >= c.since and o['r'] == c.region"),
+            [pair("cid", "id"), pair("r", "region")]
+        );
+        assert_eq!(paired("o.id == c.id and (o.a > 1 or c.b)"), [pair("id", "id")]);
+        assert!(paired("o.id == c.id or o.x == c.x").is_empty());
+        assert!(paired("o.a == o.b and c.a == 1").is_empty());
+        assert!(paired("o.email:lower() == c.email").is_empty());
     }
 
     #[test]

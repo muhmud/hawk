@@ -1557,6 +1557,7 @@ impl Running<'_> {
                     function: "join",
                     renames: None,
                     rest: test,
+                    test: None,
                 });
                 Ok(match rest.filter(|_| !outer) {
                     Some(rest) => filtered(joined, rest),
@@ -1885,6 +1886,7 @@ impl Running<'_> {
             function: "join",
             renames: None,
             rest: rest.transpose()?,
+            test: None,
         });
         Ok(Lowered { node, ..left })
     }

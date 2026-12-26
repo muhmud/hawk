@@ -353,6 +353,10 @@ pub enum JoinKind {
 /// A test of a joined row: the left row's values and then the right's.
 pub type Rest = std::rc::Rc<dyn Fn(&dyn Record) -> Result<bool>>;
 
+/// A test of a pair of rows, the left's and the right's, which a program gives, e.g.
+/// `|o, c => o.at >= c.since|`.
+pub type Test = std::rc::Rc<dyn Fn(Row<'_>, Row<'_>) -> Result<bool>>;
+
 /// Joins the rows of two sides whose keys are equal. A null key equals nothing.
 ///
 /// The pairs of a left row are in the order of the right side, and rows of the right
@@ -375,11 +379,14 @@ pub struct Join {
     /// What a pair has to pass besides, for a join that keeps a row with no pair. It takes
     /// no shared columns.
     pub rest: Option<Rest>,
+    /// What a pair has to pass besides the keys. Without keys every pair is tried.
+    pub test: Option<Test>,
 }
 
 impl Combine for Join {
     fn combine(&mut self, left: Side, right: Side, next: &mut dyn Stage) -> Result<()> {
         let mut known = Keys::default();
+        let every = self.kind == JoinKind::Cross || self.left.is_empty();
         let right_keys = right.keys(std::mem::take(&mut self.right), &mut known)?;
         let left_keys = left.keys(std::mem::take(&mut self.left), &mut known)?;
         // The places of the right rows with each key, by its number.
@@ -393,30 +400,55 @@ impl Combine for Join {
         let mut joiner = Joiner::new(self, &left, &right)?;
         let mut paired = vec![false; right.rows.len()];
         let left_rows = Emitter::new(&left);
-        let rest = self.rest.take();
-        let passes = |row: &Held<'_>, place: usize| match &rest {
-            None => Ok(true),
-            Some(rest) => {
-                let right_row = right.rows.get(place);
+        let (rest, test) = (self.rest.take(), self.test.take());
+        let passes = |row: &Held<'_>, place: usize| -> Result<bool> {
+            let right_row = right.rows.get(place);
+            if let Some(rest) = &rest {
                 let values: Vec<Value<'_>> = (0..left.width())
                     .map(|at| row.get(at))
                     .chain((0..right.width()).map(|at| right_row.get(at)))
                     .collect();
-                rest(&values)
+                if !rest(&values)? {
+                    return Ok(false);
+                }
+            }
+            match &test {
+                None => Ok(true),
+                Some(test) => test(
+                    Row {
+                        layout: &left.layout,
+                        record: row,
+                    },
+                    Row {
+                        layout: &right.layout,
+                        record: &right_row,
+                    },
+                ),
             }
         };
         let mut tried = 0;
         for (row, key) in left.rows.iter().zip(&left_keys) {
             let row = &row;
-            let pairs: &[usize] = match (self.kind, key) {
-                (JoinKind::Cross, _) => &everything,
+            let pairs: &[usize] = match (every, key) {
+                (true, _) => &everything,
                 (_, Some(key)) => matches.get(*key).map_or(&[], Vec::as_slice),
                 (_, None) => &[],
             };
             match self.kind {
-                JoinKind::Semi if !pairs.is_empty() => left_rows.push(row, next)?,
-                JoinKind::Anti if pairs.is_empty() => left_rows.push(row, next)?,
-                JoinKind::Semi | JoinKind::Anti => {}
+                JoinKind::Semi | JoinKind::Anti => {
+                    let mut paired = false;
+                    for place in pairs {
+                        tried += 1;
+                        crate::io::check_at(tried)?;
+                        if passes(row, *place)? {
+                            paired = true;
+                            break;
+                        }
+                    }
+                    if paired == (self.kind == JoinKind::Semi) {
+                        left_rows.push(row, next)?;
+                    }
+                }
                 JoinKind::Left | JoinKind::Full if pairs.is_empty() => joiner.push(Some(row), None, next)?,
                 _ => {
                     let mut alone = true;
@@ -513,7 +545,10 @@ impl Joiner {
             columns.push(name.clone());
             sources.push((None, Some(place)));
         }
-        if let Some(first) = clashes.first() {
+        if let Some(first) = clashes
+            .first()
+            .filter(|_| !matches!(join.kind, JoinKind::Semi | JoinKind::Anti))
+        {
             let keys = match join.kind {
                 JoinKind::Cross => "",
                 _ => "keys, ",

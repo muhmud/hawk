@@ -71,6 +71,7 @@ pub enum Node {
         function: &'static str,
         renames: Option<Vec<(String, Option<String>)>>,
         rest: Option<crate::pair::Rest>,
+        test: Option<crate::pair::Test>,
     },
     /// Combines the rows of `parent`, the left side, and `other` as sets.
     Combine {
@@ -1230,6 +1231,7 @@ fn pair_of(
             function,
             renames,
             rest,
+            test,
             ..
         } => Box::new(Join {
             kind: *kind,
@@ -1239,6 +1241,7 @@ fn pair_of(
             function,
             renames: renames.clone(),
             rest: rest.clone(),
+            test: test.clone(),
         }),
         Node::Combine { op, .. } => Box::new(*op),
         Node::Merge {

@@ -1858,7 +1858,7 @@ fn join_options_are_checked() {
         error("join_cross_keys", "cross_join(source('{dir}/b.txt'), 1)").contains("cross_join: takes no key columns")
     );
     assert!(error("join_function", "join(source('{dir}/b.txt'), |r => r[1]|)")
-        .contains("join: a key that is a function of the row is listed"));
+        .contains("join: a condition takes the two rows"));
 }
 
 #[test]
@@ -7424,6 +7424,42 @@ fn set_operations_compare_objects_by_name_and_value() {
     assert_eq!(except.stdout, "{\"a\":1}\n", "{}", except.stderr);
     let intersect = hawk(&["-o", "json", &format!("input:intersect(source('{right}'))")], left);
     assert_eq!(intersect.stdout, "{\"x\":1,\"y\":2}\n", "{}", intersect.stderr);
+}
+
+#[test]
+fn a_join_condition_tests_each_pair() {
+    let dir = dir("join_condition");
+    let customers = file(
+        &dir,
+        "c.csv",
+        "id,name,since\n10,ann,2024-02-01\n11,bob,2024-02-01\n12,cyd,2023-01-01\n",
+    );
+    let orders = "id,customer_id,at\n1,10,2024-03-01\n2,11,2024-01-05\n3,12,2024-02-01\n";
+    let join = |call: &str| {
+        let program = format!("input:{call}");
+        hawk(&["-i", "csv", "-o", "csv", &program.replace("{c}", &customers)], orders)
+    };
+    let condition = "|o, c => o.customer_id == c.id and o.at >= c.since|";
+    let run = join(&format!("join(source('{{c}}'), {condition})"));
+    assert_eq!(
+        run.stdout, "id,customer_id,at,name,since\n1,10,2024-03-01,ann,2024-02-01\n3,12,2024-02-01,cyd,2023-01-01\n",
+        "{}",
+        run.stderr
+    );
+    let run = join(&format!(
+        "left_join(source('{{c}}'), {condition}):select {{ 'id', 'name' }}"
+    ));
+    assert_eq!(run.stdout, "id,name\n1,ann\n2,\n3,cyd\n", "{}", run.stderr);
+    let run = join(&format!("anti_join(source('{{c}}'), {condition})"));
+    assert_eq!(run.stdout, "id,customer_id,at\n2,11,2024-01-05\n", "{}", run.stderr);
+    let run = join("semi_join(source('{c}'), |o, c => o.at < c.since|)");
+    assert_eq!(run.stdout, "id,customer_id,at\n2,11,2024-01-05\n", "{}", run.stderr);
+    let run = join("join(source('{c}'), |customer_id > 1|)");
+    assert!(
+        run.stderr.contains("join: a condition takes the two rows"),
+        "{}",
+        run.stderr
+    );
 }
 
 #[test]

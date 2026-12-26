@@ -16,8 +16,9 @@ use crate::grid::{self, Style};
 use crate::group::{Kind, Sets};
 use crate::io::{Input, Output};
 use crate::matching::{Matcher, Test};
+use crate::native;
 use crate::pair::{JoinKind, SetOp};
-use crate::record::Layout;
+use crate::record::{Layout, Row};
 use crate::scalar::Scalar;
 use crate::sort::{Direction, KeptRows};
 use crate::window::{Exclude, Function as WindowFunction, Unit, RANGE_SCALE};
@@ -797,8 +798,9 @@ impl Stream {
     /// `join(other, keys, renames)`, and the joins of the other kinds that `name` names,
     /// e.g. `left_join`; see `pair::Join`. `keys` is a column that both streams have, or
     /// a table in which a listed entry is one that both have and `name = column` pairs a
-    /// column of this stream with one of `other`, e.g. `{ "region", cust = "id" }`.
-    /// `renames` gives columns of `other` new names, or `false` to drop them, e.g.
+    /// column of this stream with one of `other`, e.g. `{ "region", cust = "id" }`, or a
+    /// function of the two rows that a pair must pass, whose keys are the fields it
+    /// compares; see `native::paired_columns()`. `renames` gives columns of `other` new names, or `false` to drop them, e.g.
     /// `{ name = "customer_name", qty = false }`.
     pub fn join(
         &self,
@@ -816,12 +818,28 @@ impl Stream {
         };
         // Each key as the column of this stream and of `other`, the same for a listed one.
         let mut pairs = Vec::new();
+        let mut test = None;
         match keys {
             Value::Nil => {}
-            Value::Function(_) => {
-                return Err(Error::runtime(format!(
-                    "{name}: a key that is a function of the row is listed, as {{ |r => r.email:lower()| }}"
-                )))
+            Value::Function(function) => {
+                let function = row::PairFunction::new(lua, function)?;
+                let [mine, theirs] = <[String; 2]>::try_from(function.parameters(lua)?).map_err(|_| {
+                    Error::runtime(format!(
+                        "{name}: a condition takes the two rows, as |o, c => o.id == c.id|, and a key of one row is listed, as {{ |r => r.email:lower()| }}"
+                    ))
+                })?;
+                if let Some(body) = function.body(lua)? {
+                    for (a, b) in native::paired_columns(&body, &mine, &theirs) {
+                        pairs.push((
+                            Value::String(lua.create_string(a)?),
+                            Value::String(lua.create_string(b)?),
+                        ));
+                    }
+                }
+                let function = Rc::new(function);
+                test = Some(
+                    Rc::new(move |left: Row<'_>, right: Row<'_>| Ok(function.test(left, right)?)) as crate::pair::Test,
+                );
             }
             Value::Table(keys) => {
                 for pair in keys.pairs::<Value, Value>() {
@@ -847,9 +865,11 @@ impl Stream {
             left.push(self.key(lua, name, mine)?);
             right.push(other.key(lua, name, theirs)?);
         }
-        match (kind, left.is_empty()) {
-            (JoinKind::Cross, false) => return Err(Error::runtime(format!("{name}: takes no key columns"))),
-            (JoinKind::Cross, true) | (_, false) => {}
+        match (kind, left.is_empty() && test.is_none()) {
+            (JoinKind::Cross, _) if !left.is_empty() || test.is_some() => {
+                return Err(Error::runtime(format!("{name}: takes no key columns")))
+            }
+            (JoinKind::Cross, _) | (_, false) => {}
             (_, true) => {
                 return Err(Error::runtime(format!(
                     "{name}: needs key columns, e.g. {name}(other, \"id\") or {name}(other, {{ customer = \"id\" }})"
@@ -883,6 +903,7 @@ impl Stream {
             function: name,
             renames: Some(renamed),
             rest: None,
+            test,
         }))
     }
 

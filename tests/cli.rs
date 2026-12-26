@@ -1897,6 +1897,8 @@ fn more_aggregates_describe_a_group() {
         AMOUNTS,
     );
     assert_eq!(run.stdout, "{\"n\":6,\"first\":\"ann\"}\n", "{}", run.stderr);
+    let error = failure(&["-i", "csv", "{ collect('id', 'amount') }"], AMOUNTS);
+    assert!(error.contains("collect: takes one argument, not 2"), "{error}");
     let error = failure(&["-i", "csv", "{ percentile('amount', 90) }"], AMOUNTS);
     assert!(error.contains("the fraction is from 0 to 1"), "{error}");
     let error = failure(&["-i", "csv", "{ median('customer') }"], AMOUNTS);

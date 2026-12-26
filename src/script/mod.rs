@@ -315,6 +315,23 @@ macro_rules! forward {
     }};
 }
 
+/// Fails for the arguments of a call of `function`, which takes `takes`, that are
+/// `rest`, past those it takes, as in `sum("a", "b")`.
+fn no_more(function: &str, takes: usize, rest: &Variadic<Value>) -> mlua::Result<()> {
+    match (rest.is_empty(), takes) {
+        (true, _) => Ok(()),
+        (false, 0) => Err(mlua::Error::runtime(format!("{function}: takes no arguments"))),
+        (false, 1) => Err(mlua::Error::runtime(format!(
+            "{function}: takes one argument, not {}",
+            rest.len() + 1
+        ))),
+        (false, takes) => Err(mlua::Error::runtime(format!(
+            "{function}: takes at most {takes} arguments, not {}",
+            rest.len() + takes
+        ))),
+    }
+}
+
 /// Gives `env` hawk's functions that have no effect but their result, such as the
 /// aggregates, `desc()`, `like()` and `json`. A query sent to a model sees only these;
 /// see `model`.
@@ -339,58 +356,83 @@ pub(super) fn pure(lua: &Lua, env: &Table) -> mlua::Result<()> {
     ] {
         env.set(
             kind.name(),
-            lua.create_function(move |lua, column: Value| Aggregate::new(lua, kind.clone(), column))?,
+            lua.create_function(move |lua, (column, rest): (Value, Variadic<Value>)| {
+                no_more(kind.name(), 1, &rest)?;
+                Aggregate::new(lua, kind.clone(), column)
+            })?,
         )?;
     }
     env.set(
         "median",
-        lua.create_function(|lua, column: Value| Aggregate::new(lua, Kind::Percentile(0.5), column))?,
+        lua.create_function(|lua, (column, rest): (Value, Variadic<Value>)| {
+            no_more("median", 1, &rest)?;
+            Aggregate::new(lua, Kind::Percentile(0.5), column)
+        })?,
     )?;
     env.set(
         "percentile",
-        lua.create_function(
-            |lua, (column, fraction): (Value, f64)| match (0.0..=1.0).contains(&fraction) {
+        lua.create_function(|lua, (column, fraction, rest): (Value, f64, Variadic<Value>)| {
+            no_more("percentile", 2, &rest)?;
+            match (0.0..=1.0).contains(&fraction) {
                 true => Aggregate::new(lua, Kind::Percentile(fraction), column),
                 false => Err(mlua::Error::runtime(
                     "percentile: the fraction is from 0 to 1, e.g. 0.95",
                 )),
+            }
+        })?,
+    )?;
+    env.set(
+        "string_agg",
+        lua.create_function(
+            |lua, (column, between, rest): (Value, Option<String>, Variadic<Value>)| {
+                no_more("string_agg", 2, &rest)?;
+                let between = between.as_deref().unwrap_or(",").into();
+                Aggregate::new(lua, Kind::StringAgg(between), column)
             },
         )?,
     )?;
     env.set(
-        "string_agg",
-        lua.create_function(|lua, (column, between): (Value, Option<String>)| {
-            let between = between.as_deref().unwrap_or(",").into();
-            Aggregate::new(lua, Kind::StringAgg(between), column)
-        })?,
-    )?;
-    env.set(
         "lag",
-        lua.create_function(|lua, (column, rows, default): (Value, Option<usize>, Value)| {
-            Aggregate::neighbour(lua, WindowFunction::Lag, column, rows, default)
-        })?,
+        lua.create_function(
+            |lua, (column, rows, default, rest): (Value, Option<usize>, Value, Variadic<Value>)| {
+                no_more("lag", 3, &rest)?;
+                Aggregate::neighbour(lua, WindowFunction::Lag, column, rows, default)
+            },
+        )?,
     )?;
     env.set(
         "lead",
-        lua.create_function(|lua, (column, rows, default): (Value, Option<usize>, Value)| {
-            Aggregate::neighbour(lua, WindowFunction::Lead, column, rows, default)
-        })?,
+        lua.create_function(
+            |lua, (column, rows, default, rest): (Value, Option<usize>, Value, Variadic<Value>)| {
+                no_more("lead", 3, &rest)?;
+                Aggregate::neighbour(lua, WindowFunction::Lead, column, rows, default)
+            },
+        )?,
     )?;
     for function in [WindowFunction::Nth(1), WindowFunction::LastValue] {
         env.set(
             function.name(),
-            lua.create_function(move |lua, column: Value| Aggregate::end(lua, function.clone(), column))?,
+            lua.create_function(move |lua, (column, rest): (Value, Variadic<Value>)| {
+                no_more(function.name(), 1, &rest)?;
+                Aggregate::end(lua, function.clone(), column)
+            })?,
         )?;
     }
     env.set(
         "nth_value",
-        lua.create_function(|lua, (column, nth): (Value, i64)| Aggregate::nth(lua, column, nth))?,
+        lua.create_function(|lua, (column, nth, rest): (Value, i64, Variadic<Value>)| {
+            no_more("nth_value", 2, &rest)?;
+            Aggregate::nth(lua, column, nth)
+        })?,
     )?;
     env.set(
         "ntile",
-        lua.create_function(|_, buckets: usize| match buckets {
-            0 => Err(mlua::Error::runtime("ntile: needs at least 1 bucket")),
-            buckets => Ok(Aggregate::place(WindowFunction::Ntile(buckets))),
+        lua.create_function(|_, (buckets, rest): (usize, Variadic<Value>)| {
+            no_more("ntile", 1, &rest)?;
+            match buckets {
+                0 => Err(mlua::Error::runtime("ntile: needs at least 1 bucket")),
+                buckets => Ok(Aggregate::place(WindowFunction::Ntile(buckets))),
+            }
         })?,
     )?;
     for function in [
@@ -402,7 +444,10 @@ pub(super) fn pure(lua: &Lua, env: &Table) -> mlua::Result<()> {
     ] {
         env.set(
             function.name(),
-            lua.create_function(move |_, ()| Ok(Aggregate::place(function.clone())))?,
+            lua.create_function(move |_, rest: Variadic<Value>| {
+                no_more(function.name(), 0, &rest)?;
+                Ok(Aggregate::place(function.clone()))
+            })?,
         )?;
     }
     env.set("unbounded", f64::INFINITY)?;

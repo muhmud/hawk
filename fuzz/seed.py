@@ -60,12 +60,17 @@ def chunk(kind, payload):
 
 
 def store_input(directory):
-    """A `store` input of the store in `directory`."""
+    """A `store` input of the store in `directory`, with the last segment of its log."""
     parts = []
-    for kind, name in [(0, "manifest"), (1, "log"), (2, "data.0")]:
+    for kind, name in [(0, "manifest"), (2, "data.0")]:
         path = os.path.join(directory, name)
         if os.path.exists(path):
             parts += [chunk(kind, payload) for payload in frames(open(path, "rb").read())]
+    log = os.path.join(directory, "log")
+    segments = sorted(name for name in os.listdir(log) if name.endswith(".log")) if os.path.isdir(log) else []
+    if segments:
+        parts.append(chunk(3, struct.pack("<Q", int(segments[-1][: -len(".log")]))))
+        parts += [chunk(1, payload) for payload in frames(open(os.path.join(log, segments[-1]), "rb").read())]
     return b"".join(parts)
 
 

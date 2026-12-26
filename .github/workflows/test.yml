@@ -39,7 +39,7 @@ jobs:
       - working-directory: fuzz
         run: |
           python3 seed.py ../target/release/hawk
-          nix develop .. -c nix-shell -p cargo-fuzz --run \
+          nix develop .. -c nix shell --inputs-from .. nixpkgs#cargo-fuzz -c bash -c \
             'RUSTC_BOOTSTRAP=1 CARGO_BUILD_JOBS=2 cargo fuzz build -O -s none ${{ matrix.target }}'
           mkdir -p artifacts/${{ matrix.target }}
           target/x86_64-unknown-linux-gnu/release/${{ matrix.target }} corpus/${{ matrix.target }} \

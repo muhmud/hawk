@@ -79,7 +79,7 @@ hawk '|qty > 1| { "customer", total = |qty * price| }' orders.csv
   or other functionality you need
 - Use parallel, SIMD-optimized aggregation, including windowed aggregates
 - Use decimals and integer sums that don't overflow
-- Use join, sort, pivot, etc.
+- Join on keys or on any condition of two rows, and sort, pivot, etc.
 - Update CSV, JSON, YAML, TOML, etc. files, not just read them
 - Use a nice, modern-looking REPL
 - Serve your data as a REST API directly out of `hawk`
@@ -107,6 +107,11 @@ hawk 'join(source("customers.json"), { customer_id = "id" })
             revenue = sum |qty * price|,
             orders = count() }
         :sort { desc "revenue" }' orders.csv
+
+# Price each order at the price in effect when it was placed
+hawk 'join(source("prices.csv"),
+          |o, p => o.item == p.item and o.at >= p.from and o.at < p.to|)
+        :select { "id", "item", total = |qty * price| }' orders.csv
 
 # Add a rank column to an existing CSV
 hawk -u 'update {

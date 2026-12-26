@@ -707,9 +707,11 @@ pub(super) fn define(lua: &Lua, env: &Table, session: &Rc<Session>, input: &Stre
         let stream = input.clone();
         env.set(
             name,
-            lua.create_function(move |lua, (other, options): (remote::Given, Value)| {
-                stream.join(lua, name, kind, &other.0, options)
-            })?,
+            lua.create_function(
+                move |lua, (other, keys, renames): (remote::Given, Value, Option<Table>)| {
+                    stream.join(lua, name, kind, &other.0, keys, renames)
+                },
+            )?,
         )?;
     }
     forward!(env, lua, input, stream, "select", move |lua, columns: Table| stream

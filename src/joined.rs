@@ -743,7 +743,7 @@ mod tests {
             let gather = Gather::new(false);
             let expected = gather.rows.clone();
             let next = Box::new(Wide { gather, width: 6 });
-            let join = Join { kind, left: on(), right: on(), shared: Vec::new(), suffix: String::new(), rest: rest() };
+            let join = Join { kind, left: on(), right: on(), shared: Vec::new(), function: "join", renames: None, rest: rest() };
             let pair = Pair::new(Box::new(join), next);
             for side in order {
                 let port = if side == 0 { pair::Port::left(&pair) } else { pair::Port::right(&pair) };

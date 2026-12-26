@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 
 use crate::group::Keys;
 use crate::record::{Layout, Record, Row};
@@ -361,11 +361,17 @@ pub struct Join {
     pub kind: JoinKind,
     pub left: Vec<Expr>,
     pub right: Vec<Expr>,
-    /// The key columns that have one name on both sides. A join of named sides gives
-    /// each of them once, with the value of whichever side has a row.
-    pub shared: Vec<String>,
-    /// What is added to the name of a right column that the left has too.
-    pub suffix: String,
+    /// The key columns that are named on both sides, as the left's name and the right's,
+    /// e.g. `("customer_id", "id")`. A join of named sides gives each of them once, by the
+    /// left's name, with the value of whichever side has a row.
+    pub shared: Vec<(String, String)>,
+    /// The function that made the join, e.g. `left_join`, for its errors.
+    pub function: &'static str,
+    /// New names for columns of the right side, or `None` to drop one, e.g.
+    /// `[("name", Some("customer_name")), ("qty", None)]`. A join with them fails where a
+    /// column of the right that is not shared keeps a name the left has. Without them,
+    /// as for SQL, every column keeps its name.
+    pub renames: Option<Vec<(String, Option<String>)>>,
     /// What a pair has to pass besides, for a join that keeps a row with no pair. It takes
     /// no shared columns.
     pub rest: Option<Rest>,
@@ -384,7 +390,7 @@ impl Combine for Join {
             }
         }
         let everything: Vec<usize> = (0..right.rows.len()).collect();
-        let mut joiner = Joiner::new(self, &left, &right);
+        let mut joiner = Joiner::new(self, &left, &right)?;
         let mut paired = vec![false; right.rows.len()];
         let left_rows = Emitter::new(&left);
         let rest = self.rest.take();
@@ -454,42 +460,76 @@ struct Joiner {
 }
 
 impl Joiner {
-    fn new(join: &Join, left: &Side, right: &Side) -> Self {
+    fn new(join: &Join, left: &Side, right: &Side) -> Result<Self> {
         let widths = (left.width(), right.width());
         let Some((left_names, right_names)) = left.names().zip(right.names()) else {
-            return Joiner {
+            if join.renames.as_ref().is_some_and(|renames| !renames.is_empty()) {
+                bail!("{}: columns are renamed by name, and a side has none", join.function);
+            }
+            return Ok(Joiner {
                 named: None,
                 left: None,
                 right: None,
                 widths,
-            };
+            });
         };
         let mut columns = Vec::new();
         let mut sources = Vec::new();
         for (place, name) in left_names.iter().enumerate() {
             columns.push(name.clone());
-            let shared = join.shared.contains(name);
-            let other = shared
-                .then(|| right_names.iter().position(|other| other == name))
-                .flatten();
+            let other = join
+                .shared
+                .iter()
+                .find(|(left, _)| left == name)
+                .and_then(|(_, right)| right_names.iter().position(|other| other == right));
             sources.push((Some(place), other));
         }
+        let keyed = |name: &String| join.shared.iter().any(|(_, right)| right == name);
+        let renames = join.renames.as_deref().unwrap_or_default();
+        for (name, _) in renames {
+            if keyed(name) {
+                bail!(
+                    "{}: {name} is a key of both sides, which is given once and cannot be renamed",
+                    join.function
+                );
+            }
+            if !right_names.contains(name) {
+                bail!("{}: the right side has no column {name} to rename", join.function);
+            }
+        }
+        let mut clashes = Vec::new();
         for (place, name) in right_names.iter().enumerate() {
-            if join.shared.contains(name) {
+            if keyed(name) {
                 continue;
             }
-            columns.push(match left_names.contains(name) {
-                true => format!("{name}{}", join.suffix),
-                false => name.clone(),
-            });
+            let name = match renames.iter().find(|(old, _)| old == name) {
+                Some((_, None)) => continue,
+                Some((_, Some(new))) => new,
+                None => name,
+            };
+            if join.renames.is_some() && columns.contains(name) {
+                clashes.push(name.clone());
+            }
+            columns.push(name.clone());
             sources.push((None, Some(place)));
         }
-        Joiner {
+        if let Some(first) = clashes.first() {
+            let keys = match join.kind {
+                JoinKind::Cross => "",
+                _ => "keys, ",
+            };
+            bail!(
+                "{0}: both sides have {1}; rename the right one, as {0}(other, {keys}{{ {first} = \"{first}_2\" }}), or drop it with false",
+                join.function,
+                clashes.join(", ")
+            );
+        }
+        Ok(Joiner {
             named: Some((columns, sources)),
             left: Some(Finder::new(left, left_names)),
             right: Some(Finder::new(right, right_names)),
             widths,
-        }
+        })
     }
 
     fn push(&mut self, l: Option<&Held<'_>>, r: Option<&Held<'_>>, next: &mut dyn Stage) -> Result<()> {

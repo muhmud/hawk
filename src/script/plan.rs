@@ -67,8 +67,9 @@ pub enum Node {
         kind: JoinKind,
         left: Vec<SelectExpr>,
         right: Vec<SelectExpr>,
-        shared: Vec<String>,
-        suffix: String,
+        shared: Vec<(String, String)>,
+        function: &'static str,
+        renames: Option<Vec<(String, Option<String>)>>,
         rest: Option<crate::pair::Rest>,
     },
     /// Combines the rows of `parent`, the left side, and `other` as sets.
@@ -1226,7 +1227,8 @@ fn pair_of(
             left,
             right,
             shared,
-            suffix,
+            function,
+            renames,
             rest,
             ..
         } => Box::new(Join {
@@ -1234,7 +1236,8 @@ fn pair_of(
             left: left.iter().map(expr).collect(),
             right: right.iter().map(expr).collect(),
             shared: shared.clone(),
-            suffix: suffix.clone(),
+            function,
+            renames: renames.clone(),
             rest: rest.clone(),
         }),
         Node::Combine { op, .. } => Box::new(*op),

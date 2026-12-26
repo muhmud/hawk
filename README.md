@@ -101,7 +101,7 @@ hawk -F: '|r => r[3] >= 1000| { 1, 6 }' /etc/passwd
 hawk -o csv '|customer.country == "UK"| { "id", "customer.name" }' orders.json
 
 # Join a CSV file to a JSON file and produce a report
-hawk 'join(source("customers.json"), { on = { customer_id = "id" } })
+hawk 'join(source("customers.json"), { customer_id = "id" })
         :select {
             country = "address.country",
             revenue = sum |qty * price|,

@@ -1781,7 +1781,7 @@ fn joined(test: &str, program: &str) -> Run {
 fn join_pairs_rows_with_equal_keys() {
     let run = joined(
         "join_inner",
-        "source('{dir}/orders.csv'):join(source('{dir}/people.csv'), 'customer'):write()",
+        "source('{dir}/orders.csv'):join(source('{dir}/people.csv'), 'customer', { amount = 'amount_right' }):write()",
     );
     assert_eq!(
         run.stdout, "id,customer,amount,city,amount_right\n1,ann,10,Paris,0\n2,bob,5,Rome,0\n3,ann,20,Paris,0\n",
@@ -1790,7 +1790,7 @@ fn join_pairs_rows_with_equal_keys() {
     );
     let run = joined(
         "join_full",
-        "source('{dir}/orders.csv'):full_join(source('{dir}/people.csv'), { on = 'customer', suffix = '2' }):write()",
+        "source('{dir}/orders.csv'):full_join(source('{dir}/people.csv'), 'customer', { amount = 'amount2' }):write()",
     );
     assert_eq!(
         run.stdout,
@@ -1803,7 +1803,7 @@ fn join_pairs_rows_with_equal_keys() {
 fn join_kinds_keep_rows_without_a_pair_or_only_test_for_one() {
     let kind = |kind: &str| {
         let program = format!(
-            "source('{{dir}}/orders.csv'):{kind}_join(source('{{dir}}/people.csv'), {{ on = {{ customer = 'customer' }} }}):select {{ 'id' }}:write()"
+            "source('{{dir}}/orders.csv'):{kind}_join(source('{{dir}}/people.csv'), {{ customer = 'customer' }}, {{ amount = false }}):select {{ 'id' }}:write()"
         );
         joined(&format!("join_{kind}"), &program).stdout
     };
@@ -1827,7 +1827,7 @@ fn join_works_by_position_and_with_itself() {
     assert_eq!(run.stdout, "1 x\n1 y\n2 x\n2 y\n", "{}", run.stderr);
     let run = joined(
         "join_self",
-        "o = source('{dir}/orders.csv') o:join(o, { on = 'customer', suffix = '2' }):where 'id < id2' { 'id', 'id2' }:write()",
+        "o = source('{dir}/orders.csv') o:join(o, 'customer', { id = 'id2', amount = false }):where 'id < id2' { 'id', 'id2' }:write()",
     );
     assert_eq!(run.stdout, "id,id2\n1,3\n", "{}", run.stderr);
 }
@@ -1837,7 +1837,7 @@ fn join_pairs_columns_whose_names_differ() {
     let program = r#"
         a = from { { region = "eu", cust = 1, amount = 10 }, { region = "us", cust = 1, amount = 30 } }
         b = from { { region = "eu", id = 1, "full name" = "ann" }, { region = "us", id = 1, "full name" = "bob" } }
-        a:join(b, { on = { "region", cust = "id" } }) { "region", "amount", "full name" }:write()
+        a:join(b, { "region", cust = "id" }) { "region", "amount", "full name" }:write()
     "#;
     let run = hawk(&["-o", "csv", "-e", program], "");
     assert_eq!(
@@ -1857,10 +1857,8 @@ fn join_options_are_checked() {
     assert!(
         error("join_cross_keys", "cross_join(source('{dir}/b.txt'), 1)").contains("cross_join: takes no key columns")
     );
-    assert!(
-        error("join_kind", "join(source('{dir}/b.txt'), { on = 1, kind = 'left' })")
-            .contains(r#"join: unknown option "kind""#)
-    );
+    assert!(error("join_function", "join(source('{dir}/b.txt'), |r => r[1]|)")
+        .contains("join: a key that is a function of the row is listed"));
 }
 
 #[test]
@@ -3009,7 +3007,7 @@ fn a_remote_stream_gives_what_the_server_s_own_does() {
         ":expect { 'id', 'customer', 'qty', 'at' }",
         ":insert { { id = 9, customer = 'new', at = timestamp '2024-03-01T00:00:00Z' } }",
         ":join(orders:rows():select { 'id', other = 'customer' }, 'id')",
-        ":left_join(orders:rows():where(|id < 3|), { on = { id = 'qty' } })",
+        ":left_join(orders:rows():where(|id < 3|):select { n = 'qty', note = 'customer' }, { id = 'n' })",
         ":concat(orders:rows():head(1)):union(orders:rows())",
         ":select { 'customer', sum 'qty' }:rollup()",
         ":summarize()",
@@ -7429,33 +7427,34 @@ fn set_operations_compare_objects_by_name_and_value() {
 }
 
 #[test]
-fn join_options_may_follow_listed_key_columns() {
-    let dir = dir("join_listed");
-    let right = file(&dir, "r.csv", "id,y\n1,z\n");
+fn join_renames_or_drops_columns_of_the_right() {
+    let dir = dir("join_renames");
+    let right = file(&dir, "r.csv", "id,x,y\n1,z,9\n");
     let left = "id,x\n1,a\n2,b\n";
-    let run = hawk(
-        &[
-            "-i",
-            "csv",
-            "-o",
-            "csv",
-            &format!("input:left_join(source('{right}'), {{ 'id', suffix = '_r' }})"),
-        ],
-        left,
-    );
-    assert_eq!(run.stdout, "id,x,y\n1,a,z\n2,b,\n", "{}", run.stderr);
-    let error = failure(
-        &[
-            "-i",
-            "csv",
-            &format!("input:join(source('{right}'), {{ 'id', on = 'id' }})"),
-        ],
-        left,
-    );
-    assert!(
-        error.contains("join: give the key columns as a list or as on, not both"),
-        "{error}"
-    );
+    let join = |renames: &str| {
+        let program = format!("input:left_join(source('{right}'), 'id', {renames})");
+        hawk(&["-i", "csv", "-o", "csv", &program], left)
+    };
+    let run = join("{ x = 'rx', y = false }");
+    assert_eq!(run.stdout, "id,x,rx\n1,a,z\n2,b,\n", "{}", run.stderr);
+    for (renames, error) in [
+        (
+            "{}",
+            "left_join: both sides have x; rename the right one, as left_join(other, keys, { x = \"x_2\" })",
+        ),
+        (
+            "{ x = 'rx', w = 'v' }",
+            "left_join: the right side has no column w to rename",
+        ),
+        ("{ x = false, id = 'key' }", "left_join: id is a key of both sides"),
+        (
+            "{ x = 1 }",
+            "left_join: a rename is old = \"new\", or old = false to drop it",
+        ),
+    ] {
+        let run = join(renames);
+        assert!(run.stderr.contains(error), "{renames}: {}", run.stderr);
+    }
 }
 
 /// A range frame finds the rows within its distance among those with an order value,

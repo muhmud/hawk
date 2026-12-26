@@ -1554,7 +1554,8 @@ impl Running<'_> {
                     left: on.iter().map(|(a, _)| left.expr(a)).collect(),
                     right: on.iter().map(|(_, b)| right.expr(b)).collect(),
                     shared: Vec::new(),
-                    suffix: String::new(),
+                    function: "join",
+                    renames: None,
                     rest: test,
                 });
                 Ok(match rest.filter(|_| !outer) {
@@ -1881,7 +1882,8 @@ impl Running<'_> {
                 .collect(),
             right: key.iter().map(|at| right.expr(&Expr::Column(*at))).collect(),
             shared: Vec::new(),
-            suffix: String::new(),
+            function: "join",
+            renames: None,
             rest: rest.transpose()?,
         });
         Ok(Lowered { node, ..left })

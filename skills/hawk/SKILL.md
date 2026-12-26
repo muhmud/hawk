@@ -59,7 +59,7 @@ hawk -o json 'summarize()' data.csv
 
 ```sh
 hawk -o json 'select { "customer", orders = count(), total = sum |qty * price| }:sort { desc "total" }' orders.csv
-hawk -o csv 'join(source("customers.json"), { on = { customer_id = "id" } }):select { "id", "name" }' orders.csv
+hawk -o csv 'join(source("customers.json"), { customer_id = "id" }):select { "id", "name" }' orders.csv
 hawk 'source("orders.csv"):where |qty > 0|:write("orders.parquet")'
 ```
 
